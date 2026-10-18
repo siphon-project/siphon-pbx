@@ -3845,6 +3845,13 @@ grep -qE "^History-Info: <sip:\+15550166@office\.test\?Reason=SIP%3Bcause%3D408>
 # And the deprecated header most carriers actually parse, in its own spelling of the reason.
 grep -qE '^Diversion: <sip:\+15550166@office\.test>;reason=no-answer;counter=1$' <<<"$invite" ||
   fail "the carrier's INVITE carries no Diversion: $invite"
+# The To names the number the call was forwarded to, as the Request-URI does. Left to siphon-sip it keeps
+# the caller's To user, the number the call came in on, so a carrier routing on To would send the forward
+# straight back. The Request-URI check beside it is the control: the two must agree.
+grep -qE '^INVITE sip:\+15550199@' <<<"$invite" ||
+  fail "the carrier's INVITE is not addressed to the forwarded-to number: $invite"
+grep -qiE '^To: (<)?sip:\+15550199@' <<<"$invite" ||
+  fail "the carrier's INVITE names a different called party in To than in its Request-URI: $invite"
 # The identity trap: this trunk authenticates by address and so has no account, which leaves the From
 # carrying the number the flow presents — the original caller — with the same number asserted beside it.
 # What must never happen is the diversion taking the From the carrier keys on.

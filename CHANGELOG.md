@@ -124,6 +124,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A call out and a forward to a number tell the carrier the number they were sent to in `To`, not the
+  one the caller dialled.** A carrier leg kept the caller's `To` user and took only the trunk's host, so
+  with the trunk set to send numbers as international a national `0…` reached the carrier as `0…` in
+  `To` beside a `+…` Request-URI, and a forward still named the number the call came in on. A carrier
+  that routes on `To` routed the wrong number. Each branch now names its own `To` (siphon-sip 1.13.0's
+  per-target `to`). A desk-phone transfer to an outside number is not covered: siphon-sip's
+  `accept_refer` takes no `to`.
 - **An IMS application server's responses keep the IMS headers.** Every leg ran under
   `sip-trunk-edge@2026`, which strips each `P-*` from a response, so an answer relayed back to the S-CSCF
   lost the answering party (`P-Asserted-Identity`, for TIP/COLP), the terminating IOI

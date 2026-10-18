@@ -1191,8 +1191,13 @@ fn outbound_arguments(
     let targets: Vec<serde_json::Value> = legs
         .iter()
         .map(|leg| {
+            // `to` names the number the branch is sent to. Without it siphon-sip keeps the caller's own
+            // `To` user and swaps in only the carrier's host, so a number the flow rewrote (a national
+            // `0…` sent as `+32…`) reached the carrier as what the caller dialled, and a carrier that
+            // routes on `To` routed that instead.
             let mut target = serde_json::json!({
                 "uri": leg.uri,
+                "to": leg.uri,
                 "next_hop": leg.next_hop,
                 "headers": header_object(&leg.headers),
             });
@@ -1248,6 +1253,28 @@ mod tests {
         assert_eq!(target["from"], "sip:account@carrier.test");
         assert_eq!(target["p_asserted_identity"], "sip:+15550123@carrier.test");
         assert_eq!(arguments["strategy"], "sequential");
+    }
+
+    #[test]
+    fn each_branch_of_a_call_out_names_the_number_it_is_sent_to_as_its_to() {
+        // The caller dialled 0…; the flow sends it as E.164. Each branch's To must carry the rewritten
+        // number, or a carrier routing on To is handed the national form the trunk was told to avoid.
+        let leg = |host: &str| OutboundLeg {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+            uri: format!("sip:+15550100@{host}"),
+            next_hop: format!("sip:{host}:5060;transport=udp"),
+            from: None,
+            p_asserted_identity: None,
+            headers: Vec::new(),
+        };
+        let arguments = outbound_arguments(
+            &[leg("carrier.test"), leg("backup.test")],
+            CallerOrigin::RegisteredPhone,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert_eq!(arguments["targets"][0]["to"], "sip:+15550100@carrier.test");
+        assert_eq!(arguments["targets"][1]["to"], "sip:+15550100@backup.test");
     }
 
     #[test]
