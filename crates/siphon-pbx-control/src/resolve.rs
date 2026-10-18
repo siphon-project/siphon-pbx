@@ -439,6 +439,26 @@ impl DatabaseResolver {
                     let flow = auto_ring_flow(number, &directory);
                     return Ok(live(None, 0, flow, directory));
                 }
+                // A colleague dialled by their own number rather than their extension, which is how a
+                // mobile dials anyone in its contacts. Rung as the short dial would be, so the
+                // colleague sees who is calling; sent out, the outbound flow's caller-ID policy would
+                // show them the company number. Only a line of this organisation: anyone else's number
+                // is an outside number, whoever hosts it.
+                if let Some(msisdn) = dialled_e164(directory.number_plan(), number) {
+                    let colleague = ims_lines::served(
+                        &self.database,
+                        &ServedIdentity {
+                            impu: None,
+                            msisdn: Some(msisdn),
+                        },
+                    )
+                    .await?
+                    .filter(|colleague| colleague.tenant == tenant);
+                    if let Some(colleague) = colleague {
+                        let flow = auto_ring_flow(colleague.extension.as_str(), &directory);
+                        return Ok(live(None, 0, flow, directory));
+                    }
+                }
                 let outbound = match organisation::outbound_flow(&self.database, &tenant).await? {
                     Some(flow_id) => flows::live_by_id(&self.database, &tenant, &flow_id)
                         .await?
@@ -960,9 +980,69 @@ pub fn auto_ring_flow(number: &str, directory: &dyn Directory) -> Flow {
     }
 }
 
+/// `number` in E.164, read the way the organisation dials when it has a dialling plan (a national or
+/// international prefix in front of it), and as a global number only when it has none. `None` for
+/// anything that is not a number: an IMS line is stored under its E.164 number, so nothing else can be
+/// one.
+fn dialled_e164(
+    plan: Option<&siphon_pbx_flow::numbers::NumberPlan>,
+    number: &str,
+) -> Option<String> {
+    match plan {
+        Some(plan) => siphon_pbx_flow::numbers::read(plan, number).e164,
+        None => ims_lines::e164(number),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan() -> siphon_pbx_flow::numbers::NumberPlan {
+        siphon_pbx_flow::numbers::NumberPlan {
+            country_code: "31".to_owned(),
+            national_prefix: "0".to_owned(),
+            international_prefix: "00".to_owned(),
+            emergency_numbers: vec!["112".to_owned()],
+            premium_prefixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_colleagues_number_is_read_in_every_form_the_organisation_dials_it() {
+        let plan = plan();
+        for dialled in [
+            "+31201234567",
+            "0201234567",
+            "0031201234567",
+            "020 123 4567",
+        ] {
+            assert_eq!(
+                dialled_e164(Some(&plan), dialled).as_deref(),
+                Some("+31201234567"),
+                "{dialled}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_dialling_plan_only_a_global_number_is_one() {
+        assert_eq!(
+            dialled_e164(None, "+31201234567").as_deref(),
+            Some("+31201234567")
+        );
+        // A national form means nothing without the country it is national to.
+        assert_eq!(dialled_e164(None, "0201234567"), None);
+    }
+
+    #[test]
+    fn an_extension_an_emergency_number_or_a_feature_code_is_no_colleagues_number() {
+        let plan = plan();
+        for dialled in ["202", "112", "*72", ""] {
+            assert_eq!(dialled_e164(Some(&plan), dialled), None, "{dialled}");
+            assert_eq!(dialled_e164(None, dialled), None, "{dialled}");
+        }
+    }
 
     fn directory_with(mailbox: bool) -> StaticDirectory {
         let directory = StaticDirectory::new().with_extension("202", true);

@@ -20,6 +20,8 @@
 #                                          so from a source that is not the S-CSCF it counts for nothing
 #   an originating short dial            the colleague's IMS line is rung through the S-CSCF, asserting the
 #                                          served user, so the colleague sees who dialled them
+#   an originating call to a colleague's the colleague's IMS line, rung the way the short dial rings it:
+#     number                               asserting the served user, not the company number
 #   an originating call out              it leaves through the S-CSCF, not the flow's trunk, with the number
 #                                          in the IMS domain and the company number asserted (the outbound
 #                                          flow's caller-ID policy)
@@ -299,6 +301,14 @@ hand_over isc_invite_uac.xml 200 202 sip:+15550101@ims.example.test orig e2eorig
   sip:+15550101@ims.example.test "ims-orig-$run@example.invalid" ||
   fail "the short dial was not answered through the S-CSCF"
 leg_arrived "originating short dial"
+
+step "an originating call to a colleague's number: their IMS line, asserting the served user"
+expect_leg 'INVITE sip:\+15550102@ims\.example\.test SIP/2\.0' e2ecolleague 'sip:\+15550101@ims\.example\.test' \
+  icid-e2ecolleague
+hand_over isc_invite_uac.xml 200 +15550102 sip:+15550101@ims.example.test orig e2ecolleague \
+  sip:+15550101@ims.example.test "ims-colleague-$run@example.invalid" ||
+  fail "the call to a colleague's number was not answered through the S-CSCF"
+leg_arrived "originating call to a colleague's number"
 
 step "an originating call out: through the S-CSCF, presenting the company number"
 expect_leg 'INVITE sip:\+15550199@ims\.example\.test;user=phone SIP/2\.0' e2eout \

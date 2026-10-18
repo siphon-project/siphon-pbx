@@ -142,6 +142,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   parameters), and a list whose top entry is somebody else's is kept whole. With `isc.trusted_sources`
   set, the address is required and siphon-pbx refuses to start without it; the compose stack passes it.
 
+- **An IMS line that dials a colleague's number rings the colleague.** On a call an S-CSCF handed over,
+  dialling another of the organisation's IMS lines by its number (as a mobile dials from its contacts)
+  was read as an outside number: it ran the outbound flow, and the colleague was shown the company number
+  instead of the caller. That number now rings the colleague's extension exactly as the short dial does,
+  in E.164 or written through the organisation's dialling plan. Another organisation's number still goes
+  out.
+
 - **A custom accent now reaches every accent shade.** An active button's and a chosen card's outline, a
   focused field's border, an information notice's text, a selected or hovered table row and a node on the
   simulated path in the flow editor were written as the stock indigo, so they stayed indigo under any

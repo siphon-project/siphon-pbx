@@ -2711,6 +2711,160 @@ async fn an_unknown_served_user_is_refused_or_handed_back_as_configured() {
 
 /// **An originating call is the served user's own: a colleague's extension is rung, anything else goes
 /// out through the outbound flow, and an organisation with none hands the session back.**
+/// **A colleague dialled by full number is rung as a colleague, not sent out.**
+///
+/// A mobile dials the number it knows, which for a colleague with an IMS line is their own number rather
+/// than their extension. Read as an outside number it ran the outbound flow, and the colleague was shown
+/// the company number instead of who was calling. The outbound flow is published here on purpose: it is
+/// what such a call reached before, so a resolver that still sends it there fails.
+#[tokio::test]
+async fn an_originating_call_to_a_colleagues_number_rings_the_colleague() {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    bind_202(database, &operator, &tenant).await;
+    let bind = |tenant: TenantId, extension: &'static str, impu: &'static str| {
+        let operator = operator.clone();
+        async move {
+            siphon_pbx_core::ims_lines::bind(
+                database,
+                &operator,
+                &tenant,
+                extension,
+                &siphon_pbx_core::ims_lines::NewImsLine {
+                    impu: impu.to_owned(),
+                    msisdn: None,
+                    desk_impi: None,
+                },
+            )
+            .await
+            .expect("bind");
+        }
+    };
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("203"),
+            name: "Alex Moreno".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension");
+    bind(tenant.clone(), "203", "sip:+15550103@ims.example.test").await;
+    // Another organisation's IMS line: its number is an outside number to this one.
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+    )
+    .await
+    .expect("second organisation");
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &NewExtension {
+            number: ExtensionId::from("203"),
+            name: "Their Alex".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("their extension");
+    bind(other.clone(), "203", "sip:+15550104@ims.example.test").await;
+    let outbound = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        "Going out",
+        FlowDirection::Outbound,
+    )
+    .await
+    .expect("flow");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    flows::publish(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &outbound.summary.id,
+        outbound.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish");
+    organisation::set_outbound_flow(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&outbound.summary.id),
+    )
+    .await
+    .expect("choose");
+    let resolver = isc_resolver(database, Default::default());
+    let request = isc_request("sip:+15550102@ims.example.test", SessionCase::Originating);
+    let resolve = |number: &'static str| {
+        let resolver = &resolver;
+        let request = &request;
+        async move {
+            resolver
+                .resolve(number, None, from_the_s_cscf(), Some(request), now())
+                .await
+                .expect("resolve")
+        }
+    };
+
+    // In E.164, with no dialling plan: the colleague's extension, placed by the served user.
+    let resolution = resolve("+15550103").await;
+    rings_the_extension(&resolution, &tenant, "203", CallerOrigin::Elsewhere);
+    assert_eq!(placed_by(&resolution), Some("202"));
+    assert_eq!(ims_of(&resolution).session_case, SessionCase::Originating);
+
+    // Another organisation's line is an outside number: the outbound flow, as before.
+    let goes_out = |resolution: &Resolution| {
+        let Resolution::Live { flow_id, .. } = resolution else {
+            panic!("expected the outbound flow, got {resolution:?}");
+        };
+        assert_eq!(
+            flow_id.as_ref(),
+            Some(&outbound.summary.id),
+            "{resolution:?}"
+        );
+    };
+    goes_out(&resolve("+15550104").await);
+    goes_out(&resolve("+15550199").await);
+
+    // Written the way the organisation dials, the same number is the same colleague.
+    organisation::set_dialling_plan(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&siphon_pbx_flow::numbers::NumberPlan {
+            country_code: "1".to_owned(),
+            national_prefix: "1".to_owned(),
+            international_prefix: "011".to_owned(),
+            emergency_numbers: vec!["911".to_owned()],
+            premium_prefixes: Vec::new(),
+        }),
+    )
+    .await
+    .expect("dialling plan");
+    for dialled in ["+15550103", "15550103", "01115550103"] {
+        let resolution = resolve(dialled).await;
+        rings_the_extension(&resolution, &tenant, "203", CallerOrigin::Elsewhere);
+        assert_eq!(placed_by(&resolution), Some("202"), "{dialled}");
+    }
+    goes_out(&resolve("15550104").await);
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_originating_call_short_dials_a_colleague_and_goes_out_through_the_outbound_flow() {
     use siphon_pbx_control::incoming::SessionCase;

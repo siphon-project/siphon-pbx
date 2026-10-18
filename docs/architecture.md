@@ -182,7 +182,9 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
 - **Terminating.** The served user's extension is being called. The call enters the flow published for
   the user's own number (their MSISDN is their DDI), or else rings the extension.
 - **Originating.** The served user is calling. The dialled number is read as a desk phone's is: a feature
-  code, a number a flow claims, a colleague's extension, and otherwise the organisation's outbound flow.
+  code, a number a flow claims, a colleague's extension, a colleague's own number (another IMS line of the
+  organisation, in E.164 or written through its dialling plan, rung as the extension would be), and
+  otherwise the organisation's outbound flow.
   An organisation with no outbound flow has no policy to apply, so the call goes back unchanged.
 - **Legs back into the IMS.** Ringing an extension with an IMS line rings its public identity, sent
   through the S-CSCF with the S-CSCF's own Route entry (its original dialog identifier included), so the
