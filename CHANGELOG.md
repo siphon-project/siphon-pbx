@@ -202,6 +202,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-rtp 0.12.2 -> 0.15.0**, the engine siphon-sip 1.14.0 is built against (`siphon-rtp-proto 0.15`).
+  A transcription keeps streaming when a call is put on hold, resumed or re-negotiated, where the tee used
+  to fall silent at the first re-offer with no `ws_tee_ended`. A carrier offering a codec the engine relays
+  but cannot decode ahead of one it can is answered with the one it can, instead of failing at answer. AMR
+  and AMR-WB legs use the payload format they negotiated. A WebSocket endpoint that accepts and never
+  answers (a stuck voice bot or transcriber) now fails that one command after 3 s instead of stalling the
+  engine's whole control connection. rustls 0.23.46 (RUSTSEC-2026-0346 to 0349). Recordings stay WAV:
+  the engine's Ogg Opus output is opt-in and not used yet.
 - **YAML is read and written with serde-saphyr instead of serde_yaml_ng**, whose libyaml port
   (unsafe-libyaml, RUSTSEC-2024-0449) is unmaintained. `siphon-pbx.yaml` and `brand.yaml` read as before:
   only `true` and `false` are booleans, and a merge key (`<<`), a repeated key or a second document is
