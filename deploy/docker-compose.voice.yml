@@ -4,11 +4,15 @@
 #
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.voice.yml
 #
-# **Before `docker-compose.host.yml`, if that layer is used at all.** `network_mode` is a scalar, so the last
-# layer naming it wins, and the host-namespace shape has to be the one that does: left with the
-# `service:telephony-net` below, the runtime would sit alone in the pause container's namespace while the
-# engine and siphon-pbx were on the host's, the engine's dial would reach nothing, and every call to a bot
-# this deployment runs would take its flow's unavailable port.
+# **With `docker-compose.host.yml`, also name `docker-compose.voice-host.yml`, last:**
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.voice.yml:docker-compose.host.yml:docker-compose.voice-host.yml
+#
+# `network_mode` is a scalar, so the last layer naming it wins, and the host-namespace shape has to be the
+# one that does: left with the `service:telephony-net` below, the runtime would sit alone in the pause
+# container's namespace while the engine and siphon-pbx were on the host's, the engine's dial would reach
+# nothing, and every call to a bot this deployment runs would take its flow's unavailable port. The override
+# is a layer of its own because the host layer must load without this one (see that file).
 #
 # **Opt in, and that is the point.** Without this layer the stack is exactly what it was: no voice runtime
 # is configured, so siphon-pbx will not create a bot of the hosted kind and one restored from a dump takes

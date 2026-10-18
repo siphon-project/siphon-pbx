@@ -143,6 +143,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **Emergency numbers and premium prefixes keep a typed comma or space.** Each keystroke read the list
   into numbers and wrote them back into the field, which took away a separator before the next number
   could be typed after it. The field now holds the text as typed, and the plan is read from it.
+- **The host-namespace compose layer loads without the voice layer.** `docker-compose.host.yml` named the
+  voice runtime to put it on the host's network, which defined a service with no image whenever
+  `docker-compose.voice.yml` was not also named, so Compose refused the whole project. That override now
+  lives in its own layer, `docker-compose.voice-host.yml`, named after both when both are used.
+  **A host-namespace deployment that runs voice bots must add it to `COMPOSE_FILE`**, or its runtime is
+  left where the media engine cannot dial it; `deploy-remote.sh` refuses to deploy that combination
+  without it. Every documented combination of layers is now loaded in CI by
+  `deploy/e2e/test_compose_layers.py`.
+- **`brand-apply` reaches the database on the host-namespace layout.** It stayed on the project's bridge,
+  where the database's name resolves to nothing once the database is on the host's network, so the
+  command could only fail with `cannot reach the database`. It now runs on the host's network with the
+  same name mapping init-telephony has, and the telephony end-to-end run checks it in both shapes.
 - **An IMS application server's responses keep the IMS headers.** Every leg ran under
   `sip-trunk-edge@2026`, which strips each `P-*` from a response, so an answer relayed back to the S-CSCF
   lost the answering party (`P-Asserted-Identity`, for TIP/COLP), the terminating IOI

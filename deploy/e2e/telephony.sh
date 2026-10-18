@@ -373,6 +373,8 @@ $carrier_mapping
     image: $image
   telephony-ready:
     image: $image
+  brand-apply:
+    image: $image
   voice-runtime:
     image: siphon-pbx-voice-runtime:$project
 EOF
@@ -390,7 +392,11 @@ compose() {
   # `service:telephony-net` in the host shape, sit alone in the pause container's namespace, and every call
   # to a bot this PBX runs would take the flow's unavailable port with the engine's dial reaching nothing.
   layers+=(-f "$deploy/docker-compose.voice.yml")
-  [ "$host_network" = 1 ] && layers+=(-f "$deploy/docker-compose.host.yml")
+  # And the runtime's own host-namespace override after both, in its own layer: the host layer cannot carry
+  # it, since a service it names it also defines, and without the voice layer that service has no image.
+  if [ "$host_network" = 1 ]; then
+    layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.voice-host.yml")
+  fi
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
 }
 
@@ -1285,6 +1291,38 @@ if options_server "SIPhon PBX" 5074; then
   fail "siphon-sip still answers OPTIONS as the stock product after the rebrand"
 fi
 place_call +15550100 480 "e2e-480-after-rebrand-$run@example.invalid"
+
+# The brand one-shot is profiled out of `up`, so nothing else in this run starts it, and in the
+# host-namespace shape it is the one place a database client could be left on a network where `postgres`
+# resolves to nothing. So it is run here, in both shapes, against the brand the step above saved: naming
+# that same SIP product is unchanged, naming another would change it. The second is the control, since a
+# command that printed "unchanged" without reaching the database would pass the first alone. --check
+# throughout, so the brand the later steps read back is left exactly as the step above set it.
+step "the brand one-shot reaches the database and reads the brand the console saved"
+brand_check() { # <sip product>: what `brand apply --check` prints for a brand.yaml naming that product
+  mkdir -p "$work/brand"
+  jq -cn --arg product "$1" '{sip_product: $product}' >"$work/brand/brand.yaml"
+  SIPHON_PBX_BRAND_DIR="$work/brand" compose --profile brand run --rm --no-deps -T brand-apply \
+    brand apply /brand --as operator@example.com --check 2>&1
+}
+checked="$(brand_check "$brand_product")" || {
+  printf '%s\n' "$checked" >&2
+  fail "brand apply could not check the brand"
+}
+[ "$(tail -n 1 <<<"$checked")" = "brand: unchanged" ] || {
+  printf '%s\n' "$checked" >&2
+  fail "brand apply did not find the brand the console saved unchanged"
+}
+checked="$(brand_check "Another-Product/1.0")" || {
+  printf '%s\n' "$checked" >&2
+  fail "brand apply could not check a different brand"
+}
+[ "$(tail -n 1 <<<"$checked")" = "brand: would change (sip_product)" ] || {
+  printf '%s\n' "$checked" >&2
+  fail "brand apply did not see that a different SIP product would change the brand"
+}
+[ "$(operator_call GET /operator/branding | jq -r '.sip_product')" = "$brand_product" ] ||
+  fail "brand apply --check changed the brand"
 
 step "the call log lists the calls flows took, newest first, and neither the refused nor the dropped one"
 expected="$(jq -cn --arg run "$run" '[

@@ -35,6 +35,8 @@ jobs:
 
   # siphon-sip's script, against a stand-in for the siphon module: which SUBSCRIBEs are accepted and
   # what each refusal is. No pip install and no network — the stand-ins are in the test file.
+  # Also every combination of the compose layers in deploy/, through `docker compose config`, which
+  # resolves them as `up` would and starts nothing (test_compose_layers.py).
   script:
     name: sip script
     runs-on: [self-hosted, linux, x64]

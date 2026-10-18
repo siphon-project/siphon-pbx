@@ -33,6 +33,9 @@
 #
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.voice.yml:docker-compose.tls.yml
 #
+# On the host-namespace shape (docker-compose.host.yml) name docker-compose.voice-host.yml as well,
+# after both; the script refuses to deploy a COMPOSE_FILE that names the two without it.
+#
 # This script reads that line. When the voice layer is named it builds the voice runtime image here
 # too and ships it with the rest; when it is not, nothing about the runtime is built or copied.
 # SIPHON_PBX_VOICE_LOCAL_MODELS=1 in the same file builds it with the models that run in its own
@@ -91,6 +94,29 @@ VOICE=no
 case ":$REMOTE_COMPOSE_FILE:" in
     *:docker-compose.voice.yml:*) VOICE=yes ;;
 esac
+# The host-namespace shape keeps the runtime's own override in a layer of its own, which has to be named
+# after both. Without it compose still starts the stack, with the runtime alone in a namespace the engine
+# cannot dial, so every call to a bot this host runs would fail and nothing would say why. Said here.
+# Its position matters as much as its presence: `network_mode` is a scalar and the last layer naming it
+# wins, so it must come after the voice layer and the host layer both.
+HOST_LAYER_AT=0
+VOICE_LAYER_AT=0
+VOICE_HOST_LAYER_AT=0
+POSITION=0
+IFS=: read -r -a REMOTE_LAYERS <<<"$REMOTE_COMPOSE_FILE"
+for LAYER in "${REMOTE_LAYERS[@]}"; do
+    POSITION=$((POSITION + 1))
+    case "$LAYER" in
+        docker-compose.host.yml) HOST_LAYER_AT=$POSITION ;;
+        docker-compose.voice.yml) VOICE_LAYER_AT=$POSITION ;;
+        docker-compose.voice-host.yml) VOICE_HOST_LAYER_AT=$POSITION ;;
+    esac
+done
+if [ "$VOICE_LAYER_AT" -gt 0 ] && [ "$HOST_LAYER_AT" -gt 0 ]; then
+    if [ "$VOICE_HOST_LAYER_AT" -le "$VOICE_LAYER_AT" ] || [ "$VOICE_HOST_LAYER_AT" -le "$HOST_LAYER_AT" ]; then
+        die "COMPOSE_FILE names docker-compose.voice.yml and docker-compose.host.yml, so it must also name docker-compose.voice-host.yml after both; without it the voice runtime cannot be reached by the media engine"
+    fi
+fi
 VOICE_LOCAL_MODELS=$(ssh "$TARGET" "sudo grep -oP '(?<=^SIPHON_PBX_VOICE_LOCAL_MODELS=).*' $REMOTE_DIR/deploy/.env" || true)
 VOICE_LOCAL_MODELS=${VOICE_LOCAL_MODELS:-0}
 if [ "$VOICE" = yes ]; then

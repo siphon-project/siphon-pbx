@@ -2,9 +2,10 @@
 #
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.host.yml
 #
-# With the TLS proxy, add `docker-compose.tls-host.yml` after `docker-compose.tls.yml`: this file holds
-# only services the base and telephony layers define, so that a stack without the proxy — the telephony
-# end-to-end test, for one — can take this layer without inheriting a Caddy that has no image.
+# With the TLS proxy, add `docker-compose.tls-host.yml` after `docker-compose.tls.yml`; with the voice
+# runtime, add `docker-compose.voice-host.yml` after this file. This file holds only services the base and
+# telephony layers define, so that a stack without the proxy or the runtime can take this layer without
+# inheriting a service that has no image. deploy/e2e/test_compose_layers.py loads every combination.
 #
 # Why. A published port costs a `docker-proxy` process per port, which is what kept the media window
 # small: 64 ports measured ~140 MB of real memory, and a window worth having is a thousand. Bound
@@ -96,6 +97,16 @@ services:
       # own LAN instead.
       SIPHON_PBX_SIP_TLS_PROXY_CIDR: ${SIPHON_PBX_SIP_TLS_PROXY_CIDR:-${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}/32}
 
+  # The brand one-shot reaches the database by name exactly as init-telephony does, so it needs the same
+  # two lines: left on the project's bridge it would look `postgres` up in Docker's DNS, where the
+  # database is not, because the database is on the host's namespace here. Profiled out of `up`, which is
+  # why it was missed: nothing in a plain `up` ever starts it. Every service that names `@postgres:` in
+  # this shape is checked by deploy/e2e/test_compose_layers.py, profiles included.
+  brand-apply:
+    network_mode: host
+    extra_hosts:
+      - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
+
   # Holds nothing now. See the header.
   telephony-net:
     ports: !reset []
@@ -147,14 +158,10 @@ services:
   telephony-ready:
     network_mode: host
 
-  # The voice runtime, for the same reason as every service above it: it has to be in the same namespace as
-  # the media engine that dials it and as siphon-pbx it reads a brief from, and in this shape that namespace
-  # is the host's. Left at `service:telephony-net` it would sit in the pause container's namespace alone —
-  # the engine's dial would reach nothing and every call to a bot this PBX runs would take the flow's
-  # unavailable port. Harmless where the voice overlay is not added, since this then names a service that
-  # does not exist.
-  voice-runtime:
-    network_mode: host
+  # NOTE: the voice runtime's override is NOT here, and must not come back. A service named in this file is
+  # defined by it, and without docker-compose.voice.yml that definition has no image and no build context,
+  # so Compose refuses the whole project. It lives in docker-compose.voice-host.yml instead, named after
+  # this file whenever the voice layer is.
 
   prometheus:
     network_mode: host

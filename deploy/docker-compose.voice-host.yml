@@ -1,0 +1,20 @@
+# The voice runtime on the host's own network namespace, to pair with docker-compose.host.yml.
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.voice.yml:docker-compose.host.yml:docker-compose.voice-host.yml
+#
+# Name it whenever both docker-compose.voice.yml and docker-compose.host.yml are named, and after both.
+#
+# Why a layer of its own. The runtime has to be in the same namespace as the media engine that dials it
+# and as siphon-pbx it reads a brief from, and in the host-namespace shape that namespace is the host's.
+# Left at the voice layer's `service:telephony-net` it would sit alone in the pause container's namespace:
+# the engine's dial would reach nothing and every call to a bot this PBX runs would take the flow's
+# unavailable port. But docker-compose.host.yml cannot carry this override itself: a layer that names a
+# service defines it, and without the voice layer this one has no image and no build context, so Compose
+# refuses the whole project. Keeping it here is what lets the host-namespace shape load without the voice
+# layer, the same way docker-compose.tls-host.yml keeps Caddy's override out of it.
+#
+# `network_mode` is a scalar, so the last layer naming it wins: this one must come after the voice layer.
+
+services:
+  voice-runtime:
+    network_mode: host
