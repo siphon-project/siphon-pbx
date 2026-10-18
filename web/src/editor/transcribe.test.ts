@@ -25,6 +25,7 @@ const directory: Directory = {
   queues: [],
   trunks: [],
   voiceBots: [],
+  providedVoiceBot: [],
 };
 
 const transcribe = (summarise: boolean): Block => ({ type: "transcribe", summarise });

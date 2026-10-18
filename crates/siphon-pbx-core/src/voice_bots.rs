@@ -82,6 +82,12 @@ impl BotSecret {
     pub fn matches(&self, presented: &str) -> bool {
         equal_in_constant_time(&self.0, presented)
     }
+
+    /// The secret itself, for sealing it and nothing else. Crate-private, so nothing outside this crate
+    /// can read one back out, and never formatted: `Debug` stays redacted.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Whether `presented` equals `stored`, compared in constant time so a wrong guess tells a caller
@@ -791,7 +797,7 @@ fn seal_secret(key: &MasterKey, id: &VoiceBotId, secret: &BotSecret) -> Result<V
 }
 
 /// A secret as submitted; none if empty. No message ever names it.
-fn checked_secret(secret: Option<&BotSecret>) -> Result<Option<BotSecret>> {
+pub(crate) fn checked_secret(secret: Option<&BotSecret>) -> Result<Option<BotSecret>> {
     let Some(trimmed) = secret
         .map(|secret| secret.0.trim())
         .filter(|trimmed| !trimmed.is_empty())
@@ -1436,9 +1442,15 @@ pub async fn delete(
 /// checked and nowhere near the code that answers a call. The same goes for a hosted bot's provider keys:
 /// this says only *that* the call goes to the runtime, and the runtime asks for the rest itself.
 ///
-/// `None` where the organisation has no such bot. Which bot to ask for is settled before this is called,
-/// by `siphon_pbx_flow::directory::choose_voice_bot`, so a `None` here is a bot deleted between the call
-/// starting and reaching its voice block rather than a question this function answers.
+/// **The bot the deployment's operator provides is reached here too**, when the organisation has no bot of
+/// that id: `choose_voice_bot` hands a block naming none to it in an organisation with none of its own, and
+/// the call goes to it the way it would go to one of the organisation's. Its id is a random uuid like every
+/// bot's, so it can never be mistaken for one of theirs.
+///
+/// `None` where neither the organisation nor the operator has such a bot. Which bot to ask for is settled
+/// before this is called, by `siphon_pbx_flow::directory::choose_voice_bot`, so a `None` here is a bot
+/// deleted between the call starting and reaching its voice block rather than a question this function
+/// answers.
 pub async fn reach(
     database: &Database,
     tenant: &TenantId,
@@ -1453,7 +1465,9 @@ pub async fn reach(
         )
         .await?
     else {
-        return Ok(None);
+        return Ok(crate::deployment_voice_bot::reach(&*connection, id)
+            .await?
+            .map(Reach::At));
     };
     match BotKind::from_stored(row.get(0))? {
         BotKind::Hosted => Ok(Some(Reach::HostedRuntime)),
@@ -1476,7 +1490,11 @@ pub async fn reach(
 /// widens to "the runtime's token opens anything" either: a hosted bot is the only one that answers
 /// [`BotAuthentication::TheRuntime`].
 ///
-/// `None` where the organisation has no such bot.
+/// **A session minted for the operator's bot is authenticated by the operator's bot's secret**, found by the
+/// same id when the organisation has no bot of it, and by nothing else: the organisation's own bot secrets
+/// are never compared for it, and its secret is never compared for one of theirs.
+///
+/// `None` where neither the organisation nor the operator has such a bot.
 pub async fn authentication(
     database: &Database,
     key: Option<&MasterKey>,
@@ -1492,7 +1510,11 @@ pub async fn authentication(
         )
         .await?
     else {
-        return Ok(None);
+        return Ok(
+            crate::deployment_voice_bot::authentication(&*connection, key, id)
+                .await?
+                .map(BotAuthentication::Secret),
+        );
     };
     if BotKind::from_stored(row.get(0))? == BotKind::Hosted {
         return Ok(Some(BotAuthentication::TheRuntime));

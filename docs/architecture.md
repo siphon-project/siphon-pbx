@@ -682,7 +682,8 @@ answer "what happens if" questions exactly.
   which one it wants — by the bot's id, so renaming one leaves every published flow pointing at the same
   bot. A block that names none, which is every version published before it could, resolves to the
   organisation's bot while it has exactly one; the validator and the executor ask one function for that, so
-  what the editor accepts is what the executor runs. **The bot is a media peer and nothing else.** It never joins siphon-sip's
+  what the editor accepts is what the executor runs. **An organisation with no bot of its own reaches the
+  bot the operator provides**, when there is one (see The voice bot the operator provides). **The bot is a media peer and nothing else.** It never joins siphon-sip's
   control plane — control-plane calls are owned per application, one application cannot touch another's
   call, and a media peer holding the authority to hang up or divert anything on the node is not a trade
   worth making. It reports what it made of the conversation to siphon-pbx over siphon-pbx's own API,
@@ -961,6 +962,65 @@ docker compose restart siphon-sip
 
 `changed_when` reads the last line for `brand: changed`. Restarting siphon-sip drops its in-memory
 registrations until each phone refreshes, which is why it is done only when the SIP product changed.
+
+## The voice bot the operator provides
+
+A deployment whose operator runs one voice bot for everybody sets it once, for every organisation, at the
+operator address (`/api/v1/operator/voice-bot`, the console's Voice bot page) rather than in each
+organisation.
+
+- **When a call reaches it.** A voice block that names no bot, in an organisation that has no bot of its own.
+  An organisation's own bots always come first: one of them is the answer while there is exactly one, and a
+  block naming none among several is refused at publish whatever the operator provides, since an
+  organisation with two bots has said it chooses. A block that names a bot never reaches the operator's, not
+  even when the bot it names is gone, and a block cannot name the operator's bot. With no bot anywhere the
+  block takes its unavailable port and publishing warns, as before. The rule is one function
+  (`choose_voice_bot`), and the directory the validator, the simulator and the live executor all read carries
+  the operator's bot beside the organisation's, so all three give the same answer.
+- **A table of its own.** `deployment_voice_bot` holds one row, not a `voice_bots` row with no organisation.
+  A NULL `tenant_id` would stay unseen by every `WHERE tenant_id = $1`, but it would also make the per
+  organisation name uniqueness, the composite keys that tie a hosted bot's roles to its organisation, the
+  delete guard and the second-bot guard each learn a row that belongs to nobody. Apart, none of them can see
+  it. Expanding: an older release reads no such table and sends that call to the unavailable port.
+- **Reached at an endpoint, always with a secret.** A bot this deployment runs names the organisation's own
+  AI providers and keys, and a bot serving every organisation has no organisation whose providers it could
+  name, so the hosted kind is not offered. The secret is required the first time, write-only, and sealed
+  under the master key, bound to this table and the row's own id, so a value lifted from an organisation's
+  bot does not open here.
+- **Sessions.** A session minted for the operator's bot records its id, so the route a bot reports on opens
+  the operator's bot's secret for it and nothing else; an organisation bot's secret opens only its own
+  sessions, and the voice-runtime token opens neither. Every refusal is the same 404.
+- **What an organisation sees.** Its name, at `/api/v1/provided-voice-bot` and read-only on the Voice bots
+  page: not where it is, not its id, not whether it has a secret. It is not a row of `/api/v1/voice-bots`,
+  which lists what the organisation owns, edits, deletes and names in a flow.
+
+`siphon-pbx voice-bot apply <dir> --as <operator email> [--check]` sets it from a directory, the same way
+`brand apply` sets the brand and with the same machinery. The directory holds `voice-bot.yaml` and the file
+holding the secret, which the YAML names by a path relative to the directory:
+
+```yaml
+name: Receptionist
+endpoint: wss://bot.example.com/stream
+secret_file: secret
+```
+
+- **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed
+  by the tools that write it, and an argument is visible to every process on the host. A `secret` key is
+  refused; the file must lie inside the directory, as a brand file must.
+- **Every key is required**, every refusal is named at once, and the checks are the console's own. One
+  transaction, under an operator who already exists, recorded as the console records it.
+- **Idempotent.** The name and address are compared by their checked values and the secret by opening the
+  stored one, so it reads the master key. When nothing differs nothing is written and nothing is recorded.
+  The last line is `voice-bot: unchanged`, `voice-bot: changed (<keys>)`, or with `--check`
+  `voice-bot: would change (...)`.
+
+```sh
+cd deploy
+SIPHON_PBX_VOICE_BOT_DIR=/srv/voice-bot SIPHON_PBX_VOICE_BOT_OPERATOR=operator@example.com \
+  docker compose run --rm voice-bot-apply
+```
+
+No restart is needed: the next call reads it.
 
 ## First start
 

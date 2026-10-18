@@ -11,6 +11,9 @@
 //!                                            reset a forgotten password and end the account's sessions
 //! siphon-pbx brand apply <dir> --as <operator email> [--check]
 //!                                            apply the deployment's brand from <dir>/brand.yaml
+//! siphon-pbx voice-bot apply <dir> --as <operator email> [--check]
+//!                                            set the voice bot the deployment provides from
+//!                                            <dir>/voice-bot.yaml
 //! siphon-pbx --version
 //! ```
 //!
@@ -29,6 +32,7 @@ mod recording_retention;
 mod reset;
 mod secrets;
 mod telephony;
+mod voice_bot;
 
 /// The volume the media engine writes recordings onto and this process reads them from.
 ///
@@ -89,6 +93,12 @@ usage:
                                              the files it names, recorded against that operator;
                                              --check writes nothing and says what would change;
                                              reads the server's configuration
+  siphon-pbx voice-bot apply <dir> --as <operator email> [--check]
+                                             set the voice bot the deployment provides for every
+                                             organisation from <dir>/voice-bot.yaml, its secret read
+                                             from the file that names, recorded against that
+                                             operator; --check writes nothing and says what would
+                                             change; reads the server's configuration and master key
   siphon-pbx --version
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
@@ -106,6 +116,7 @@ enum Command {
     Probe { wait: Duration, urls: Vec<String> },
     ResetPassword(reset::Account),
     BrandApply(brand::Apply),
+    VoiceBotApply(voice_bot::Apply),
     Version,
     Help,
 }
@@ -175,9 +186,41 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         [command, subcommand, rest @ ..] if command == "brand" && subcommand == "apply" => {
             Ok(Command::BrandApply(brand::parse_apply(rest)?))
         }
+        [command, subcommand, rest @ ..] if command == "voice-bot" && subcommand == "apply" => {
+            Ok(Command::VoiceBotApply(voice_bot::parse_apply(rest)?))
+        }
         [flag] if flag == "--version" || flag == "-V" => Ok(Command::Version),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
         _ => Err(format!("unrecognised arguments: {}", arguments.join(" "))),
+    }
+}
+
+/// Run an `apply` command to completion and print what it says, the last line being the one a playbook
+/// reads; or print why it refused, and fail.
+fn print_lines(
+    command: impl std::future::Future<Output = Result<Vec<String>, String>>,
+) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("cannot start the async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(command) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -327,30 +370,8 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::BrandApply(apply) => {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("cannot start the async runtime: {error}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match runtime.block_on(brand::run(&apply)) {
-                Ok(lines) => {
-                    for line in lines {
-                        println!("{line}");
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(message) => {
-                    eprintln!("{message}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Command::BrandApply(apply) => print_lines(brand::run(&apply)),
+        Command::VoiceBotApply(apply) => print_lines(voice_bot::run(&apply)),
         Command::Serve { config } => {
             // The ring the operator console's System view reads this process's own log from. Installed
             // BESIDE the formatting layer, never instead of it, so `docker logs` is unchanged: the whole
@@ -1106,6 +1127,32 @@ mod tests {
             "{without_operator:?}"
         );
         for refused in [&["brand"][..], &["brand", "show", "/brand"]] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn voice_bot_apply_is_its_own_command_and_needs_an_operator() {
+        match parse(&arguments(&[
+            "voice-bot",
+            "apply",
+            "/voice-bot",
+            "--as",
+            "operator@example.com",
+        ])) {
+            Ok(Command::VoiceBotApply(apply)) => {
+                assert_eq!(apply.directory, PathBuf::from("/voice-bot"));
+                assert_eq!(apply.operator, "operator@example.com");
+                assert_eq!(apply.mode, siphon_pbx_core::voice_bot_apply::Mode::Write);
+            }
+            other => panic!("expected voice-bot apply, got {other:?}"),
+        }
+        let without_operator = parse(&arguments(&["voice-bot", "apply", "/voice-bot"]));
+        assert!(
+            matches!(&without_operator, Err(message) if message.contains("--as")),
+            "{without_operator:?}"
+        );
+        for refused in [&["voice-bot"][..], &["voice-bot", "show", "/voice-bot"]] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

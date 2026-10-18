@@ -16,6 +16,7 @@ const directory: Directory = {
   queues: [],
   trunks: [],
   voiceBots: [],
+  providedVoiceBot: [],
 };
 
 const hoursNode: FlowNode = {

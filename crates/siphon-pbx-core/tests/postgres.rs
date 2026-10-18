@@ -1336,13 +1336,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-    // person sees, the IMS lines an extension is reached through, and the theme a brand's pages open in.
-    // No mailbox reads any of them.
+    // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, and
+    // the voice bot the operator provides. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
         ]
     );
     drop(connection);
@@ -3391,13 +3391,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-        // person sees, the IMS lines an extension is reached through, and the theme a brand's pages open
-        // in, none of which a capture reads.
+        // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
+        // and the voice bot the operator provides, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54,
+                48, 49, 50, 51, 52, 53, 54, 55,
             ]
         );
     }
@@ -22150,5 +22150,584 @@ async fn an_ims_desk_phone_is_provisioned_through_the_p_cscf_as_its_private_iden
         provisioning::issue(database, &administrator, &tenant, &ExtensionId::from("202")).await,
         Err(Error::Conflict(_))
     ));
+    test.finish().await.expect("cleanup");
+}
+
+// ── the voice bot the operator provides ──────────────────────────────────────────────────────────────
+
+fn deployment_bot(
+    endpoint: &str,
+    secret: Option<&str>,
+) -> siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
+    siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
+        name: "Receptionist".to_owned(),
+        endpoint: endpoint.to_owned(),
+        secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
+    }
+}
+
+#[tokio::test]
+async fn the_operators_voice_bot_needs_a_secret_once_keeps_it_and_is_recorded_as_the_machines_own()
+{
+    use siphon_pbx_core::deployment_voice_bot;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    // The first time, a secret is required: it serves every organisation's calls.
+    match deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot("ws://127.0.0.1:9001/stream", None),
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => assert!(message.contains("needs a secret"), "{message}"),
+        other => panic!("a bot every organisation reaches was stored without a secret: {other:?}"),
+    }
+    assert_eq!(
+        deployment_voice_bot::get(database).await.expect("read"),
+        None
+    );
+    // Nor without the master key to seal it under, which is refused by name rather than stored in clear.
+    assert!(matches!(
+        deployment_voice_bot::set(
+            database,
+            &operator,
+            None,
+            &deployment_bot("ws://127.0.0.1:9001/stream", Some("the-operators-bot-secret")),
+        )
+        .await,
+        Err(Error::Conflict(message)) if message.contains("master key")
+    ));
+
+    let stored = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot(
+            "ws://127.0.0.1:9001/stream/",
+            Some("the-operators-bot-secret"),
+        ),
+    )
+    .await
+    .expect("set");
+    assert_eq!(stored.endpoint, "ws://127.0.0.1:9001/stream");
+    assert_eq!(stored.endpoint_host, "127.0.0.1");
+    assert!(stored.has_secret);
+    let serialized = serde_json::to_string(&stored).expect("serialize");
+    assert!(
+        !serialized.contains("the-operators-bot-secret"),
+        "the secret came back out: {serialized}"
+    );
+
+    // Changed without a secret: the address moves and the secret it had still authenticates its sessions.
+    let moved = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot("wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("moved");
+    assert_eq!(
+        moved.id, stored.id,
+        "the bot keeps its id, which its secret is sealed to"
+    );
+    match siphon_pbx_core::voice_bots::authentication(database, Some(&key), &tenant, &moved.id)
+        .await
+        .expect("read")
+        .expect("found")
+    {
+        siphon_pbx_core::voice_bots::BotAuthentication::Secret(secret) => {
+            assert!(secret.matches("the-operators-bot-secret"));
+        }
+        other => panic!("the operator's bot authenticates by its own secret, got {other:?}"),
+    }
+
+    // Each change is the machine's own, under the operator, and in no organisation's audit log.
+    let entries = audit_entries(database).await;
+    let set_entries: Vec<&audit::Entry> = entries
+        .iter()
+        .filter(|entry| entry.action == "deployment_voice_bot.set")
+        .collect();
+    assert_eq!(set_entries.len(), 2, "{entries:#?}");
+    assert!(
+        set_entries
+            .iter()
+            .all(|entry| entry.organisation_id.is_none()
+                && entry.actor_kind == audit::ActorKind::Operator
+                && entry.subject == "Receptionist")
+    );
+    let theirs = audit::list(database, AuditScope::Tenant(&tenant), None, 500)
+        .await
+        .expect("the organisation's log");
+    assert!(
+        !theirs
+            .iter()
+            .any(|entry| entry.action.starts_with("deployment_voice_bot")),
+        "an organisation's log carries the operator's bot: {theirs:#?}"
+    );
+
+    deployment_voice_bot::delete(database, &operator)
+        .await
+        .expect("removed");
+    assert_eq!(
+        deployment_voice_bot::get(database).await.expect("read"),
+        None
+    );
+    assert!(matches!(
+        deployment_voice_bot::delete(database, &operator).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        audit_entries(database)
+            .await
+            .iter()
+            .any(|entry| entry.action == "deployment_voice_bot.removed")
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_voice_bot_is_no_row_of_any_organisation_and_no_organisation_can_name_it() {
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let provided = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot(
+            "ws://127.0.0.1:9001/stream",
+            Some("the-operators-bot-secret"),
+        ),
+    )
+    .await
+    .expect("set");
+
+    // Every read of the organisation's bots stays empty, and a read by the operator's bot's id is the
+    // organisation's not-found.
+    assert!(
+        voice_bots::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(
+        voice_bots::ids(database, &tenant)
+            .await
+            .expect("ids")
+            .is_empty()
+    );
+    assert!(matches!(
+        voice_bots::get(database, &tenant, &provided.id).await,
+        Err(Error::NotFound(_))
+    ));
+    // Nor can the organisation change or delete it through its own bots' writes.
+    assert!(matches!(
+        voice_bots::update(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            Some(&key),
+            false,
+            &provided.id,
+            &endpoint_bot("Mine now", "ws://127.0.0.1:9009/stream", None),
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        voice_bots::delete(database, Actor::User(&administrator), &tenant, &provided.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("still there")
+            .endpoint,
+        "ws://127.0.0.1:9001/stream"
+    );
+
+    // The positive control: a bot of the organisation's own is in the reads, and the operator's still is
+    // not among them.
+    let own = voice_bots::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        false,
+        &endpoint_bot(
+            "Assistant",
+            "ws://127.0.0.1:9002/stream",
+            Some("the-organisations-secret"),
+        ),
+    )
+    .await
+    .expect("the organisation's own bot");
+    assert_eq!(
+        voice_bots::ids(database, &tenant).await.expect("ids"),
+        vec![own.id.clone()]
+    );
+    assert_eq!(
+        voice_bots::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_block_naming_no_bot_reaches_the_operators_bot_only_while_the_organisation_has_none() {
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+    use siphon_pbx_flow::directory::{VoiceBotChoice, choose_voice_bot};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let published = |outcome: &PublishOutcome| match outcome {
+        PublishOutcome::Published { validation, .. } => Some(validation.issues.len()),
+        PublishOutcome::Refused { .. } => None,
+    };
+    let flow = flows::create(
+        database,
+        by,
+        &tenant,
+        "Assistant line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow,
+        1,
+        &voice_flow("Assistant line", "+15550101", None),
+    )
+    .await
+    .expect("save");
+
+    // Nothing anywhere: today's answer, and today's publish-time warning.
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        choose_voice_bot(None, &seen),
+        VoiceBotChoice::NothingConfigured
+    );
+    let outcome = flows::publish(database, by, &tenant, &flow, 2, &seen)
+        .await
+        .expect("publish");
+    assert_eq!(published(&outcome), Some(1), "{outcome:?}");
+
+    // The operator sets a bot: the same block now reaches it, publishes with nothing said, and is reached
+    // at the operator's address on the call's own path.
+    let provided = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot(
+            "ws://127.0.0.1:9001/stream",
+            Some("the-operators-bot-secret"),
+        ),
+    )
+    .await
+    .expect("set");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        choose_voice_bot(None, &seen),
+        VoiceBotChoice::ProvidedByOperator(siphon_pbx_flow::ids::VoiceBotId::from(
+            provided.id.as_str()
+        ))
+    );
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow,
+        2,
+        &voice_flow("Assistant line", "+15550101", None),
+    )
+    .await
+    .expect("save");
+    let outcome = flows::publish(database, by, &tenant, &flow, 3, &seen)
+        .await
+        .expect("publish");
+    assert_eq!(published(&outcome), Some(0), "{outcome:?}");
+    assert_eq!(
+        voice_bots::reach(database, &tenant, &provided.id)
+            .await
+            .expect("reach"),
+        Some(voice_bots::Reach::At(
+            voice_bots::Endpoint::parse("ws://127.0.0.1:9001/stream").expect("endpoint")
+        ))
+    );
+
+    // The organisation adds a bot of its own: that one wins, as it did before the operator could set one.
+    let own = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        false,
+        &endpoint_bot(
+            "Assistant",
+            "ws://127.0.0.1:9002/stream",
+            Some("the-organisations-secret"),
+        ),
+    )
+    .await
+    .expect("the organisation's own bot");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        choose_voice_bot(None, &seen),
+        VoiceBotChoice::This(siphon_pbx_flow::ids::VoiceBotId::from(own.id.as_str()))
+    );
+
+    // And with the organisation's gone and the operator's removed, it is back to nothing.
+    voice_bots::delete(database, by, &tenant, &own.id)
+        .await
+        .expect("deleted");
+    deployment_voice_bot::delete(database, &operator)
+        .await
+        .expect("removed");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        choose_voice_bot(None, &seen),
+        VoiceBotChoice::NothingConfigured
+    );
+    assert_eq!(
+        voice_bots::reach(database, &tenant, &provided.id)
+            .await
+            .expect("reach"),
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_bot_and_an_organisations_bot_each_open_only_their_own_sessions() {
+    // The credential half of session isolation, at the layer the route asks: which secret is opened for a
+    // session minted for this bot. Both ways round, each with its positive control.
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let provided = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot(
+            "ws://127.0.0.1:9001/stream",
+            Some("the-operators-bot-secret"),
+        ),
+    )
+    .await
+    .expect("set");
+    let own = voice_bots::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        false,
+        &endpoint_bot(
+            "Assistant",
+            "ws://127.0.0.1:9002/stream",
+            Some("the-organisations-secret"),
+        ),
+    )
+    .await
+    .expect("the organisation's own bot");
+    let secret_of = |authentication: Option<voice_bots::BotAuthentication>| match authentication {
+        Some(voice_bots::BotAuthentication::Secret(secret)) => secret,
+        other => panic!("expected a secret, got {other:?}"),
+    };
+    let provided_secret = secret_of(
+        voice_bots::authentication(database, Some(&key), &tenant, &provided.id)
+            .await
+            .expect("read"),
+    );
+    let own_secret = secret_of(
+        voice_bots::authentication(database, Some(&key), &tenant, &own.id)
+            .await
+            .expect("read"),
+    );
+    assert!(provided_secret.matches("the-operators-bot-secret"));
+    assert!(!provided_secret.matches("the-organisations-secret"));
+    assert!(own_secret.matches("the-organisations-secret"));
+    assert!(!own_secret.matches("the-operators-bot-secret"));
+
+    // And the seal is bound to the row: the organisation bot's sealed secret moved into the operator's row
+    // does not open there, so a value lifted from one cannot stand in for the other.
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE deployment_voice_bot
+             SET secret = (SELECT secret FROM voice_bots WHERE id = $1::text::uuid)",
+            &[&own.id.as_str()],
+        )
+        .await
+        .expect("moved");
+    drop(connection);
+    assert!(matches!(
+        voice_bots::authentication(database, Some(&key), &tenant, &provided.id).await,
+        Err(Error::Corrupt { .. })
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+// ── applying the operator's voice bot from a directory ───────────────────────────────────────────────
+
+/// A voice-bot directory of its own, holding `voice-bot.yaml` naming `endpoint` and a secret file.
+fn voice_bot_directory(name: &str, endpoint: &str, secret: &str) -> std::path::PathBuf {
+    let directory = std::env::temp_dir().join(format!(
+        "siphon-pbx-voice-bot-directory-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("voice-bot directory");
+    std::fs::write(
+        directory.join(siphon_pbx_core::voice_bot_apply::VOICE_BOT_FILE),
+        format!("name: Receptionist\nendpoint: {endpoint}\nsecret_file: secret\n"),
+    )
+    .expect("voice-bot.yaml");
+    std::fs::write(directory.join("secret"), format!("{secret}\n")).expect("secret");
+    directory
+}
+
+#[tokio::test]
+async fn a_voice_bot_applied_from_a_directory_is_written_once_and_then_unchanged_with_nothing_recorded()
+ {
+    use siphon_pbx_core::deployment_voice_bot;
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = operators::by_email(database, "operator@example.com")
+        .await
+        .expect("lookup")
+        .expect("the operator");
+    let key = MasterKey::new([0x5a; 32]);
+    let directory = voice_bot_directory(
+        "twice",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let applied_entries = || async {
+        audit_entries(database)
+            .await
+            .into_iter()
+            .filter(|entry| entry.action == "deployment_voice_bot.set")
+            .count()
+    };
+    let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+
+    // --check first: says what would change and writes nothing.
+    let checked = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Check)
+        .await
+        .expect("checked");
+    assert_eq!(checked.changed, ["name", "endpoint", "secret"]);
+    assert!(!checked.written);
+    assert_eq!(
+        deployment_voice_bot::get(database).await.expect("read"),
+        None
+    );
+    assert_eq!(applied_entries().await, 0);
+
+    let first = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(first.changed, ["name", "endpoint", "secret"]);
+    assert!(first.written);
+    let stored = deployment_voice_bot::get(database)
+        .await
+        .expect("read")
+        .expect("set");
+    assert_eq!(stored.endpoint, "ws://127.0.0.1:9001/stream");
+    assert_eq!(applied_entries().await, 1);
+
+    // Again, unchanged: nothing written and nothing recorded. The secret is compared by opening the stored
+    // one, so the same secret in the file is no change although its sealed form would differ.
+    let again = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(again.changed.is_empty(), "{:?}", again.changed);
+    assert!(!again.written);
+    assert_eq!(applied_entries().await, 1);
+    let unchanged = deployment_voice_bot::get(database)
+        .await
+        .expect("read")
+        .expect("set");
+    assert_eq!(unchanged.updated_at, stored.updated_at);
+
+    // A new secret, and only that, is one change named as such; the old one no longer opens its sessions.
+    let rotated = voice_bot_directory(
+        "twice",
+        "ws://127.0.0.1:9001/stream",
+        "a-rotated-operators-secret",
+    );
+    let prepared = voice_bot_apply::prepare(&rotated).expect("prepared");
+    let changed = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(changed.changed, ["secret"]);
+    assert_eq!(applied_entries().await, 2);
+    match siphon_pbx_core::voice_bots::authentication(database, Some(&key), &tenant, &stored.id)
+        .await
+        .expect("read")
+        .expect("found")
+    {
+        siphon_pbx_core::voice_bots::BotAuthentication::Secret(secret) => {
+            assert!(secret.matches("a-rotated-operators-secret"));
+            assert!(!secret.matches("the-operators-bot-secret"));
+        }
+        other => panic!("expected a secret, got {other:?}"),
+    }
+
+    // Without the master key nothing can be compared, so nothing is applied, and nothing is written.
+    let moved = voice_bot_directory(
+        "twice",
+        "wss://bot.example.com/stream",
+        "a-rotated-operators-secret",
+    );
+    let prepared = voice_bot_apply::prepare(&moved).expect("prepared");
+    assert!(matches!(
+        voice_bot_apply::apply(database, &operator, None, &prepared, Mode::Write).await,
+        Err(voice_bot_apply::ApplyError::Database(Error::Conflict(message))) if message.contains("master key")
+    ));
+    assert_eq!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .endpoint,
+        "ws://127.0.0.1:9001/stream"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
     test.finish().await.expect("cleanup");
 }

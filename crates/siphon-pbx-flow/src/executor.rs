@@ -2274,13 +2274,17 @@ impl CallExecutor {
         // way out of a voice block rather than two. It drives the rest of the flow itself and the caller
         // returns straight after, and the step budget it is bounded by lives on `self`, so following the
         // path from here counts against the same ceiling the loop does.
+        // The operator's bot is handed the caller exactly as one of the organisation's would be: the command
+        // names it by id, and the adapter reaches it and mints its session the same way. Which bot answered a
+        // call is the only difference, and the command's id says it.
         let bot = match choose_voice_bot(named, directory) {
-            VoiceBotChoice::This(bot) => bot,
+            VoiceBotChoice::This(bot) | VoiceBotChoice::ProvidedByOperator(bot) => bot,
             VoiceBotChoice::NothingConfigured => {
                 self.exit(
                     &node,
                     port::UNAVAILABLE,
-                    "no voice bot is configured for this organisation".to_owned(),
+                    "no voice bot is configured for this organisation, and the operator provides none"
+                        .to_owned(),
                     now,
                     directory,
                     out,

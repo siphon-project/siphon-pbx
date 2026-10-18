@@ -356,6 +356,14 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::mail::operator_delete),
         )
         .route("/operator/mail/test", post(routes::mail::operator_test))
+        // The voice bot the deployment provides for every organisation. Its secret goes in and never comes
+        // back out.
+        .route(
+            "/operator/voice-bot",
+            get(routes::voice::operator_get)
+                .put(routes::voice::operator_set)
+                .delete(routes::voice::operator_delete),
+        )
         // The deployment's brand. The mark arrives as the raw body, its type read from its bytes.
         .route(
             "/operator/branding",
@@ -666,6 +674,10 @@ pub fn router(state: AppState) -> Router {
                 .put(routes::voice::update)
                 .delete(routes::voice::delete),
         )
+        // The bot the operator provides, as the organisation sees it: its name, or null. Not a row of
+        // `/voice-bots`, which lists what the organisation owns, edits, deletes and names in a flow; this one it
+        // can do none of that to, and a client walking that list for ids would trip over it.
+        .route("/provided-voice-bot", get(routes::voice::provided))
         // The organisation's transcriber: one per organisation, because a Transcribe step names none.
         // Its secret goes in and never comes back out, and the answer carries the sentences that say
         // what a transcribed call sends to it — so a console cannot show the address without them.

@@ -141,6 +141,43 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # One-shot, and never part of `up` (its profile is never activated): sets the voice bot the deployment
+  # provides for every organisation, from a directory, for configuration management. Run it by name:
+  #
+  #   SIPHON_PBX_VOICE_BOT_OPERATOR=operator@example.com docker compose run --rm voice-bot-apply
+  #
+  # The directory (SIPHON_PBX_VOICE_BOT_DIR, default ./voice-bot beside this file) holds voice-bot.yaml and
+  # the file holding the bot's secret, which the YAML names; it is mounted read-only. The secret is never a
+  # value in the YAML and never an argument. It runs as root, like brand-apply, so the secret file can be 0600
+  # to whoever wrote it, and so it can read the master key the secret is sealed under; it never follows a
+  # link out of the directory and writes nothing but the bot in the database. The change is recorded against
+  # the operator SIPHON_PBX_VOICE_BOT_OPERATOR names, who must already exist. The last line it prints is
+  # `voice-bot: unchanged` or `voice-bot: changed (...)`. To see what would change without writing anything:
+  #
+  #   docker compose run --rm voice-bot-apply voice-bot apply /voice-bot --as operator@example.com --check
+  #
+  # docs/architecture.md (The voice bot the operator provides) has the voice-bot.yaml format.
+  voice-bot-apply:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    profiles: ["voice-bot"]
+    command: ["voice-bot", "apply", "/voice-bot", "--as", "${SIPHON_PBX_VOICE_BOT_OPERATOR:-}"]
+    environment:
+      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
+      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
+    volumes:
+      - secrets:/secrets:ro
+      - ${SIPHON_PBX_VOICE_BOT_DIR:-./voice-bot}:/voice-bot:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   # What the stack graphs: siphon-pbx here, and siphon-sip and siphon-rtp too in the telephony stack
   # (prometheus.telephony.yml).
   prometheus:

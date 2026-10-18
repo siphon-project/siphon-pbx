@@ -16878,3 +16878,233 @@ async fn an_ims_subscriber_watches_its_own_mailbox_through_the_s_cscf_and_nothin
     );
     test.finish().await.expect("cleanup");
 }
+
+// ── the voice bot the operator provides ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_operator_sets_the_deployment_voice_bot_and_an_organisation_sees_its_name_and_nothing_else()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let secret = "the-operators-bot-secret";
+
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body,
+        Value::Null
+    );
+    let none = office.get("/api/v1/provided-voice-bot").await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(none.body, Value::Null);
+
+    // The first time, a secret is required.
+    let unsecured = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream" }),
+        )
+        .await;
+    assert_eq!(
+        unsecured.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unsecured.body
+    );
+    let stored = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream", "secret": secret }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(stored.body["has_secret"], true);
+    assert_eq!(stored.body["endpoint_host"], "bot.example.com");
+    assert!(stored.body.get("secret").is_none());
+    assert!(!stored.body.to_string().contains(secret));
+    let read = operator.get("/api/v1/operator/voice-bot").await;
+    assert_eq!(read.body["name"], "Receptionist");
+    assert!(!read.body.to_string().contains(secret));
+
+    // The organisation sees the name, and that is all: not where it is, not its id, not whether it has a
+    // secret. And its own list of bots is untouched, since nothing in it is the organisation's.
+    let seen = office.get("/api/v1/provided-voice-bot").await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.body);
+    assert_eq!(seen.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(seen.body, json!({ "name": "Receptionist" }));
+    let own = office.get("/api/v1/voice-bots").await;
+    assert_eq!(own.body, json!([]));
+
+    // The setting is the operator's alone: refused on an organisation's hostname, on the very paths the
+    // operator used above. The refusal is the one an unknown route gets, so the positive control beside it
+    // (the operator's reads and writes above, and the one below) is what makes it mean something.
+    assert_eq!(
+        office.get("/api/v1/operator/voice-bot").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/operator/voice-bot",
+                json!({ "name": "Mine", "endpoint": "wss://elsewhere.example.com/stream", "secret": "an-organisations-guess-at-it" }),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office.delete("/api/v1/operator/voice-bot").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body["endpoint"],
+        "wss://bot.example.com/stream"
+    );
+    // And the organisation's read is not the operator's.
+    assert_eq!(
+        operator.get("/api/v1/provided-voice-bot").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Changed without a secret, it keeps the one it has.
+    let moved = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Front desk", "endpoint": "wss://desk.example.com/stream" }),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    assert_eq!(moved.body["id"], stored.body["id"]);
+    assert_eq!(
+        office.get("/api/v1/provided-voice-bot").await.body,
+        json!({ "name": "Front desk" })
+    );
+
+    assert_eq!(
+        operator.delete("/api/v1/operator/voice-bot").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.get("/api/v1/provided-voice-bot").await.body,
+        Value::Null
+    );
+    let audit = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    assert!(audit.contains("deployment_voice_bot.set"), "{audit}");
+    assert!(audit.contains("deployment_voice_bot.removed"), "{audit}");
+    assert!(!audit.contains(secret));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_session_of_the_operators_bot_opens_only_with_its_secret_and_an_organisations_only_with_its_own()
+ {
+    // Session isolation between the operator's bot and an organisation's, both ways, at the route a bot reads
+    // its brief on. Every refusal is the single 404, and every refusal has its positive control on the same
+    // session.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let runtime_token = "0123456789abcdef0123";
+    let mut office = office.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+
+    let provided_secret = "the-operators-bot-secret";
+    let provided = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream", "secret": provided_secret }),
+        )
+        .await;
+    assert_eq!(provided.status, StatusCode::OK, "{}", provided.body);
+    let provided_id = provided.body["id"].as_str().expect("id").to_owned();
+
+    let their_secret = "the-other-organisations-secret";
+    let theirs = other
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Theirs", "endpoint": "wss://theirs.example.com/stream", "secret": their_secret }),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    let their_bot = theirs.body["id"].as_str().expect("id").to_owned();
+    let our_secret = "the-offices-own-bot-secret";
+    let ours = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Ours", "endpoint": "wss://ours.example.com/stream", "secret": our_secret }),
+        )
+        .await;
+    assert_eq!(ours.status, StatusCode::OK, "{}", ours.body);
+    let our_bot = ours.body["id"].as_str().expect("id").to_owned();
+
+    // A session of the operator's bot on the office's call, as the live adapter mints one; one of the other
+    // organisation's own bot; and one of the office's own bot.
+    let _provided_session = open_a_session(&office, "0000000000000011", &office_id, &provided_id);
+    let _their_session = open_a_session(&office, "0000000000000012", &other_id, &their_bot);
+    let _our_session = open_a_session(&office, "0000000000000013", &office_id, &our_bot);
+
+    // THE POSITIVE CONTROLS FIRST: each session opens with its own bot's secret.
+    let its_own = read_session(&mut office, "0000000000000011", provided_secret).await;
+    assert_eq!(its_own.status, StatusCode::OK, "{}", its_own.body);
+    assert!(
+        its_own.body.get("runtime").is_none(),
+        "the operator's bot was handed an organisation's providers: {}",
+        its_own.body
+    );
+    assert_eq!(
+        read_session(&mut office, "0000000000000012", their_secret)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        read_session(&mut office, "0000000000000013", our_secret)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // The operator's secret opens no organisation's session, theirs or the office's own.
+    for token in ["0000000000000012", "0000000000000013"] {
+        let crossed = read_session(&mut office, token, provided_secret).await;
+        assert_eq!(
+            crossed.status,
+            StatusCode::NOT_FOUND,
+            "the operator's bot secret opened an organisation bot's session {token}: {}",
+            crossed.body
+        );
+    }
+    // And no organisation's secret, nor the deployment's voice-runtime token, opens the operator's bot's.
+    for credential in [
+        their_secret,
+        our_secret,
+        runtime_token,
+        "not-a-secret-of-anything",
+    ] {
+        let crossed = read_session(&mut office, "0000000000000011", credential).await;
+        assert_eq!(
+            crossed.status,
+            StatusCode::NOT_FOUND,
+            "a credential that is not the operator's bot's opened its session: {}",
+            crossed.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// A voice session's brief, read as a bot reads it, with `credential`.
+async fn read_session(app: &mut App, token: &str, credential: &str) -> Reply {
+    app.as_a_bot(&format!("/voice/sessions/{token}"), Some(credential), false)
+        .await
+}

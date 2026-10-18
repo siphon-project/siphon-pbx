@@ -91,6 +91,17 @@ pub trait Directory {
     /// forwards the other methods and forgets this one would answer "none", and every call reaching a
     /// voice block would take its unavailable port.
     fn voice_bots(&self) -> &BTreeSet<VoiceBotId>;
+    /// The voice bot the deployment's operator provides for every organisation, if one is set.
+    ///
+    /// **Not one of the organisation's bots**, and never in [`Directory::voice_bots`]: a flow cannot name
+    /// it, an administrator cannot change it, and [`Directory::has_voice_bot`] does not answer for it. It is
+    /// reached only through [`choose_voice_bot`], by a block that names no bot in an organisation that has
+    /// none of its own.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::voice_bots`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "none", and every such call would take its unavailable port
+    /// while the simulator said it reached the bot.
+    fn deployment_voice_bot(&self) -> Option<&VoiceBotId>;
     /// Whether the organisation has this voice bot.
     fn has_voice_bot(&self, bot: &VoiceBotId) -> bool {
         self.voice_bots().contains(bot)
@@ -106,15 +117,19 @@ pub trait Directory {
 /// already paid for once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceBotChoice {
-    /// Hand the caller to this bot.
+    /// Hand the caller to this bot, one of the organisation's own.
     This(VoiceBotId),
+    /// Hand the caller to the bot the deployment's operator provides. Only ever the answer for a block that
+    /// names no bot in an organisation with none of its own; the call goes to it exactly as it would to one
+    /// of the organisation's, and the variant exists so a trace and a test can say which it was.
+    ProvidedByOperator(VoiceBotId),
     /// The block names a bot the organisation does not have.
     ///
     /// Deleting a bot a flow names is refused, so this is the narrow case of a delete racing a call
     /// already under way rather than the ordinary one — but it is answered rather than assumed away.
     Gone(VoiceBotId),
-    /// The block names no bot and the organisation has none. The ordinary state of an organisation that
-    /// has not set one up.
+    /// The block names no bot, the organisation has none, and the operator provides none either. The
+    /// ordinary state of a deployment that does not use voice bots.
     NothingConfigured,
     /// The block names no bot and the organisation has several, so which one is not a question the flow
     /// answers. Carries how many there are, because that is what the author needs to be told.
@@ -131,6 +146,14 @@ pub enum VoiceBotChoice {
 /// organisation's bot **while it has exactly one**. That is what keeps those versions working unchanged,
 /// and it stops meaning anything the moment there are two, which is the point: an organisation cannot end
 /// up with calls going to whichever bot happened to be created first.
+///
+/// **The operator's bot is the last resort, and only for an organisation with none of its own.** A block
+/// naming none in an organisation with no bot resolves to the bot the deployment provides, when there is
+/// one; with none, it resolves to nothing, which is what it always did. The organisation's own bots always
+/// come first: one of them is the answer while there is exactly one, and with several the block is
+/// ambiguous whatever the operator provides, because an organisation that set up two bots has said it
+/// chooses, and quietly sending the call somewhere neither of them is would be a third answer nobody chose.
+/// A block that names a bot never reaches the operator's, including when the bot it names is gone.
 pub fn choose_voice_bot(named: Option<&VoiceBotId>, directory: &dyn Directory) -> VoiceBotChoice {
     match named {
         Some(bot) if directory.has_voice_bot(bot) => VoiceBotChoice::This(bot.clone()),
@@ -140,7 +163,10 @@ pub fn choose_voice_bot(named: Option<&VoiceBotId>, directory: &dyn Directory) -
             let mut found = bots.iter();
             match (found.next(), found.next()) {
                 (Some(only), None) => VoiceBotChoice::This(only.clone()),
-                (None, _) => VoiceBotChoice::NothingConfigured,
+                (None, _) => match directory.deployment_voice_bot() {
+                    Some(provided) => VoiceBotChoice::ProvidedByOperator(provided.clone()),
+                    None => VoiceBotChoice::NothingConfigured,
+                },
                 (Some(_), Some(_)) => VoiceBotChoice::Ambiguous(bots.len()),
             }
         }
@@ -169,6 +195,7 @@ pub struct StaticDirectory {
     trunks: BTreeSet<TrunkId>,
     number_plan: Option<NumberPlan>,
     voice_bots: BTreeSet<VoiceBotId>,
+    deployment_voice_bot: Option<VoiceBotId>,
 }
 
 impl StaticDirectory {
@@ -280,6 +307,12 @@ impl StaticDirectory {
         self.voice_bots.insert(bot.into());
         self
     }
+
+    /// Set the voice bot the deployment's operator provides.
+    pub fn with_deployment_voice_bot(mut self, bot: impl Into<VoiceBotId>) -> Self {
+        self.deployment_voice_bot = Some(bot.into());
+        self
+    }
 }
 
 impl Directory for StaticDirectory {
@@ -354,6 +387,10 @@ impl Directory for StaticDirectory {
 
     fn voice_bots(&self) -> &BTreeSet<VoiceBotId> {
         &self.voice_bots
+    }
+
+    fn deployment_voice_bot(&self) -> Option<&VoiceBotId> {
+        self.deployment_voice_bot.as_ref()
     }
 }
 
@@ -512,6 +549,50 @@ mod tests {
         assert_eq!(
             choose_voice_bot(Some(&VoiceBotId::from("assistant")), &several),
             VoiceBotChoice::This(VoiceBotId::from("assistant"))
+        );
+    }
+
+    #[test]
+    fn a_block_naming_no_bot_in_an_organisation_with_none_reaches_the_operators_bot() {
+        let provided = StaticDirectory::new().with_deployment_voice_bot("operator-bot");
+        assert_eq!(
+            choose_voice_bot(None, &provided),
+            VoiceBotChoice::ProvidedByOperator(VoiceBotId::from("operator-bot"))
+        );
+        // The control: the same directory without it resolves to nothing, as it always did.
+        assert_eq!(
+            choose_voice_bot(None, &StaticDirectory::new()),
+            VoiceBotChoice::NothingConfigured
+        );
+        // The operator's bot is not one of the organisation's: nothing can name it.
+        assert!(!provided.has_voice_bot(&VoiceBotId::from("operator-bot")));
+    }
+
+    #[test]
+    fn the_organisations_own_bots_always_come_before_the_operators() {
+        // One bot of its own: that one, as before the operator could provide one.
+        let one = StaticDirectory::new()
+            .with_deployment_voice_bot("operator-bot")
+            .with_voice_bot("assistant");
+        assert_eq!(
+            choose_voice_bot(None, &one),
+            VoiceBotChoice::This(VoiceBotId::from("assistant"))
+        );
+        // Several: still ambiguous. The operator's bot is not a tie-breaker.
+        let several = one.clone().with_voice_bot("after-hours");
+        assert_eq!(
+            choose_voice_bot(None, &several),
+            VoiceBotChoice::Ambiguous(2)
+        );
+        // A block naming a bot that is gone never falls through to the operator's.
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("retired")), &one),
+            VoiceBotChoice::Gone(VoiceBotId::from("retired"))
+        );
+        // Nor does naming the operator's bot outright reach it: it is not the organisation's to name.
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("operator-bot")), &one),
+            VoiceBotChoice::Gone(VoiceBotId::from("operator-bot"))
         );
     }
 }

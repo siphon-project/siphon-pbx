@@ -21,6 +21,7 @@ const directory: Directory = {
   queues: [],
   trunks: [],
   voiceBots: [],
+  providedVoiceBot: [],
 };
 
 const started = "2026-09-16T15:28:00Z";

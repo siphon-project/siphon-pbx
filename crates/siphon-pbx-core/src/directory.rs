@@ -34,7 +34,10 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::{TenantId, organisation, queues, registrations, schedules, trunks, voice_bots};
+use crate::{
+    TenantId, deployment_voice_bot, organisation, queues, registrations, schedules, trunks,
+    voice_bots,
+};
 
 /// Everything a flow can name, as it stands at `now`.
 pub async fn load(
@@ -136,6 +139,12 @@ pub async fn load(
     // own path, by the adapter, once that is settled.
     for bot in voice_bots::ids(database, tenant).await? {
         directory = directory.with_voice_bot(bot.as_str());
+    }
+    // The operator's bot, beside the organisation's rather than among them: the flow crate decides when a
+    // block reaches it, and one snapshot carrying both is what keeps the validator, the simulator and a live
+    // call giving the same answer.
+    if let Some(bot) = deployment_voice_bot::id(database).await? {
+        directory = directory.with_deployment_voice_bot(bot.as_str());
     }
     Ok(directory)
 }

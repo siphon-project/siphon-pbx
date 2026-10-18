@@ -3,7 +3,18 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api/client";
-import type { Extension, FeatureCode, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle, Trunk, VoiceBot } from "./api/types";
+import type {
+  Extension,
+  FeatureCode,
+  Mailbox,
+  Prompt,
+  ProvidedVoiceBot,
+  QueueRecord,
+  ScheduleRecord,
+  Toggle,
+  Trunk,
+  VoiceBot,
+} from "./api/types";
 import { toastError } from "./components/Toasts";
 
 export interface Directory {
@@ -17,6 +28,9 @@ export interface Directory {
   queues: QueueRecord[];
   trunks: Trunk[];
   voiceBots: VoiceBot[];
+  /** The bot the operator provides, when there is one: none or one entry. A list, so it is loaded, emptied on
+   *  sign-out and refreshed by the same machinery as every other part. */
+  providedVoiceBot: ProvidedVoiceBot[];
 }
 
 type Part = Exclude<keyof Directory, "loaded">;
@@ -34,6 +48,10 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
   queues: api.queues.list,
   trunks: api.trunks.list,
   voiceBots: api.voiceBots.list,
+  providedVoiceBot: async () => {
+    const provided = await api.providedVoiceBot.get();
+    return provided ? [provided] : [];
+  },
 };
 
 /**

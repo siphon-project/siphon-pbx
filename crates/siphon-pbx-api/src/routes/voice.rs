@@ -30,6 +30,9 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::VoiceBotId;
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::deployment_voice_bot::{
+    self, DeploymentVoiceBot, DeploymentVoiceBotSettings, ProvidedVoiceBot,
+};
 use siphon_pbx_core::voice_bots::{
     self, BotAuthentication, HostedRuntime, Role, VoiceBot, VoiceBotSettings,
 };
@@ -37,7 +40,7 @@ use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, 
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{Acting, ApiJson, Destroying};
+use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
 
 /// The longest option a bot may report, in characters.
 ///
@@ -182,6 +185,56 @@ pub async fn delete(
         &VoiceBotId::new(id),
     )
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The bot the operator provides, as this organisation sees it: its name, or `null` while none is set.
+///
+/// A voice block naming no bot reaches it while the organisation has no bot of its own. Nothing about where
+/// it is or how it authenticates: that is the operator's, and the same for every organisation.
+pub async fn provided(
+    State(state): State<AppState>,
+    _acting: Acting,
+) -> ApiResult<impl IntoResponse> {
+    let provided = deployment_voice_bot::provided(&state.database).await?;
+    Ok((no_store(), Json::<Option<ProvidedVoiceBot>>(provided)))
+}
+
+// ── the operator's bot ───────────────────────────────────────────────────────────────────────────────
+
+/// The voice bot the deployment provides, or `null` while none is set. Never its secret.
+pub async fn operator_get(
+    State(state): State<AppState>,
+    _operator: CurrentOperator,
+) -> ApiResult<impl IntoResponse> {
+    let bot = deployment_voice_bot::get(&state.database).await?;
+    Ok((no_store(), Json::<Option<DeploymentVoiceBot>>(bot)))
+}
+
+/// Set the voice bot the deployment provides, or change it. The first time it needs a secret; sent without
+/// one afterwards, or with an empty one, it keeps the secret it has.
+pub async fn operator_set(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<DeploymentVoiceBotSettings>,
+) -> ApiResult<impl IntoResponse> {
+    let bot = deployment_voice_bot::set(
+        &state.database,
+        &operator,
+        state.master_key.as_deref(),
+        &body,
+    )
+    .await?;
+    Ok((no_store(), Json(bot)))
+}
+
+/// Remove the voice bot the deployment provides. A voice block that reached it takes its unavailable port
+/// from then on, as it did before it was set.
+pub async fn operator_delete(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<StatusCode> {
+    deployment_voice_bot::delete(&state.database, &operator).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

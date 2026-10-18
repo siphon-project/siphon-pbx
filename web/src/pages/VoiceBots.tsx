@@ -24,12 +24,17 @@
 // no bot goes to the organisation's bot while there is exactly one to mean, and to none once there are
 // several. That is why adding a second bot can be refused while a live flow leaves a block unsaid, and the
 // refusal the server sends names the flows.
+//
+// The bot the operator provides is shown here read-only, by name and nothing else, marked as the operator's:
+// a voice block that names no bot reaches it while the organisation has no bot of its own. It is not a row of
+// the organisation's list, because nothing on this page can change, remove or name it.
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type {
   AiModel,
   AiVoice,
+  ProvidedVoiceBot,
   VoiceBot,
   VoiceBotKind,
   VoiceBotRoleName,
@@ -72,6 +77,9 @@ export function VoiceBots() {
   // list with no explanation.
   const [models, setModels] = useState<AiModel[]>([]);
   const [voices, setVoices] = useState<AiVoice[]>([]);
+  // The bot the operator provides, if any. Its own read, like the two above: a failure to read it must not
+  // stop the organisation's own bots from being shown.
+  const [provided, setProvided] = useState<ProvidedVoiceBot | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -86,6 +94,11 @@ export function VoiceBots() {
       setHosting(await api.voiceRuntime.get());
     } catch {
       setHosting({ runs_bots: false, roles: [] });
+    }
+    try {
+      setProvided(await api.providedVoiceBot.get());
+    } catch {
+      setProvided(null);
     }
     try {
       const [theirModels, theirVoices] = await Promise.all([api.ai.models(), api.ai.voices()]);
@@ -182,8 +195,16 @@ export function VoiceBots() {
             A voice block says which bot takes the call. A block that says none goes to the one bot there is
             while there is exactly one, and to no bot once there are several — so before adding a second bot,
             publish the flows that leave it unsaid with a bot chosen.
+            {provided ? (
+              <>
+                {" "}
+                With no bot of your own, it goes to the bot the operator provides, below.
+              </>
+            ) : null}
           </span>
         </div>
+
+        {provided ? <ProvidedBot provided={provided} ownBots={bots?.length ?? 0} /> : null}
 
         <div className="card table-card">
           {!loaded ? (
@@ -303,6 +324,40 @@ export function VoiceBots() {
         />
       ) : null}
     </>
+  );
+}
+
+/**
+ * The bot the operator provides, read-only: its name, and whether a block naming no bot reaches it here.
+ * Where it is, and how it proves itself, are the operator's, so neither is shown.
+ */
+export function ProvidedBot({ provided, ownBots }: { provided: ProvidedVoiceBot; ownBots: number }) {
+  return (
+    <div className="card table-card">
+      <table className="table">
+        <thead>
+          <tr>
+            <th>Provided by the operator</th>
+            <th style={{ width: 420 }}>Reached by</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style={{ fontWeight: 500 }}>
+              {provided.name}{" "}
+              <span className="pill" style={{ marginLeft: 6 }}>
+                read only
+              </span>
+            </td>
+            <td style={{ fontSize: 12 }}>
+              {ownBots === 0
+                ? "A voice block that names no bot, while this organisation has no bot of its own."
+                : "Nothing here at present: a voice block that names no bot goes to this organisation's own bots first."}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   );
 }
 

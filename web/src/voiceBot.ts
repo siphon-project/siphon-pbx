@@ -100,7 +100,9 @@ export function voiceBotForm(bot: VoiceBot | null, roles: Partial<VoiceBotForm> 
  * version can be in — it is how every voice block drawn before a flow could name one reads — but it is a
  * state that stops working the moment a second bot is added, and the option has to say so.
  */
-export function noBotNamedLabel(bots: number): string {
+export function noBotNamedLabel(bots: number, provided: string | null = null): string {
+  // The operator's bot is the answer only while the organisation has none of its own, as on the server.
+  if (bots === 0 && provided !== null) return `Not set — the call goes to ${provided}, provided by the operator`;
   if (bots === 0) return "Not set — there is no bot to go to";
   if (bots === 1) return "Not set — the call goes to the one bot there is";
   return `Not set — will not publish while there are ${bots} bots`;

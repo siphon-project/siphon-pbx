@@ -97,6 +97,12 @@
 #                                      deadline, and the caller is never answered — so the flow's hang up
 #                                      is a 480 rather than a BYE, and nobody is billed for a call a bot
 #                                      never took
+#   the voice bot the operator        200: `voice-bot apply` sets a bot for the whole deployment from a
+#     provides                         directory (the secret a file the YAML names), says it changed, then
+#                                      says unchanged; the same unnamed block in the same organisation,
+#                                      which has no bot of its own, now reaches it, and the bot reads its
+#                                      brief with the operator's bot's secret. The organisation sees the
+#                                      bot's name and nothing else
 #   a brief read without the          404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
@@ -375,6 +381,8 @@ $carrier_mapping
     image: $image
   brand-apply:
     image: $image
+  voice-bot-apply:
+    image: $image
   voice-runtime:
     image: siphon-pbx-voice-runtime:$project
 EOF
@@ -449,6 +457,9 @@ finish() {
   fi
   if [ -n "${second_bot_container:-}" ]; then
     docker rm --force "$second_bot_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${operator_bot_container:-}" ]; then
+    docker rm --force "$operator_bot_container" >/dev/null 2>&1 || true
   fi
   if [ -n "${provider_container:-}" ]; then
     docker rm --force "$provider_container" >/dev/null 2>&1 || true
@@ -1947,6 +1958,96 @@ jq -e '.trace | any(.step == "left" and .port == "unavailable"
 seconds() { jq -r "$1 | sub(\"[.][0-9]+\"; \"\") | fromdateiso8601" <<<"$record"; }
 [ "$(( $(seconds .ended_at) - $(seconds .started_at) ))" -lt 20 ] ||
   fail "a voice block with no bot configured waited for one: $record"
+
+step "an organisation with no bot of its own reaches the voice bot the operator set with voice-bot apply"
+# The same organisation, the same unnamed flow, the same number as the step above, which took the unavailable
+# port. The one thing that changes is the operator setting a bot for the whole deployment, through the
+# configuration-management one-shot rather than the console, so the call reaching it proves both the command
+# and the resolution on the wire.
+#
+# The secret is a file the YAML names, never a value in it and never an argument, and the stub serves the call
+# presenting that secret: a session minted for the operator's bot opens with the operator's bot's secret.
+operator_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+voice_bot_dir="$work/voice-bot"
+mkdir -p "$voice_bot_dir"
+printf '%s\n' "$operator_bot_secret" >"$voice_bot_dir/secret"
+chmod 0600 "$voice_bot_dir/secret"
+printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\n' \
+  "$stack_address" "$BOT_PORT" >"$voice_bot_dir/voice-bot.yaml"
+# Exported rather than prefixed: compose reads them to interpolate the one-shot's mount and its `--as`.
+export SIPHON_PBX_VOICE_BOT_DIR="$voice_bot_dir" SIPHON_PBX_VOICE_BOT_OPERATOR="operator@example.com"
+applied="$(compose --profile voice-bot run --rm --no-deps -T voice-bot-apply 2>"$work/voice-bot-apply.log")" || {
+  cat "$work/voice-bot-apply.log" >&2
+  fail "voice-bot apply refused the directory: $applied"
+}
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: changed (name, endpoint, secret)" ] ||
+  fail "voice-bot apply did not say it set the bot: $applied"
+# Idempotent: the same directory again is no change, and the same line a playbook reads says so.
+applied="$(compose --profile voice-bot run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" ||
+  fail "voice-bot apply refused the same directory the second time: $applied"
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: unchanged" ] ||
+  fail "voice-bot apply wrote an unchanged bot again: $applied"
+unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
+# The organisation sees the name and nothing else, and its own list of bots is still empty.
+api_call GET /provided-voice-bot | jq -e '. == {name: "Operator receptionist"}' >/dev/null ||
+  fail "the organisation does not see the operator's bot by name alone: $(api_call GET /provided-voice-bot)"
+api_call GET /voice-bots | jq -e 'length == 0' >/dev/null ||
+  fail "the operator's bot appeared among the organisation's own: $(api_call GET /voice-bots)"
+
+operator_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$operator_bot_secret" --other-secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-operator.json)"
+listening=""
+for _ in $(seq 40); do
+  if docker logs "$operator_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub standing in for the operator's bot did not start listening"
+}
+call_id="e2e-voice-operator-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6083 \
+  -s +15550110 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the call to the unnamed voice block did not complete with the operator's bot set"
+}
+timeout 30 docker wait "$operator_bot_container" >/dev/null 2>&1 || true
+docker logs "$operator_bot_container" >"$work/bot-operator.log" 2>&1 || true
+docker rm --force "$operator_bot_container" >/dev/null 2>&1 || true
+operator_bot_container=""
+record="$(call_record "$call_id")"
+# 200 this time, where the step above was 480: the block reached a bot, it answered, and the call left by
+# the block's own completed port after the bot finished.
+jq -e --arg flow "$unnamed_voice_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "done"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "completed"))' \
+  <<<"$record" >/dev/null || fail "the unnamed voice block did not reach the operator's bot: $record"
+[ -s "$work/bot-operator.json" ] || fail "the stub standing in for the operator's bot wrote no summary"
+# The bot read its brief and reported with the operator's bot's secret, on a token only a served call knows,
+# and carried audio. A secret that is not the operator's bot's is refused on that same live session; its own
+# 200 beside it is the positive control.
+jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
+  and .[0].other_secret_status == 404
+  and .[0].audio_frames_in > 25 and (.[0].brief | has("runtime") | not)' \
+  <"$work/bot-operator.json" >/dev/null ||
+  fail "the operator's bot did not serve the call on its own secret: $(cat "$work/bot-operator.json")"
+printf '   (no bot of its own: the unnamed block reached the operator'"'"'s bot, which heard %s frames)\n' \
+  "$(jq -r '.[0].audio_frames_in' <"$work/bot-operator.json")"
+# Removed again through the console's own route, so the steps below see the deployment they always did.
+operator_call DELETE /operator/voice-bot >/dev/null ||
+  fail "the operator's bot could not be removed"
+api_call GET /provided-voice-bot | jq -e '. == null' >/dev/null ||
+  fail "the operator's bot was still offered after it was removed"
 
 step "a second bot is refused while a live flow leaves a voice block unnamed"
 # The other half of the compatibility rule. That flow resolves to the organisation's bot while there is

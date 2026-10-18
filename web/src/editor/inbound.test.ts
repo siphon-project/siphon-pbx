@@ -20,6 +20,7 @@ const directory: Directory = {
   queues: [],
   trunks: [],
   voiceBots: [],
+  providedVoiceBot: [],
 };
 
 function inbound(claim: Partial<Extract<Block, { type: "inbound" }>>): Extract<Block, { type: "inbound" }> {

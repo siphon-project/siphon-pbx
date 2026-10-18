@@ -431,6 +431,7 @@ describe("the directory with nothing loaded", () => {
         "loaded",
         "mailboxes",
         "prompts",
+        "providedVoiceBot",
         "queues",
         "schedules",
         "toggles",

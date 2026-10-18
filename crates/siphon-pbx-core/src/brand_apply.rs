@@ -14,11 +14,12 @@
 //! revision is counted once per change, as the console counts it.
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer};
 
+use crate::apply_directory::refusals_text;
+pub use crate::apply_directory::{Mode, Refusal};
 use crate::branding::{
     self, AssetKind, AssetType, Brand, BrandError, BrandSettings, DefaultTheme, Radius,
 };
@@ -103,27 +104,6 @@ impl BrandFile {
             ("default_theme", self.default_theme == Change::Clear),
         ]
     }
-}
-
-/// One reason the brand was not applied, naming the key or file it is about.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal {
-    /// The key of `brand.yaml`, or `assets.<kind>`.
-    pub what: String,
-    pub reason: String,
-}
-
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: {}", self.what, self.reason)
-    }
-}
-
-fn refusals_text(refusals: &[Refusal]) -> String {
-    refusals
-        .iter()
-        .map(|refusal| format!("\n  {refusal}"))
-        .collect()
 }
 
 /// Why the brand was not applied. Whatever the reason, nothing was written.
@@ -220,51 +200,12 @@ pub struct Prepared {
     assets: BTreeMap<AssetKind, Option<PreparedAsset>>,
 }
 
-/// Why `relative` may not be read from the brand directory, or `None` when it may be looked at: a
-/// relative path that only descends. Where it really leads, through a link, is checked after.
-fn lexical_problem(relative: &str) -> Option<&'static str> {
-    let path = Path::new(relative);
-    if relative.is_empty() {
-        return Some("is empty");
-    }
-    if path.is_absolute() {
-        return Some("is absolute; name a file inside the brand directory, relative to it");
-    }
-    path.components().find_map(|component| match component {
-        Component::Normal(_) | Component::CurDir => None,
-        Component::ParentDir => Some("leaves the brand directory through .."),
-        Component::RootDir | Component::Prefix(_) => {
-            Some("is absolute; name a file inside the brand directory, relative to it")
-        }
-    })
-}
+/// What a refusal calls the directory a file must lie inside.
+const DIRECTORY: &str = "brand directory";
 
-/// Read `relative` from `directory` (already canonical), at most `limit` bytes and one more, so a file
-/// too large is known to be without reading all of it. Refused when it is not a regular file inside the
-/// directory, whatever link leads there.
+/// Read `relative` from the brand directory: see [`crate::apply_directory`].
 fn read_inside(directory: &Path, relative: &str, limit: usize) -> Result<Vec<u8>, String> {
-    if let Some(problem) = lexical_problem(relative) {
-        return Err(format!("{relative:?} {problem}"));
-    }
-    let resolved = directory
-        .join(relative)
-        .canonicalize()
-        .map_err(|error| format!("cannot read {relative:?}: {error}"))?;
-    if !resolved.starts_with(directory) {
-        return Err(format!(
-            "{relative:?} leads outside the brand directory through a link"
-        ));
-    }
-    if !resolved.is_file() {
-        return Err(format!("{relative:?} is not a file"));
-    }
-    let file = std::fs::File::open(&resolved)
-        .map_err(|error| format!("cannot read {relative:?}: {error}"))?;
-    let mut bytes = Vec::new();
-    file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {relative:?}: {error}"))?;
-    Ok(bytes)
+    crate::apply_directory::read_inside(directory, DIRECTORY, relative, limit)
 }
 
 /// Read the brand directory: `brand.yaml`, then every file it names, each checked for its kind. Every
@@ -433,14 +374,6 @@ fn plan<'a>(current: &Brand, prepared: &'a Prepared) -> Result<Plan<'a>, ApplyEr
         changed,
         sip_product_changed,
     })
-}
-
-/// Whether to write the changes or only report them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Write,
-    /// Check everything and report what would change; write nothing.
-    Check,
 }
 
 /// What applying did, or with [`Mode::Check`] would do.

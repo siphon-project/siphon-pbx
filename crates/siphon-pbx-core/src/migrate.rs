@@ -503,6 +503,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0054_brand_default_theme.sql"),
     },
+    // Expanding: a one-row table for the voice bot the operator provides to every organisation, which no
+    // older release reads; such a release sends that call to the block's unavailable port, as it always did.
+    Migration {
+        version: 55,
+        name: "deployment voice bot",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0055_deployment_voice_bot.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

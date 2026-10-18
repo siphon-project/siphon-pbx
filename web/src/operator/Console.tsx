@@ -1,5 +1,6 @@
 // The operator console, at the operator address: the organisations on this siphon-pbx, every call
-// captured, the operators who run it, the mail server it sends through, its brand, and the system itself.
+// captured, the operators who run it, the mail server it sends through, the voice bot it provides every
+// organisation, its brand, and the system itself.
 
 import { type ReactNode, useEffect } from "react";
 import { api } from "../api/client";
@@ -16,12 +17,14 @@ import { Operators } from "./Operators";
 import { OrganisationPage } from "./Organisation";
 import { Organisations } from "./Organisations";
 import { SystemPage } from "./System";
+import { VoiceBotPage } from "./VoiceBot";
 
 const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/organisations", label: "Organisations", icon: "people" },
   { to: "/sip", label: "SIP", icon: "pulse" },
   { to: "/operators", label: "Operators", icon: "shield" },
   { to: "/mail", label: "Mail", icon: "mail" },
+  { to: "/voice-bot", label: "Voice bot", icon: "bot" },
   { to: "/branding", label: "Branding", icon: "palette" },
   { to: "/system", label: "System", icon: "server" },
 ];
@@ -52,6 +55,7 @@ export function Console({
   else if (path.startsWith("/sip")) page = <Captures />;
   else if (path.startsWith("/operators")) page = <Operators me={operator} />;
   else if (path.startsWith("/mail")) page = <MailPage />;
+  else if (path.startsWith("/voice-bot")) page = <VoiceBotPage />;
   else if (path.startsWith("/branding")) page = <BrandingPage release={release} />;
   else if (path.startsWith("/system")) page = <SystemPage />;
   else page = <Organisations />;

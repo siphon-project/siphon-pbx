@@ -8,6 +8,21 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot the operator provides for every organisation.** One bot for the whole deployment, set at the
+  operator address (`/api/v1/operator/voice-bot`, the console's Voice bot page) or with
+  `siphon-pbx voice-bot apply <dir> --as <operator email> [--check]` and the compose stack's
+  `voice-bot-apply` one-shot. A voice block that names no bot, in an organisation with no bot of its own,
+  reaches it; an organisation's own bots always come first, a block naming none among several of its own is
+  still refused, and a block cannot name the operator's bot. With neither, nothing changes: the block takes
+  its unavailable port and publishing warns as before. It is reached at an endpoint with a secret, required
+  the first time and sealed under the master key; a hosted bot is not offered, since it would name one
+  organisation's own providers. Its sessions open only with its own secret, and an organisation bot's
+  secret only its own. An organisation sees its name and nothing else (`/api/v1/provided-voice-bot`, and
+  read-only on the Voice bots page). `voice-bot apply` reads `voice-bot.yaml` and the secret from a file it
+  names, never from the YAML or an argument, goes through the console's checks, writes in one transaction
+  under an existing operator, and prints `voice-bot: unchanged` or `voice-bot: changed (...)`, writing
+  and recording nothing when unchanged. Migration 0055 is expanding: it adds a table of its own, so no query
+  of an organisation's bots can see it.
 - **A brand's default theme.** `default_theme` (`system`, `light` or `dark`) on the operator's Branding
   page, the branding API and `brand.yaml`: what pages open in for a reader who has not chosen a theme, so a
   brand designed for a light background shows light on a dark system too. The server writes it onto

@@ -123,9 +123,10 @@ class Layers(unittest.TestCase):
         for label, files in HOST_NAMESPACE.items():
             project = self.load(label, files)
             clients = database_clients(project)
-            # brand-apply is profiled out of `up`, and is exactly the client a check that forgot the
-            # profiles would never see, so say it was looked at.
+            # brand-apply and voice-bot-apply are profiled out of `up`, and are exactly the clients a check
+            # that forgot the profiles would never see, so say they were looked at.
             self.assertIn("brand-apply", clients, label)
+            self.assertIn("voice-bot-apply", clients, label)
             for name in clients:
                 service = project["services"][name]
                 with self.subTest(layers=label, service=name):
@@ -139,6 +140,8 @@ class Layers(unittest.TestCase):
         project = self.load("telephony", BASE)
         self.assertNotIn("postgres", mapped_names(project["services"]["brand-apply"]))
         self.assertNotEqual(project["services"]["brand-apply"].get("network_mode"), "host")
+        self.assertNotIn("postgres", mapped_names(project["services"]["voice-bot-apply"]))
+        self.assertNotEqual(project["services"]["voice-bot-apply"].get("network_mode"), "host")
 
 
 if __name__ == "__main__":

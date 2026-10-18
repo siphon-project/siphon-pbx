@@ -139,10 +139,14 @@ function Missing({ what, to }: { what: string; to: string }) {
  */
 function VoiceBotPicker({
   bots,
+  provided,
   value,
   onChange,
 }: {
   bots: VoiceBot[];
+  /** The bot the operator provides, by name, or null. Never an option of its own: a block cannot name it,
+   *  and reaches it only by naming none while the organisation has no bot. */
+  provided: string | null;
   value: string | null;
   onChange: (bot: string | null) => void;
 }) {
@@ -153,14 +157,14 @@ function VoiceBotPicker({
       <label className="label" htmlFor={select}>
         Voice bot
       </label>
-      {bots.length || !known ? (
+      {bots.length || provided !== null || !known ? (
         <select
           id={select}
           className="select"
           value={value ?? ""}
           onChange={(event) => onChange(event.target.value === "" ? null : event.target.value)}
         >
-          <option value="">{noBotNamedLabel(bots.length)}</option>
+          <option value="">{noBotNamedLabel(bots.length, provided)}</option>
           {bots.map((bot) => (
             <option key={bot.id} value={bot.id}>
               {bot.name}
@@ -169,7 +173,7 @@ function VoiceBotPicker({
           {known ? null : <option value={value ?? ""}>a bot this organisation no longer has</option>}
         </select>
       ) : null}
-      {bots.length ? null : <Missing what="voice bots" to="/voice-bots" />}
+      {bots.length || provided !== null ? null : <Missing what="voice bots" to="/voice-bots" />}
       <span className="hint">
         The bot this block hands the caller to. It is stored as the bot itself rather than its name, so
         renaming one on the Voice bots page leaves every flow that names it running unchanged.
@@ -1243,6 +1247,7 @@ function Settings({
         <>
           <VoiceBotPicker
             bots={directory.voiceBots}
+            provided={directory.providedVoiceBot[0]?.name ?? null}
             value={block.bot}
             onChange={(bot) => onChange({ ...block, bot })}
           />
@@ -1290,6 +1295,7 @@ function Settings({
         <>
           <VoiceBotPicker
             bots={directory.voiceBots}
+            provided={directory.providedVoiceBot[0]?.name ?? null}
             value={block.bot}
             onChange={(bot) => onChange({ ...block, bot })}
           />

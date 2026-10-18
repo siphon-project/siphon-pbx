@@ -28,6 +28,7 @@ const directory: Directory = {
   queues: [],
   trunks: [],
   voiceBots: [],
+  providedVoiceBot: [],
 };
 
 const record = (announcement: string | null): Block => ({

@@ -1058,6 +1058,38 @@ export interface VoiceBotSettings {
   local_voice: string | null;
 }
 
+/**
+ * The voice bot the deployment's operator provides, as an organisation sees it: its name and nothing else.
+ *
+ * Not one of the organisation's bots: it cannot be changed, removed or named in a flow. A voice block that
+ * names no bot reaches it while the organisation has no bot of its own. Where it is and whether it has a
+ * secret are the operator's business, so they are not here.
+ */
+export interface ProvidedVoiceBot {
+  name: string;
+}
+
+/** The voice bot the deployment provides, as the operator reads it back: whether it has a secret, never
+ *  the secret. Reached at an endpoint only: a bot this PBX runs names one organisation's own providers. */
+export interface DeploymentVoiceBot {
+  id: string;
+  name: string;
+  endpoint: string;
+  /** Where every organisation's callers' voices go, read off the address. */
+  endpoint_host: string;
+  has_secret: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The voice bot the deployment provides, as the operator sets it. `secret` is write-only: required the
+ *  first time, and null (or empty) on a change keeps the stored one. */
+export interface DeploymentVoiceBotSettings {
+  name: string;
+  endpoint: string;
+  secret: string | null;
+}
+
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.
  *
  * One per organisation and no name, because a flow's Transcribe step names none: which recogniser does the

@@ -107,6 +107,9 @@ import type {
   ViewLink,
   VoiceBot,
   VoiceBotSettings,
+  DeploymentVoiceBot,
+  DeploymentVoiceBotSettings,
+  ProvidedVoiceBot,
   VoiceRuntimeHosting,
 } from "./types";
 
@@ -406,6 +409,13 @@ export const api = {
       /** Sends a fixed test message; a server that refuses comes back as a 502 carrying its own words. */
       test: (to: string) => post<MailTestSent>("/operator/mail/test", { to }),
     },
+    /** The voice bot the deployment provides for every organisation. Its secret goes in and never comes
+     *  back out; the first save needs one. */
+    voiceBot: {
+      get: () => get<DeploymentVoiceBot | null>("/operator/voice-bot"),
+      set: (settings: DeploymentVoiceBotSettings) => put<DeploymentVoiceBot>("/operator/voice-bot", settings),
+      remove: () => remove("/operator/voice-bot"),
+    },
     /** The deployment's brand. A refused value is a 422 saying which and why. */
     branding: {
       get: () => get<Branding>("/operator/branding"),
@@ -521,6 +531,12 @@ export const api = {
     create: (settings: VoiceBotSettings) => post<VoiceBot>("/voice-bots", settings),
     update: (id: string, settings: VoiceBotSettings) => put<VoiceBot>(`/voice-bots/${segment(id)}`, settings),
     remove: (id: string) => remove(`/voice-bots/${segment(id)}`),
+  },
+
+  /** The voice bot the operator provides, as this organisation sees it: its name, or null while none is
+   *  set. Not a row of `voiceBots`, because nothing an organisation does can change or name it. */
+  providedVoiceBot: {
+    get: () => get<ProvidedVoiceBot | null>("/provided-voice-bot"),
   },
 
   /** The organisation's transcriber: where a transcribed call's audio is streamed, and the secret a

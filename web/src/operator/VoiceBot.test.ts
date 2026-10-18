@@ -1,0 +1,58 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { DeploymentVoiceBot } from "../api/types";
+import { ProvidedBot } from "../pages/VoiceBots";
+import { deploymentVoiceBotProblem, providedNotice } from "./VoiceBot";
+
+const STORED: DeploymentVoiceBot = {
+  id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+  name: "Receptionist",
+  endpoint: "wss://bot.example.com/stream",
+  endpoint_host: "bot.example.com",
+  has_secret: true,
+  created_at: "2026-10-18T00:00:00Z",
+  updated_at: "2026-10-18T00:00:00Z",
+};
+
+describe("the operator's voice bot page", () => {
+  /** The rule the server applies, said where the operator sets it: an organisation's own bots come first. */
+  it("says when a voice block reaches the bot, and that an organisation's own bots come first", () => {
+    for (const stored of [null, STORED]) {
+      const notice = providedNotice(stored);
+      expect(notice).toContain("names no bot");
+      expect(notice).toContain("own bots always come first");
+    }
+    expect(providedNotice(null)).toContain("takes its unavailable output");
+    // Where every organisation's callers go is said as a fact once it is set.
+    expect(providedNotice(STORED)).toContain("bot.example.com");
+    expect(providedNotice(STORED)).toContain("sees its name and nothing else");
+  });
+
+  it("asks for a secret the first time and not once one is stored", () => {
+    const form = { name: "Receptionist", endpoint: "wss://bot.example.com/stream", secret: "" };
+    expect(deploymentVoiceBotProblem(form, false)).toBe("Give it a secret.");
+    // The control: the same form against a stored secret can be sent, since an empty one keeps it.
+    expect(deploymentVoiceBotProblem(form, true)).toBeNull();
+    expect(deploymentVoiceBotProblem({ ...form, name: " " }, true)).toBe("Give it a name.");
+    expect(deploymentVoiceBotProblem({ ...form, endpoint: "bot.example.com" }, true)).toBe(
+      "Give the address it is reached at.",
+    );
+  });
+});
+
+describe("the operator's bot on an organisation's voice bots page", () => {
+  /** Read only, marked as the operator's, and by name alone: where it is is not the organisation's to see. */
+  it("shows its name, marked as provided by the operator and read only, and nothing else about it", () => {
+    const shown = renderToStaticMarkup(createElement(ProvidedBot, { provided: { name: "Receptionist" }, ownBots: 0 }));
+    expect(shown).toContain("Receptionist");
+    expect(shown).toContain("Provided by the operator");
+    expect(shown).toContain("read only");
+    expect(shown).toContain("while this organisation has no bot of its own");
+    expect(shown).not.toContain("Remove");
+    expect(shown).not.toContain("Change");
+    // With a bot of its own the organisation is told the operator's is not reached, which is the control.
+    const behind = renderToStaticMarkup(createElement(ProvidedBot, { provided: { name: "Receptionist" }, ownBots: 1 }));
+    expect(behind).toContain("goes to this organisation&#x27;s own bots first");
+  });
+});

@@ -1,0 +1,472 @@
+//! Applying the voice bot the operator provides from a directory, for configuration management:
+//! `siphon-pbx voice-bot apply <dir> --as <operator>`.
+//!
+//! The directory holds `voice-bot.yaml` and the file holding the bot's secret, which the YAML names by a path
+//! relative to the directory:
+//!
+//! ```yaml
+//! name: Receptionist
+//! endpoint: wss://bot.example.com/stream
+//! secret_file: secret
+//! ```
+//!
+//! **The secret is never a value in the YAML and never an argument.** A YAML file is templated, diffed and
+//! printed by the tools that write it, and an argument is visible to every process on the host; a file of its
+//! own can be written by a secret store with a mode only root reads, and is read here and sealed under the
+//! master key without ever being printed.
+//!
+//! Every key is required: the file describes the whole bot. Everything is checked before anything is
+//! written, by the checks the console's own save goes through (`deployment_voice_bot::check_each`), and
+//! every refusal is named at once; then the change is written in one transaction, exactly as the console
+//! writes it, so the audit log gains the same entry under the operator named with `--as`.
+//!
+//! Applying is idempotent: the request is compared with the bot as it is (the name and the endpoint by their
+//! checked values, the secret by opening the stored one), and when nothing differs nothing is written and
+//! nothing is recorded.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+pub use crate::apply_directory::{Mode, Refusal};
+use crate::apply_directory::{read_inside, refusals_text};
+use crate::db::Database;
+use crate::deployment_voice_bot::{self, Checked, DeploymentVoiceBotSettings, Field};
+use crate::error::Error;
+use crate::operators::SessionOperator;
+use crate::seal::MasterKey;
+use crate::voice_bots::BotSecret;
+
+/// The file in the voice-bot directory that describes the bot.
+pub const VOICE_BOT_FILE: &str = "voice-bot.yaml";
+/// The largest `voice-bot.yaml`, in bytes: three short keys.
+pub const MAX_VOICE_BOT_FILE_BYTES: usize = 16 * 1024;
+/// The largest secret file, in bytes. A secret is at most 512 characters; anything far past that is not one.
+pub const MAX_SECRET_FILE_BYTES: usize = 4 * 1024;
+/// What a refusal calls the directory a file must lie inside.
+const DIRECTORY: &str = "voice-bot directory";
+
+/// `voice-bot.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceBotFile {
+    pub name: String,
+    pub endpoint: String,
+    /// The file holding the secret, by a path relative to the directory.
+    pub secret_file: String,
+}
+
+/// Why the bot was not applied. Whatever the reason, nothing was written.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    /// `voice-bot.yaml` could not be read, or is not a voice-bot file.
+    #[error("{0}")]
+    Unusable(String),
+    /// A setting or the secret file was refused.
+    #[error("the voice bot was not applied, and nothing was written:{}", refusals_text(.0))]
+    Refused(Vec<Refusal>),
+    #[error(transparent)]
+    Database(#[from] Error),
+}
+
+/// Read `text` as `voice-bot.yaml`.
+///
+/// **A refusal never repeats what the file holds.** The parser's own message quotes the offending line,
+/// which is how a secret pasted in as a value under the wrong key would reach a terminal and a CI log; so
+/// only its first line is kept, with every double-quoted value in it blanked. The key path and the line and
+/// column still say where to look.
+pub fn parse(text: &str) -> Result<VoiceBotFile, ApplyError> {
+    let file: Option<VoiceBotFile> = crate::config::from_yaml(text).map_err(|error| {
+        ApplyError::Unusable(format!(
+            "{VOICE_BOT_FILE} is not a voice-bot file: {}",
+            without_values(&error.to_string())
+        ))
+    })?;
+    file.ok_or_else(|| {
+        ApplyError::Unusable(format!(
+            "{VOICE_BOT_FILE} is empty: it needs name, endpoint and secret_file"
+        ))
+    })
+}
+
+/// The first line of a parser message, with each double-quoted value replaced by `"…"`. Field names, which
+/// the parser quotes with backticks, are kept: they are what the reader needs.
+fn without_values(message: &str) -> String {
+    let first = message.lines().next().unwrap_or_default();
+    let mut kept = String::with_capacity(first.len());
+    let mut quoted = false;
+    for character in first.chars() {
+        if character == '"' {
+            if quoted {
+                kept.push_str("…\"");
+            } else {
+                kept.push('"');
+            }
+            quoted = !quoted;
+        } else if !quoted {
+            kept.push(character);
+        }
+    }
+    kept
+}
+
+/// `voice-bot.yaml` and its secret, read and checked: what [`apply`] takes. Its `Debug` shows nothing of the
+/// secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    checked: Checked,
+}
+
+/// The key of `voice-bot.yaml` a refused field is about.
+fn key_of(field: &Field) -> &'static str {
+    match field {
+        Field::Name => "name",
+        Field::Endpoint => "endpoint",
+        Field::Secret => "secret_file",
+    }
+}
+
+/// Read the voice-bot directory: `voice-bot.yaml`, then the secret file it names, and check the three.
+/// Every refusal is gathered, so one run names all of them.
+pub fn prepare(directory: &Path) -> Result<Prepared, ApplyError> {
+    let directory: PathBuf = directory.canonicalize().map_err(|error| {
+        ApplyError::Unusable(format!(
+            "cannot open the voice-bot directory {}: {error}",
+            directory.display()
+        ))
+    })?;
+    let text = read_inside(
+        &directory,
+        DIRECTORY,
+        VOICE_BOT_FILE,
+        MAX_VOICE_BOT_FILE_BYTES,
+    )
+    .map_err(ApplyError::Unusable)?;
+    if text.len() > MAX_VOICE_BOT_FILE_BYTES {
+        return Err(ApplyError::Unusable(format!(
+            "{VOICE_BOT_FILE} is larger than {} KiB",
+            MAX_VOICE_BOT_FILE_BYTES / 1024
+        )));
+    }
+    let text = String::from_utf8(text)
+        .map_err(|_| ApplyError::Unusable(format!("{VOICE_BOT_FILE} is not UTF-8 text")))?;
+    let file = parse(&text)?;
+
+    let mut refusals = Vec::new();
+    // The secret, read and never repeated: a refusal names the file and why, not what is in it.
+    let secret = match read_inside(
+        &directory,
+        DIRECTORY,
+        &file.secret_file,
+        MAX_SECRET_FILE_BYTES,
+    )
+    .and_then(|bytes| {
+        if bytes.len() > MAX_SECRET_FILE_BYTES {
+            return Err(format!(
+                "{:?} is larger than {} KiB, so it is not a secret",
+                file.secret_file,
+                MAX_SECRET_FILE_BYTES / 1024
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{:?} is not text", file.secret_file))
+    }) {
+        Ok(text) if text.trim().is_empty() => {
+            refusals.push(Refusal {
+                what: "secret_file".to_owned(),
+                reason: format!("{:?} holds no secret", file.secret_file),
+            });
+            None
+        }
+        Ok(text) => Some(BotSecret::new(text)),
+        Err(reason) => {
+            refusals.push(Refusal {
+                what: "secret_file".to_owned(),
+                reason,
+            });
+            None
+        }
+    };
+    let settings = DeploymentVoiceBotSettings {
+        name: file.name,
+        endpoint: file.endpoint,
+        secret,
+    };
+    match deployment_voice_bot::check_each(&settings) {
+        Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
+        Ok(_) => Err(ApplyError::Refused(refusals)),
+        Err(refused) => {
+            refusals.extend(refused.into_iter().map(|(field, error)| Refusal {
+                what: key_of(&field).to_owned(),
+                reason: match error {
+                    Error::Invalid(reason) => reason,
+                    other => other.to_string(),
+                },
+            }));
+            Err(ApplyError::Refused(refusals))
+        }
+    }
+}
+
+/// What applying did, or with [`Mode::Check`] would do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// Each key that differed — `name`, `endpoint`, `secret` — in that order; all three when no bot was set,
+    /// none when the bot already was what the directory describes.
+    pub changed: Vec<&'static str>,
+    /// Whether anything was written: false when nothing differed, and always false with [`Mode::Check`].
+    pub written: bool,
+}
+
+/// Apply `prepared` to the deployment's voice bot, recording the change against `by`, in one transaction.
+/// Nothing differing writes nothing.
+///
+/// `key` is the master key: the secret is sealed under it, and the stored one is opened under it to tell an
+/// unchanged secret from a new one. Without it nothing can be compared, so nothing is applied.
+pub async fn apply(
+    database: &Database,
+    by: &SessionOperator,
+    key: Option<&MasterKey>,
+    prepared: &Prepared,
+    mode: Mode,
+) -> Result<Applied, ApplyError> {
+    let wanted = &prepared.checked;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await.map_err(Error::from)?;
+    // Held while the bot is compared and written, so a save in the console in between waits rather than
+    // being written over by a comparison made before it.
+    deployment_voice_bot::lock(&transaction).await?;
+    let current = deployment_voice_bot::fetch(&transaction).await?;
+    let stored_secret = match &current {
+        Some(_) => deployment_voice_bot::stored_secret(&transaction, key).await?,
+        None => None,
+    };
+    let secret_differs = match (&stored_secret, &wanted.secret) {
+        (Some(stored), Some(wanted)) => !stored.matches(wanted.expose()),
+        (None, _) | (_, None) => true,
+    };
+    let changed: Vec<&'static str> = match &current {
+        None => vec!["name", "endpoint", "secret"],
+        Some(current) => [
+            ("name", current.name != wanted.name),
+            ("endpoint", current.endpoint != wanted.endpoint.as_str()),
+            ("secret", secret_differs),
+        ]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(key, _)| key)
+        .collect(),
+    };
+    if changed.is_empty() || mode == Mode::Check {
+        // Dropping the transaction rolls it back: nothing was written to roll back.
+        return Ok(Applied {
+            changed,
+            written: false,
+        });
+    }
+    // An unchanged secret is kept rather than sealed again, so the stored value only moves when it changes.
+    let writing = Checked {
+        secret: if secret_differs {
+            wanted.secret.clone()
+        } else {
+            None
+        },
+        ..wanted.clone()
+    };
+    deployment_voice_bot::store(&transaction, by, key, &writing).await?;
+    transaction.commit().await.map_err(Error::from)?;
+    Ok(Applied {
+        changed,
+        written: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh directory of its own under the system's temporary directory.
+    fn scratch(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-voice-bot-apply-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        directory
+    }
+
+    fn write(directory: &Path, name: &str, bytes: &[u8]) {
+        std::fs::write(directory.join(name), bytes).expect("write");
+    }
+
+    fn refusals(result: Result<Prepared, ApplyError>) -> Vec<Refusal> {
+        match result {
+            Err(ApplyError::Refused(refusals)) => refusals,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// The `voice-bot.yaml` the architecture document shows, which is what an operator copies.
+    fn documented_voice_bot_file() -> &'static str {
+        let document = include_str!("../../../docs/architecture.md");
+        document
+            .split("```yaml\n")
+            .skip(1)
+            .filter_map(|block| block.split_once("```").map(|(body, _)| body))
+            .find(|body| body.starts_with("name:") && body.contains("secret_file:"))
+            .unwrap_or_else(|| panic!("docs/architecture.md shows no voice-bot.yaml"))
+    }
+
+    #[test]
+    fn the_documented_voice_bot_file_reads_as_written() {
+        let file = parse(documented_voice_bot_file()).expect("the documented voice-bot file");
+        assert_eq!(file.name, "Receptionist");
+        assert_eq!(file.endpoint, "wss://bot.example.com/stream");
+        assert_eq!(file.secret_file, "secret");
+    }
+
+    #[test]
+    fn a_secret_written_into_the_yaml_is_refused_rather_than_read() {
+        // The reason the secret is a file: a value in the YAML is templated, diffed and printed by the tools
+        // that write it. A `secret` key is therefore not a spelling this accepts.
+        // And the refusal does not repeat it, however it was written: the parser quotes the line it refuses,
+        // which would print a pasted secret into a terminal and a CI log.
+        for text in [
+            "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret: hunter2hunter2hunter2\n",
+            "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret: \"hunter2hunter2hunter2\"\n",
+            "name: Receptionist\nendpoint: [\"hunter2hunter2hunter2\"]\nsecret_file: secret\n",
+        ] {
+            match parse(text) {
+                Err(ApplyError::Unusable(message)) => {
+                    assert!(message.contains("line"), "{message}");
+                    assert!(
+                        !message.contains("hunter2"),
+                        "the secret leaks into {message}"
+                    );
+                }
+                other => panic!("{text:?} was taken: {other:?}"),
+            }
+        }
+        // The control: the file naming its secret by path is read.
+        assert!(
+            parse(
+                "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\n"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn every_key_is_required_and_an_empty_file_says_what_it_needs() {
+        for (text, missing) in [
+            (
+                "endpoint: wss://bot.example.com/stream\nsecret_file: secret\n",
+                "name",
+            ),
+            ("name: Receptionist\nsecret_file: secret\n", "endpoint"),
+            (
+                "name: Receptionist\nendpoint: wss://bot.example.com/stream\n",
+                "secret_file",
+            ),
+        ] {
+            match parse(text) {
+                Err(ApplyError::Unusable(message)) => {
+                    assert!(message.contains(missing), "{message}")
+                }
+                other => panic!("{text:?} was taken: {other:?}"),
+            }
+        }
+        match parse("# nothing yet\n") {
+            Err(ApplyError::Unusable(message)) => {
+                assert!(
+                    message.contains("name, endpoint and secret_file"),
+                    "{message}"
+                );
+            }
+            other => panic!("an empty file was taken: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_secret_is_read_only_from_inside_the_directory_and_never_repeated() {
+        let root = scratch("secret");
+        let directory = root.join("bot");
+        std::fs::create_dir_all(&directory).expect("directory");
+        write(&root, "outside", b"a-secret-outside-the-directory");
+        std::os::unix::fs::symlink(root.join("outside"), directory.join("link")).expect("link");
+        write(&directory, "short", b"tooshortx\n");
+        write(&directory, "empty", b"\n");
+        write(&directory, "secret", b"a-long-enough-secret-for-the-bot\n");
+        let yaml = |secret_file: &str| {
+            format!(
+                "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: {secret_file}\n"
+            )
+        };
+        // The positive control: a secret file inside the directory, with the line ending a tool leaves.
+        write(&directory, VOICE_BOT_FILE, yaml("secret").as_bytes());
+        let prepared = prepare(&directory).expect("prepared");
+        assert!(
+            prepared
+                .checked
+                .secret
+                .as_ref()
+                .is_some_and(|secret| secret.matches("a-long-enough-secret-for-the-bot"))
+        );
+        assert!(!format!("{prepared:?}").contains("a-long-enough-secret"));
+
+        for (path, reason) in [
+            ("../outside", "leaves the voice-bot directory"),
+            ("link", "through a link"),
+            ("missing", "cannot read"),
+            ("empty", "holds no secret"),
+            ("short", "at least"),
+        ] {
+            write(&directory, VOICE_BOT_FILE, yaml(path).as_bytes());
+            let refused = refusals(prepare(&directory));
+            assert_eq!(refused.len(), 1, "{path}: {refused:?}");
+            assert_eq!(refused[0].what, "secret_file");
+            assert!(refused[0].reason.contains(reason), "{path}: {}", refused[0]);
+            assert!(
+                !refused[0].reason.contains("a-secret-outside")
+                    && !refused[0].reason.contains("tooshortx"),
+                "a secret leaks into {}",
+                refused[0]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_bad_key_is_named_at_once() {
+        let directory = scratch("bad-keys");
+        write(&directory, "secret", b"tooshortx");
+        write(
+            &directory,
+            VOICE_BOT_FILE,
+            b"name: \"  \"\nendpoint: ws://bot.example.com/stream\nsecret_file: secret\n",
+        );
+        let refused = refusals(prepare(&directory));
+        let named: Vec<&str> = refused
+            .iter()
+            .map(|refusal| refusal.what.as_str())
+            .collect();
+        assert_eq!(named, ["name", "endpoint", "secret_file"], "{refused:?}");
+        assert!(refused[1].reason.contains("clear text"), "{}", refused[1]);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn voice_bot_yaml_itself_must_be_inside_the_directory() {
+        let root = scratch("file-link");
+        let directory = root.join("bot");
+        std::fs::create_dir_all(&directory).expect("directory");
+        write(&root, "elsewhere.yaml", b"name: Receptionist\n");
+        std::os::unix::fs::symlink(root.join("elsewhere.yaml"), directory.join(VOICE_BOT_FILE))
+            .expect("link");
+        assert!(matches!(
+            prepare(&directory),
+            Err(ApplyError::Unusable(message)) if message.contains("through a link")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

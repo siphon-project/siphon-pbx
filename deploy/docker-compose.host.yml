@@ -107,6 +107,14 @@ services:
     extra_hosts:
       - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
 
+  # The voice-bot one-shot reaches the database the way init-telephony does: on the host's namespace, with
+  # `postgres` mapped to the address postgres listens on here. Left on the project's bridge it would look for
+  # a `postgres` that is not there, since in this shape postgres is on the host.
+  voice-bot-apply:
+    network_mode: host
+    extra_hosts:
+      - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
+
   # Holds nothing now. See the header.
   telephony-net:
     ports: !reset []

@@ -996,6 +996,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.voice_bots()
     }
 
+    fn deployment_voice_bot(&self) -> Option<&crate::ids::VoiceBotId> {
+        self.inner.deployment_voice_bot()
+    }
+
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         match self.queue_logins {
             Some(logins) => logins

@@ -1,0 +1,493 @@
+//! The voice bot the deployment's operator provides for every organisation.
+//!
+//! A deployment whose operator runs one bot for everybody sets it here, once, instead of in each
+//! organisation. A voice block that names no bot, in an organisation that has no bot of its own, then
+//! reaches it: `siphon_pbx_flow::directory::choose_voice_bot` is the whole of that rule, and the validator,
+//! the simulator and the live executor all ask it. An organisation's own bots always come first.
+//!
+//! **It is not one of the organisation's bots, and nothing an organisation does can reach it as one.** It is
+//! in its own table (migration 0055 says why), so no query that reads an organisation's bots can see it; a
+//! flow cannot name it; an organisation sees its name and nothing else, never where it is or whether it has
+//! a secret.
+//!
+//! **It is reached at an endpoint and always holds a secret.** A bot this deployment runs itself names the
+//! organisation's own AI providers, and a bot serving every organisation has no organisation whose providers
+//! it could name. And because it serves every organisation's calls, a secret is not optional: without one
+//! anybody who saw a session token could report on that call.
+//!
+//! **Its sessions are its own.** A session minted for it records its id, so the route a bot reports on opens
+//! this bot's secret for it (`authentication`) and nothing else, exactly as it opens an organisation bot's
+//! own secret for that bot's sessions. The secret is sealed to this table, this column and this row's id, so
+//! a sealed value lifted out of an organisation's bot does not open here.
+
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use tokio_postgres::{GenericClient, Row};
+
+use crate::audit::{self, Actor};
+use crate::config::environment;
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::operators::SessionOperator;
+use crate::seal::{self, Context, MasterKey, SealError};
+use crate::voice_bots::{BotSecret, Endpoint, checked_secret};
+use crate::{VoiceBotId, clean_name};
+
+/// Where the secret is sealed: the table and the column, with the row's id as the row.
+const SEALED_TABLE: &str = "deployment_voice_bot";
+const SEALED_COLUMN: &str = "secret";
+
+/// The bot as the operator reads it back: whether it has a secret, never the secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeploymentVoiceBot {
+    pub id: VoiceBotId,
+    pub name: String,
+    /// Where the media engine dials it.
+    pub endpoint: String,
+    /// The host of `endpoint`: where every organisation's callers' voices go, said as a fact.
+    pub endpoint_host: String,
+    /// Always true: one is required to store it. Said anyway, so the console reads it the way it reads an
+    /// organisation's bot.
+    pub has_secret: bool,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// The bot as an organisation sees it: its name, and that it is the operator's.
+///
+/// **Nothing else, deliberately.** Where it is would tell one organisation where every organisation's callers'
+/// audio goes, which is the operator's business; whether it has a secret is always yes and says nothing. Its
+/// id is left out too, because nothing an organisation does can name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProvidedVoiceBot {
+    pub name: String,
+}
+
+/// The bot as configured, in the console or by `siphon-pbx voice-bot apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentVoiceBotSettings {
+    pub name: String,
+    pub endpoint: String,
+    /// Write-only. Required the first time; on a change none (or an empty one) keeps the stored secret.
+    #[serde(default)]
+    pub secret: Option<BotSecret>,
+}
+
+/// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Checked {
+    pub(crate) name: String,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) secret: Option<BotSecret>,
+}
+
+/// One setting that was refused, by the field it is about.
+#[derive(Debug)]
+pub(crate) enum Field {
+    Name,
+    Endpoint,
+    Secret,
+}
+
+/// Check each setting, with the rules an organisation's endpoint bot is held to: a name, an address a
+/// caller's voice may cross (TLS, or loopback written out), and a secret long and printable enough to be one.
+///
+/// Every refusal is gathered, each by its field, so `voice-bot apply` can name all of them at once; the
+/// console takes the first. One implementation for both, so the two cannot come to accept different bots.
+pub(crate) fn check_each(
+    settings: &DeploymentVoiceBotSettings,
+) -> std::result::Result<Checked, Vec<(Field, Error)>> {
+    let mut refused = Vec::new();
+    let name = clean_name("voice bot", &settings.name)
+        .and_then(|name| {
+            if name.chars().any(char::is_control) {
+                Err(Error::Invalid(
+                    "the voice bot's name cannot hold control characters".to_owned(),
+                ))
+            } else {
+                Ok(name)
+            }
+        })
+        .map_err(|error| refused.push((Field::Name, error)))
+        .ok();
+    let endpoint = Endpoint::parse(&settings.endpoint)
+        .and_then(|endpoint| {
+            if endpoint.is_protected() {
+                Ok(endpoint)
+            } else {
+                Err(Error::Invalid(format!(
+                    "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the bot over wss://, or run it on this machine and reach it over loopback",
+                    endpoint.as_str()
+                )))
+            }
+        })
+        .map_err(|error| refused.push((Field::Endpoint, error)))
+        .ok();
+    let secret = checked_secret(settings.secret.as_ref())
+        .map_err(|error| refused.push((Field::Secret, error)))
+        .ok();
+    match (name, endpoint, secret) {
+        (Some(name), Some(endpoint), Some(secret)) if refused.is_empty() => Ok(Checked {
+            name,
+            endpoint,
+            secret,
+        }),
+        _ => Err(refused),
+    }
+}
+
+/// [`check_each`], answering with the first refusal: what the console shows.
+pub(crate) fn check(settings: &DeploymentVoiceBotSettings) -> Result<Checked> {
+    check_each(settings).map_err(|refused| {
+        refused.into_iter().next().map_or_else(
+            || Error::Invalid("the voice bot was refused".to_owned()),
+            |(_, error)| error,
+        )
+    })
+}
+
+const COLUMNS: &str = "id::text, name, endpoint, created_at, updated_at";
+
+fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
+    let endpoint: String = row.get(2);
+    Ok(DeploymentVoiceBot {
+        id: VoiceBotId::new(row.get::<_, String>(0)),
+        name: row.get(1),
+        // Stored and unparseable: shown as it stands rather than hiding a row nobody could then fix.
+        endpoint_host: Endpoint::parse(&endpoint)
+            .map_or_else(|_| endpoint.clone(), |parsed| parsed.host().to_owned()),
+        endpoint,
+        has_secret: true,
+        created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
+        updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
+    })
+}
+
+pub(crate) async fn fetch(client: &impl GenericClient) -> Result<Option<DeploymentVoiceBot>> {
+    client
+        .query_opt(&format!("SELECT {COLUMNS} FROM deployment_voice_bot"), &[])
+        .await?
+        .as_ref()
+        .map(from_row)
+        .transpose()
+}
+
+/// The bot, as the operator reads it, or `None` while none is set.
+pub async fn get(database: &Database) -> Result<Option<DeploymentVoiceBot>> {
+    let connection = database.get().await?;
+    fetch(&*connection).await
+}
+
+/// The bot, as an organisation sees it, or `None` while none is set.
+pub async fn provided(database: &Database) -> Result<Option<ProvidedVoiceBot>> {
+    Ok(get(database)
+        .await?
+        .map(|bot| ProvidedVoiceBot { name: bot.name }))
+}
+
+/// The bot's id, for the directory a flow is validated, simulated and run against. Which bot exists,
+/// never where it is: the address is read on the call's own path, once the flow has settled on it.
+pub async fn id(database: &Database) -> Result<Option<VoiceBotId>> {
+    let connection = database.get().await?;
+    Ok(connection
+        .query_opt("SELECT id::text FROM deployment_voice_bot", &[])
+        .await?
+        .map(|row| VoiceBotId::new(row.get::<_, String>(0))))
+}
+
+/// The key the secret is sealed under, or why there is none.
+fn sealing_key(key: Option<&MasterKey>) -> Result<&MasterKey> {
+    key.ok_or_else(|| {
+        Error::Conflict(format!(
+            "no master key is configured ({}), so the voice bot's secret cannot be stored or read: it is sealed under that key",
+            environment::MASTER_KEY_FILE
+        ))
+    })
+}
+
+fn seal_secret(key: &MasterKey, id: &str, secret: &BotSecret) -> Result<Vec<u8>> {
+    seal::seal(
+        key,
+        &Context::new(SEALED_TABLE, SEALED_COLUMN, id),
+        secret.expose().as_bytes(),
+    )
+    .map_err(|error| match error {
+        SealError::Random => Error::Random,
+        other => Error::Corrupt {
+            what: "master key",
+            reason: other.to_string(),
+        },
+    })
+}
+
+fn open_secret(key: &MasterKey, id: &str, sealed: &[u8]) -> Result<BotSecret> {
+    let opened = seal::open(key, &Context::new(SEALED_TABLE, SEALED_COLUMN, id), sealed).map_err(
+        |error| Error::Corrupt {
+            what: "voice bot secret",
+            reason: format!("it will not open: {error}"),
+        },
+    )?;
+    String::from_utf8(opened)
+        .map(BotSecret::new)
+        .map_err(|_| Error::Corrupt {
+            what: "voice bot secret",
+            reason: "it is not text".to_owned(),
+        })
+}
+
+/// Take the bot for writing, so the console and `voice-bot apply` cannot write over each other's change
+/// with a comparison made before it. Held to the end of the transaction; readers are not held up.
+pub(crate) async fn lock(client: &impl GenericClient) -> Result<()> {
+    client
+        .execute(
+            "LOCK TABLE deployment_voice_bot IN SHARE ROW EXCLUSIVE MODE",
+            &[],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The stored secret, opened, or `None` while no bot is set. For `voice-bot apply`, which compares the
+/// secret it was given with the one stored so an unchanged one is not written again.
+pub(crate) async fn stored_secret(
+    client: &impl GenericClient,
+    key: Option<&MasterKey>,
+) -> Result<Option<BotSecret>> {
+    let Some(row) = client
+        .query_opt("SELECT id::text, secret FROM deployment_voice_bot", &[])
+        .await?
+    else {
+        return Ok(None);
+    };
+    let id: String = row.get(0);
+    let sealed: Vec<u8> = row.get(1);
+    open_secret(sealing_key(key)?, &id, &sealed).map(Some)
+}
+
+/// Write `checked` in `client`'s transaction, which must already hold [`lock`]: the bot set for the first
+/// time, which needs a secret, or changed, which keeps the stored secret when none is given. Recorded in the
+/// machine's own audit log against the operator.
+pub(crate) async fn store(
+    client: &impl GenericClient,
+    by: &SessionOperator,
+    key: Option<&MasterKey>,
+    checked: &Checked,
+) -> Result<DeploymentVoiceBot> {
+    let stored: Option<String> = client
+        .query_opt("SELECT id::text FROM deployment_voice_bot", &[])
+        .await?
+        .map(|row| row.get(0));
+    match stored {
+        Some(id) => {
+            let sealed = checked
+                .secret
+                .as_ref()
+                .map(|secret| seal_secret(sealing_key(key)?, &id, secret))
+                .transpose()?;
+            client
+                .execute(
+                    "UPDATE deployment_voice_bot SET name = $1, endpoint = $2,
+                         secret = COALESCE($3::bytea, secret), updated_at = now()",
+                    &[&checked.name, &checked.endpoint.as_str(), &sealed],
+                )
+                .await?;
+        }
+        None => {
+            let Some(secret) = &checked.secret else {
+                return Err(Error::Invalid(
+                    "the voice bot every organisation may reach needs a secret: it is the whole of what tells its reports from a stranger's, on every organisation's calls".to_owned(),
+                ));
+            };
+            // The id comes first: the secret is sealed to the row it is stored in.
+            let id: String = client
+                .query_one("SELECT gen_random_uuid()::text", &[])
+                .await?
+                .get(0);
+            let sealed = seal_secret(sealing_key(key)?, &id, secret)?;
+            client
+                .execute(
+                    "INSERT INTO deployment_voice_bot (id, name, endpoint, secret)
+                     VALUES ($1::text::uuid, $2, $3, $4)",
+                    &[&id, &checked.name, &checked.endpoint.as_str(), &sealed],
+                )
+                .await?;
+        }
+    }
+    let bot = fetch(client)
+        .await?
+        .ok_or(Error::NotFound("deployment voice bot"))?;
+    audit::record(
+        client,
+        None,
+        Actor::Operator(by),
+        "deployment_voice_bot.set",
+        &bot.name,
+    )
+    .await?;
+    Ok(bot)
+}
+
+/// Set the bot, or change it. Given no secret it keeps the stored one; the first time, one is required.
+pub async fn set(
+    database: &Database,
+    by: &SessionOperator,
+    key: Option<&MasterKey>,
+    settings: &DeploymentVoiceBotSettings,
+) -> Result<DeploymentVoiceBot> {
+    let checked = check(settings)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    lock(&transaction).await?;
+    let bot = store(&transaction, by, key, &checked).await?;
+    transaction.commit().await?;
+    Ok(bot)
+}
+
+/// Remove the bot and its secret.
+///
+/// Nothing names it, so nothing stands in the way: a flow cannot reference it. A voice block that reached it
+/// because it names no bot, in an organisation with none of its own, takes its unavailable port from then on,
+/// which is what it did before the bot was set, and what the validator warns about again.
+pub async fn delete(database: &Database, by: &SessionOperator) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    lock(&transaction).await?;
+    let name: String = transaction
+        .query_opt("DELETE FROM deployment_voice_bot RETURNING name", &[])
+        .await?
+        .ok_or(Error::NotFound("deployment voice bot"))?
+        .get(0);
+    audit::record(
+        &transaction,
+        None,
+        Actor::Operator(by),
+        "deployment_voice_bot.removed",
+        &name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Where the bot with this id is, for the handover that dials it, or `None` when the deployment's bot is not
+/// this one. Asked by [`crate::voice_bots::reach`] once the organisation turned out to have no bot of that
+/// id, so a session minted for the operator's bot is reached the same way an organisation's is.
+pub(crate) async fn reach(
+    client: &impl GenericClient,
+    id: &VoiceBotId,
+) -> Result<Option<Endpoint>> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT endpoint FROM deployment_voice_bot WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    Endpoint::parse(row.get(0)).map(Some)
+}
+
+/// This bot's secret, opened, when the deployment's bot has this id; `None` when it has not.
+///
+/// **Keyed on the id the session was minted for**, exactly as an organisation's bot is, so the operator's
+/// bot's secret is compared only for the operator's bot's sessions and an organisation bot's secret is never
+/// compared for them.
+pub(crate) async fn authentication(
+    client: &impl GenericClient,
+    key: Option<&MasterKey>,
+    id: &VoiceBotId,
+) -> Result<Option<BotSecret>> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT secret FROM deployment_voice_bot WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let sealed: Vec<u8> = row.get(0);
+    open_secret(sealing_key(key)?, id.as_str(), &sealed).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(endpoint: &str, secret: Option<&str>) -> DeploymentVoiceBotSettings {
+        DeploymentVoiceBotSettings {
+            name: "Receptionist".to_owned(),
+            endpoint: endpoint.to_owned(),
+            secret: secret.map(BotSecret::new),
+        }
+    }
+
+    fn invalid(result: Result<Checked>) -> String {
+        match result {
+            Err(Error::Invalid(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_operators_bot_is_held_to_the_rules_an_organisations_endpoint_bot_is() {
+        let message = invalid(check(&settings(
+            "ws://bot.example.com/stream",
+            Some("a-long-enough-secret"),
+        )));
+        assert!(message.contains("clear text"), "{message}");
+        assert!(!message.contains("a-long-enough-secret"), "{message}");
+        let short = invalid(check(&settings(
+            "wss://bot.example.com/stream",
+            Some("tooshortx"),
+        )));
+        assert!(short.contains("at least"), "{short}");
+        assert!(
+            !short.contains("tooshortx"),
+            "the secret leaks into {short}"
+        );
+        let unnamed = invalid(check(&DeploymentVoiceBotSettings {
+            name: "  ".to_owned(),
+            ..settings("wss://bot.example.com/stream", None)
+        }));
+        assert!(unnamed.contains("needs a name"), "{unnamed}");
+        // The controls: TLS, and loopback written out, both pass, with or without a secret on a change.
+        let checked = check(&settings(
+            "wss://bot.example.com/stream/",
+            Some("a-long-enough-secret"),
+        ))
+        .expect("accepted");
+        assert_eq!(checked.endpoint.as_str(), "wss://bot.example.com/stream");
+        assert!(check(&settings("ws://127.0.0.1:9001/stream", None)).is_ok());
+    }
+
+    #[test]
+    fn a_settings_body_takes_no_field_an_organisations_hosted_bot_has() {
+        // A bot every organisation reaches cannot name one organisation's models, so the field is refused
+        // rather than ignored: a body carrying it was meant for something else.
+        let refused = serde_json::from_str::<DeploymentVoiceBotSettings>(
+            r#"{"name":"Receptionist","endpoint":"wss://bot.example.com/stream","kind":"hosted"}"#,
+        );
+        assert!(refused.is_err());
+        // The control: the same body without it is read.
+        assert!(
+            serde_json::from_str::<DeploymentVoiceBotSettings>(
+                r#"{"name":"Receptionist","endpoint":"wss://bot.example.com/stream"}"#,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn what_an_organisation_sees_is_the_name_and_nothing_else() {
+        let json = serde_json::to_value(ProvidedVoiceBot {
+            name: "Receptionist".to_owned(),
+        })
+        .expect("serialize");
+        let fields: Vec<&String> = json.as_object().expect("an object").keys().collect();
+        assert_eq!(fields, vec!["name"]);
+    }
+}

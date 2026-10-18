@@ -10,63 +10,24 @@
 //! (`brand: would change (<what>)` with `--check`). Before it, when the SIP product changed, a line says
 //! siphon-sip must be rendered again and restarted, since siphon-sip reads its name only when it starts.
 
-use std::path::PathBuf;
-
 use siphon_pbx_core::brand_apply::{self, Applied, Mode};
-use siphon_pbx_core::operators;
 
-use crate::one_shot;
+use crate::one_shot::{self, ApplyCommand};
 
 /// What `brand apply` was asked to do.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Apply {
-    /// The brand directory, holding `brand.yaml`.
-    pub directory: PathBuf,
-    /// The address the operator the changes are recorded against signs in with.
-    pub operator: String,
-    pub mode: Mode,
-}
+pub type Apply = one_shot::Apply;
+
+/// How `brand apply` is called.
+const COMMAND: ApplyCommand = ApplyCommand {
+    name: "brand apply",
+    operator_variable: "SIPHON_PBX_BRAND_OPERATOR",
+    directory: "brand directory",
+    file: "brand.yaml",
+};
 
 /// The arguments after `brand apply`: a directory, `--as <email>` and optionally `--check`, in any order.
 pub fn parse_apply(arguments: &[String]) -> Result<Apply, String> {
-    let mut directory = None;
-    let mut operator = None;
-    let mut mode = Mode::Write;
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--as" => {
-                let email = arguments
-                    .next()
-                    .filter(|email| !email.starts_with('-') && !email.trim().is_empty())
-                    .ok_or("--as takes the email address of an operator (in the compose stack, SIPHON_PBX_BRAND_OPERATOR)")?;
-                if operator.replace(email.clone()).is_some() {
-                    return Err("--as is given more than once".to_owned());
-                }
-            }
-            "--check" => {
-                if mode == Mode::Check {
-                    return Err("--check is given more than once".to_owned());
-                }
-                mode = Mode::Check;
-            }
-            option if option.starts_with('-') => {
-                return Err(format!("brand apply does not take {option}"));
-            }
-            path => {
-                if directory.replace(PathBuf::from(path)).is_some() {
-                    return Err("brand apply takes one brand directory".to_owned());
-                }
-            }
-        }
-    }
-    Ok(Apply {
-        directory: directory.ok_or("brand apply needs the brand directory holding brand.yaml")?,
-        operator: operator.ok_or(
-            "brand apply needs --as <operator email>: the existing operator the change is recorded against",
-        )?,
-        mode,
-    })
+    one_shot::parse_apply(&COMMAND, arguments)
 }
 
 /// Apply the brand: the lines to print when it is done, or why it was not, in which case nothing was
@@ -75,10 +36,7 @@ pub async fn run(apply: &Apply) -> Result<Vec<String>, String> {
     // The directory first: a refused file is reported without the database being reachable.
     let prepared = brand_apply::prepare(&apply.directory).map_err(|error| error.to_string())?;
     let database = one_shot::database_for("apply the brand").await?;
-    let operator = operators::by_email(&database, &apply.operator)
-        .await
-        .map_err(|error| format!("cannot look the operator up: {error}"))?
-        .ok_or_else(|| format!("no operator {}; create one first", apply.operator.trim()))?;
+    let operator = one_shot::operator(&database, &apply.operator).await?;
     let applied = brand_apply::apply(&database, &operator, &prepared, apply.mode)
         .await
         .map_err(|error| error.to_string())?;
@@ -117,6 +75,8 @@ pub fn report(applied: &Applied, mode: Mode) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn arguments(text: &[&str]) -> Vec<String> {

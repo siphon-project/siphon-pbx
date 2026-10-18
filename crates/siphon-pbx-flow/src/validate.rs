@@ -1101,12 +1101,14 @@ fn check_voice_bot(
     validation: &mut Validation,
 ) {
     match choose_voice_bot(named, directory) {
-        VoiceBotChoice::This(_) => {}
+        // The operator's bot is a bot like any other to a call, so a block that reaches it is publishable and
+        // owes the author no note: it works.
+        VoiceBotChoice::This(_) | VoiceBotChoice::ProvidedByOperator(_) => {}
         VoiceBotChoice::NothingConfigured => validation.warning(
             IssueCode::NoVoiceBot,
             Some(node),
-            "this organisation has no voice bot, so a call reaching this block takes its unavailable \
-             port; add one on the Voice bots page"
+            "this organisation has no voice bot, and the operator provides none, so a call reaching \
+             this block takes its unavailable port; add one on the Voice bots page"
                 .to_owned(),
         ),
         VoiceBotChoice::Gone(bot) => validation.error(

@@ -29,7 +29,7 @@ function bot(id: string, name: string): VoiceBot {
 const ASSISTANT = bot("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "Assistant");
 const AFTER_HOURS = bot("1c7d4a6f-3b5e-4f10-8b5c-2d3e4f5a6b7c", "After hours");
 
-function directoryWith(bots: VoiceBot[]): Directory {
+function directoryWith(bots: VoiceBot[], provided: string | null = null): Directory {
   return {
     loaded: true,
     extensions: [],
@@ -41,6 +41,7 @@ function directoryWith(bots: VoiceBot[]): Directory {
     queues: [],
     trunks: [],
     voiceBots: bots,
+    providedVoiceBot: provided === null ? [] : [{ name: provided }],
   };
 }
 
@@ -59,15 +60,15 @@ const spokenMenu = (chosen: string | null): Extract<Block, { type: "voice_menu" 
   max_secs: 120,
 });
 
-/** The inspector's form for one block, as static markup. */
-function inspector(block: Block, bots: VoiceBot[]): string {
+/** The inspector's form for one block, as static markup, with the operator's bot named `provided` if any. */
+function inspector(block: Block, bots: VoiceBot[], provided: string | null = null): string {
   const node: FlowNode = { id: "voice", position: { x: 0, y: 0 }, block };
   const flow: Flow = { name: "Main line", nodes: [node], edges: [] };
   return renderToStaticMarkup(
     createElement(BlockForm, {
       node,
       flow,
-      directory: directoryWith(bots),
+      directory: directoryWith(bots, provided),
       onChange: () => {},
       onPick: () => {},
     }),
@@ -153,6 +154,24 @@ describe("the bot picker in the inspector", () => {
     const form = inspector(conversation(null), []);
     expect(form).toContain("No voice bots yet.");
     expect(form).toContain('href="/voice-bots"');
+  });
+
+  /**
+   * With no bot of its own and one the operator provides, a block naming none reaches the operator's bot,
+   * so the picker says so instead of sending the author away. The operator's bot is never an option of its
+   * own: a block cannot name it.
+   */
+  it("says a block naming no bot goes to the operator's bot while the organisation has none", () => {
+    const form = inspector(conversation(null), [], "Receptionist");
+    expect(form).toContain(`<option value="" selected="">${noBotNamedLabel(0, "Receptionist")}</option>`);
+    expect(noBotNamedLabel(0, "Receptionist")).toBe(
+      "Not set — the call goes to Receptionist, provided by the operator",
+    );
+    expect(form).not.toContain("No voice bots yet.");
+    expect(form.match(/<option /g)?.length).toBe(1);
+    // The control: an organisation with a bot of its own is told about its own, whatever the operator provides.
+    expect(noBotNamedLabel(1, "Receptionist")).toBe(noBotNamedLabel(1));
+    expect(noBotNamedLabel(2, "Receptionist")).toBe(noBotNamedLabel(2));
   });
 
   it("is on the spoken menu as well as the conversation, because both hand the caller to a bot", () => {
