@@ -119,8 +119,9 @@ services:
       SIPHON_PBX_APIBAN_KEY: ${SIPHON_PBX_APIBAN_KEY:-}
       # The S-CSCFs that hand calls over on ISC, when this PBX is an application server in an IMS core:
       # comma-separated addresses or networks. Rendered into the abuse controls' exemptions, for the
-      # reason a carrier is: a peer that never presents a digest can never clear a ban score. Unset, as
-      # it normally is, there is no S-CSCF. siphon-pbx below reads the same variable.
+      # reason a carrier is: a peer that never presents a digest can never clear a ban score. Set, it also
+      # renders a header policy that keeps the IMS P-headers on the responses relayed back to the S-CSCF.
+      # Unset, as it normally is, there is no S-CSCF. siphon-pbx below reads the same variable.
       SIPHON_PBX_ISC_TRUSTED_SOURCES: ${SIPHON_PBX_ISC_TRUSTED_SOURCES:-}
     volumes:
       - secrets:/secrets:ro

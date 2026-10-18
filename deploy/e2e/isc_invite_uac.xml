@@ -7,7 +7,9 @@
   S-CSCF's with an original dialog identifier in it — and a P-Served-User naming whose call it is and on
   which side. ims.sh writes the final status the step expects over EXPECTED_STATUS; on a 200 the call is
   acknowledged, held a moment and hung up from this side, which is what the S-CSCF relays when the caller
-  hangs up.
+  hangs up. A 200 has to carry the IMS headers isc_scscf_uas.xml answered with: siphon-pbx is a routing
+  B2BUA there, and the S-CSCF needs the answering party (TIP/COLP), the terminating IOI, the charging
+  addresses and the callee's access network back.
 
     -s <user>              the Request-URI's user part: the served user on a terminating session, the
                            dialled number on an originating one
@@ -55,7 +57,19 @@ a=rtpmap:0 PCMU/8000
   <recv response="100" optional="true" />
   <recv response="180" optional="true" />
   <recv response="180" optional="true" />
-  <recv response="EXPECTED_STATUS" rtd="true" />
+  <recv response="EXPECTED_STATUS" rtd="true">
+    <action>
+      <ereg regexp="sip:\+15550123@answering\.example\.test" search_in="hdr" header="P-Asserted-Identity:"
+            check_it="true" assign_to="answering" />
+      <ereg regexp="term-ioi=answering\.example\.test" search_in="hdr" header="P-Charging-Vector:"
+            check_it="true" assign_to="term_ioi" />
+      <ereg regexp="ccf=ccf\.answering\.example\.test" search_in="hdr"
+            header="P-Charging-Function-Addresses:" check_it="true" assign_to="ccf" />
+      <ereg regexp="3GPP-E-UTRAN-FDD" search_in="hdr" header="P-Access-Network-Info:" check_it="true"
+            assign_to="access" />
+      <log message="answer from the IMS: [$answering] [$term_ioi] [$ccf] [$access]" />
+    </action>
+  </recv>
 
   <send>
     <![CDATA[

@@ -191,6 +191,13 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   caller-ID policy asserted; the S-CSCF and its BGCF own the breakout, so the dial-out block's trunks are
   not used. Each leg asserts the caller the S-CSCF asserted (or, going out, the company number) and keeps
   the session's `P-Charging-Vector`.
+- **Responses back to the S-CSCF.** With S-CSCF sources set, siphon-sip is rendered with a header policy
+  of its own, `ims-application-server@1`: `sip-trunk-edge@2026` with `P-Asserted-Identity`,
+  `P-Charging-Vector`, `P-Charging-Function-Addresses`, `P-Early-Media` and `P-Access-Network-Info`
+  passed on responses, so the core keeps the answering party, the terminating IOI and the early-media
+  authorisation. Requests are stripped as before. It is the default for every leg, since `dial` takes no
+  policy, so on such a deployment a phone registered directly at the PBX gets those headers from a
+  carrier's responses too.
 - **Media.** A ring that reaches only IMS lines is not anchored while the caller waits: both ends are
   IMS endpoints on one core, and the SDP goes end to end. A caller the flow has answered (a prompt, a
   mailbox) is anchored, and an IMS line is then bridged under the trunk profile.

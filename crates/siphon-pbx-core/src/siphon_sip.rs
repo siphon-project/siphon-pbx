@@ -278,6 +278,11 @@ pub struct Telephony {
     /// would have this box's own registrations and calls dropped by every peer running the same list.
     /// The caller decides what to render instead; `init-telephony` falls back to the stock product.
     pub sip_product: String,
+    /// Whether this deployment is an application server in an IMS core: true when an S-CSCF is
+    /// configured to hand calls over on ISC (`isc.trusted_sources`). It moves every B-leg from
+    /// [`HEADER_POLICY`] to [`ISC_HEADER_POLICY`], which keeps the IMS headers on the responses relayed
+    /// back to the S-CSCF. False renders exactly the file a PBX with no S-CSCF always had.
+    pub isc_application_server: bool,
 }
 
 /// Why siphon-sip's configuration could not be rendered.
@@ -631,7 +636,50 @@ const MAX_CALL_DURATION_SECS: u32 = 14_400;
 /// presents survives it — siphon-pbx sends `p_asserted_identity` per dial target and siphon-sip injects
 /// that after the policy has run — and `b2bua.assert_identity` stays at its default `true`, which is
 /// what rebuilds `P-Asserted-Identity` from the `From` for a leg that carries none.
+///
+/// An IMS application server runs [`ISC_HEADER_POLICY`] instead, which is this one with the IMS headers
+/// kept on responses.
 const HEADER_POLICY: &str = "sip-trunk-edge@2026";
+
+/// The header policy every B-leg is built under when this PBX is an IMS application server: the
+/// operator-defined policy rendered under `header_policies:`, [`HEADER_POLICY`] with the IMS headers kept
+/// on responses.
+///
+/// On ISC this PBX is a routing B2BUA (TS 24.229 section 5.7.5): the S-CSCF hands it a call and every leg
+/// goes back through the S-CSCF, so the responses it relays travel back up an IMS session. The trunk edge
+/// strips every `P-*` in that direction, which takes off what the core needs from the answering side:
+/// `P-Asserted-Identity` (the answering party, for TIP/COLP), `P-Charging-Vector` (the terminating IOI),
+/// `P-Charging-Function-Addresses`, `P-Early-Media` (what lets the P-CSCF pass early media, so a VoLTE
+/// caller hears PSTN ringback per IR.92) and `P-Access-Network-Info`. [`ISC_RESPONSE_COPIED_HEADERS`] are
+/// those five, by exact name, and nothing else: any other `P-*`, every `X-*`, `User-Agent` and the rest
+/// of the preset's response rules still apply.
+///
+/// **The request direction is not declared**, so siphon-sip inherits the preset's verbatim. A desk
+/// phone's own `P-*` assertions and credentials are as stripped as they ever were, toward a carrier and
+/// toward the S-CSCF alike; the identity a leg into the IMS asserts and the charging vector it keeps are
+/// sent with each dial target, which siphon-sip adds after the policy has run.
+///
+/// **The accepted cost.** The policy is the deployment's default, because the control plane's `dial`
+/// takes no policy of its own, so it applies to every B-leg on an IMS deployment and not only to legs
+/// into the IMS. A phone registered directly at this PBX would therefore also be handed those five
+/// headers from a carrier's responses. Each is information about the call (who answered, how it is
+/// charged, whether early media is authorised, the far side's access network), none is a credential,
+/// and a deployment with an S-CSCF is one whose phones normally sit behind it. Losing them on every
+/// IMS session is the worse trade.
+///
+/// Versioned `@1` because siphon-sip requires a version and refuses a name that collides with a
+/// built-in. The rendered entry pins this behaviour: changing the list means a new version.
+const ISC_HEADER_POLICY: &str = "ims-application-server@1";
+/// What [`ISC_HEADER_POLICY`] extends.
+const ISC_HEADER_POLICY_BASE: &str = HEADER_POLICY;
+/// The headers [`ISC_HEADER_POLICY`] lets cross on a response, which the base would strip.
+const ISC_RESPONSE_COPIED_HEADERS: &[&str] = &[
+    "P-Asserted-Identity",
+    "P-Charging-Vector",
+    "P-Charging-Function-Addresses",
+    "P-Early-Media",
+    "P-Access-Network-Info",
+];
 
 /// How many contacts one extension may bind at once.
 ///
@@ -684,6 +732,9 @@ struct Document<'a> {
     gateway: Option<Gateway<'a>>,
     control: Control<'a>,
     media: Media<'a>,
+    /// Absent unless this PBX is an IMS application server. See [`ISC_HEADER_POLICY`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    header_policies: Option<BTreeMap<&'static str, HeaderPolicy>>,
     b2bua: B2bua,
     session_timer: SessionTimer,
     tracing: Tracing<'a>,
@@ -883,6 +934,22 @@ struct FailedAuthBan {
 #[derive(Serialize)]
 struct ApiBan<'a> {
     api_key: &'a str,
+}
+
+/// One operator-defined header policy (siphon-sip's `HeaderPolicyConfig`): a built-in preset to extend,
+/// and a response direction with the headers it lets cross. No `request` key, so the base's request
+/// direction is inherited verbatim. See [`ISC_HEADER_POLICY`].
+#[derive(Serialize)]
+struct HeaderPolicy {
+    extends: &'static str,
+    response: HeaderPolicyDirection,
+}
+
+/// One direction of a [`HeaderPolicy`] (siphon-sip's `DirectionConfig`). No `default`, which the base
+/// supplies and siphon-sip refuses beside `extends`.
+#[derive(Serialize)]
+struct HeaderPolicyDirection {
+    copy: &'static [&'static str],
 }
 
 /// B2BUA-wide settings. See [`HEADER_POLICY`] and [`MAX_CALL_DURATION_SECS`].
@@ -1798,8 +1865,23 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 ),
             ]),
         },
+        header_policies: telephony.isc_application_server.then(|| {
+            BTreeMap::from([(
+                ISC_HEADER_POLICY,
+                HeaderPolicy {
+                    extends: ISC_HEADER_POLICY_BASE,
+                    response: HeaderPolicyDirection {
+                        copy: ISC_RESPONSE_COPIED_HEADERS,
+                    },
+                },
+            )])
+        }),
         b2bua: B2bua {
-            default_header_policy: HEADER_POLICY,
+            default_header_policy: if telephony.isc_application_server {
+                ISC_HEADER_POLICY
+            } else {
+                HEADER_POLICY
+            },
             max_call_duration_secs: MAX_CALL_DURATION_SECS,
         },
         session_timer: SessionTimer {
@@ -1899,6 +1981,7 @@ mod tests {
             trunk_networks: Vec::new(),
             apiban_api_key: None,
             sip_product: crate::branding::DEFAULT_SIP_PRODUCT.to_owned(),
+            isc_application_server: false,
         }
     }
 
@@ -2701,9 +2784,15 @@ mod tests {
     /// The `server:` block exactly as the renderer writes it, from the line naming the block to the line
     /// before the next top-level key.
     fn server_block(text: &str) -> String {
+        top_level_block(text, "server")
+    }
+
+    /// The top-level `key:` block exactly as the renderer writes it, from the line naming the block to the
+    /// line before the next top-level key.
+    fn top_level_block(text: &str, key: &str) -> String {
         let start = text
-            .find("\nserver:\n")
-            .unwrap_or_else(|| panic!("no server block in:\n{text}"))
+            .find(&format!("\n{key}:\n"))
+            .unwrap_or_else(|| panic!("no {key} block in:\n{text}"))
             + 1;
         let block = &text[start..];
         let end = block
@@ -2821,6 +2910,172 @@ mod tests {
             text(&config["b2bua"]["default_header_policy"]),
             "sip-trunk-edge@2026"
         );
+    }
+
+    /// The same settings on a deployment that is an application server in an IMS core.
+    fn telephony_as_isc_application_server() -> Telephony {
+        Telephony {
+            isc_application_server: true,
+            ..telephony()
+        }
+    }
+
+    fn rendered_as_isc_application_server() -> Value {
+        let text = render(&telephony_as_isc_application_server())
+            .unwrap_or_else(|error| panic!("render: {error}"));
+        serde_saphyr::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
+    }
+
+    #[test]
+    fn without_an_s_cscf_the_b2bua_block_is_the_one_this_stack_always_rendered() {
+        // A PBX that is no IMS application server must not notice the IMS exists: no policy of its own,
+        // and the b2bua block byte for byte what every release before it wrote, as literals.
+        let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
+        assert!(!text.contains("header_policies"), "{text}");
+        assert_eq!(
+            top_level_block(&text, "b2bua"),
+            "b2bua:\n  default_header_policy: sip-trunk-edge@2026\n  max_call_duration_secs: 14400\n"
+        );
+    }
+
+    #[test]
+    fn an_isc_application_server_relays_the_ims_headers_on_responses_back_to_the_s_cscf() {
+        // Under the trunk edge alone the response direction strips every `P-*`, so the S-CSCF would lose
+        // the answering party (TIP/COLP), the terminating IOI and the charging addresses, and the P-CSCF
+        // the early-media authorisation and the callee's access network. Exactly those five cross.
+        let text = render(&telephony_as_isc_application_server())
+            .unwrap_or_else(|error| panic!("render: {error}"));
+        assert_eq!(
+            top_level_block(&text, "header_policies"),
+            concat!(
+                "header_policies:\n",
+                "  ims-application-server@1:\n",
+                "    extends: sip-trunk-edge@2026\n",
+                "    response:\n",
+                "      copy:\n",
+                "      - P-Asserted-Identity\n",
+                "      - P-Charging-Vector\n",
+                "      - P-Charging-Function-Addresses\n",
+                "      - P-Early-Media\n",
+                "      - P-Access-Network-Info\n",
+            )
+        );
+        assert_eq!(
+            top_level_block(&text, "b2bua"),
+            "b2bua:\n  default_header_policy: ims-application-server@1\n  max_call_duration_secs: 14400\n"
+        );
+    }
+
+    #[test]
+    fn an_isc_application_server_strips_on_requests_exactly_what_the_trunk_edge_strips() {
+        // The request direction is not declared at all, so siphon-sip inherits the preset's verbatim: a
+        // phone's own `P-*`, `X-*` and credentials still never reach a carrier or the S-CSCF this way.
+        let config = rendered_as_isc_application_server();
+        let policy = &config["header_policies"]["ims-application-server@1"];
+        assert!(policy.get("request").is_none(), "{policy:?}");
+        let response = policy["response"]
+            .as_object()
+            .unwrap_or_else(|| panic!("the response direction is not a mapping"));
+        assert_eq!(response.keys().collect::<Vec<_>>(), ["copy"]);
+    }
+
+    #[test]
+    fn the_isc_policy_is_one_siphon_sip_accepts_at_load() {
+        // siphon-sip 1.14.0's `build_registry` and `validate_header_policies`, as literals: a policy that
+        // fails any of these stops siphon-sip at boot, so every call stops rather than one header.
+        let builtins = [
+            "transparent-b2bua@2026",
+            "ims-intra-trust-domain@2026",
+            "ims-trust-domain-boundary@2026",
+            "sip-trunk-edge@2026",
+        ];
+        let framework_managed = [
+            "Via",
+            "Call-ID",
+            "CSeq",
+            "Max-Forwards",
+            "Content-Length",
+            "From",
+            "To",
+            "Contact",
+            "Record-Route",
+            "Route",
+        ];
+        let config = rendered_as_isc_application_server();
+        let policies = config["header_policies"]
+            .as_object()
+            .unwrap_or_else(|| panic!("header_policies is not a mapping"));
+        assert_eq!(policies.len(), 1);
+        for (name, policy) in policies {
+            // `<name>@<version>`, both halves non-empty, split at the last `@`.
+            let (bare, version) = name
+                .rsplit_once('@')
+                .unwrap_or_else(|| panic!("{name} carries no version"));
+            assert!(!bare.is_empty() && !version.is_empty(), "{name}");
+            assert!(!builtins.contains(&name.as_str()), "{name} is a built-in");
+            let object = policy
+                .as_object()
+                .unwrap_or_else(|| panic!("{name} is not a mapping"));
+            for key in object.keys() {
+                assert!(
+                    ["extends", "request", "response"].contains(&key.as_str()),
+                    "{name} has {key}, which siphon-sip refuses"
+                );
+            }
+            assert!(builtins.contains(&text(&policy["extends"])), "{name}");
+            let direction = policy["response"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{name} has no response direction"));
+            // The base supplies the default, and naming one beside `extends` is refused.
+            assert!(direction.get("default").is_none(), "{name}");
+            let copied: Vec<&str> = policy["response"]["copy"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} copies nothing"))
+                .iter()
+                .map(text)
+                .collect();
+            for header in &copied {
+                assert!(
+                    !framework_managed
+                        .iter()
+                        .any(|managed| managed.eq_ignore_ascii_case(header)),
+                    "{header} is managed by siphon-sip itself"
+                );
+                assert!(!header.contains('*'), "{header} is not an exact name");
+                assert_eq!(
+                    copied
+                        .iter()
+                        .filter(|other| other.eq_ignore_ascii_case(header))
+                        .count(),
+                    1,
+                    "{header} is named twice"
+                );
+            }
+        }
+        // And the default names a policy the registry holds, or siphon-sip stops at boot.
+        assert!(policies.contains_key(text(&config["b2bua"]["default_header_policy"])));
+    }
+
+    #[test]
+    fn an_isc_application_server_sets_one_more_top_level_key_and_no_other() {
+        let config = rendered_as_isc_application_server();
+        let mut keys: Vec<&str> = config
+            .as_object()
+            .unwrap_or_else(|| panic!("the document is not a mapping"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let without = rendered();
+        let mut expected: Vec<&str> = without
+            .as_object()
+            .unwrap_or_else(|| panic!("the document is not a mapping"))
+            .keys()
+            .map(String::as_str)
+            .chain(["header_policies"])
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
     }
 
     #[test]

@@ -5,7 +5,10 @@
   The S-CSCF's receiving side: what siphon-pbx sends back into the IMS for a call it was handed on ISC
   arrives here, because the S-CSCF's own Route entry in isc_invite_uac.xml points at this port. It checks
   the four things that make the leg a continuation of the session rather than a new call, then answers
-  with plain RTP the way an IMS endpoint behind the core would, and takes the BYE.
+  with plain RTP the way an IMS endpoint behind the core would, and takes the BYE. The ringing carries
+  the P-Early-Media a terminating P-CSCF adds, and the answer the answering party's identity, the
+  terminating IOI, the charging addresses and its access network, which isc_invite_uac.xml checks
+  arrive on the other side of the B2BUA.
 
   ims.sh writes the expectations over the placeholders, each a regular expression:
 
@@ -40,6 +43,7 @@ SIP/2.0 180 Ringing
 [last_Call-ID:]
 [last_CSeq:]
 Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+P-Early-Media: sendrecv
 Content-Length: 0
 
 ]]>
@@ -55,6 +59,10 @@ SIP/2.0 200 OK
 [last_Call-ID:]
 [last_CSeq:]
 Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+P-Asserted-Identity: <sip:+15550123@answering.example.test>
+P-Charging-Vector: icid-value=answered;orig-ioi=ims.example.test;term-ioi=answering.example.test
+P-Charging-Function-Addresses: ccf=ccf.answering.example.test
+P-Access-Network-Info: 3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=00101000100000001
 Content-Type: application/sdp
 Content-Length: [len]
 

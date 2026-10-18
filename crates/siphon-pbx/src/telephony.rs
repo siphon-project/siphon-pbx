@@ -142,6 +142,8 @@ pub enum Written {
 /// carrier cannot clear its own ban score. `apiban_api_key` is the community blocklist's key if the
 /// deployment has one (see [`apiban_api_key`]); `None` renders no such block. `stored_sip_product` is the
 /// brand's SIP product as the database holds it, `None` when it could not be read (see [`sip_product`]).
+/// `isc_application_server` is whether an S-CSCF hands this PBX calls on ISC, which keeps the IMS headers
+/// on the responses relayed back to it (`Telephony::isc_application_server`).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
@@ -152,6 +154,7 @@ pub fn init(
     trunk_networks: Vec<String>,
     apiban_api_key: Option<String>,
     stored_sip_product: Option<String>,
+    isc_application_server: bool,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
@@ -214,6 +217,7 @@ pub fn init(
         // Blank is dropped by the renderer, so an unset variable and no variable are one thing.
         apiban_api_key,
         sip_product: sip_product(stored_sip_product),
+        isc_application_server,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -548,6 +552,7 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                false,
             ),
             Ok(Written::Created)
         );
@@ -588,6 +593,7 @@ mod tests {
             trunk_networks: Vec::new(),
             apiban_api_key: None,
             sip_product: "SIPhon PBX".to_owned(),
+            isc_application_server: false,
         }
     }
 
@@ -605,6 +611,7 @@ mod tests {
             Vec::new(),
             None,
             None,
+            false,
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -631,6 +638,7 @@ mod tests {
             carriers.clone(),
             None,
             None,
+            false,
         )
         .expect("init");
         assert!(
@@ -665,6 +673,7 @@ mod tests {
             Vec::new(),
             Some(FAKE_APIBAN_KEY.to_owned()),
             None,
+            false,
         )
         .expect("init");
         let written = scratch.written();
@@ -698,12 +707,63 @@ mod tests {
                 Vec::new(),
                 key.clone(),
                 None,
+                false,
             )
             .expect("init");
             let written = scratch.written();
             assert!(!written.contains("apiban"), "{key:?} rendered:\n{written}");
             assert_eq!(written, render(&rendered_telephony()).expect("render"));
         }
+    }
+
+    #[test]
+    fn an_isc_application_server_keeps_the_ims_headers_on_responses_in_the_rendered_file() {
+        // The policy cannot appear unless the flag travelled the whole way from the caller to the file
+        // siphon-sip reads; what it says is asserted where the document is built, in `siphon_sip`.
+        let scratch = Scratch::new("isc").with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            None,
+            true,
+        )
+        .expect("init");
+        let written = scratch.written();
+        assert!(
+            written.contains("default_header_policy: ims-application-server@1"),
+            "{written}"
+        );
+        let expected = render(&Telephony {
+            isc_application_server: true,
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_deployment_with_no_s_cscf_renders_no_policy_of_its_own() {
+        let scratch = Scratch::new("isc-none").with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            None,
+            false,
+        )
+        .expect("init");
+        let written = scratch.written();
+        assert!(!written.contains("header_policies"), "{written}");
+        assert_eq!(written, render(&rendered_telephony()).expect("render"));
     }
 
     /// A brand's SIP product, as the database would hand it over.
@@ -721,6 +781,7 @@ mod tests {
             Vec::new(),
             None,
             stored,
+            false,
         )
         .expect("init");
         scratch.written()
@@ -842,6 +903,7 @@ mod tests {
             Vec::new(),
             None,
             None,
+            false,
         )
         .expect("init");
         let written = scratch.written();
@@ -953,6 +1015,7 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                false,
             ),
             Ok(Written::Created)
         );
@@ -966,6 +1029,7 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                false,
             ),
             Ok(Written::Unchanged)
         );
@@ -981,6 +1045,7 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                false,
             ),
             Ok(Written::Replaced)
         );
@@ -995,6 +1060,7 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                false,
             ),
             Ok(Written::Replaced)
         );
@@ -1020,6 +1086,7 @@ mod tests {
             Vec::new(),
             None,
             None,
+            false,
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -1040,6 +1107,7 @@ mod tests {
                     Vec::new(),
                     None,
                     None,
+                    false,
                 )
                 .is_err(),
                 "{address:?}"
@@ -1060,6 +1128,7 @@ mod tests {
             Vec::new(),
             None,
             None,
+            false,
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

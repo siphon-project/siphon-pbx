@@ -11,7 +11,9 @@
 #                                          the Request-URI is its public identity, the leg carries the
 #                                          S-CSCF's Route with the identifier, the caller the S-CSCF asserted
 #                                          and the session's charging identifier, and the answer reaches the
-#                                          caller
+#                                          caller with the answering side's P-Asserted-Identity,
+#                                          P-Charging-Vector, P-Charging-Function-Addresses and
+#                                          P-Access-Network-Info (on every answered step)
 #   the same INVITE from anywhere else   dropped in silence: a P-Served-User is a header anybody can write,
 #                                          so from a source that is not the S-CSCF it counts for nothing
 #   an originating short dial            the colleague's IMS line is rung through the S-CSCF, asserting the

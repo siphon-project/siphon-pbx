@@ -124,6 +124,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **An IMS application server's responses keep the IMS headers.** Every leg ran under
+  `sip-trunk-edge@2026`, which strips each `P-*` from a response, so an answer relayed back to the S-CSCF
+  lost the answering party (`P-Asserted-Identity`, for TIP/COLP), the terminating IOI
+  (`P-Charging-Vector`), `P-Charging-Function-Addresses`, `P-Early-Media` (which gates PSTN ringback at
+  the P-CSCF) and `P-Access-Network-Info`. With `SIPHON_PBX_ISC_TRUSTED_SOURCES` set, init-telephony now
+  renders `ims-application-server@1`, the same preset with exactly those five passed on responses, as
+  siphon-sip's default policy; requests are stripped as before. Being the default, it also passes them to
+  a phone registered directly at the PBX from a carrier's responses. Without S-CSCF sources the rendered
+  file is unchanged.
+
 - **A custom accent now reaches every accent shade.** An active button's and a chosen card's outline, a
   focused field's border, an information notice's text, a selected or hovered table row and a node on the
   simulated path in the flow editor were written as the stock indigo, so they stayed indigo under any

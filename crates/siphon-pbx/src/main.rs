@@ -249,24 +249,24 @@ fn main() -> ExitCode {
             // against it would build until it was banned and every IMS call stopped. Read from the
             // process configuration, not the database, so it renders whatever the database's state.
             let mut exempt_networks = stored.trunk_networks;
-            match Config::load(
+            // The same sources also make this PBX an IMS application server, whose responses back to the
+            // S-CSCF must keep the IMS headers (`siphon_sip::Telephony::isc_application_server`).
+            let isc_application_server = match Config::load(
                 std::env::var_os("SIPHON_PBX_CONFIG")
                     .map(PathBuf::from)
                     .as_deref(),
                 |name| std::env::var(name).ok(),
             ) {
-                Ok(loaded) => exempt_networks.extend(
-                    loaded
-                        .isc
-                        .trusted_networks()
-                        .iter()
-                        .map(ToString::to_string),
-                ),
+                Ok(loaded) => {
+                    let s_cscfs = loaded.isc.trusted_networks();
+                    exempt_networks.extend(s_cscfs.iter().map(ToString::to_string));
+                    !s_cscfs.is_empty()
+                }
                 Err(error) => {
                     eprintln!("cannot load the configuration to read the S-CSCF sources: {error}");
                     return ExitCode::FAILURE;
                 }
-            }
+            };
             match telephony::init(
                 &secrets,
                 &config,
@@ -276,6 +276,7 @@ fn main() -> ExitCode {
                 exempt_networks,
                 telephony::apiban_api_key(),
                 stored.sip_product,
+                isc_application_server,
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
