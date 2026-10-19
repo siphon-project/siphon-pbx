@@ -62,7 +62,7 @@ const QUEUE_CALLER_LEFT: &str = "queue_caller_left";
 ///
 /// **Matched on the message because the reason is not reachable any other way.** siphon-sip carries a
 /// machine-readable `details.reason` of `dial_answered` beside it (`cancel_dial_refused`, v1.13.0), and
-/// `siphon-control-client` 0.8.0 keeps only the code and the message of an error reply — `reply_to_result`
+/// `siphon-control-client` (0.8.0, still at 0.9.0) keeps only the code and the message of an error reply — `reply_to_result`
 /// drops the details. So this is the same shape as [`crate::live`]'s `NO_REGISTERED_CONTACT`, for the same
 /// reason, and it is matched on the distinctive half of the prose rather than on the whole of it.
 ///

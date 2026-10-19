@@ -341,6 +341,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   without a restart. siphon-rtp 0.15.2 drops a stale latch when a re-answer moves the far peer, so
   audio no longer goes one way after a 183 and a 200 from different addresses.
 
+- **siphon-control-client 0.8.0 -> 0.9.0** (and siphon-control-proto with it). A call this PBX places
+  with `originate` now hears its own ringing, answer, rejection and hangup, where 0.8.0 dropped every
+  event for a channel it had not learned from a `StasisStart`. The event enum is byte-identical between
+  the two releases, so nothing the flow already acts on moves. No behaviour change on its own.
 - **siphon-rtp 0.12.2 -> 0.15.0**, the engine siphon-sip 1.14.0 is built against (`siphon-rtp-proto 0.15`).
   A transcription keeps streaming when a call is put on hold, resumed or re-negotiated, where the tee used
   to fall silent at the first re-offer with no `ws_tee_ended`. A carrier offering a codec the engine relays

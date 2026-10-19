@@ -2119,6 +2119,132 @@ mod tests {
         );
     }
 
+    /// Every event the flow acts on, driven by its wire name through `input_for`, reaches an arm that
+    /// produces an input rather than the catch-all.
+    ///
+    /// The sweep a control-SDK bump is checked against. The per-event tests above pin the shapes that
+    /// already bit; this one holds the rest, so a wire name that gains, loses or renames a typed variant in
+    /// a later SDK falls to `other => None` and fails here by name, instead of a keypress, a prompt's end,
+    /// a bot's socket or a recording silently never reaching the flow. A `FakeControl` test cannot see
+    /// that, because it scripts `CallInput`s past this layer.
+    #[test]
+    fn every_event_the_flow_acts_on_reaches_its_arm_by_its_wire_name() {
+        type Expected = fn(&CallInput) -> bool;
+        let cases: [(&str, serde_json::Value, Expected); 13] = [
+            (
+                "ChannelDtmfReceived",
+                serde_json::json!({"digit": "5", "duration_ms": 100}),
+                |input| matches!(input, CallInput::Digit { key: '5' }),
+            ),
+            (
+                "PlayFinished",
+                serde_json::json!({"play_id": 1, "reason": "completed", "completed": true}),
+                |input| matches!(input, CallInput::PlaybackFinished),
+            ),
+            (
+                "PlayFinished",
+                serde_json::json!({"play_id": 1, "reason": "error", "completed": false}),
+                |input| matches!(input, CallInput::PlaybackFailed { .. }),
+            ),
+            (
+                DIAL_BRANCH,
+                serde_json::json!({"leg_id": "leg-1", "leg_sip_call_id": "b@siphon"}),
+                |input| matches!(input, CallInput::Branch(branch) if branch.ended.is_none()),
+            ),
+            (
+                DIAL_ANSWERED,
+                serde_json::json!({"leg_id": "leg-1", "leg_sip_call_id": "b@siphon", "code": 200}),
+                |input| matches!(input, CallInput::Branch(branch) if branch.ended.is_some()),
+            ),
+            (
+                DIAL_BRANCH_FAILED,
+                serde_json::json!({"leg_id": "leg-1", "leg_sip_call_id": "b@siphon", "code": 486, "cause": "busy"}),
+                |input| matches!(input, CallInput::Branch(branch) if branch.ended.is_some()),
+            ),
+            (
+                "DialFailed",
+                serde_json::json!({"code": 486, "timed_out": false}),
+                |input| matches!(input, CallInput::RingBusy),
+            ),
+            (
+                "WsBridgeStarted",
+                serde_json::json!({"stream_id": "s-1", "sample_rate": 16000}),
+                |input| {
+                    matches!(
+                        input,
+                        CallInput::VoiceBotAttached {
+                            sample_rate: 16000,
+                            ..
+                        }
+                    )
+                },
+            ),
+            (
+                "WsBridgeEnded",
+                serde_json::json!({"stream_id": "s-1", "reason": "server_closed", "unexpected": true}),
+                |input| matches!(input, CallInput::VoiceBotGone { .. }),
+            ),
+            (
+                "WsTeeStarted",
+                serde_json::json!({"stream_id": "t-1", "direction": "both", "channels": 2, "sample_rate": 8000}),
+                |input| matches!(input, CallInput::TeeAttached { channels: 2, .. }),
+            ),
+            (
+                "WsTeeEnded",
+                serde_json::json!({"stream_id": "t-1", "reason": "call_ended", "frames_sent": 10}),
+                |input| {
+                    matches!(
+                        input,
+                        CallInput::TeeEnded {
+                            frames_sent: 10,
+                            ..
+                        }
+                    )
+                },
+            ),
+            (
+                "RecordingFinished",
+                serde_json::json!({"recording_id": "r-1", "reason": "completed", "duration_ms": 900}),
+                |input| {
+                    matches!(
+                        input,
+                        CallInput::RecordingFinished {
+                            engine_duration_ms: 900,
+                            ..
+                        }
+                    )
+                },
+            ),
+            (
+                "ChannelStateChange",
+                serde_json::json!({"state": "answered"}),
+                |input| matches!(input, CallInput::RingAnswered),
+            ),
+        ];
+        for (name, payload, expected) in cases {
+            let arrived = event(name, payload.clone());
+            match input_for(&arrived, "channel-1") {
+                Some(input) => assert!(
+                    expected(&input),
+                    "{name} {payload} reached the wrong input: {input:?}"
+                ),
+                None => panic!("{name} {payload} fell to the catch-all and never reaches the flow"),
+            }
+        }
+        // The control: an event the flow does not act on really does reach the catch-all, so the sweep
+        // above is telling arms apart rather than passing on anything that parses.
+        assert_eq!(
+            input_for(
+                &event(
+                    "ChannelStateChange",
+                    serde_json::json!({"state": "ringing"})
+                ),
+                "channel-1"
+            ),
+            None
+        );
+    }
+
     /// A phone pressing transfer reaches the flow's side through the mapping the rail really uses.
     ///
     /// **This is the test that stops the arm being lost in a merge, and it exists because nothing else
