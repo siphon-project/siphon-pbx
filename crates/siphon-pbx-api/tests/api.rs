@@ -114,12 +114,32 @@ impl App {
             // No control plane, so no call can be placed: the tests that place one build it with
             // `placing_calls`.
             originate: None,
+            // Not a Teams SBC: the gateway route serves the trunks alone unless a test makes it one.
+            teams: Arc::default(),
         };
         Self {
             router: router(state.clone()),
             state,
             host: host.to_owned(),
             cookie: None,
+        }
+    }
+
+    /// The same browser, at a server that is a Teams SBC for `fqdn` with Microsoft's own proxies.
+    fn as_a_teams_sbc(&self, fqdn: &str) -> Self {
+        let state = AppState {
+            teams: Arc::new(siphon_pbx_core::config::TeamsConfig {
+                sbc_fqdn: Some(fqdn.to_owned()),
+                certificate_dir: Some(std::path::PathBuf::from("/etc/siphon/teams")),
+                ..siphon_pbx_core::config::TeamsConfig::default()
+            }),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
         }
     }
 
@@ -8534,6 +8554,89 @@ async fn registration_ingest_needs_the_token_and_refuses_a_browser_origin() {
         StatusCode::NO_CONTENT
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+/// A Teams SBC serves Microsoft's three proxies to siphon-sip as one `teams` group, tried in Microsoft's
+/// order and probed with OPTIONS from the SBC's own FQDN; a deployment that is not one serves exactly the
+/// trunks it always did, row for row.
+#[tokio::test]
+async fn a_teams_sbc_serves_microsofts_proxies_as_a_probed_group_beside_the_trunks() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier",
+                "direction": "outbound",
+                "host": "carrier.example",
+                "port": 5060,
+                "transport": "udp",
+                "authentication": "digest",
+                "username": "office-pbx",
+                "password": "the carrier's shared secret",
+                "realm": "carrier.example",
+                "registers": false
+            }),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    let trunk_id = trunk.body["id"].as_str().expect("id").to_owned();
+    let trunk_row = json!({
+        "group": trunk_id,
+        "uri": "sip:carrier.example:5060",
+        "transport": "udp",
+        "username": "office-pbx",
+        "password": "the carrier's shared secret",
+        "enabled": true,
+    });
+
+    // Not a Teams SBC: the trunk alone, and no field it did not carry before.
+    let mut without = office.with_registration_token("t0ken");
+    let served = without
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    assert_eq!(
+        served.body,
+        json!({ "version": "1", "gateways": [trunk_row.clone()] })
+    );
+
+    // A Teams SBC: the same trunk row, then Microsoft's proxies, each over TLS, in their own order.
+    let mut with = without.as_a_teams_sbc("sbc.example.com");
+    let served = with.fetch("/internal/gateways", Some("t0ken"), false).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let teams_row = |host: &str, priority: u32| {
+        json!({
+            "group": "teams",
+            "uri": format!("sip:{host}:5061;transport=tls"),
+            "transport": "tls",
+            "priority": priority,
+            "probe": true,
+            "probe_interval_secs": 60,
+            "probe_from_domain": "sbc.example.com",
+            "enabled": true,
+        })
+    };
+    assert_eq!(
+        served.body,
+        json!({
+            "version": "1",
+            "gateways": [
+                trunk_row,
+                teams_row("sip.pstnhub.microsoft.com", 1),
+                teams_row("sip2.pstnhub.microsoft.com", 2),
+                teams_row("sip3.pstnhub.microsoft.com", 3),
+            ]
+        })
+    );
+    // The token still gates it: Microsoft's proxies are not served to a stranger either.
+    assert_eq!(
+        with.fetch("/internal/gateways", None, false).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     test.finish().await.expect("cleanup");
 }
 

@@ -1,0 +1,73 @@
+# Microsoft Teams Direct Routing: an opt-in layer that makes this deployment a Direct Routing SBC.
+#
+# Add it after the telephony layer, and before the host layer when there is one:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.teams.yml
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.teams.yml:docker-compose.host.yml
+#
+# The host layer resets every port telephony-net publishes, and must: in that shape siphon-sip binds the
+# Teams port on the machine itself (SIPHON_PBX_SIP_BIND), so a publication left in place would have
+# Docker's proxy take the same port first.
+#
+# **What this layer does, and only this.** It tells init-telephony and siphon-pbx the SBC's settings, so
+# siphon-sip is rendered with a second TLS listener on SIPHON_PBX_TEAMS_PORT advertising the SBC FQDN, the
+# SBC certificate for that FQDN and every subdomain of it, Microsoft's signalling networks exempt from the
+# abuse controls, and Microsoft's three proxies served as a probed gateway group. It publishes that port
+# and mounts the certificate. **Calls through Teams are not handled by this release**: that is the next
+# change. Without this layer the stack is exactly what it was.
+#
+#   SIPHON_PBX_TEAMS_SBC_FQDN        the SBC's base FQDN, the carrier trunk in New-CSOnlinePSTNGateway. Every
+#                                    organisation is <label>.<base> under it. Required here.
+#   SIPHON_PBX_TEAMS_CERTIFICATE_DIR an absolute path to a directory holding fullchain.pem and privkey.pem
+#                                    for <base> AND *.<base> (a wildcard does not cover the base itself,
+#                                    which Microsoft's OPTIONS use). Required here. Mounted read-only into
+#                                    siphon-sip at the same path, so the path rendered is the path given.
+#   SIPHON_PBX_TEAMS_PORT            the -SIPSignalingPort, default 5068. Published on every interface: the
+#                                    host firewall must let Microsoft's ranges reach it.
+#   SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS  comma-separated; default Microsoft's published ranges.
+#   SIPHON_PBX_TEAMS_PROXIES         comma-separated host:port; default Microsoft's three. Only a test sets it.
+#
+# **A certbot directory needs care.** certbot's live/<name> holds symlinks into ../../archive/<name>, which
+# a mount of live/<name> alone leaves dangling inside the container. Either point the variable at a
+# directory a certbot deploy hook copies the two files into (rename over the old ones, which siphon-sip
+# watches and reloads on), or add an override of your own that also mounts the archive directory at its
+# own path, read-only:
+#
+#   services:
+#     siphon-sip:
+#       volumes:
+#         - /etc/letsencrypt/archive:/etc/letsencrypt/archive:ro
+#
+# **Adding this layer to a running stack restarts siphon-sip** (its configuration changes, and the port
+# publication recreates telephony-net, which every telephony service joins), which drops every registration
+# until each phone refreshes. Announce it.
+
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_TEAMS_SBC_FQDN: ${SIPHON_PBX_TEAMS_SBC_FQDN:?set SIPHON_PBX_TEAMS_SBC_FQDN to the SBC's base FQDN, or leave this layer out}
+      SIPHON_PBX_TEAMS_CERTIFICATE_DIR: ${SIPHON_PBX_TEAMS_CERTIFICATE_DIR:?set SIPHON_PBX_TEAMS_CERTIFICATE_DIR to the directory holding fullchain.pem and privkey.pem}
+      SIPHON_PBX_TEAMS_PORT: ${SIPHON_PBX_TEAMS_PORT:-5068}
+      SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS: ${SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS:-}
+      SIPHON_PBX_TEAMS_PROXIES: ${SIPHON_PBX_TEAMS_PROXIES:-}
+
+  # The same settings, so the gateway route serves Microsoft's proxies; siphon-pbx checks them at start as
+  # init-telephony does, so the two cannot be configured apart.
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_TEAMS_SBC_FQDN: ${SIPHON_PBX_TEAMS_SBC_FQDN:?set SIPHON_PBX_TEAMS_SBC_FQDN to the SBC's base FQDN, or leave this layer out}
+      SIPHON_PBX_TEAMS_CERTIFICATE_DIR: ${SIPHON_PBX_TEAMS_CERTIFICATE_DIR:?set SIPHON_PBX_TEAMS_CERTIFICATE_DIR to the directory holding fullchain.pem and privkey.pem}
+      SIPHON_PBX_TEAMS_PORT: ${SIPHON_PBX_TEAMS_PORT:-5068}
+      SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS: ${SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS:-}
+      SIPHON_PBX_TEAMS_PROXIES: ${SIPHON_PBX_TEAMS_PROXIES:-}
+
+  # Published directly, not through the TLS proxy: the proxy's certificates are the wrong ones, and its PROXY
+  # hop would put the proxy's address where Microsoft's has to be judged. The same number on both sides of
+  # the colon, because the port siphon-sip binds is the port it advertises.
+  telephony-net:
+    ports:
+      - "${SIPHON_PBX_TEAMS_PORT:-5068}:${SIPHON_PBX_TEAMS_PORT:-5068}/tcp"
+
+  siphon-sip:
+    volumes:
+      - ${SIPHON_PBX_TEAMS_CERTIFICATE_DIR:?set SIPHON_PBX_TEAMS_CERTIFICATE_DIR to the directory holding fullchain.pem and privkey.pem}:${SIPHON_PBX_TEAMS_CERTIFICATE_DIR}:ro

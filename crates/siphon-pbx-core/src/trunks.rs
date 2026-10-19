@@ -280,6 +280,22 @@ impl SourceNetwork {
     /// than rounded down, since rounding would trust addresses nobody typed; the refusal names the
     /// network that was probably meant.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_no_wider_than(text, SHORTEST_IPV4_PREFIX, SHORTEST_IPV6_PREFIX)
+    }
+
+    /// A network the **deployment** names rather than an organisation, such as the address ranges
+    /// Microsoft Teams signals from (`config::TeamsConfig::signalling_networks`), which are `/14`s.
+    ///
+    /// The same form and the same refusals as [`SourceNetwork::parse`] but one: the `/16` and `/32` floor
+    /// does not apply. That floor exists because a trunk's networks are exclusive across organisations, so
+    /// one organisation holding a wide network would keep every other out of it; a network the operator
+    /// configures for the whole machine is nobody's to be kept out of. A prefix of zero is still refused,
+    /// because a network that holds every address trusts the whole internet.
+    pub fn parse_deployment_network(text: &str) -> Result<Self> {
+        Self::parse_no_wider_than(text, 1, 1)
+    }
+
+    fn parse_no_wider_than(text: &str, shortest_ipv4: u8, shortest_ipv6: u8) -> Result<Self> {
         let trimmed = text.trim();
         let refused = || {
             Error::Invalid(format!(
@@ -292,8 +308,8 @@ impl SourceNetwork {
         };
         let address: IpAddr = address.parse().map_err(|_| refused())?;
         let (longest, shortest, family) = match address {
-            IpAddr::V4(_) => (32, SHORTEST_IPV4_PREFIX, "IPv4"),
-            IpAddr::V6(_) => (128, SHORTEST_IPV6_PREFIX, "IPv6"),
+            IpAddr::V4(_) => (32, shortest_ipv4, "IPv4"),
+            IpAddr::V6(_) => (128, shortest_ipv6, "IPv6"),
         };
         let prefix = match prefix {
             None => longest,
@@ -1826,6 +1842,38 @@ mod tests {
             "::/32",
         ] {
             assert!(SourceNetwork::parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_deployment_network_may_be_wider_than_an_organisations_and_never_everything() {
+        // Microsoft's published Teams signalling ranges are /14s and an IPv6 /40: wider than any trunk
+        // network may be, and exactly what the deployment has to trust.
+        for (typed, kept) in [
+            ("52.112.0.0/14", "52.112.0.0/14"),
+            ("52.120.0.0/14", "52.120.0.0/14"),
+            ("2603:1063:400::/40", "2603:1063:400::/40"),
+            ("203.0.113.7", "203.0.113.7/32"),
+        ] {
+            let network = SourceNetwork::parse_deployment_network(typed)
+                .unwrap_or_else(|error| panic!("{typed:?}: {error}"));
+            assert_eq!(network.to_string(), kept);
+        }
+        // The positive control above is the same text an organisation is refused.
+        assert!(SourceNetwork::parse("52.112.0.0/14").is_err());
+        // Every other refusal still holds: the whole internet, bits after the prefix, IPv4 as IPv6.
+        for refused in [
+            "0.0.0.0/0",
+            "::/0",
+            "52.112.0.1/14",
+            "::ffff:198.51.100.0/120",
+            "sip.example.com/14",
+            "",
+        ] {
+            assert!(
+                SourceNetwork::parse_deployment_network(refused).is_err(),
+                "{refused:?}"
+            );
         }
     }
 

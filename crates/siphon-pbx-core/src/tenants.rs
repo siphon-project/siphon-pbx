@@ -348,6 +348,89 @@ pub async fn set_ims_pcscf(
     Ok(())
 }
 
+/// An organisation's Teams subdomain label: it is `<label>.<base>` to Microsoft Teams, where the base is
+/// the deployment's SBC FQDN. `None` when the operator has given it none, which is an organisation no
+/// call from Teams can reach.
+pub async fn teams_label(database: &Database, id: &TenantId) -> Result<Option<String>> {
+    if !is_uuid(id.as_str()) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT teams_label FROM tenants WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
+}
+
+/// Give an organisation its Teams subdomain label, or take it away with `None`. Operator-only, because
+/// the label has to be in DNS and covered by the SBC's certificate, neither of which an organisation
+/// controls; and one another organisation holds is refused, since a call from Teams is placed in an
+/// organisation by that label alone (`crate::teams`).
+pub async fn set_teams_label(
+    database: &Database,
+    by: &SessionOperator,
+    id: &TenantId,
+    label: Option<&str>,
+) -> Result<()> {
+    let next = label.map(crate::teams::check_label).transpose()?;
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let previous: Option<String> = transaction
+        .query_opt(
+            "SELECT teams_label FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    if previous == next {
+        return Ok(());
+    }
+    transaction
+        .execute(
+            "UPDATE tenants SET teams_label = $2 WHERE id = $1::text::uuid",
+            &[&id.as_str(), &next],
+        )
+        .await
+        .map_err(conflict_on_duplicate(|| {
+            format!(
+                "{} is already another organisation's Teams subdomain",
+                next.as_deref().unwrap_or_default()
+            )
+        }))?;
+    let (action, subject) = match (next.as_deref(), previous.as_deref()) {
+        (Some(label), _) => ("teams_label.set", label),
+        (None, Some(previous)) => ("teams_label.cleared", previous),
+        (None, None) => ("teams_label.cleared", ""),
+    };
+    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// The organisation whose Teams subdomain label is `label`, if any: which organisation a call from Teams
+/// for the derived trunk `<label>.<base>` is. Compared as DNS compares it, without regard to case; a value
+/// that is not a label at all is nobody's.
+pub async fn tenant_for_teams_label(database: &Database, label: &str) -> Result<Option<TenantId>> {
+    let Ok(label) = crate::teams::check_label(label) else {
+        return Ok(None);
+    };
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT id::text FROM tenants WHERE teams_label = $1",
+            &[&label],
+        )
+        .await?;
+    Ok(row.map(|row| TenantId::new(row.get::<_, String>(0))))
+}
+
 /// The longest external reference, in characters.
 pub const MAX_EXTERNAL_REF: usize = 128;
 

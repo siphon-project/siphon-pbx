@@ -235,6 +235,236 @@ pub struct Config {
     /// [`crate::instances::NodeId`] for why a hostname is the wrong default in a container.
     #[serde(default)]
     pub node_id: crate::instances::NodeId,
+    /// The deployment as a Microsoft Teams Direct Routing SBC. Off, as it is by default, until an SBC FQDN
+    /// is named; nothing about a deployment without one changes.
+    #[serde(default)]
+    pub teams: TeamsConfig,
+}
+
+/// Where Microsoft Teams' SIP proxies are, in the order Direct Routing tries them: `sip`, then `sip2`, then
+/// `sip3`, each on 5061 over TLS. Microsoft's own published service names, not an example.
+pub const TEAMS_PROXIES: [&str; 3] = [
+    "sip.pstnhub.microsoft.com:5061",
+    "sip2.pstnhub.microsoft.com:5061",
+    "sip3.pstnhub.microsoft.com:5061",
+];
+
+/// The gateway group siphon-sip is served Microsoft's proxies as, over the internal gateway route: what a
+/// ring toward a Teams user is placed through in the calls change. A trunk's group is its id, a UUID, so
+/// this name cannot collide with one.
+pub const TEAMS_GATEWAY_GROUP: &str = "teams";
+
+/// The address ranges Microsoft Teams' SIP proxies send from, as Microsoft publishes them for Direct
+/// Routing: two IPv4 `/14`s and one IPv6 `/40`. Wider than any trunk network may be, which is why they are
+/// read with `trunks::SourceNetwork::parse_deployment_network`.
+pub const TEAMS_SIGNALLING_NETWORKS: [&str; 3] =
+    ["52.112.0.0/14", "52.120.0.0/14", "2603:1063:400::/40"];
+
+/// The port Microsoft reaches the SBC on unless the operator says otherwise: the example port in
+/// Microsoft's own Direct Routing documentation, and clear of every listener this stack already has.
+pub const DEFAULT_TEAMS_PORT: u16 = 5068;
+
+/// The deployment as a Microsoft Teams Direct Routing SBC: one public TLS listener, one certificate, and
+/// one FQDN that every organisation's derived trunk is a subdomain of (`<label>.<base>`, the label being
+/// `tenants::teams_label`).
+///
+/// **Enabled exactly when [`TeamsConfig::sbc_fqdn`] is set**, and then [`TeamsConfig::certificate_dir`] is
+/// required: a listener with no certificate is one Microsoft cannot complete a handshake with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamsConfig {
+    /// The SBC's base FQDN: the carrier trunk Microsoft's OPTIONS go to, and what every organisation's
+    /// derived trunk is a subdomain of. A name, never an address, because it is what the certificate
+    /// covers and what a customer tenant verifies a subdomain of.
+    #[serde(default)]
+    pub sbc_fqdn: Option<String>,
+    /// The port of the Teams listener, which is the `-SIPSignalingPort` of the carrier trunk.
+    #[serde(default = "default_teams_port")]
+    pub port: u16,
+    /// The directory holding `fullchain.pem` and `privkey.pem`, as siphon-sip sees it: the certificate
+    /// for `<base>` and `*.<base>`. Absolute, since siphon-sip resolves it in its own container.
+    #[serde(default)]
+    pub certificate_dir: Option<PathBuf>,
+    /// The networks Microsoft's SIP proxies send from: trusted, and exempt from the abuse controls.
+    #[serde(default = "default_teams_signalling_networks")]
+    pub signalling_networks: Vec<String>,
+    /// Microsoft's SIP proxies as `host:port`, in the order they are tried. Overridden only to point the
+    /// end-to-end test at a fake.
+    #[serde(default = "default_teams_proxies")]
+    pub proxies: Vec<String>,
+}
+
+impl Default for TeamsConfig {
+    fn default() -> Self {
+        Self {
+            sbc_fqdn: None,
+            port: DEFAULT_TEAMS_PORT,
+            certificate_dir: None,
+            signalling_networks: default_teams_signalling_networks(),
+            proxies: default_teams_proxies(),
+        }
+    }
+}
+
+fn default_teams_port() -> u16 {
+    DEFAULT_TEAMS_PORT
+}
+
+fn default_teams_signalling_networks() -> Vec<String> {
+    TEAMS_SIGNALLING_NETWORKS.map(str::to_owned).to_vec()
+}
+
+fn default_teams_proxies() -> Vec<String> {
+    TEAMS_PROXIES.map(str::to_owned).to_vec()
+}
+
+/// One of Microsoft's SIP proxies, as a host and a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsProxy {
+    pub host: String,
+    pub port: u16,
+}
+
+impl TeamsProxy {
+    /// `host:port`, the host a name or an IPv4 literal, or an IPv6 literal in brackets. The port is
+    /// required: Microsoft's proxies are on 5061, not on the SIP default a bare host would imply.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let (host, port) = text
+            .rsplit_once(':')
+            .ok_or_else(|| format!("{text:?} names no port; write it as host:port"))?;
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("{text:?}: {port:?} is not a port"))?;
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+        if !literal && crate::hostnames::Hostname::parse(host).is_err() {
+            return Err(format!("{text:?}: {host:?} is not a host"));
+        }
+        Ok(Self {
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+}
+
+impl TeamsConfig {
+    /// The SBC's base FQDN when Teams is enabled, in the canonical form `hostnames::Hostname` writes (lower
+    /// case, no trailing dot), so the listener, the certificate's names and the probe's From all agree.
+    /// `None` is a deployment without Teams: unset, blank, or (refused at load, so only for a configuration
+    /// built by hand) not a name.
+    pub fn sbc_fqdn(&self) -> Option<String> {
+        self.configured_fqdn()
+            .and_then(|fqdn| crate::hostnames::Hostname::parse(fqdn).ok())
+            .filter(|hostname| !hostname.is_ip_address())
+            .map(|hostname| hostname.as_str().to_owned())
+    }
+
+    /// Whether Teams is enabled at all: an SBC FQDN is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.sbc_fqdn().is_some()
+    }
+
+    /// The FQDN as configured, trimmed, blank as unset: an unset compose variable arrives as "".
+    fn configured_fqdn(&self) -> Option<&str> {
+        self.sbc_fqdn
+            .as_deref()
+            .map(str::trim)
+            .filter(|fqdn| !fqdn.is_empty())
+    }
+
+    /// The signalling networks. Every entry was checked when the configuration was loaded, so one that
+    /// does not parse cannot occur here; one that somehow did would trust nobody rather than somebody
+    /// nobody named.
+    pub fn signalling_networks(&self) -> Vec<crate::trunks::SourceNetwork> {
+        self.signalling_networks
+            .iter()
+            .filter_map(|network| {
+                crate::trunks::SourceNetwork::parse_deployment_network(network).ok()
+            })
+            .collect()
+    }
+
+    /// Microsoft's proxies, in order, checked when the configuration was loaded.
+    pub fn proxies(&self) -> Vec<TeamsProxy> {
+        self.proxies
+            .iter()
+            .filter_map(|proxy| TeamsProxy::parse(proxy).ok())
+            .collect()
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(fqdn) = self.configured_fqdn() else {
+            return Ok(());
+        };
+        match crate::hostnames::Hostname::parse(fqdn) {
+            Ok(hostname) if !hostname.is_ip_address() && fqdn.contains('.') => {}
+            _ => {
+                return Err(ConfigError::Invalid(format!(
+                    "{} {fqdn:?} is not a fully qualified name: Microsoft Teams reaches the SBC by name, and its certificate covers that name and every subdomain of it",
+                    environment::TEAMS_SBC_FQDN
+                )));
+            }
+        }
+        match &self.certificate_dir {
+            None => {
+                return Err(ConfigError::Invalid(format!(
+                    "{} is set, so {} must name the directory holding the SBC certificate (fullchain.pem and privkey.pem): Microsoft completes no TLS handshake without it",
+                    environment::TEAMS_SBC_FQDN,
+                    environment::TEAMS_CERTIFICATE_DIR
+                )));
+            }
+            Some(directory) if !directory.is_absolute() => {
+                return Err(ConfigError::Invalid(format!(
+                    "{} {} is not an absolute path: siphon-sip reads it in its own container",
+                    environment::TEAMS_CERTIFICATE_DIR,
+                    directory.display()
+                )));
+            }
+            Some(_) => {}
+        }
+        if self.port == 0 {
+            return Err(ConfigError::Invalid(format!(
+                "{} must be a port Microsoft can reach",
+                environment::TEAMS_PORT
+            )));
+        }
+        // The networks are the whole of the trust in Microsoft's proxies, so one that does not parse is
+        // refused rather than dropped, as an S-CSCF source is.
+        if self.signalling_networks.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{} is empty, so no call from Microsoft Teams would ever be trusted",
+                environment::TEAMS_SIGNALLING_NETWORKS
+            )));
+        }
+        for network in &self.signalling_networks {
+            if let Err(error) = crate::trunks::SourceNetwork::parse_deployment_network(network) {
+                return Err(ConfigError::Invalid(format!(
+                    "{}: {error}",
+                    environment::TEAMS_SIGNALLING_NETWORKS
+                )));
+            }
+        }
+        if self.proxies.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{} is empty, so no call could ever ring a Teams user",
+                environment::TEAMS_PROXIES
+            )));
+        }
+        for proxy in &self.proxies {
+            if let Err(reason) = TeamsProxy::parse(proxy) {
+                return Err(ConfigError::Invalid(format!(
+                    "{}: {reason}",
+                    environment::TEAMS_PROXIES
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// siphon-pbx as an IMS application server: who may hand it calls on ISC, and what a call for a served
@@ -401,6 +631,7 @@ impl Default for Config {
             prometheus_url: None,
             isc: IscConfig::default(),
             node_id: crate::instances::NodeId::default(),
+            teams: TeamsConfig::default(),
         }
     }
 }
@@ -474,6 +705,28 @@ pub mod environment {
     /// This process's node id. Blank is unset, so a compose variable passed through empty takes the
     /// default. See `Config::node_id`.
     pub const NODE_ID: &str = "SIPHON_PBX_NODE_ID";
+    /// The Teams SBC's base FQDN; set, the deployment is a Direct Routing SBC. See `TeamsConfig::sbc_fqdn`.
+    pub const TEAMS_SBC_FQDN: &str = "SIPHON_PBX_TEAMS_SBC_FQDN";
+    /// The Teams listener's port. See `TeamsConfig::port`.
+    pub const TEAMS_PORT: &str = "SIPHON_PBX_TEAMS_PORT";
+    /// The directory holding the SBC certificate. See `TeamsConfig::certificate_dir`.
+    pub const TEAMS_CERTIFICATE_DIR: &str = "SIPHON_PBX_TEAMS_CERTIFICATE_DIR";
+    /// Comma-separated networks Microsoft's proxies send from. See `TeamsConfig::signalling_networks`.
+    pub const TEAMS_SIGNALLING_NETWORKS: &str = "SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS";
+    /// Comma-separated `host:port` of Microsoft's proxies, in order. See `TeamsConfig::proxies`.
+    pub const TEAMS_PROXIES: &str = "SIPHON_PBX_TEAMS_PROXIES";
+}
+
+/// The non-blank entries of a comma-separated list, or `None` when there are none, so an unset compose
+/// variable (which arrives as "") leaves the default in place rather than emptying it.
+fn listed(value: &str) -> Option<Vec<String>> {
+    let entries: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!entries.is_empty()).then_some(entries)
 }
 
 impl Config {
@@ -611,6 +864,39 @@ impl Config {
                 }
             })?;
         }
+        // Blank is unset throughout: the compose layer passes each variable through, and an unset one
+        // arrives as "". So a deployment without Teams, whose variables are all blank, keeps the defaults.
+        if let Some(fqdn) =
+            lookup(environment::TEAMS_SBC_FQDN).filter(|fqdn| !fqdn.trim().is_empty())
+        {
+            config.teams.sbc_fqdn = Some(fqdn);
+        }
+        if let Some(port) = lookup(environment::TEAMS_PORT).filter(|port| !port.trim().is_empty()) {
+            config.teams.port = port
+                .trim()
+                .parse()
+                .map_err(|error| ConfigError::Environment {
+                    variable: environment::TEAMS_PORT,
+                    reason: format!("{error}"),
+                })?;
+        }
+        if let Some(directory) =
+            lookup(environment::TEAMS_CERTIFICATE_DIR).filter(|path| !path.trim().is_empty())
+        {
+            config.teams.certificate_dir = Some(PathBuf::from(directory.trim()));
+        }
+        if let Some(networks) = lookup(environment::TEAMS_SIGNALLING_NETWORKS)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.teams.signalling_networks = networks;
+        }
+        if let Some(proxies) = lookup(environment::TEAMS_PROXIES)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.teams.proxies = proxies;
+        }
         config.control = control_from(
             config.control.take(),
             lookup(environment::CONTROL_URL),
@@ -674,6 +960,7 @@ impl Config {
                 )));
             }
         }
+        self.teams.check()?;
         if self.database.pool_size == 0 {
             return Err(ConfigError::Invalid(
                 "database.pool_size must be at least 1".to_owned(),
@@ -1210,6 +1497,161 @@ mod tests {
         }
         // With no S-CSCF it is not asked for: a PBX outside an IMS core starts as it always did.
         assert!(Config::load(None, environment(&[])).is_ok());
+    }
+
+    #[test]
+    fn teams_is_off_unless_an_sbc_fqdn_is_named_and_then_defaults_to_microsofts_own_settings() {
+        // Unset and blank are one thing: the compose layer passes every variable through, so a deployment
+        // without Teams sees all five as "".
+        let blank = [
+            (environment::TEAMS_SBC_FQDN, ""),
+            (environment::TEAMS_PORT, ""),
+            (environment::TEAMS_CERTIFICATE_DIR, ""),
+            (environment::TEAMS_SIGNALLING_NETWORKS, ""),
+            (environment::TEAMS_PROXIES, ""),
+        ];
+        for variables in [&[][..], &blank[..]] {
+            let config = Config::load(None, environment(variables)).expect("defaults");
+            assert!(!config.teams.is_enabled(), "{variables:?}");
+            assert_eq!(config.teams, TeamsConfig::default(), "{variables:?}");
+        }
+
+        let config = Config::load(
+            None,
+            environment(&[
+                (environment::TEAMS_SBC_FQDN, " SBC.Example.COM. "),
+                (environment::TEAMS_CERTIFICATE_DIR, "/etc/siphon/teams"),
+            ]),
+        )
+        .expect("enabled");
+        assert!(config.teams.is_enabled());
+        assert_eq!(config.teams.sbc_fqdn().as_deref(), Some("sbc.example.com"));
+        assert_eq!(config.teams.port, 5068);
+        assert_eq!(
+            config.teams.certificate_dir.as_deref(),
+            Some(Path::new("/etc/siphon/teams"))
+        );
+        // Microsoft's published ranges, trusted as the /14s they are, not split or narrowed.
+        assert_eq!(
+            config
+                .teams
+                .signalling_networks()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["52.112.0.0/14", "52.120.0.0/14", "2603:1063:400::/40"]
+        );
+        assert!(
+            config
+                .teams
+                .signalling_networks()
+                .iter()
+                .any(|network| network.contains("52.114.0.1".parse().expect("address")))
+        );
+        assert_eq!(
+            config.teams.proxies(),
+            [
+                TeamsProxy {
+                    host: "sip.pstnhub.microsoft.com".to_owned(),
+                    port: 5061
+                },
+                TeamsProxy {
+                    host: "sip2.pstnhub.microsoft.com".to_owned(),
+                    port: 5061
+                },
+                TeamsProxy {
+                    host: "sip3.pstnhub.microsoft.com".to_owned(),
+                    port: 5061
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn every_teams_setting_comes_from_the_environment() {
+        let config = Config::load(
+            None,
+            environment(&[
+                (environment::TEAMS_SBC_FQDN, "sbc.example.test"),
+                (environment::TEAMS_PORT, "5069"),
+                (environment::TEAMS_CERTIFICATE_DIR, "/certificates/live/sbc"),
+                (
+                    environment::TEAMS_SIGNALLING_NETWORKS,
+                    "127.0.0.1, 198.51.100.0/24",
+                ),
+                (environment::TEAMS_PROXIES, "127.0.0.1:15061,[::1]:15062"),
+            ]),
+        )
+        .expect("load");
+        assert_eq!(config.teams.port, 5069);
+        assert_eq!(
+            config
+                .teams
+                .signalling_networks()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["127.0.0.1/32", "198.51.100.0/24"]
+        );
+        assert_eq!(
+            config.teams.proxies(),
+            [
+                TeamsProxy {
+                    host: "127.0.0.1".to_owned(),
+                    port: 15061
+                },
+                TeamsProxy {
+                    host: "[::1]".to_owned(),
+                    port: 15062
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_teams_setting_that_cannot_be_honoured_is_refused_naming_its_variable() {
+        let enabled = [
+            (environment::TEAMS_SBC_FQDN, "sbc.example.com"),
+            (environment::TEAMS_CERTIFICATE_DIR, "/etc/siphon/teams"),
+        ];
+        // The positive control: these two alone are a working configuration.
+        assert!(Config::load(None, environment(&enabled)).is_ok());
+
+        // An FQDN without a certificate directory is a listener no handshake can complete on.
+        let message = Config::load(
+            None,
+            environment(&[(environment::TEAMS_SBC_FQDN, "sbc.example.com")]),
+        )
+        .expect_err("no certificate")
+        .to_string();
+        assert!(
+            message.contains(environment::TEAMS_CERTIFICATE_DIR),
+            "{message}"
+        );
+
+        for (variable, value) in [
+            (environment::TEAMS_SBC_FQDN, "192.0.2.10"),
+            (environment::TEAMS_SBC_FQDN, "sbc"),
+            (environment::TEAMS_SBC_FQDN, "sbc.example.com:5068"),
+            (environment::TEAMS_SBC_FQDN, "*.example.com"),
+            (environment::TEAMS_CERTIFICATE_DIR, "certificates/sbc"),
+            (environment::TEAMS_PORT, "0"),
+            (environment::TEAMS_PORT, "teams"),
+            (environment::TEAMS_SIGNALLING_NETWORKS, "52.112.0.1/14"),
+            (environment::TEAMS_SIGNALLING_NETWORKS, "0.0.0.0/0"),
+            (environment::TEAMS_PROXIES, "sip.pstnhub.microsoft.com"),
+            (environment::TEAMS_PROXIES, "sip pstnhub:5061"),
+        ] {
+            let mut variables = enabled.to_vec();
+            variables.retain(|(name, _)| *name != variable);
+            variables.push((variable, value));
+            let refused = Config::load(None, environment(&variables));
+            let message = match refused {
+                Ok(_) => panic!("{variable}={value} was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(message.contains(variable), "{variable}={value}: {message}");
+        }
     }
 
     #[test]

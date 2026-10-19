@@ -7,6 +7,9 @@
 # A call to a number with a published flow runs that flow: it can be answered, play prompts, collect
 # digits, ring an extension and be relayed. docs/architecture.md has the full list.
 #
+# Microsoft Teams Direct Routing is a layer of its own, docker-compose.teams.yml: without it no Teams
+# setting is passed to any service here, so a deployment that is not an SBC is unchanged.
+#
 # Media ports are published as a bounded UDP window, and the engine is told to allocate from exactly
 # that window (--port-min/--port-max). Without it the engine takes OS-ephemeral ports, which nothing
 # publishes, and a relayed call carries no audio in either direction: a relay only forwards what it

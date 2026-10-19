@@ -1714,13 +1714,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, the
     // language an invite was issued in, the token and trunk of a call placed through the API, the second
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
-    // organisation is disabled, and the order registration pushes are kept in. No mailbox reads any of
-    // them.
+    // organisation is disabled, the order registration pushes are kept in, and the Teams subdomain of an
+    // organisation with the extensions that ring a Teams user. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
         ]
     );
     drop(connection);
@@ -3774,13 +3774,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
         // the language an invite was issued in, the token and trunk of a call placed through the API, the
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
-        // an organisation is disabled, and the order registration pushes are kept in, none of which a
-        // capture reads.
+        // an organisation is disabled, the order registration pushes are kept in, and the Teams subdomain of
+        // an organisation with the extensions that ring a Teams user, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             ]
         );
     }
@@ -26135,4 +26135,371 @@ mod registration_order {
         assert_eq!(state().await, TrunkState::Registered);
         test.finish().await.expect("cleanup");
     }
+}
+
+/// **A Teams subdomain label is one organisation's at most, is the operator's to set, and finds that
+/// organisation.**
+///
+/// Each refusal sits beside the positive control that shows the same path succeeding: the first organisation
+/// takes the label and a lookup finds it, the second is refused the same label while it may take another,
+/// and once the first clears it the second may have it.
+#[tokio::test]
+async fn a_teams_label_belongs_to_one_organisation_and_finds_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+
+    assert_eq!(
+        tenants::teams_label(database, &tenant).await.expect("read"),
+        None
+    );
+    tenants::set_teams_label(database, &operator, &tenant, Some(" Office "))
+        .await
+        .expect("set");
+    assert_eq!(
+        tenants::teams_label(database, &tenant)
+            .await
+            .expect("read")
+            .as_deref(),
+        Some("office")
+    );
+    for spelling in ["office", "OFFICE"] {
+        assert_eq!(
+            tenants::tenant_for_teams_label(database, spelling)
+                .await
+                .expect("lookup"),
+            Some(tenant.clone()),
+            "{spelling}"
+        );
+    }
+    assert_eq!(
+        tenants::tenant_for_teams_label(database, "nobody")
+            .await
+            .expect("lookup"),
+        None
+    );
+    // Not a label at all is nobody's, rather than an error a caller has to handle.
+    assert_eq!(
+        tenants::tenant_for_teams_label(database, "office.example.com")
+            .await
+            .expect("lookup"),
+        None
+    );
+
+    // The other organisation is refused the same label, and may take a different one.
+    let refused = tenants::set_teams_label(database, &operator, &other, Some("office")).await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    tenants::set_teams_label(database, &operator, &other, Some("branch"))
+        .await
+        .expect("a label of its own");
+    // A value that is not a label is refused before the database is asked.
+    let invalid = tenants::set_teams_label(database, &operator, &other, Some("-branch")).await;
+    assert!(matches!(invalid, Err(Error::Invalid(_))), "{invalid:?}");
+
+    // Cleared, the label is free and the first organisation is no longer found by it.
+    tenants::set_teams_label(database, &operator, &tenant, None)
+        .await
+        .expect("clear");
+    assert_eq!(
+        tenants::tenant_for_teams_label(database, "office")
+            .await
+            .expect("lookup"),
+        None
+    );
+    tenants::set_teams_label(database, &operator, &other, Some("office"))
+        .await
+        .expect("free again");
+
+    // Each change is recorded against the operator, in the organisation's own log.
+    let connection = database.get().await.expect("connection");
+    let recorded: Vec<(String, String)> = connection
+        .query(
+            "SELECT action, subject FROM audit_log
+             WHERE tenant_id = $1::text::uuid AND action LIKE 'teams_label.%' AND actor_kind = 'operator'
+             ORDER BY id",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("audit")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("teams_label.set".to_owned(), "office".to_owned()),
+            ("teams_label.cleared".to_owned(), "office".to_owned()),
+        ]
+    );
+
+    // The database holds the same rule as `teams::check_label`, so nothing reaches it around the check: a
+    // label is refused when it is not one, and the same statement with one goes through.
+    for refused in ["Office", "-office", "office-", "of.fice", ""] {
+        let result = connection
+            .execute(
+                "UPDATE tenants SET teams_label = $2 WHERE id = $1::text::uuid",
+                &[&tenant.as_str(), &refused],
+            )
+            .await;
+        assert!(result.is_err(), "the table took {refused:?}");
+    }
+    connection
+        .execute(
+            "UPDATE tenants SET teams_label = 'head-office' WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("a label the CHECK takes");
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// **A Teams user's number is unique within one organisation and nowhere else, and an organisation's own
+/// administrator binds it.**
+///
+/// The same number in two organisations is allowed, because a call from Teams is placed in an organisation
+/// by its derived-trunk FQDN before the number is read; the same number twice in one organisation is
+/// refused, because then the number would no longer say which extension a call is. Each refusal has its
+/// positive control in this test.
+#[tokio::test]
+async fn a_teams_number_binds_to_one_extension_per_organisation_and_is_found_by_it() {
+    use siphon_pbx_core::teams::{self, NewTeamsLine, TeamsLine};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    for (organisation, number) in [(&tenant, "251"), (&tenant, "252"), (&other, "251")] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    let new_line = |number: &str| NewTeamsLine {
+        number: number.to_owned(),
+    };
+
+    // The organisation's own administrator binds it, and the number is stored in E.164.
+    let bound = teams::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "251",
+        &new_line("+1-555-0102"),
+    )
+    .await
+    .expect("bind");
+    assert_eq!(
+        bound,
+        TeamsLine {
+            extension: ExtensionId::from("251"),
+            number: "+15550102".to_owned(),
+        }
+    );
+    assert_eq!(
+        teams::list(database, &tenant).await.expect("list"),
+        std::slice::from_ref(&bound)
+    );
+    assert_eq!(
+        teams::for_extension(database, &tenant, "251")
+            .await
+            .expect("for extension"),
+        Some(bound.clone())
+    );
+    assert_eq!(
+        teams::by_number(database, &tenant, "+15550102")
+            .await
+            .expect("by number"),
+        Some(bound.clone())
+    );
+    // Found by number only within its own organisation.
+    assert_eq!(
+        teams::by_number(database, &other, "+15550102")
+            .await
+            .expect("by number"),
+        None
+    );
+
+    // A second extension of the same organisation is refused the number; with another number it binds.
+    let refused = teams::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "252",
+        &new_line("+15550102"),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    teams::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "252",
+        &new_line("+15550103"),
+    )
+    .await
+    .expect("a number of its own");
+
+    // The other organisation may bind the very same number: it is that organisation's Teams user.
+    teams::bind(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "251",
+        &new_line("+15550102"),
+    )
+    .await
+    .expect("the same number in another organisation");
+    assert_eq!(
+        teams::by_number(database, &other, "+15550102")
+            .await
+            .expect("by number")
+            .map(|line| line.extension),
+        Some(ExtensionId::from("251"))
+    );
+
+    // Rebinding replaces the extension's number rather than adding a second.
+    teams::bind(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "251",
+        &new_line("+15550109"),
+    )
+    .await
+    .expect("rebind");
+    assert_eq!(
+        teams::for_extension(database, &tenant, "251")
+            .await
+            .expect("for extension")
+            .map(|line| line.number),
+        Some("+15550109".to_owned())
+    );
+    assert_eq!(
+        teams::by_number(database, &tenant, "+15550102")
+            .await
+            .expect("by number"),
+        None
+    );
+
+    // An extension the organisation does not have cannot be bound, nor can something not a number.
+    assert!(matches!(
+        teams::bind(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            "299",
+            &new_line("+15550104"),
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        teams::bind(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            "251",
+            &new_line("5550104"),
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Unbinding takes the number off the extension; unbinding twice says there is nothing to unbind.
+    teams::unbind(database, Actor::User(&administrator), &tenant, "252")
+        .await
+        .expect("unbind");
+    assert_eq!(
+        teams::for_extension(database, &tenant, "252")
+            .await
+            .expect("for extension"),
+        None
+    );
+    assert!(matches!(
+        teams::unbind(database, Actor::User(&administrator), &tenant, "252").await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Every bind and unbind is in the organisation's own log, against whoever made it.
+    let connection = database.get().await.expect("connection");
+    let recorded: Vec<(String, String, String)> = connection
+        .query(
+            "SELECT action, subject, actor_kind FROM audit_log
+             WHERE tenant_id = $1::text::uuid AND action LIKE 'teams_line.%'
+             ORDER BY id",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("audit")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    let entry =
+        |action: &str, subject: &str| (action.to_owned(), subject.to_owned(), "user".to_owned());
+    assert_eq!(
+        recorded,
+        vec![
+            entry("teams_line.bound", "251 +15550102"),
+            entry("teams_line.bound", "252 +15550103"),
+            entry("teams_line.bound", "251 +15550109"),
+            entry("teams_line.unbound", "252 +15550103"),
+        ]
+    );
+
+    // The database refuses a number that is not E.164, while the same statement with one goes through.
+    let refused = connection
+        .execute(
+            "UPDATE teams_lines SET number = '5550109' WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await;
+    assert!(refused.is_err(), "the table took a local number");
+    connection
+        .execute(
+            "UPDATE teams_lines SET number = '+15550110' WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("an E.164 number the CHECK takes");
+    drop(connection);
+
+    // Deleting an extension takes its Teams line with it, and only its own organisation's.
+    extensions::delete(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("delete");
+    assert!(
+        teams::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert_eq!(
+        teams::list(database, &tenant)
+            .await
+            .expect("list")
+            .iter()
+            .map(|line| line.extension.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["251".to_owned()]
+    );
+    test.finish().await.expect("cleanup");
 }

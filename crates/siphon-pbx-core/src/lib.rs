@@ -70,6 +70,7 @@ pub mod siphon_sip_reload;
 #[cfg(any(test, feature = "postgres-tests"))]
 pub mod smtp_sink;
 pub mod system;
+pub mod teams;
 pub mod tenants;
 #[cfg(feature = "postgres-tests")]
 pub mod testing;

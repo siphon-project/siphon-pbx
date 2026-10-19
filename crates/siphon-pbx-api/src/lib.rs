@@ -176,6 +176,9 @@ pub struct AppState {
     /// What places a call an API token asks for: the live adapter, which holds the control plane. `None`
     /// where this process takes no calls, and then asking for one is refused as unavailable.
     pub originate: Option<Arc<dyn siphon_pbx_core::originate::Originate>>,
+    /// The deployment as a Microsoft Teams Direct Routing SBC, which is what makes the gateway route serve
+    /// Microsoft's proxies as the `teams` group. Off unless an SBC FQDN is configured.
+    pub teams: Arc<siphon_pbx_core::config::TeamsConfig>,
 }
 
 /// The whole application: API, UI and the middleware around them.

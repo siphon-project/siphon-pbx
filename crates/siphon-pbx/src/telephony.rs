@@ -36,9 +36,11 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
-use siphon_pbx_core::config::DEFAULT_CONTROL_APP;
+use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, TeamsConfig};
 use siphon_pbx_core::instances::NodeId;
-use siphon_pbx_core::siphon_sip::{Telephony, render};
+use siphon_pbx_core::siphon_sip::{
+    TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, render,
+};
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
 /// the namespace it runs in.
@@ -93,13 +95,14 @@ const INTERNAL_PORT: u16 = 8080;
 /// from its own container.
 ///
 /// Sharing the phone's port is deliberate here and is why it stays. siphon-sip writes the port it
-/// **bound** into the Contact and Record-Route it hands a phone (`advertise` sets the host only), so a
-/// hop on a port of its own tells a phone to send in-dialog requests somewhere the proxy does not
-/// listen. On the compose network the proxy and this hop are in different namespaces, so the same
-/// number is free on both and the phone is told a port that is actually served. A stack on the host's
-/// own namespace has no such luxury — there the proxy holds that port — so it overrides the variable
-/// below, and accepts that a phone can only reach this hop by reusing the connection its ring arrived
-/// on (upstream P23 asks for an advertised port so that compromise can go away).
+/// **bound** into the Contact and Record-Route it hands a phone unless the listener's `advertise` names
+/// another, so a hop on a port of its own, advertising none, tells a phone to send in-dialog requests
+/// somewhere the proxy does not listen. On the compose network the proxy and this hop are in different
+/// namespaces, so the same number is free on both and the phone is told a port that is actually served.
+/// A stack on the host's own namespace has no such luxury — there the proxy holds that port — so it
+/// overrides the variable below, and accepts that a phone can only reach this hop by reusing the
+/// connection its ring arrived on. siphon-sip 1.15.0 takes a port in `advertise` (upstream P23), which is
+/// what would let that compromise go; this hop does not render one yet.
 const TLS_LISTEN: &str = "0.0.0.0:5061";
 /// What overrides it.
 const TLS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_LISTEN";
@@ -145,7 +148,9 @@ pub enum Written {
 /// brand's SIP product as the database holds it, `None` when it could not be read (see [`sip_product`]).
 /// `isc_application_server` is whether an S-CSCF hands this PBX calls on ISC, which keeps the IMS headers
 /// on the responses relayed back to it (`Telephony::isc_application_server`). `node_id` is the siphon-pbx
-/// node this siphon-sip belongs to, which it claims to the media engine (`Telephony::node_id`).
+/// node this siphon-sip belongs to, which it claims to the media engine (`Telephony::node_id`). `teams` is
+/// the deployment as a Microsoft Teams Direct Routing SBC, which renders nothing unless it names an SBC
+/// FQDN (see [`teams_sbc`]).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
@@ -158,6 +163,7 @@ pub fn init(
     stored_sip_product: Option<String>,
     isc_application_server: bool,
     node_id: &NodeId,
+    teams: &TeamsConfig,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
@@ -222,6 +228,7 @@ pub fn init(
         sip_product: sip_product(stored_sip_product),
         isc_application_server,
         node_id: node_id.clone(),
+        teams: teams_sbc(namespace, teams),
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -268,6 +275,8 @@ pub fn init(
 /// `SIPHON_PBX_TELEPHONY_ADDRESS`. The ports never move — they are a topology this repository owns, and
 /// one listener moved without the peer that talks to it is a configuration that cannot work.
 pub struct Namespace {
+    /// The address SIP binds, without a port: the Teams listener binds it too, on its own port.
+    sip_bind: String,
     sip_listen: String,
     metrics_listen: String,
     control_listen: String,
@@ -281,6 +290,7 @@ impl Namespace {
     /// The addresses `sip_bind` and `address` give, with this stack's ports on them.
     fn new(sip_bind: &str, address: &str) -> Self {
         Self {
+            sip_bind: sip_bind.to_owned(),
             sip_listen: socket_address(sip_bind, SIP_PORT),
             metrics_listen: socket_address(sip_bind, METRICS_PORT),
             control_listen: socket_address(address, CONTROL_PORT),
@@ -303,6 +313,31 @@ impl Namespace {
             &configured_address(TELEPHONY_ADDRESS_VARIABLE, TELEPHONY_ADDRESS),
         )
     }
+}
+
+/// The Teams SBC siphon-sip is rendered as, or `None` when the deployment is not one.
+///
+/// The listener binds the address SIP binds (`SIPHON_PBX_SIP_BIND`), on the Teams port, because Microsoft
+/// reaches it from outside exactly as a carrier reaches 5060; it is published by the Teams compose layer,
+/// directly and not through the TLS proxy. The certificate is read from the directory the operator names,
+/// under the names certbot writes. The configuration was checked when it was loaded, so an enabled one
+/// names its directory; one built without a directory renders nothing rather than a listener siphon-sip
+/// would refuse to start with.
+pub fn teams_sbc(namespace: &Namespace, teams: &TeamsConfig) -> Option<TeamsSbc> {
+    let fqdn = teams.sbc_fqdn()?;
+    let directory = teams.certificate_dir.as_ref()?;
+    Some(TeamsSbc {
+        listen: socket_address(&namespace.sip_bind, teams.port),
+        fqdn,
+        port: teams.port,
+        certificate: directory.join(TEAMS_CERTIFICATE_FILE).display().to_string(),
+        private_key: directory.join(TEAMS_PRIVATE_KEY_FILE).display().to_string(),
+        signalling_networks: teams
+            .signalling_networks()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    })
 }
 
 /// The address `variable` names, or `default` when it names none.
@@ -558,6 +593,7 @@ mod tests {
                 None,
                 false,
                 &NodeId::default(),
+                &TeamsConfig::default(),
             ),
             Ok(Written::Created)
         );
@@ -582,6 +618,7 @@ mod tests {
             None,
             false,
             &node,
+            &TeamsConfig::default(),
         )
         .expect("init");
         assert!(
@@ -631,7 +668,89 @@ mod tests {
             sip_product: "SIPhon PBX".to_owned(),
             isc_application_server: false,
             node_id: NodeId::default(),
+            teams: None,
         }
+    }
+
+    /// A deployment that is a Teams SBC, as the process configuration would load it.
+    fn teams_config() -> TeamsConfig {
+        TeamsConfig {
+            sbc_fqdn: Some("sbc.example.com".to_owned()),
+            certificate_dir: Some(std::path::PathBuf::from("/etc/siphon/teams")),
+            ..TeamsConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_teams_sbc_reaches_the_rendered_file_on_the_sip_bind_address_and_the_teams_port() {
+        // The listener cannot appear unless the configuration travelled the whole way from the caller to
+        // the file siphon-sip reads; what it says is asserted where the document is built, in `siphon_sip`.
+        let scratch = Scratch::new("teams").with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::new("192.0.2.30", "127.0.0.1"),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            &NodeId::default(),
+            &teams_config(),
+        )
+        .expect("init");
+        let written = scratch.written();
+        assert!(
+            written.contains("advertise: sbc.example.com:5068"),
+            "{written}"
+        );
+        let expected = render(&Telephony {
+            sip_listen: "192.0.2.30:5060".to_owned(),
+            metrics_listen: "192.0.2.30:8888".to_owned(),
+            teams: Some(TeamsSbc {
+                listen: "192.0.2.30:5068".to_owned(),
+                fqdn: "sbc.example.com".to_owned(),
+                port: 5068,
+                certificate: "/etc/siphon/teams/fullchain.pem".to_owned(),
+                private_key: "/etc/siphon/teams/privkey.pem".to_owned(),
+                signalling_networks: vec![
+                    "52.112.0.0/14".to_owned(),
+                    "52.120.0.0/14".to_owned(),
+                    "2603:1063:400::/40".to_owned(),
+                ],
+            }),
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_deployment_that_names_no_sbc_renders_no_teams_listener() {
+        // Every other Teams setting on, the FQDN off: still nothing, because the FQDN is what enables it.
+        let scratch = Scratch::new("teams-none").with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            &NodeId::default(),
+            &TeamsConfig {
+                sbc_fqdn: None,
+                ..teams_config()
+            },
+        )
+        .expect("init");
+        let written = scratch.written();
+        assert!(!written.contains("advertise:"), "{written}");
+        assert!(!written.contains("teams"), "{written}");
+        assert_eq!(written, render(&rendered_telephony()).expect("render"));
     }
 
     #[cfg(unix)]
@@ -650,6 +769,7 @@ mod tests {
             None,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -678,6 +798,7 @@ mod tests {
             None,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect("init");
         assert!(
@@ -714,6 +835,7 @@ mod tests {
             None,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -749,6 +871,7 @@ mod tests {
                 None,
                 false,
                 &NodeId::default(),
+                &TeamsConfig::default(),
             )
             .expect("init");
             let written = scratch.written();
@@ -773,6 +896,7 @@ mod tests {
             None,
             true,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -802,6 +926,7 @@ mod tests {
             None,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -826,6 +951,7 @@ mod tests {
             stored,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect("init");
         scratch.written()
@@ -949,6 +1075,7 @@ mod tests {
             None,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1062,6 +1189,7 @@ mod tests {
                 None,
                 false,
                 &NodeId::default(),
+                &TeamsConfig::default(),
             ),
             Ok(Written::Created)
         );
@@ -1077,6 +1205,7 @@ mod tests {
                 None,
                 false,
                 &NodeId::default(),
+                &TeamsConfig::default(),
             ),
             Ok(Written::Unchanged)
         );
@@ -1094,6 +1223,7 @@ mod tests {
                 None,
                 false,
                 &NodeId::default(),
+                &TeamsConfig::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1110,6 +1240,7 @@ mod tests {
                 None,
                 false,
                 &NodeId::default(),
+                &TeamsConfig::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1137,6 +1268,7 @@ mod tests {
             None,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -1159,6 +1291,7 @@ mod tests {
                     None,
                     false,
                     &NodeId::default(),
+                    &TeamsConfig::default(),
                 )
                 .is_err(),
                 "{address:?}"
@@ -1181,6 +1314,7 @@ mod tests {
             None,
             false,
             &NodeId::default(),
+            &TeamsConfig::default(),
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

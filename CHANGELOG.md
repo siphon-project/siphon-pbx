@@ -146,6 +146,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   (a new `token` field on each entry), and every refusal of a known token is recorded as
   `operator_token.refused`. A token request with no cookie and no `Origin` needs no `X-Requested-With`; with
   either, it is treated as a browser's. Migration 0059 is expanding.
+- **A deployment can be configured as a Microsoft Teams Direct Routing SBC, and an extension bound to a
+  Teams user. Calls through Teams are not handled yet; they are the next change.** With the new
+  `docker-compose.teams.yml` layer and `SIPHON_PBX_TEAMS_SBC_FQDN` and `SIPHON_PBX_TEAMS_CERTIFICATE_DIR`
+  set, siphon-sip gets a second TLS listener on `SIPHON_PBX_TEAMS_PORT` (default 5068) advertising the SBC
+  FQDN and taking no PROXY header, the SBC certificate for the FQDN and every subdomain of it (and as its
+  client certificate), Microsoft's signalling ranges exempt from the abuse controls
+  (`SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS`), and Microsoft's three proxies as a `teams` gateway group probed
+  with OPTIONS from the SBC FQDN. An operator gives an organisation a subdomain label, unique across the
+  deployment, which makes it the derived trunk `<label>.<base>`; an organisation's administrator binds an
+  extension to a Teams user's E.164 number, unique within the organisation. Neither has a page or a route
+  yet. Without the layer nothing changes, and the proxied TLS listener phones reach is unchanged with it.
+  Migration 0066 is expanding.
 - **New organisations can start with a flow that hands every call to the operator's voice bot.** An operator
   setting, off by default: `default_flow_for_new_organisations` on the console's Voice bot page, in the
   operator API's voice-bot body, and as an optional key in `voice-bot.yaml` (left out keeps the value).

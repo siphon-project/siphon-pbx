@@ -36,6 +36,7 @@ VOICE = ["docker-compose.voice.yml"]
 HOST = ["docker-compose.host.yml"]
 TLS_HOST = ["docker-compose.tls-host.yml"]
 VOICE_HOST = ["docker-compose.voice-host.yml"]
+TEAMS = ["docker-compose.teams.yml"]
 
 # Every combination the layers' own headers document, in the order they document.
 PUBLISHED = {
@@ -43,18 +44,34 @@ PUBLISHED = {
     "telephony+tls": BASE + TLS,
     "telephony+voice": BASE + VOICE,
     "telephony+voice+tls": BASE + VOICE + TLS,
+    "telephony+teams": BASE + TEAMS,
+    "telephony+teams+tls": BASE + TEAMS + TLS,
 }
 HOST_NAMESPACE = {
     "telephony+host": BASE + HOST,
     "telephony+tls+host": BASE + TLS + HOST + TLS_HOST,
     "telephony+voice+host": BASE + VOICE + HOST + VOICE_HOST,
     "telephony+voice+tls+host": BASE + VOICE + TLS + HOST + TLS_HOST + VOICE_HOST,
+    "telephony+teams+host": BASE + TEAMS + HOST,
 }
 
-# The two variables the layers refuse to load without. Documentation values: nothing starts.
+TEAMS_VARIABLES = [
+    "SIPHON_PBX_TEAMS_SBC_FQDN",
+    "SIPHON_PBX_TEAMS_CERTIFICATE_DIR",
+    "SIPHON_PBX_TEAMS_PORT",
+    "SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS",
+    "SIPHON_PBX_TEAMS_PROXIES",
+]
+# Documentation values for the Teams layer, which refuses to load without the first two.
+TEAMS_CERTIFICATE_DIR = "/etc/letsencrypt/live/sbc.example.com"
+
+# The variables the layers refuse to load without. Documentation values: nothing starts. The last two are
+# the Teams layer's, which every other layer reads neither of.
 LAYER_ENVIRONMENT = {
     "SIPHON_PBX_SIP_ADDRESS": "192.0.2.10",
     "SIPHON_PBX_PUBLIC_URL": "https://pbx.example.com",
+    "SIPHON_PBX_TEAMS_SBC_FQDN": "sbc.example.com",
+    "SIPHON_PBX_TEAMS_CERTIFICATE_DIR": TEAMS_CERTIFICATE_DIR,
 }
 
 HAVE_DOCKER = shutil.which("docker") is not None
@@ -68,6 +85,9 @@ def config(files):
         command += ["-f", str(DEPLOY / name)]
     command += ["config", "--format", "json"]
     environment = dict(os.environ)
+    # The rest of the Teams variables are cleared, so a caller's own cannot change what is asserted.
+    for name in TEAMS_VARIABLES:
+        environment.pop(name, None)
     environment.update(LAYER_ENVIRONMENT)
     # So the voice-runtime's build context is not resolved against a variable the caller happens to set.
     environment.pop("COMPOSE_FILE", None)
@@ -219,6 +239,52 @@ class Layers(unittest.TestCase):
                     merged["services"]["voice-runtime"]["image"],
                     f"siphon-pbx-voice-runtime:{run}",
                 )
+
+    def test_no_service_hears_of_teams_without_the_teams_layer(self):
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            if "teams" in label:
+                continue
+            project = self.load(label, files)
+            for name, service in project["services"].items():
+                with self.subTest(layers=label, service=name):
+                    environment = service.get("environment") or {}
+                    self.assertFalse(
+                        [variable for variable in environment if variable.startswith("SIPHON_PBX_TEAMS_")]
+                    )
+
+    def test_the_teams_layer_configures_both_readers_publishes_the_port_and_mounts_the_certificate(self):
+        project = self.load("telephony+teams", BASE + TEAMS)
+        services = project["services"]
+        # The positive control for the test above: with the layer, both readers get the same settings.
+        for name in ["init-telephony", "siphon-pbx"]:
+            environment = services[name]["environment"]
+            with self.subTest(service=name):
+                self.assertEqual(environment["SIPHON_PBX_TEAMS_SBC_FQDN"], "sbc.example.com")
+                self.assertEqual(
+                    environment["SIPHON_PBX_TEAMS_CERTIFICATE_DIR"], TEAMS_CERTIFICATE_DIR
+                )
+                self.assertEqual(environment["SIPHON_PBX_TEAMS_PORT"], "5068")
+        published = [
+            (port.get("published"), port.get("target"), port.get("protocol"))
+            for port in services["telephony-net"].get("ports") or []
+        ]
+        self.assertIn(("5068", 5068, "tcp"), published)
+        mounts = [
+            (volume.get("source"), volume.get("target"), volume.get("read_only"))
+            for volume in services["siphon-sip"].get("volumes") or []
+        ]
+        self.assertIn((TEAMS_CERTIFICATE_DIR, TEAMS_CERTIFICATE_DIR, True), mounts)
+
+    def test_the_host_layer_after_the_teams_layer_publishes_no_teams_port(self):
+        # There siphon-sip binds the Teams port on the machine itself, so a publication would have Docker's
+        # proxy take it first. The control is the published shape above, which does publish it.
+        project = self.load("telephony+teams+host", BASE + TEAMS + HOST)
+        self.assertEqual(project["services"]["telephony-net"].get("ports") or [], [])
+        self.assertEqual(project["services"]["siphon-sip"].get("network_mode"), "host")
+        self.assertEqual(
+            project["services"]["init-telephony"]["environment"]["SIPHON_PBX_TEAMS_SBC_FQDN"],
+            "sbc.example.com",
+        )
 
 
 class Override(unittest.TestCase):

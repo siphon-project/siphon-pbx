@@ -757,11 +757,23 @@ fn unauthorized() -> Response {
 /// One carrier siphon-sip may place a call out through, in the shape its gateway source reads
 /// (`docs/reference/gateway-api.md`). A destination linked to an outbound registration answers the
 /// carrier's `401`/`407` with that registration's credential, so a trunk's secret is defined once.
+///
+/// The `priority` and `probe*` fields are written only where they are set, which is the Teams group alone,
+/// so a trunk's row is exactly what it was before they existed. siphon-sip takes each `probe*` field for the
+/// whole group from the first row that carries it, and lower `priority` is tried first.
 #[derive(Debug, Serialize)]
 struct GatewayRow {
     group: String,
     uri: String,
     transport: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_interval_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_from_domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -769,6 +781,38 @@ struct GatewayRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     registers: Option<String>,
     enabled: bool,
+}
+
+/// How often siphon-sip probes Microsoft's proxies with OPTIONS, in seconds: once a minute, which keeps the
+/// carrier trunk marked healthy on Microsoft's side, rather than siphon-sip's default of 30. The interval
+/// Microsoft actually requires is one of the things to confirm on a trial tenant before release.
+const TEAMS_PROBE_INTERVAL_SECS: u32 = 60;
+
+/// Microsoft's SIP proxies as one group, in Microsoft's order: `sip`, then `sip2`, then `sip3`, each over
+/// TLS and probed with an OPTIONS whose From names the SBC's FQDN, which is the carrier trunk Microsoft
+/// knows this SBC by. Empty unless the deployment is a Teams SBC.
+fn teams_gateways(teams: &siphon_pbx_core::config::TeamsConfig) -> Vec<GatewayRow> {
+    let Some(fqdn) = teams.sbc_fqdn() else {
+        return Vec::new();
+    };
+    teams
+        .proxies()
+        .into_iter()
+        .zip(1u32..)
+        .map(|(proxy, priority)| GatewayRow {
+            group: siphon_pbx_core::config::TEAMS_GATEWAY_GROUP.to_owned(),
+            uri: format!("sip:{}:{};transport=tls", proxy.host, proxy.port),
+            transport: "tls".to_owned(),
+            priority: Some(priority),
+            probe: Some(true),
+            probe_interval_secs: Some(TEAMS_PROBE_INTERVAL_SECS),
+            probe_from_domain: Some(fqdn.clone()),
+            username: None,
+            password: None,
+            registers: None,
+            enabled: true,
+        })
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -799,12 +843,16 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
             return unavailable();
         }
     };
-    let gateways = trunks
+    let mut gateways: Vec<GatewayRow> = trunks
         .into_iter()
         .map(|trunk| GatewayRow {
             group: trunk.id.to_string(),
             uri: format!("sip:{}:{}", trunk.host, trunk.port),
             transport: trunk.transport.as_str().to_owned(),
+            priority: None,
+            probe: None,
+            probe_interval_secs: None,
+            probe_from_domain: None,
             // A destination that registers takes its credential from that registration; one that does
             // not carries its own. Both forms answer a challenge.
             username: trunk
@@ -821,6 +869,8 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
             enabled: true,
         })
         .collect();
+    // After the trunks, so a trunk's group keeps its place whatever this deployment is.
+    gateways.extend(teams_gateways(&state.teams));
     axum::Json(GatewayList {
         version: CONTRACT_VERSION,
         gateways,

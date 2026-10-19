@@ -247,6 +247,49 @@ handed over (a call in over a trunk rings its phones registered here), a divert 
 still leaves through the flow's trunks, and transfers, queues, presence and voice AI are not wired for
 IMS lines. It needs siphon-sip with a route set on a `dial` and a `route` target.
 
+### With Microsoft Teams
+
+siphon-pbx can be a Microsoft Teams Direct Routing SBC for several organisations at once, so an extension
+can belong to a Teams user. **This release configures the SBC and stores who is who; it does not handle a
+call through Teams yet.** Calls in both directions are the next change.
+
+- **One SBC, a derived trunk per organisation.** The deployment has one SBC FQDN, the base
+  (`SIPHON_PBX_TEAMS_SBC_FQDN`), which is the carrier trunk Microsoft probes with OPTIONS. An operator gives
+  each organisation a subdomain label (`tenants.teams_label`, migration 0066), unique across the deployment,
+  and that organisation is the derived trunk `<label>.<base>` in its own Teams tenant. Microsoft finds the
+  customer tenant by the FQDN in the Contact of the SBC's INVITE, never by number, so that FQDN is also what
+  places a call from Teams in an organisation. The label is the operator's because it has to be in DNS and
+  in the certificate, neither of which an organisation controls.
+- **Teams lines.** An organisation's own administrator binds an extension to the E.164 number of a Teams
+  user (`teams_lines`, migration 0066). The number is unique within the organisation, not across the
+  deployment: the organisation is already known from the FQDN, so a number only has to say which of its
+  extensions a Teams user is. That is why the administrator may bind it, where an IMS identity is the
+  operator's.
+- **A listener of its own.** siphon-sip is rendered with a second TLS listener on `SIPHON_PBX_TEAMS_PORT`
+  (default 5068, the carrier trunk's `-SIPSignalingPort`), advertising `<base>:<port>` (siphon-sip takes a
+  port in `advertise` from 1.15.0). It is published directly by `docker-compose.teams.yml`, not through the
+  TLS proxy: the proxy's certificates are the wrong ones and its PROXY hop would hide Microsoft's address.
+  It takes no PROXY header. The proxied listener phones reach is unchanged.
+- **The certificate.** One certificate for `<base>` and `*.<base>`, both named: a wildcard covers exactly
+  one label, so it does not cover the base the OPTIONS use. It is served by SNI for those names, leaving the
+  internal certificate the default for the proxy's hop, and presented as siphon-sip's client certificate
+  when Microsoft asks for one. That client certificate is global in siphon-sip, so a TLS trunk that asked
+  for one would be shown it too. siphon-sip reloads it when the files are replaced. A Let's Encrypt
+  certificate works in practice and is not one Microsoft lists as supported.
+- **Microsoft's addresses.** `52.112.0.0/14`, `52.120.0.0/14` and `2603:1063:400::/40` by default
+  (`SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS`), exempt from the abuse controls for the reason a carrier is:
+  Microsoft never presents a digest, so it could never clear a score.
+- **Microsoft's proxies.** `sip`, `sip2` and `sip3.pstnhub.microsoft.com:5061` are served to siphon-sip
+  over the internal gateway route as the `teams` group, in that order, over TLS, and probed with OPTIONS
+  once a minute from `<base>`.
+- **Media.** Rendered profiles for the next change: toward Teams, SDES-SRTP with the caller answered in its
+  own transport; from Teams out through a plain trunk, the carrier offered plain RTP and Teams answered in
+  SRTP. No ICE, no DTLS, no media bypass.
+
+To confirm on a Microsoft 365 trial tenant before release: that Microsoft's INVITE names the derived-trunk
+FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted, and
+Microsoft's real SDP.
+
 ### What siphon-sip still needs
 
 siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's

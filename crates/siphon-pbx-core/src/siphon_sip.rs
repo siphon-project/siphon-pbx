@@ -158,6 +158,66 @@ pub const VOICE_BOT_PROFILE: &str = "voice_bot";
 /// [`PHONE_ANCHOR_PROFILE`] and [`PHONE_TO_TRUNK_PROFILE`] already make.
 pub const PHONE_VOICE_BOT_PROFILE: &str = "phone_voice_bot";
 
+/// The profile a ring toward a Microsoft Teams user is dialled with when the caller is **not** one of the
+/// organisation's own phones, and a call from a Teams user out through a trunk that takes SDES-SRTP: used
+/// by the Teams ring and dial in the calls change, rendered only when the deployment is a Teams SBC
+/// ([`Telephony::teams`]).
+///
+/// Teams is offered SDES-SRTP (`RTP/SAVP`), which Direct Routing requires, with no ICE and no DTLS: media
+/// bypass is not used, so Microsoft's media processors terminate the media and take plain SDES. The caller
+/// is answered in **whatever transport it offered** rather than in a fixed one, which is the difference from
+/// [`TRUNK_SRTP_PROFILE`]: a call out answers its caller plain RTP, and a ring toward an extension has never
+/// downgraded a phone that asked for SRTP, so a ring that happens to reach Teams must not either.
+///
+/// Teams' half takes no source hint: Microsoft's media processors send from the address their SDP names,
+/// and their SIP arrives from different hosts (the proxies), so the address the signalling came from would
+/// be a wrong guess where the SDP is a fact. The same judgement a carrier gets.
+pub const TEAMS_PROFILE: &str = "teams";
+
+/// [`TEAMS_PROFILE`] for a caller that is one of the organisation's own phones, behind NAT: the caller's
+/// half carries the source hint, as [`PHONE_TO_TRUNK_PROFILE`]'s does and for the same reason. Used by the
+/// Teams ring and dial in the calls change, rendered only when the deployment is a Teams SBC.
+pub const PHONE_TO_TEAMS_PROFILE: &str = "phone_to_teams";
+
+/// The profile a call **from** a Teams user out through a plain-RTP trunk is dialled with: the carrier is
+/// offered `RTP/AVP` exactly as [`TRUNK_PROFILE`] offers it, and Teams is answered in the transport it
+/// offered, which is SDES-SRTP. Used by the Teams dial out in the calls change, rendered only when the
+/// deployment is a Teams SBC.
+///
+/// It exists because [`TRUNK_PROFILE`] answers its caller plain RTP, which Teams refuses. Neither half takes
+/// a source hint: both parties signal an address their media really leaves.
+///
+/// There is no SRTP twin, deliberately: a call from Teams out through a trunk that takes SDES-SRTP is
+/// [`TEAMS_PROFILE`] field for field (SRTP offered, the caller answered in its own transport, no hint on
+/// either half), and a second name for the same profile would be two things to keep in step.
+pub const TEAMS_TO_TRUNK_PROFILE: &str = "teams_to_trunk";
+
+/// Where siphon-sip finds the Teams SBC certificate inside the directory the operator names
+/// (`config::TeamsConfig::certificate_dir`): the names certbot writes into a `live/<name>` directory.
+pub const TEAMS_CERTIFICATE_FILE: &str = "fullchain.pem";
+/// The private key beside [`TEAMS_CERTIFICATE_FILE`].
+pub const TEAMS_PRIVATE_KEY_FILE: &str = "privkey.pem";
+
+/// The deployment as a Microsoft Teams Direct Routing SBC, as siphon-sip has to be told it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsSbc {
+    /// Where the Teams listener binds, an address and a port: published directly, not through the TLS
+    /// proxy, whose certificates are the wrong ones and whose PROXY hop would put the proxy's address where
+    /// Microsoft's has to be.
+    pub listen: String,
+    /// The SBC's base FQDN, the carrier trunk: what every Via, Record-Route and Contact on this listener
+    /// names, and the name the certificate covers with every subdomain of it.
+    pub fqdn: String,
+    /// The port Microsoft reaches the listener on, advertised with the FQDN. The same as the one `listen`
+    /// binds in the compose stack, written out so a published port that differs can still be advertised.
+    pub port: u16,
+    /// The SBC certificate chain and its key, as file paths siphon-sip reads.
+    pub certificate: String,
+    pub private_key: String,
+    /// The networks Microsoft's SIP proxies send from, as CIDRs: exempt from the abuse controls.
+    pub signalling_networks: Vec<String>,
+}
+
 /// What siphon-pbx sets in siphon-sip's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telephony {
@@ -208,8 +268,9 @@ pub struct Telephony {
     ///
     /// On the compose network the proxy reaches it across the bridge, so it binds every interface, **on
     /// the same port a phone dials** — siphon-sip writes the port it bound into the Contact and
-    /// Record-Route it hands the phone (`advertise` sets the host only), so a port of its own would name
-    /// one the proxy does not serve. Being in separate namespaces, the number is free on both sides. On
+    /// Record-Route it hands the phone unless the listener's `advertise` names another (it takes a port
+    /// since 1.15.0; this listener renders none), so a port of its own would name one the proxy does not
+    /// serve. Being in separate namespaces, the number is free on both sides. On
     /// the host's own namespace the proxy is the same machine and holds that port, so this binds
     /// loopback on a port of its own and the phone can reach it only by reusing the connection its ring
     /// arrived on; the proxy's upstream must be overridden to match.
@@ -293,6 +354,9 @@ pub struct Telephony {
     /// distinct between nodes, which is what a node id is; its default keeps the value every release before
     /// node ids rendered (see [`crate::instances::NodeId`]). Already checked, so it is written as it is.
     pub node_id: crate::instances::NodeId,
+    /// The deployment as a Microsoft Teams Direct Routing SBC, when it is one. `None` renders exactly the
+    /// file a PBX without Teams always had. See [`TeamsSbc`].
+    pub teams: Option<TeamsSbc>,
 }
 
 /// Why siphon-sip's configuration could not be rendered.
@@ -326,6 +390,14 @@ pub enum RenderError {
     NoAdminToken,
     #[error("the SIP product {value:?} is not one siphon-sip may call itself: {reason}")]
     SipProduct { value: String, reason: String },
+    #[error(
+        "the Teams SBC FQDN {value:?} cannot be advertised on the Teams listener: {reason}. Give the name alone, as Microsoft reaches it and its certificate covers it"
+    )]
+    TeamsFqdn { value: String, reason: &'static str },
+    #[error(
+        "the Teams signalling network \"{value}\" is not a usable CIDR: siphon-sip would drop it from its exemptions without a word, so Microsoft's proxies would be scored like strangers"
+    )]
+    TeamsNetwork { value: String },
 }
 
 /// Why siphon-sip would refuse `value` as its `advertised_address`, or `None` if it would take it.
@@ -741,7 +813,7 @@ const LIVENESS_DEREG_MODE: &str = "local_only";
 #[derive(Serialize)]
 struct Document<'a> {
     listen: Listen<'a>,
-    tls: TlsServer,
+    tls: TlsServer<'a>,
     domain: Domain<'a>,
     advertised_address: &'a str,
     script: Script<'a>,
@@ -1040,10 +1112,19 @@ struct Listen<'a> {
 /// outside `proxy_protocol.from`, and one from inside it that does not begin with a header, are both
 /// dropped at accept, and neither scores a ban — siphon-sip's deliberate choice, since a second front
 /// nobody listed is likelier than an attack and banning your own ingress is the worse outage.
+///
+/// **The Teams listener is the other shape of this entry** ([`TeamsSbc`]): no `proxy_protocol`, because
+/// Microsoft connects to it directly and its own address is the one that has to be judged, and an
+/// `advertise` of the SBC FQDN with its port, because that FQDN is what Microsoft expects in every header
+/// this listener writes. siphon-sip takes the port in `advertise` from 1.15.0 on
+/// (`config::listen::AdvertisedAddress`); before that it set the host only.
 #[derive(Serialize)]
 struct TlsListener<'a> {
     address: &'a str,
-    proxy_protocol: ProxyProtocol<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advertise: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_protocol: Option<ProxyProtocol<'a>>,
 }
 
 /// Who may assert a phone's address on the hop: mandatory, no default, and no inheritance from
@@ -1055,10 +1136,34 @@ struct ProxyProtocol<'a> {
 }
 
 /// The certificate `listen.tls` presents. siphon-sip reads both as file paths. See [`TLS_CERTIFICATE`].
+///
+/// The internal certificate stays the default, served to every client whose server name matches no entry
+/// in `certificates` — which is what the proxy's hop is. A Teams SBC adds one entry, for its FQDN and every
+/// subdomain of it, and the same pair as the client certificate siphon-sip presents when Microsoft's proxy
+/// asks for one on an outbound connection. **That client certificate is global** in siphon-sip: a TLS trunk
+/// that asks for one is shown the SBC certificate too. No such trunk is configured through this PBX, and a
+/// trunk that did ask would otherwise be shown nothing.
 #[derive(Serialize)]
-struct TlsServer {
+struct TlsServer<'a> {
     certificate: &'static str,
     private_key: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    certificates: Vec<SniCertificate<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_certificate: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_private_key: Option<&'a str>,
+}
+
+/// A certificate selected by the server name a client sends (siphon-sip's `SniCertificate`). A name of
+/// the form `*.<base>` matches exactly one label, as RFC 6125 section 6.4.3 says, so the base itself is
+/// named beside it: Microsoft's OPTIONS and the carrier trunk use the base, and every customer's derived
+/// trunk uses a subdomain of it.
+#[derive(Serialize)]
+struct SniCertificate<'a> {
+    server_names: Vec<String>,
+    certificate: &'a str,
+    private_key: &'a str,
 }
 
 #[derive(Serialize)]
@@ -1523,15 +1628,34 @@ const CALLER_ANSWER_TRANSPORT: &str = "RTP/AVP";
 /// hole. See [`TRUNK_PROFILE`], [`TRUNK_SRTP_PROFILE`], [`PHONE_TO_TRUNK_PROFILE`],
 /// [`PHONE_TO_TRUNK_SRTP_PROFILE`].
 fn carrier_profile(carrier_transport: &'static str, caller_source_hint: bool) -> MediaProfile {
-    let flags = |transport: &'static str, received_from: bool| NgFlags {
+    dial_profile(
+        carrier_transport,
+        Some(CALLER_ANSWER_TRANSPORT),
+        caller_source_hint,
+    )
+}
+
+/// A dial whose dialled party is offered `dialled_transport` and whose caller is answered in
+/// `caller_transport`, or in the transport it offered when that is `None`.
+///
+/// [`carrier_profile`] is this with the caller answered plain RTP. The Teams profiles are this with the
+/// caller answered in its own transport: toward Teams so a phone that asked for SRTP keeps it, and from
+/// Teams so Teams, which requires SRTP, is answered in it. The source hints and the absence of a gate flag
+/// are [`carrier_profile`]'s, for its reasons. See [`TEAMS_PROFILE`] and [`TEAMS_TO_TRUNK_PROFILE`].
+fn dial_profile(
+    dialled_transport: &'static str,
+    caller_transport: Option<&'static str>,
+    caller_source_hint: bool,
+) -> MediaProfile {
+    let flags = |transport: Option<&'static str>, received_from: bool| NgFlags {
         replace: vec!["origin", "session-connection"],
-        transport_protocol: Some(transport),
+        transport_protocol: transport,
         received_from,
         ..NgFlags::QUIET
     };
     MediaProfile {
-        offer: flags(carrier_transport, caller_source_hint),
-        answer: flags(CALLER_ANSWER_TRANSPORT, false),
+        offer: flags(Some(dialled_transport), caller_source_hint),
+        answer: flags(caller_transport, false),
     }
 }
 
@@ -1693,6 +1817,15 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if let Some(key) = apiban_api_key {
         fields.push(("APIBAN key", key));
     }
+    if let Some(teams) = &telephony.teams {
+        fields.push(("Teams listen address", &teams.listen));
+        fields.push(("Teams SBC FQDN", &teams.fqdn));
+        fields.push(("Teams certificate", &teams.certificate));
+        fields.push(("Teams private key", &teams.private_key));
+        for cidr in &teams.signalling_networks {
+            fields.push(("Teams signalling network", cidr));
+        }
+    }
     // A trunk's own values are not checked here any more: none of them enters this file. They travel
     // to siphon-sip as JSON over the registrant route, where `${` is an ordinary two characters. The
     // trunks table still refuses it in a username or a realm, which are the two that also reach a SIP
@@ -1756,6 +1889,118 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             exempt_networks.push(cidr);
         }
     }
+    // Microsoft's proxies after the trunks, exempt for a carrier's reason: they never present a digest, so
+    // they could never clear a score. Unlike a trunk network a bad one is refused rather than dropped,
+    // because these come from the deployment's own configuration and a dropped one would read as working.
+    if let Some(teams) = &telephony.teams {
+        if let Some(reason) = advertised_address_fault(&teams.fqdn) {
+            return Err(RenderError::TeamsFqdn {
+                value: teams.fqdn.clone(),
+                reason,
+            });
+        }
+        if teams.fqdn.parse::<std::net::IpAddr>().is_ok() || teams.fqdn.starts_with('[') {
+            return Err(RenderError::TeamsFqdn {
+                value: teams.fqdn.clone(),
+                reason: "it is an address, and a certificate and a derived trunk name a name",
+            });
+        }
+        for cidr in &teams.signalling_networks {
+            if !is_usable_cidr(cidr) {
+                return Err(RenderError::TeamsNetwork {
+                    value: cidr.clone(),
+                });
+            }
+            if !exempt_networks.contains(&cidr.as_str()) {
+                exempt_networks.push(cidr);
+            }
+        }
+    }
+    let mut tls_listeners = vec![TlsListener {
+        address: &telephony.tls_listen,
+        advertise: None,
+        proxy_protocol: Some(ProxyProtocol {
+            from: proxy_networks.clone(),
+        }),
+    }];
+    let mut tls = TlsServer {
+        certificate: TLS_CERTIFICATE,
+        private_key: TLS_PRIVATE_KEY,
+        certificates: Vec::new(),
+        client_certificate: None,
+        client_private_key: None,
+    };
+    if let Some(teams) = &telephony.teams {
+        tls_listeners.push(TlsListener {
+            address: &teams.listen,
+            advertise: Some(format!("{}:{}", teams.fqdn, teams.port)),
+            proxy_protocol: None,
+        });
+        tls.certificates.push(SniCertificate {
+            server_names: vec![teams.fqdn.clone(), format!("*.{}", teams.fqdn)],
+            certificate: &teams.certificate,
+            private_key: &teams.private_key,
+        });
+        tls.client_certificate = Some(&teams.certificate);
+        tls.client_private_key = Some(&teams.private_key);
+    }
+    let mut profiles = BTreeMap::from([
+        (ANCHOR_PROFILE, anchor_profile(false)),
+        // The same anchor for a caller that is one of our own phones: it takes the hint, because
+        // its `c=` is a LAN address and the single-leg gate is built on that address unless a
+        // hint replaces it.
+        (PHONE_ANCHOR_PROFILE, anchor_profile(PHONE_RECEIVED_FROM)),
+        // The same pair again for a leg a voice bot has taken over, and split for the same reason:
+        // one of our phones needs the hint, and a carrier signals an address its media really
+        // leaves, so hinting that one would be a guess.
+        (VOICE_BOT_PROFILE, voice_bot_profile(false)),
+        (
+            PHONE_VOICE_BOT_PROFILE,
+            voice_bot_profile(PHONE_RECEIVED_FROM),
+        ),
+        // A call out, in the four shapes its two independent questions make: what the carrier
+        // takes for its media (the trunk's own setting, resolved from `trunks::TrunkMedia` and
+        // its signalling transport) and whether the caller needs a source hint (its origin).
+        // One profile per combination, because a dial names one profile for the pair.
+        //
+        // Neither carrier profile hints the carrier's own half: a carrier's media often leaves a
+        // different address than its signalling, so the hint would aim the relay at the wrong
+        // host for the whole pre-latch window — and gate it there, which is worse.
+        (TRUNK_PROFILE, carrier_profile("RTP/AVP", false)),
+        (TRUNK_SRTP_PROFILE, carrier_profile("RTP/SAVP", false)),
+        // The same two, placed by one of our own phones: the caller takes the hint (it is behind
+        // NAT and its `c=` is unusable), the carrier still takes none.
+        (
+            PHONE_TO_TRUNK_PROFILE,
+            carrier_profile("RTP/AVP", PHONE_RECEIVED_FROM),
+        ),
+        (
+            PHONE_TO_TRUNK_SRTP_PROFILE,
+            carrier_profile("RTP/SAVP", PHONE_RECEIVED_FROM),
+        ),
+        (
+            PHONE_PROFILE,
+            bridged_profile(
+                "RTP/SAVP",
+                Some(PHONE_GATE),
+                PHONE_RECEIVED_FROM,
+                PHONE_RECEIVED_FROM,
+            ),
+        ),
+    ]);
+    if telephony.teams.is_some() {
+        // Toward Teams, SDES-SRTP and the caller answered in its own transport; from Teams out through a
+        // trunk, the carrier offered what it takes and Teams answered in its own (SRTP). Only a phone of
+        // ours takes the source hint. See `TEAMS_PROFILE` and `TEAMS_TO_TRUNK_PROFILE`.
+        profiles.extend([
+            (TEAMS_PROFILE, dial_profile("RTP/SAVP", None, false)),
+            (
+                PHONE_TO_TEAMS_PROFILE,
+                dial_profile("RTP/SAVP", None, PHONE_RECEIVED_FROM),
+            ),
+            (TEAMS_TO_TRUNK_PROFILE, dial_profile("RTP/AVP", None, false)),
+        ]);
+    }
     let registrant = telephony.registrant_url.as_ref().map(|url| Registrant {
         backend: "http",
         http: RegistrantSource {
@@ -1769,17 +2014,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         listen: Listen {
             udp: vec![&telephony.sip_listen],
             tcp: vec![&telephony.sip_listen],
-            tls: vec![TlsListener {
-                address: &telephony.tls_listen,
-                proxy_protocol: ProxyProtocol {
-                    from: proxy_networks.clone(),
-                },
-            }],
+            tls: tls_listeners,
         },
-        tls: TlsServer {
-            certificate: TLS_CERTIFICATE,
-            private_key: TLS_PRIVATE_KEY,
-        },
+        tls,
         domain: Domain {
             local: telephony.local_domains.iter().map(String::as_str).collect(),
         },
@@ -1851,50 +2088,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 timeout_ms: ENGINE_TIMEOUT_MS,
             },
             reap_orphans_at_startup: true,
-            profiles: BTreeMap::from([
-                (ANCHOR_PROFILE, anchor_profile(false)),
-                // The same anchor for a caller that is one of our own phones: it takes the hint, because
-                // its `c=` is a LAN address and the single-leg gate is built on that address unless a
-                // hint replaces it.
-                (PHONE_ANCHOR_PROFILE, anchor_profile(PHONE_RECEIVED_FROM)),
-                // The same pair again for a leg a voice bot has taken over, and split for the same reason:
-                // one of our phones needs the hint, and a carrier signals an address its media really
-                // leaves, so hinting that one would be a guess.
-                (VOICE_BOT_PROFILE, voice_bot_profile(false)),
-                (
-                    PHONE_VOICE_BOT_PROFILE,
-                    voice_bot_profile(PHONE_RECEIVED_FROM),
-                ),
-                // A call out, in the four shapes its two independent questions make: what the carrier
-                // takes for its media (the trunk's own setting, resolved from `trunks::TrunkMedia` and
-                // its signalling transport) and whether the caller needs a source hint (its origin).
-                // One profile per combination, because a dial names one profile for the pair.
-                //
-                // Neither carrier profile hints the carrier's own half: a carrier's media often leaves a
-                // different address than its signalling, so the hint would aim the relay at the wrong
-                // host for the whole pre-latch window — and gate it there, which is worse.
-                (TRUNK_PROFILE, carrier_profile("RTP/AVP", false)),
-                (TRUNK_SRTP_PROFILE, carrier_profile("RTP/SAVP", false)),
-                // The same two, placed by one of our own phones: the caller takes the hint (it is behind
-                // NAT and its `c=` is unusable), the carrier still takes none.
-                (
-                    PHONE_TO_TRUNK_PROFILE,
-                    carrier_profile("RTP/AVP", PHONE_RECEIVED_FROM),
-                ),
-                (
-                    PHONE_TO_TRUNK_SRTP_PROFILE,
-                    carrier_profile("RTP/SAVP", PHONE_RECEIVED_FROM),
-                ),
-                (
-                    PHONE_PROFILE,
-                    bridged_profile(
-                        "RTP/SAVP",
-                        Some(PHONE_GATE),
-                        PHONE_RECEIVED_FROM,
-                        PHONE_RECEIVED_FROM,
-                    ),
-                ),
-            ]),
+            profiles,
         },
         header_policies: telephony.isc_application_server.then(|| {
             BTreeMap::from([(
@@ -2015,7 +2209,33 @@ mod tests {
             sip_product: crate::branding::DEFAULT_SIP_PRODUCT.to_owned(),
             isc_application_server: false,
             node_id: crate::instances::NodeId::default(),
+            teams: None,
         }
+    }
+
+    /// The same settings for a deployment that is a Teams Direct Routing SBC.
+    fn telephony_as_teams_sbc() -> Telephony {
+        Telephony {
+            teams: Some(TeamsSbc {
+                listen: "0.0.0.0:5068".to_owned(),
+                fqdn: "sbc.example.com".to_owned(),
+                port: 5068,
+                certificate: "/etc/siphon/teams/fullchain.pem".to_owned(),
+                private_key: "/etc/siphon/teams/privkey.pem".to_owned(),
+                signalling_networks: vec![
+                    "52.112.0.0/14".to_owned(),
+                    "52.120.0.0/14".to_owned(),
+                    "2603:1063:400::/40".to_owned(),
+                ],
+            }),
+            ..telephony()
+        }
+    }
+
+    fn rendered_as_teams_sbc() -> Value {
+        let text =
+            render(&telephony_as_teams_sbc()).unwrap_or_else(|error| panic!("render: {error}"));
+        serde_saphyr::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
     }
 
     /// The same settings with one carrier configured at `198.51.100.0/24` and another at one address.
@@ -3744,8 +3964,9 @@ mod tests {
     #[test]
     fn the_internal_hop_shares_the_port_a_phone_reaches_by_default() {
         // Deliberate, and the reason it is asserted: siphon-sip writes the port it BOUND into the
-        // Contact and Record-Route it hands a phone — `advertise` sets the host only — so a hop on a
-        // port of its own tells the phone to send in-dialog requests where the proxy does not listen.
+        // Contact and Record-Route it hands a phone — unless `advertise` names a port, which it can from
+        // 1.15.0 and which this hop does not render — so a hop on a port of its own tells the phone to
+        // send in-dialog requests where the proxy does not listen.
         // On the compose network the proxy is in another namespace, so the same number is free on both
         // and the phone is handed a port that is really served. Only a stack sharing the host's
         // namespace has to diverge, and then both sides move together (the test below).
@@ -3822,5 +4043,223 @@ mod tests {
     #[test]
     fn the_same_settings_always_render_the_same_file() {
         assert_eq!(render(&telephony()), render(&telephony()));
+    }
+
+    /// The names of the rendered media profiles, in the order the file holds them.
+    fn profile_names(config: &Value) -> Vec<&str> {
+        config["media"]["profiles"]
+            .as_object()
+            .unwrap_or_else(|| panic!("media.profiles is not a mapping"))
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn a_deployment_without_teams_renders_exactly_what_it_always_rendered() {
+        // Against literals rather than against the Teams-off branch of the code, so a change that leaked
+        // anything Teams into a deployment without it fails here: one TLS listener, the proxy's, with no
+        // advertise; the internal certificate alone, with no SNI entry and no client certificate; and the
+        // profiles this stack always had.
+        let config = rendered();
+        assert_eq!(
+            config["listen"]["tls"],
+            serde_json::json!([{
+                "address": "0.0.0.0:5061",
+                "proxy_protocol": { "from": ["192.0.2.7/32"] },
+            }])
+        );
+        assert_eq!(
+            config["tls"],
+            serde_json::json!({
+                "certificate": "/etc/siphon/tls/tls.crt",
+                "private_key": "/etc/siphon/tls/tls.key",
+            })
+        );
+        assert_eq!(
+            profile_names(&config),
+            vec![
+                "ivr_anchor",
+                "phone",
+                "phone_anchor",
+                "phone_to_trunk",
+                "phone_to_trunk_srtp",
+                "phone_voice_bot",
+                "trunk",
+                "trunk_srtp",
+                "voice_bot",
+            ]
+        );
+        assert_eq!(trusted_cidrs(&config), vec!["192.0.2.7/32"]);
+    }
+
+    #[test]
+    fn a_teams_sbc_gets_a_listener_of_its_own_advertising_its_fqdn_and_taking_no_proxy_header() {
+        let config = rendered_as_teams_sbc();
+        assert_eq!(
+            config["listen"]["tls"][1],
+            serde_json::json!({
+                "address": "0.0.0.0:5068",
+                "advertise": "sbc.example.com:5068",
+            }),
+            "Microsoft connects to this listener directly, so a PROXY header would let it name any address"
+        );
+        assert_eq!(config["listen"]["tls"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn the_proxied_listener_a_tls_phone_reaches_is_unchanged_by_teams() {
+        // The regression the Teams listener must not cause: a phone through the TLS proxy is handed
+        // whatever Contact and Via the proxied hop writes, and that comes from this one entry and the
+        // global `advertised_address`. Both must be exactly what a deployment without Teams renders.
+        let without = rendered();
+        let with = rendered_as_teams_sbc();
+        assert_eq!(with["listen"]["tls"][0], without["listen"]["tls"][0]);
+        assert_eq!(
+            with["listen"]["tls"][0],
+            serde_json::json!({
+                "address": "0.0.0.0:5061",
+                "proxy_protocol": { "from": ["192.0.2.7/32"] },
+            })
+        );
+        assert_eq!(with["advertised_address"], without["advertised_address"]);
+        assert_eq!(with["listen"]["udp"], without["listen"]["udp"]);
+        assert_eq!(with["listen"]["tcp"], without["listen"]["tcp"]);
+        // The certificate the proxy's hop is served stays the default one, which is what a client whose
+        // server name matches no SNI entry gets.
+        assert_eq!(with["tls"]["certificate"], without["tls"]["certificate"]);
+        assert_eq!(with["tls"]["private_key"], without["tls"]["private_key"]);
+        assert_eq!(proxy_protocol_from(&with), vec!["192.0.2.7/32"]);
+    }
+
+    #[test]
+    fn a_teams_sbc_presents_its_certificate_for_its_fqdn_and_every_subdomain_and_as_a_client() {
+        let config = rendered_as_teams_sbc();
+        // The base by name, because a wildcard covers exactly one label and so never the base itself, which
+        // is the carrier trunk Microsoft probes with OPTIONS.
+        assert_eq!(
+            config["tls"]["certificates"],
+            serde_json::json!([{
+                "server_names": ["sbc.example.com", "*.sbc.example.com"],
+                "certificate": "/etc/siphon/teams/fullchain.pem",
+                "private_key": "/etc/siphon/teams/privkey.pem",
+            }])
+        );
+        assert_eq!(
+            text(&config["tls"]["client_certificate"]),
+            "/etc/siphon/teams/fullchain.pem"
+        );
+        assert_eq!(
+            text(&config["tls"]["client_private_key"]),
+            "/etc/siphon/teams/privkey.pem"
+        );
+    }
+
+    #[test]
+    fn microsofts_signalling_networks_are_exempt_from_the_abuse_controls_and_may_assert_no_phone() {
+        let config = rendered_as_teams_sbc();
+        assert_eq!(
+            trusted_cidrs(&config),
+            vec![
+                "192.0.2.7/32",
+                "52.112.0.0/14",
+                "52.120.0.0/14",
+                "2603:1063:400::/40"
+            ]
+        );
+        // A peer we answer, never a front: the proxy's PROXY allowlist does not grow.
+        assert_eq!(proxy_protocol_from(&config), vec!["192.0.2.7/32"]);
+    }
+
+    #[test]
+    fn a_teams_sbc_renders_the_profiles_its_calls_are_dialled_with() {
+        let config = rendered_as_teams_sbc();
+        let profiles = &config["media"]["profiles"];
+        // Every profile a deployment without Teams has is still there and the same.
+        let without = rendered();
+        for name in profile_names(&without) {
+            assert_eq!(profiles[name], without["media"]["profiles"][name], "{name}");
+        }
+        // Toward Teams: SDES-SRTP offered, the caller answered in its own transport, no ICE or DTLS.
+        for (name, caller_hint) in [(TEAMS_PROFILE, false), (PHONE_TO_TEAMS_PROFILE, true)] {
+            let profile = &profiles[name];
+            assert_eq!(
+                text(&profile["offer"]["transport_protocol"]),
+                "RTP/SAVP",
+                "{name}"
+            );
+            assert!(profile["answer"]["transport_protocol"].is_null(), "{name}");
+            for half in ["offer", "answer"] {
+                assert_eq!(text(&profile[half]["ice"]), "remove", "{name} {half}");
+                assert_eq!(text(&profile[half]["dtls"]), "off", "{name} {half}");
+                assert!(
+                    profile[half]["flags"].is_null(),
+                    "{name} {half}: no gate flag"
+                );
+            }
+            // The caller's hint on the offer half for one of our phones only; never on Teams' half.
+            assert_eq!(
+                profile["offer"]["received_from"].as_bool().unwrap_or(false),
+                caller_hint,
+                "{name}"
+            );
+            assert!(profile["answer"]["received_from"].is_null(), "{name}");
+        }
+        // From Teams out through a plain trunk: the carrier offered plain RTP, Teams answered in its own.
+        let out = &profiles[TEAMS_TO_TRUNK_PROFILE];
+        assert_eq!(text(&out["offer"]["transport_protocol"]), "RTP/AVP");
+        assert!(out["answer"]["transport_protocol"].is_null());
+        assert!(out["offer"]["received_from"].is_null());
+        assert!(out["answer"]["received_from"].is_null());
+        // A trunk's own profile answers its caller plain RTP, which is why Teams needs this one.
+        assert_eq!(
+            text(&profiles[TRUNK_PROFILE]["answer"]["transport_protocol"]),
+            "RTP/AVP"
+        );
+        assert_eq!(
+            profile_names(&config).len(),
+            profile_names(&without).len() + 3
+        );
+    }
+
+    #[test]
+    fn a_teams_sbc_whose_fqdn_or_networks_siphon_sip_cannot_take_is_not_rendered() {
+        // The positive control: the fixture renders.
+        assert!(render(&telephony_as_teams_sbc()).is_ok());
+        for fqdn in [
+            "sbc.example.com:5068",
+            "192.0.2.10",
+            "[2001:db8::1]",
+            "sbc example",
+        ] {
+            let mut telephony = telephony_as_teams_sbc();
+            if let Some(teams) = telephony.teams.as_mut() {
+                teams.fqdn = fqdn.to_owned();
+            }
+            assert!(
+                matches!(render(&telephony), Err(RenderError::TeamsFqdn { .. })),
+                "{fqdn} was rendered"
+            );
+        }
+        for network in ["52.112.0.0", "0.0.0.0/0"] {
+            let mut telephony = telephony_as_teams_sbc();
+            if let Some(teams) = telephony.teams.as_mut() {
+                teams.signalling_networks = vec![network.to_owned()];
+            }
+            assert!(
+                matches!(render(&telephony), Err(RenderError::TeamsNetwork { .. })),
+                "{network} was rendered"
+            );
+        }
+        let mut telephony = telephony_as_teams_sbc();
+        if let Some(teams) = telephony.teams.as_mut() {
+            teams.certificate = "/etc/${CERTIFICATES}/fullchain.pem".to_owned();
+        }
+        assert_eq!(
+            render(&telephony),
+            Err(RenderError::Expansion {
+                field: "Teams certificate"
+            })
+        );
     }
 }

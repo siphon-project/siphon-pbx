@@ -328,8 +328,10 @@ fn main() -> ExitCode {
             // The same sources also make this PBX an IMS application server, whose responses back to the
             // S-CSCF must keep the IMS headers (`siphon_sip::Telephony::isc_application_server`). The node
             // id comes from the same configuration `serve` reads, so the identity siphon-sip claims to the
-            // media engine is the node siphon-pbx registers as.
-            let (isc_application_server, node_id) = match Config::load(
+            // media engine is the node siphon-pbx registers as. And the same configuration says whether
+            // this deployment is a Microsoft Teams SBC, whose listener, certificate and trusted networks are
+            // rendered from it.
+            let (isc_application_server, node_id, teams) = match Config::load(
                 std::env::var_os("SIPHON_PBX_CONFIG")
                     .map(PathBuf::from)
                     .as_deref(),
@@ -338,11 +340,11 @@ fn main() -> ExitCode {
                 Ok(loaded) => {
                     let s_cscfs = loaded.isc.trusted_networks();
                     exempt_networks.extend(s_cscfs.iter().map(ToString::to_string));
-                    (!s_cscfs.is_empty(), loaded.node_id)
+                    (!s_cscfs.is_empty(), loaded.node_id, loaded.teams)
                 }
                 Err(error) => {
                     eprintln!(
-                        "cannot load the configuration to read the S-CSCF sources and the node id: {error}"
+                        "cannot load the configuration to read the S-CSCF sources, the node id and the Teams SBC: {error}"
                     );
                     return ExitCode::FAILURE;
                 }
@@ -358,6 +360,7 @@ fn main() -> ExitCode {
                 stored.sip_product,
                 isc_application_server,
                 &node_id,
+                &teams,
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
@@ -865,6 +868,7 @@ async fn serve(
         log_ring,
         isc_sources: config.isc.trusted_networks().into(),
         originate,
+        teams: Arc::new(config.teams.clone()),
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

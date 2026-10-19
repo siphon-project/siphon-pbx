@@ -603,6 +603,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 62,
         sql: include_str!("../migrations/0065_registration_order.sql"),
     },
+    // Expanding: a nullable, unique Teams subdomain label on an organisation and a table binding an extension
+    // to a Teams user's number, neither of which an older release reads. An older release serves no Teams
+    // call. It carries 62, as 63-65 do, from the contracting migration 62: nothing older than 62 may run against
+    // this schema in any case.
+    Migration {
+        version: 66,
+        name: "teams",
+        compatible_from: 62,
+        sql: include_str!("../migrations/0066_teams.sql"),
+    },
 ];
 
 /// The schema version this release is written against.
