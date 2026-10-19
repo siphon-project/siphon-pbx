@@ -15,7 +15,7 @@
     EXPECT_REQUEST_LINE    the Request-URI: the public identity rung, or the number dialled out
     EXPECT_ODI             the original dialog identifier, which only the S-CSCF's own Route entry carries
     EXPECT_ASSERTED        the identity asserted to the core: the caller, the served user or the company;
-                           the leg's From must name it too
+    EXPECT_FROM            what the leg's From must name: the asserted identity, where the PBX writes it
     EXPECT_ICID            the charging identifier, so the session is charged once across its legs
 
   A check that fails fails this SIPp's exit status, which the harness reads (phone_passed).
@@ -30,7 +30,7 @@
             assign_to="asserted" />
       <!-- From names the same party, never this PBX's host: a handset shows it and names it in the REFER
            that merges the call into a conference. -->
-      <ereg regexp="EXPECT_ASSERTED" search_in="hdr" header="From:" check_it="true" assign_to="from" />
+      <ereg regexp="EXPECT_FROM" search_in="hdr" header="From:" check_it="true" assign_to="from" />
       <ereg regexp="icid-value=EXPECT_ICID" search_in="hdr" header="P-Charging-Vector:" check_it="true"
             assign_to="icid" />
       <log message="leg back into the IMS: [$request_line] route [$route] asserted [$asserted] from [$from] [$icid]" />

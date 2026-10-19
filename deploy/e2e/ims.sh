@@ -172,13 +172,15 @@ wait_until_connected() {
 }
 
 # The S-CSCF's receiving side, detached and listening on 5096 before the call that reaches it is placed.
-# expect_leg <request line> <odi> <asserted> <icid>: each a regular expression.
+# expect_leg <request line> <odi> <asserted> <icid> [from]: each a regular expression; the From is the
+# asserted identity unless named.
 expect_leg() {
-  local scenario="$work/scenarios/isc_scscf_uas-$2.xml"
+  local scenario="$work/scenarios/isc_scscf_uas-$2.xml" from="${5:-$3}"
   # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
   # written: without it `\+` arrived as `+` and the request-line check matched nothing.
   sed -e "s|EXPECT_REQUEST_LINE|${1//\\/\\\\}|" -e "s|EXPECT_ODI|$2|" \
-    -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" "$here/isc_scscf_uas.xml" >"$scenario"
+    -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" -e "s|EXPECT_FROM|${from//\\/\\\\}|" \
+    "$here/isc_scscf_uas.xml" >"$scenario"
   scscf_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$(basename "$scenario")" -i "$scscf_address" -p 5096 -mi "$scscf_address" \
@@ -416,8 +418,10 @@ step "a served user nobody has bound, under continue: sent back to the S-CSCF un
 SIPHON_PBX_ISC_UNKNOWN_SERVED_USER=continue compose up --detach --no-deps --force-recreate siphon-pbx \
   >/dev/null 2>&1
 wait_until_connected
+# Handed back on `route`, which takes no From (siphon-sip writes this server's host into it), so only the
+# legs the PBX places itself are held to the From check.
 expect_leg 'INVITE sip:\+15550177@ims\.example\.test;user=phone SIP/2\.0' e2econtinue \
-  'sip:\+15550142@ims\.example\.test' icid-e2econtinue
+  'sip:\+15550142@ims\.example\.test' icid-e2econtinue '.*'
 hand_over isc_invite_uac.xml 200 +15550177 sip:+15550177@ims.example.test term e2econtinue \
   sip:+15550142@ims.example.test "ims-continue-$run@example.invalid" ||
   fail "the session handed back was not answered through the S-CSCF"
