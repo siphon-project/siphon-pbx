@@ -8,6 +8,7 @@ use axum::response::IntoResponse;
 use siphon_pbx_core::UserId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate, NewExtension};
+use siphon_pbx_core::ims_registrations::{self, LineRegistrations};
 use siphon_pbx_core::mailboxes::{self, Mailbox};
 use siphon_pbx_core::registrations::{self, ExtensionRegistration};
 use siphon_pbx_core::sip_credentials::{self, CredentialState};
@@ -112,6 +113,18 @@ pub async fn registrations(
 ) -> ApiResult<Json<Vec<ExtensionRegistration>>> {
     Ok(Json(
         registrations::list_extensions(&state.database, acting.organisation()).await?,
+    ))
+}
+
+/// Which devices of the organisation's IMS lines (the mobile, the desk phone) are registered to the IMS,
+/// as the S-CSCF reported in its third-party REGISTERs. The Extensions page polls this beside
+/// [`registrations`]; an extension with no IMS line is not in the answer.
+pub async fn ims_registrations(
+    State(state): State<AppState>,
+    acting: Acting,
+) -> ApiResult<Json<Vec<LineRegistrations>>> {
+    Ok(Json(
+        ims_registrations::list(&state.database, acting.organisation()).await?,
     ))
 }
 

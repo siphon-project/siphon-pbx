@@ -193,6 +193,8 @@ def register_request(extension="201", realm="office.test", credentialed=True):
     if credentialed:
         headers["Authorization"] = 'Digest username="201"'
     return SimpleNamespace(
+        # A phone registers itself: From and To are the same (RFC 3261 10.2).
+        from_uri=SimpleNamespace(user=extension, host=realm),
         to_uri=SimpleNamespace(user=extension, host=realm),
         auth_user=extension,
         source_ip="192.0.2.20",
@@ -306,6 +308,130 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
         await self.policy.register(register_request(credentialed=False))
         self.assertEqual(self.logged("warn"), "")
         self.assertIn("unauthenticated", self.logged("info"))
+
+
+THIRD_PARTY_BODY = (
+    "REGISTER sip:ims.example.test SIP/2.0\r\n"
+    "From: <sip:+15550101@ims.example.test>;tag=4fa3\r\n"
+    "To: <sip:+15550101@ims.example.test>\r\n"
+    'Contact: <sip:001010000000001@192.0.2.10:6886>;+sip.instance="<urn:gsma:imei:35-209900-176148-1>"\r\n'
+    "Content-Length: 0\r\n\r\n"
+)
+
+
+def third_party_register(expires="3600", body=THIRD_PARTY_BODY, source="192.0.2.30"):
+    """A third-party REGISTER as an S-CSCF sends it (TS 24.229 5.4.1.7): From the S-CSCF, To the user, no
+    Authorization, and the user's own REGISTER in a message/sip body."""
+    headers = {
+        "From": "<sip:scscf.ims.example.test:6060>;tag=scscf-3preg",
+        "To": "<sip:+15550101@ims.example.test>",
+        "Contact": "<sip:scscf.ims.example.test:6060>",
+        "P-Associated-URI": "<sip:+15550101@ims.example.test>, <tel:+15550101>",
+        "Expires": expires,
+        "P-Access-Network-Info": "3GPP-E-UTRAN-FDD; utran-cell-id-3gpp=0010100010019B01",
+    }
+    if body is not None:
+        headers["Content-Type"] = "message/sip"
+    return SimpleNamespace(
+        from_uri=SimpleNamespace(user=None, host="scscf.ims.example.test"),
+        to_uri=SimpleNamespace(user="+15550101", host="ims.example.test"),
+        auth_user=None,
+        source_ip=source,
+        source_port=6060,
+        transport="tcp",
+        user_agent=None,
+        body=None if body is None else body.encode(),
+        content_type=headers.get("Content-Type"),
+        get_header=lambda name: headers.get(name),
+        has_header=lambda name: name in headers,
+        fix_nated_register=Mock(),
+        reply=Mock(),
+    )
+
+
+class ThirdPartyRegisters(unittest.IsolatedAsyncioTestCase):
+    """A third-party REGISTER from the S-CSCF: no digest, no binding here, the trust and the state are
+    siphon-pbx's, and the S-CSCF is answered with what siphon-pbx said."""
+
+    def setUp(self):
+        warnings.filterwarnings("error", message="coroutine .* was never awaited")
+        self.script = Script()
+        self.policy = self.script.module
+        self.exchange = self.script.exchange
+        self.exchange.answers[self.policy.IMS_REGISTRATION_PATH] = Answer(
+            200, {"organisation": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "extension": "201"}
+        )
+
+    def tearDown(self):
+        warnings.resetwarnings()
+
+    async def test_it_is_handed_to_siphon_pbx_whole_and_answered_200_without_a_digest_or_a_binding(self):
+        message = third_party_register()
+        await self.policy.register(message)
+        self.assertEqual(
+            self.exchange.payload(self.policy.IMS_REGISTRATION_PATH),
+            {
+                "source": "192.0.2.30",
+                "to": "<sip:+15550101@ims.example.test>",
+                "associated": "<sip:+15550101@ims.example.test>, <tel:+15550101>",
+                "expires": "3600",
+                "body": THIRD_PARTY_BODY,
+                "access_network_info": "3GPP-E-UTRAN-FDD; utran-cell-id-3gpp=0010100010019B01",
+            },
+        )
+        message.reply.assert_called_once_with(200, "OK")
+        self.script.siphon.auth.require_digest.assert_not_awaited()
+        self.script.siphon.registrar.save.assert_not_called()
+
+    async def test_a_deregistration_the_network_started_has_no_body_and_is_handed_over_all_the_same(self):
+        message = third_party_register(expires="0", body=None)
+        await self.policy.register(message)
+        payload = self.exchange.payload(self.policy.IMS_REGISTRATION_PATH)
+        self.assertEqual((payload["expires"], payload["body"]), ("0", None))
+        message.reply.assert_called_once_with(200, "OK")
+
+    async def test_what_siphon_pbx_refuses_is_answered_as_refused_and_never_bound(self):
+        for status, reply in (
+            (403, (403, "Forbidden")),
+            (404, (404, "Not Found")),
+            (400, (400, "Bad Request")),
+            (500, (500, "Server Internal Error")),
+        ):
+            self.exchange.answers[self.policy.IMS_REGISTRATION_PATH] = Answer(status)
+            message = third_party_register(source="203.0.113.66")
+            await self.policy.register(message)
+            message.reply.assert_called_once_with(*reply)
+        self.script.siphon.registrar.save.assert_not_called()
+
+    async def test_with_siphon_pbx_unreachable_the_s_cscf_is_told_so(self):
+        self.exchange.answers[self.policy.IMS_REGISTRATION_PATH] = OSError("connection refused")
+        message = third_party_register()
+        await self.policy.register(message)
+        message.reply.assert_called_once_with(503, "Service Unavailable")
+
+    async def test_a_phones_own_register_is_challenged_and_never_taken_for_a_third_partys(self):
+        # The positive control beside the rule: From and To the same, no Authorization, a body even.
+        self.script.siphon.auth.require_digest.return_value = False
+        message = register_request(credentialed=False)
+        message.body = THIRD_PARTY_BODY.encode()
+        await self.policy.register(message)
+        self.script.siphon.auth.require_digest.assert_awaited_once()
+        self.assertEqual(self.exchange.paths(), [])
+
+    async def test_one_with_credentials_goes_through_the_digest_as_any_register(self):
+        message = third_party_register()
+        message.has_header = lambda name: name in ("Authorization", "To", "From")
+        await self.policy.register(message)
+        self.script.siphon.auth.require_digest.assert_awaited_once()
+        self.assertEqual(self.exchange.paths(), [])
+
+    async def test_without_the_token_it_is_answered_503_and_nothing_is_bound(self):
+        script = Script(token=None)
+        message = third_party_register()
+        await script.module.register(message)
+        message.reply.assert_called_once_with(503, "Service Unavailable")
+        script.siphon.registrar.save.assert_not_called()
+        script.siphon.auth.require_digest.assert_not_awaited()
 
 
 class Subscriptions(unittest.IsolatedAsyncioTestCase):

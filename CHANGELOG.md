@@ -56,6 +56,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   brand's default; a reader who picked System before this release has nothing stored and gets the brand's
   default until they pick again. At `system`, the stock value, the page is unchanged. Migration 0054 is
   expanding.
+- **The IMS registration state of an IMS line's phones.** An S-CSCF's third-party REGISTER (TS 24.229
+  5.4.1.7) from an address in `isc.trusted_sources` is answered without a digest and recorded per device:
+  the mobile and the desk phone, told apart by the private identity in the enclosed REGISTER, with the
+  access type of its `P-Access-Network-Info` and its expiry. `Expires: 0` deregisters every device of the
+  line, and a registration nobody refreshes expires on time. The Extensions page shows it, and so does
+  `GET /api/v1/operator/organisations/{id}/ims-registrations` (read-only); from any other source the
+  REGISTER is refused `403`. Migration 0058 is expanding.
 - **siphon-pbx as an application server in an IMS core.** A call an S-CSCF hands over on ISC, from an
   address in `isc.trusted_sources` (`SIPHON_PBX_ISC_TRUSTED_SOURCES`), runs the flow of the organisation
   whose extension the `P-Served-User` is: a terminating call enters the flow for the user's own number or

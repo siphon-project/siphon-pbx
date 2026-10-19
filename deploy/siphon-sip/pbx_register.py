@@ -2,7 +2,9 @@
 #
 # Calls need no script: `control.inbound` hands every INVITE to siphon-pbx over the control plane.
 # REGISTER is the thing siphon-sip cannot do from config, because it has no native registrar, so this
-# script handles it. It authenticates each REGISTER against the database credential backend
+# script handles it. A REGISTER an S-CSCF sends on ISC (a third-party REGISTER, TS 24.229 5.4.1.7,
+# telling which of an IMS line's devices registered to the IMS) is handed to siphon-pbx instead, which
+# trusts it by the S-CSCF's address as it trusts a call the S-CSCF hands over. It authenticates each REGISTER against the database credential backend
 # (`auth.backend: database`, the `sip_credentials` view siphon-pbx fills with each extension's HA1
 # digests) using the address-of-record's own SIP domain as the digest realm — so every organisation's
 # phones authenticate under their own domain against the one shared view — and stores the binding. It
@@ -155,8 +157,79 @@ if registration is not None:
         log.info(f"outbound trunk registration state will not be reported here: {error}")
 
 
+# The S-CSCF's third-party REGISTERs (TS 24.229 5.4.1.7): which devices of an IMS line registered to the
+# IMS. Answered here, never bound in the registrar.
+IMS_REGISTRATION_PATH = "/internal/ims-registrations"
+
+
+def _third_party(request):
+    """Whether a REGISTER is a third-party registration: From names somebody other than To (RFC 3261
+    section 10.2, "the same as the To header field unless the request is a third-party registration"),
+    and it carries no credentials. An S-CSCF telling an application server of a user's registration
+    sends exactly that. Whether it really came from an S-CSCF is siphon-pbx's to decide, by its source."""
+    if request.has_header("Authorization"):
+        return False
+    sender, user = request.from_uri, request.to_uri
+    if sender is None or user is None:
+        return False
+    return (sender.user, (sender.host or "").lower()) != (user.user, (user.host or "").lower())
+
+
+async def _third_party_register(request, source):
+    """A third-party REGISTER from an S-CSCF: handed to siphon-pbx whole, and answered with what it
+    said. Never challenged (the IMS authenticated the user, and siphon-pbx trusts the S-CSCF by its
+    address) and never bound here: the user's phones are registered to the S-CSCF, not to this PBX."""
+    to = request.get_header("To")
+    if not PUSH_ENABLED:
+        log.warn(f"third-party REGISTER for {to} from {source} not served: no way to reach siphon-pbx")
+        request.reply(503, "Service Unavailable")
+        return
+    body = None
+    if (request.content_type or "").split(";", 1)[0].strip().lower() == "message/sip":
+        raw = request.body
+        body = raw.decode("utf-8", errors="replace") if raw else None
+    status, _answer = await _ask(
+        IMS_REGISTRATION_PATH,
+        {
+            "source": request.source_ip,
+            "to": to,
+            # The implicit registration set: a handset without an ISIM registers an identity made from
+            # its IMSI, and the IMS line's identity is one of these.
+            "associated": request.get_header("P-Associated-URI"),
+            "expires": request.get_header("Expires"),
+            "body": body,
+            "access_network_info": request.get_header("P-Access-Network-Info"),
+        },
+        f"the third-party REGISTER for {to}",
+    )
+    if status == 200:
+        log.info(f"third-party REGISTER for {to} from {source} recorded")
+        request.reply(200, "OK")
+    elif status == 403:
+        log.warn(f"third-party REGISTER for {to} from {source} refused: not from an S-CSCF")
+        request.reply(403, "Forbidden")
+    elif status == 404:
+        log.info(f"third-party REGISTER for {to} from {source} refused: no IMS line has that identity")
+        request.reply(404, "Not Found")
+    elif status == 400:
+        log.warn(f"third-party REGISTER for {to} from {source} refused: not one siphon-pbx can read")
+        request.reply(400, "Bad Request")
+    elif status == 0:
+        request.reply(503, "Service Unavailable")
+    else:
+        log.warn(f"third-party REGISTER for {to} from {source} could not be recorded: {status}")
+        request.reply(500, "Server Internal Error")
+
+
 @proxy.on_request("REGISTER")
 async def register(request):
+    # A third-party REGISTER from an S-CSCF is not a phone registering here: it says which of an IMS
+    # line's devices registered to the IMS. It is told apart before any digest is asked for.
+    if _third_party(request):
+        await _third_party_register(
+            request, f"{request.source_ip}:{request.source_port}/{request.transport}"
+        )
+        return
     # Every REGISTER is logged, with the organisation it belongs to, so a phone that fails to register
     # is not invisible and each tenant's registrations are told apart.
     to_uri = request.to_uri

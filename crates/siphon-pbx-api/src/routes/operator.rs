@@ -12,6 +12,7 @@ use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames::{self, Hostname};
 use siphon_pbx_core::ims_lines::{self, ImsLine, NewImsLine};
+use siphon_pbx_core::ims_registrations::{self, LineRegistrations};
 use siphon_pbx_core::invite_email::{self, Emailed, Invited};
 use siphon_pbx_core::locale::{self, Locale};
 use siphon_pbx_core::operators::{
@@ -394,6 +395,20 @@ pub async fn ims_lines(
     // Answered for an organisation that exists, so a mistyped id is a 404 rather than an empty list.
     tenants::get(&state.database, &tenant).await?;
     Ok(Json(ims_lines::list(&state.database, &tenant).await?))
+}
+
+/// Which devices of the organisation's IMS lines are registered to the IMS, as the S-CSCF reported.
+/// Read-only: the state is the S-CSCF's, and nothing here changes it.
+pub async fn ims_registrations(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<LineRegistrations>>> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    Ok(Json(
+        ims_registrations::list(&state.database, &tenant).await?,
+    ))
 }
 
 /// Bind one of the organisation's extensions to an IMS public identity, replacing what it had.

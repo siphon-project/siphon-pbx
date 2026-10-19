@@ -5,6 +5,7 @@ import type {
   ExchangeSummary,
   Extension,
   ExtensionRegistration,
+  ImsLineRegistrations,
   IssuedCredential,
   IssuedProvisioningLink,
   OrganisationUser,
@@ -20,6 +21,7 @@ import { refresh, useDirectory } from "../directory";
 import { Link } from "../router";
 import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
+import { accessLabel, deviceLabel, registeredDevices } from "../imsRegistration";
 import { unavailable, useViewing } from "../view";
 
 export function Extensions() {
@@ -36,6 +38,7 @@ export function Extensions() {
   const [unmailing, setUnmailing] = useState<Extension | null>(null);
   const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
   const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
+  const [imsLines, setImsLines] = useState<Map<string, ImsLineRegistrations>>(new Map());
   const [filter, setFilter] = useState("");
   const [users, setUsers] = useState<OrganisationUser[]>([]);
 
@@ -70,6 +73,19 @@ export function Extensions() {
       );
     load();
     const timer = window.setInterval(load, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // An IMS line's phones register to the IMS, and the S-CSCF tells this PBX each time; polled often, so a
+  // handset switched on or off shows within seconds. An organisation without IMS lines gets an empty list.
+  useEffect(() => {
+    const load = () =>
+      api.extensions.imsRegistrations().then(
+        (list) => setImsLines(new Map(list.map((line) => [line.extension, line]))),
+        () => {},
+      );
+    load();
+    const timer = window.setInterval(load, 5_000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -212,7 +228,10 @@ export function Extensions() {
                         <CredentialCell credential={credential} />
                       </td>
                       <td>
-                        <RegistrationCell registration={registrations.get(extension.number)} />
+                        <RegistrationCell
+                          registration={registrations.get(extension.number)}
+                          ims={imsLines.get(extension.number)}
+                        />
                       </td>
                       <td className="muted">
                         {extension.mailbox ? "own mailbox" : <span className="faint">none</span>}
@@ -281,6 +300,7 @@ export function Extensions() {
           extension={detail}
           credential={credentials.get(detail.number)}
           registration={registrations.get(detail.number)}
+          ims={imsLines.get(detail.number)}
           onProvision={() => void provision(detail)}
           onAddMailbox={() => void addMailbox(detail)}
           onRemoveMailbox={() => setUnmailing(detail)}
@@ -342,6 +362,7 @@ function ExtensionDetail({
   extension,
   credential,
   registration,
+  ims,
   onProvision,
   onAddMailbox,
   onRemoveMailbox,
@@ -350,6 +371,7 @@ function ExtensionDetail({
   extension: Extension;
   credential: CredentialState | undefined;
   registration: ExtensionRegistration | undefined;
+  ims: ImsLineRegistrations | undefined;
   onProvision: () => void;
   onAddMailbox: () => void;
   onRemoveMailbox: () => void;
@@ -357,7 +379,7 @@ function ExtensionDetail({
 }) {
   const viewing = useViewing();
   const contacts = registration?.contacts ?? [];
-  const registered = contacts.length > 0;
+  const registered = contacts.length > 0 || ims?.registered === true;
   const realm = credential?.realm;
   return (
     <Modal title={`Extension ${extension.number}`} onClose={onClose} width={560}>
@@ -450,9 +472,11 @@ function ExtensionDetail({
           )}
         </div>
 
+        {ims ? <ImsRegistration line={ims} /> : null}
+
         <div className="stack-tight">
           <span className="section-title">Registration</span>
-          {registered ? (
+          {contacts.length > 0 ? (
             <>
               {contacts.map((contact) => (
                 <div key={contact.contact} className="card" style={{ padding: "10px 12px", boxShadow: "none" }}>
@@ -516,7 +540,77 @@ function ExtensionTrace({ number }: { number: string }) {
   );
 }
 
-function RegistrationCell({ registration }: { registration: ExtensionRegistration | undefined }) {
+/**
+ * An IMS line's devices and their IMS registration: the user's mobile and desk phone register to the IMS,
+ * not to this PBX, and the S-CSCF reports each registration, refresh and de-registration.
+ */
+function ImsRegistration({ line }: { line: ImsLineRegistrations }) {
+  return (
+    <div className="stack-tight">
+      <span className="section-title">IMS registration</span>
+      <span className="hint">
+        <span className="mono">{line.impu}</span> registers to the IMS core, which tells this PBX each time one of
+        its phones registers, refreshes or leaves.
+      </span>
+      {line.devices.length === 0 ? (
+        <span className="faint">No phone of this line has registered since the PBX was told of it.</span>
+      ) : (
+        line.devices.map((device) => {
+          const access = accessLabel(device.access);
+          return (
+            <div key={device.device} className="card" style={{ padding: "10px 12px", boxShadow: "none" }}>
+              <span className="stack-tight" style={{ gap: 4 }}>
+                <span className="row" style={{ gap: 8, alignItems: "center" }}>
+                  <span style={{ fontWeight: 500 }}>{deviceLabel(device)}</span>
+                  {device.state === "registered" ? (
+                    <span className="pill ok">registered</span>
+                  ) : device.state === "expired" ? (
+                    <span className="pill warn">expired</span>
+                  ) : (
+                    <span className="pill idle">deregistered</span>
+                  )}
+                  {access ? (
+                    <span className="faint" title={device.access ?? undefined}>
+                      {access}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="mono faint" style={{ wordBreak: "break-all", fontSize: 12.5 }}>
+                  {device.device}
+                </span>
+                <span className="row faint" style={{ gap: 12, fontSize: 12.5, flexWrap: "wrap" }}>
+                  {device.state === "registered" ? (
+                    <span>expires {until(device.expires_at)}</span>
+                  ) : (
+                    <span>since {ago(device.expires_at)}</span>
+                  )}
+                  <span>last told {ago(device.updated_at)}</span>
+                </span>
+              </span>
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+function RegistrationCell({
+  registration,
+  ims,
+}: {
+  registration: ExtensionRegistration | undefined;
+  ims: ImsLineRegistrations | undefined;
+}) {
+  if (ims && (!registration || registration.contacts.length === 0)) {
+    const devices = registeredDevices(ims);
+    if (devices.length === 0) return <span className="faint">offline</span>;
+    return (
+      <span className="pill ok" title={`Registered to the IMS: ${devices.join(", ")}`}>
+        {devices.join(" + ").toLowerCase()}
+      </span>
+    );
+  }
   if (!registration || registration.contacts.length === 0) {
     return <span className="faint">offline</span>;
   }

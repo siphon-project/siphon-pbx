@@ -179,6 +179,19 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   domain. An identity, and the E.164 number read off it, belong to one extension on the whole deployment,
   because the served user is what decides whose flow runs. Binding is the operator's alone for the same
   reason. Provisioning the subscriber is the home subscriber server's; the PBX only references it.
+- **Registration state.** The IMS line's phones register to the S-CSCF, not here. With a REGISTER
+  criterion naming the PBX in the user's profile, the S-CSCF reports every registration, re-registration and
+  de-registration with a third-party REGISTER (TS 24.229 §5.4.1.7): From the S-CSCF, To the public
+  identity, the granted `Expires`, and the user's own REGISTER as a message/sip body. siphon-sip's REGISTER
+  script tells it from a phone's by From differing from To with no credentials (RFC 3261 §10.2), never
+  challenges it, never binds it, and hands it to `/internal/ims-registrations`, which trusts it by the
+  S-CSCF's address as a call is. Each device is the body's `+sip.instance` (else its Contact), a desk
+  phone when its private identity is the line's desk identity, with the access type of its
+  `P-Access-Network-Info` (never the cell). `Expires: 0` ends every device of the line; a device whose
+  refresh never comes reads as expired at its expiry (`ims_registrations`, migration 0058). The
+  organisation's Extensions page and `GET /api/v1/operator/organisations/{id}/ims-registrations` show it,
+  read-only. The S-CSCF sends no third-party REGISTER when one device of several leaves (§5.4.1.7: the
+  identity stays registered), so such a device shows until its own expiry.
 - **Terminating.** The served user's extension is being called. The call enters the flow published for
   the user's own number (their MSISDN is their DDI), or else rings the extension.
 - **Originating.** The served user is calling. The dialled number is read as a desk phone's is: a feature

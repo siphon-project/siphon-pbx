@@ -16,7 +16,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::{
-    TenantId, extensions, ims_lines, message_waiting, password, registrations, tenants, trunks,
+    TenantId, extensions, ims_lines, ims_registrations, message_waiting, password, registrations,
+    tenants, trunks,
 };
 
 use crate::AppState;
@@ -286,6 +287,181 @@ struct ImsMessageWaiting {
     body: String,
 }
 
+/// Whether `source` is an address the S-CSCFs send from (`isc.trusted_sources`): the whole of the trust a
+/// request on ISC has, since anybody can write the identities it carries.
+fn from_an_s_cscf(state: &AppState, source: &str) -> bool {
+    source.parse::<std::net::IpAddr>().is_ok_and(|address| {
+        state
+            .isc_sources
+            .iter()
+            .any(|network| network.contains(address))
+    })
+}
+
+/// What siphon-sip's REGISTER handler hands over of a third-party REGISTER (TS 24.229 5.4.1.7): the S-CSCF
+/// telling this PBX that an IMS line's user registered, re-registered or de-registered a device.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThirdPartyRegisterPush {
+    /// The address the REGISTER came from.
+    source: String,
+    /// Its `To`: the public identity whose registration it is.
+    to: String,
+    /// Its `P-Associated-URI`, as received: the identities registered with it (the implicit registration
+    /// set). A handset without an ISIM registers an identity made from its IMSI, which no IMS line names;
+    /// the line's identity is one of these.
+    #[serde(default)]
+    associated: Option<String>,
+    /// Its `Expires`, as received.
+    #[serde(default)]
+    expires: Option<String>,
+    /// Its message/sip body, the user's own REGISTER, as text.
+    #[serde(default)]
+    body: Option<String>,
+    /// Its own `P-Access-Network-Info`, as received.
+    #[serde(default)]
+    access_network_info: Option<String>,
+}
+
+/// Whose line a third-party REGISTER was recorded for.
+#[derive(Debug, Serialize)]
+struct ThirdPartyRegistered {
+    organisation: String,
+    extension: String,
+}
+
+/// Record what a third-party REGISTER says of an IMS line's devices, and by answering at all, accept it.
+///
+/// The statuses are the contract with the script, which answers the S-CSCF with each: `403` a source that
+/// is not an S-CSCF, `404` a public identity no IMS line is bound to, `400` a REGISTER that is not one
+/// this PBX can read (no `Expires`, a body that is no REGISTER), `5xx` one that could not be stored. The
+/// S-CSCF takes any failure as the PBX unreachable and goes on (5.4.1.7), so the user registers either way.
+pub async fn ims_registration(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(push) = serde_json::from_slice::<ThirdPartyRegisterPush>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !from_an_s_cscf(&state, &push.source) {
+        // A REGISTER naming an IMS user's identity from anywhere else would let anybody mark a line
+        // registered or not.
+        tracing::warn!(
+            source = push.source,
+            to = push.to,
+            "a third-party REGISTER came from a source that is not an S-CSCF and was refused"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // The registered identity first, then the others of its implicit registration set, in order.
+    let mut line = None;
+    for identity in std::iter::once(push.to.as_str()).chain(
+        push.associated
+            .as_deref()
+            .map(associated_identities)
+            .unwrap_or_default(),
+    ) {
+        match served_line(&state, identity).await {
+            Ok(Some(found)) => {
+                line = Some(found);
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "finding a third-party REGISTER's IMS line failed");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    }
+    let Some(line) = line else {
+        tracing::debug!(
+            to = push.to,
+            associated = push.associated.as_deref().unwrap_or_default(),
+            "a third-party REGISTER named no identity an IMS line has"
+        );
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let change = match ims_registrations::changes(&ims_registrations::ThirdPartyRegister {
+        expires: push.expires.as_deref(),
+        body: push.body.as_deref(),
+        access_network_info: push.access_network_info.as_deref(),
+    }) {
+        Ok(change) => change,
+        Err(error) => {
+            tracing::warn!(%error, organisation = %line.tenant, extension = line.extension.as_str(),
+                "a third-party REGISTER could not be read");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
+    if matches!(&change, ims_registrations::Change::Devices(devices) if devices.is_empty()) {
+        // A registration with no body to name the device by: true, but nothing here can say which of the
+        // line's devices it is, so nothing is changed and the S-CSCF is told so plainly in the log.
+        tracing::warn!(organisation = %line.tenant, extension = line.extension.as_str(),
+            "a third-party REGISTER named no device (no message/sip body); the line's state is unchanged");
+    }
+    if let Err(error) = ims_registrations::record(
+        &state.database,
+        &line.tenant,
+        line.extension.as_str(),
+        &change,
+    )
+    .await
+    {
+        tracing::warn!(%error, organisation = %line.tenant, extension = line.extension.as_str(),
+            "storing an IMS registration failed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    tracing::info!(
+        organisation = %line.tenant,
+        extension = line.extension.as_str(),
+        change = ?change_summary(&change),
+        "IMS registration"
+    );
+    axum::Json(ThirdPartyRegistered {
+        organisation: line.tenant.as_str().to_owned(),
+        extension: line.extension.as_str().to_owned(),
+    })
+    .into_response()
+}
+
+/// The identities of a `P-Associated-URI` value: name-addrs separated by commas, a comma inside the angle
+/// brackets of one being part of its URI. At most eight are read; an implicit registration set is small.
+fn associated_identities(value: &str) -> Vec<&str> {
+    let mut identities = Vec::new();
+    let (mut depth, mut start) = (0_u32, 0);
+    for (index, character) in value.char_indices() {
+        match character {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                identities.push(value[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    identities.push(value[start..].trim());
+    identities.retain(|identity| !identity.is_empty());
+    identities.truncate(8);
+    identities
+}
+
+/// A log line's worth of a change: each device and its expiry, or that all of them went.
+fn change_summary(change: &ims_registrations::Change) -> String {
+    match change {
+        ims_registrations::Change::AllDeregistered => "every device deregistered".to_owned(),
+        ims_registrations::Change::Devices(devices) => devices
+            .iter()
+            .map(|device| format!("{} for {}s", device.device, device.expires_secs))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
 /// The served user's line, when the identity names one.
 async fn served_line(
     state: &AppState,
@@ -314,16 +490,7 @@ pub async fn ims_message_waiting(
     let Ok(query) = serde_json::from_slice::<ImsMessageWaitingQuery>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let trusted = query
-        .source
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|address| {
-            state
-                .isc_sources
-                .iter()
-                .any(|network| network.contains(address))
-        });
-    if !trusted {
+    if !from_an_s_cscf(&state, &query.source) {
         // The same rule a call's P-Served-User is held to: from anywhere but an S-CSCF it is a header
         // anybody can write, and believing it would let them read any IMS subscriber's mailbox counts.
         tracing::warn!(
@@ -760,6 +927,25 @@ fn unavailable() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_implicit_registration_set_splits_at_the_commas_between_identities_only() {
+        assert_eq!(
+            associated_identities(
+                "<sip:001010000000001@ims.example.test>, <sip:+15550101@ims.example.test;x=a,b>,<tel:+15550101>"
+            ),
+            [
+                "<sip:001010000000001@ims.example.test>",
+                "<sip:+15550101@ims.example.test;x=a,b>",
+                "<tel:+15550101>",
+            ]
+        );
+        assert!(associated_identities(" , ").is_empty());
+        assert_eq!(
+            associated_identities(&"<sip:a@b.test>,".repeat(20)).len(),
+            8
+        );
+    }
 
     /// The row served to siphon-sip holds a trunk password in the clear. Derive `Debug` on it instead of
     /// keeping the one above, and this fails — which is the whole reason the hand-written one exists.

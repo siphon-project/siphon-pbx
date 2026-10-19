@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  An S-CSCF telling siphon-pbx that a user's registration is over (TS 24.229 §5.4.1.5, §5.4.1.7): a
+  third-party REGISTER with Expires 0 and, for a de-registration the network started, no body. Every
+  device of the user's line is deregistered. ims.sh writes the response the step expects over
+  EXPECTED_STATUS.
+
+    -key impu <uri>        the public identity registered (its To)
+    -key associated <list> the P-Associated-URI: the identities registered with it
+    -key unique <token>    a token unique to this run, in the Via branch: SIPp's own [branch] is the same in
+                           every fresh container, and siphon-sip would answer a second run with the first's
+                           response as one transaction (RFC 3261 17.2.3)
+-->
+<scenario name="An S-CSCF sends a third-party de-REGISTER">
+
+  <send retrans="500">
+    <![CDATA[
+
+REGISTER sip:[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[unique]
+From: <sip:scscf.ims.example.test:[local_port]>;tag=[pid]SIPpTag00[call_number]
+To: <[impu]>
+Call-ID: [call_id]
+CSeq: 1 REGISTER
+Contact: <sip:scscf.ims.example.test:[local_port]>
+P-Associated-URI: [associated]
+Expires: 0
+Event: registration
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="EXPECTED_STATUS" rtd="true" />
+
+</scenario>

@@ -342,6 +342,11 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/ims-lines",
             get(routes::operator::ims_lines),
         )
+        // Which devices of each IMS line are registered to the IMS, as the S-CSCF reported. Read-only.
+        .route(
+            "/operator/organisations/{id}/ims-registrations",
+            get(routes::operator::ims_registrations),
+        )
         .route(
             "/operator/organisations/{id}/ims-lines/{extension}",
             put(routes::operator::bind_ims_line).delete(routes::operator::unbind_ims_line),
@@ -489,6 +494,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/extensions/registrations",
             get(routes::extensions::registrations),
+        )
+        .route(
+            "/extensions/ims-registrations",
+            get(routes::extensions::ims_registrations),
         )
         .route(
             "/extensions/{number}/credential",
@@ -762,6 +771,12 @@ pub fn router(state: AppState) -> Router {
                 post(internal::subscribed),
             )
             .route("/internal/message-waiting/ended", post(internal::ended))
+            // The S-CSCF's third-party REGISTERs (TS 24.229 5.4.1.7): which devices of an IMS line are
+            // registered. Trusted by the S-CSCF's address, as the IMS message-summary lookup is.
+            .route(
+                "/internal/ims-registrations",
+                post(internal::ims_registration),
+            )
             // The busy lamp's three, the same shape for the same reasons. The first is the only one of
             // the six that decides whether one extension may watch *another*, which is where the
             // boundary between two organisations on one deployment is enforced.

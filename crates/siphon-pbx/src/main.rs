@@ -905,7 +905,7 @@ async fn beat(database: Database, registration: instances::Registration) {
     }
 }
 
-/// How often lapsed extension bindings are swept, so the registration table drains.
+/// How often lapsed extension bindings and IMS registrations are swept, so the tables drain.
 const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 async fn prune_registrations(database: Database) {
@@ -917,6 +917,13 @@ async fn prune_registrations(database: Database) {
             }
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "could not sweep lapsed registrations"),
+        }
+        match siphon_pbx_core::ims_registrations::prune(&database).await {
+            Ok(pruned) if pruned > 0 => {
+                tracing::debug!(pruned, "swept IMS registrations that stopped mattering");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "could not sweep IMS registrations"),
         }
     }
 }

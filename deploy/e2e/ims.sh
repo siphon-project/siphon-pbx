@@ -27,6 +27,10 @@
 #                                          flow's caller-ID policy)
 #   a served user nobody has bound       404 under `reject`; under `continue`, the INVITE goes back to the
 #                                          S-CSCF unchanged and the answer comes through
+#   third-party REGISTERs (5.4.1.7)      the S-CSCF's report of the user's mobile and desk phone shows in the
+#                                          organisation's console and the operator API within seconds, Expires 0
+#                                          deregisters both, a registration nobody refreshes expires on time, and
+#                                          a stranger's is refused 403 and changes nothing
 #   siphon-pbx away                      the S-CSCF's INVITE is answered at once
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
@@ -261,6 +265,75 @@ outbound_flow="$(publish_flow "$(jq -cn --arg trunk "$trunk" '{
 }')")"
 api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 wait_until_connected
+
+# third_party <scenario> <expected status> <from address> <registered identity> [-key name value]...: the
+# S-CSCF (or a stranger) telling the PBX of a user's registration. P-Associated-URI is the user's implicit
+# registration set: a handset without an ISIM registers an identity made from its IMSI, which no IMS line
+# names, and the line's identity is in the set.
+third_party() {
+  local scenario="$1" status="$2" from="$3" registered="$4" log="$work/sipp-3pr-$run-$RANDOM.log"
+  shift 4
+  sed -e "s/EXPECTED_STATUS/$status/" "$here/$scenario" >"$work/scenarios/$status-$scenario"
+  docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$status-$scenario" -i "$from" -p 5093 -key impu "$registered" \
+    -key associated "<sip:+15550101@ims.example.test>, <sip:001010000000001@ims.example.test>, <tel:+15550101>" \
+    -key unique "$run-$RANDOM-$RANDOM" -cid_str "3pr-$run-$RANDOM@example.invalid" "$@" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1 || {
+    tail -n 30 "$log" >&2
+    return 1
+  }
+}
+
+# devices_of <extension> <jq filter over its devices>: true once the organisation's console shows it, within
+# five seconds; the S-CSCF's report is meant to show at once.
+devices_of() {
+  local extension="$1" filter="$2" shown=""
+  for _ in $(seq 10); do
+    shown="$(api_call GET /extensions/ims-registrations)"
+    jq -e --arg extension "$extension" ".[] | select(.extension == \$extension) | .devices | $filter" \
+      <<<"$shown" >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  printf '%s\n' "$shown" >&2
+  return 1
+}
+
+step "a third-party REGISTER from a stranger: refused, and the line shows nothing registered"
+third_party isc_register_uac.xml 403 "$stranger_address" sip:001010000000001@ims.example.test -key expires 3600 \
+  -key instance urn:gsma:imei:35-209900-176148-1 -key impi 001010000000001@ims.example.test \
+  -key access 3GPP-E-UTRAN-FDD || fail "a stranger's third-party REGISTER was not refused 403"
+devices_of 201 'length == 0' || fail "a stranger's third-party REGISTER changed the line's state"
+
+step "the S-CSCF's third-party REGISTERs: the mobile, then the desk phone, registered to the IMS"
+third_party isc_register_uac.xml 200 "$stack_address" sip:001010000000001@ims.example.test -key expires 3600 \
+  -key instance urn:gsma:imei:35-209900-176148-1 -key impi 001010000000001@ims.example.test \
+  -key access 3GPP-E-UTRAN-FDD || fail "the mobile's third-party REGISTER was not answered 200"
+devices_of 201 '[.[] | select(.kind == "mobile" and .state == "registered" and .access == "3GPP-E-UTRAN-FDD")]
+  | length == 1' || fail "the mobile's registration did not show"
+third_party isc_register_uac.xml 200 "$stack_address" sip:+15550101@ims.example.test -key expires 3600 \
+  -key instance urn:uuid:00000000-0000-1000-8000-00a0c91e6bf6 -key impi +15550101@ims.example.test \
+  -key access IEEE-802.11 || fail "the desk phone's third-party REGISTER was not answered 200"
+devices_of 201 '[.[] | select(.state == "registered") | .kind] | sort == ["desk", "mobile"]' ||
+  fail "the desk phone's registration did not show beside the mobile's"
+operator_call GET "/operator/organisations/$organisation/ims-registrations" |
+  jq -e '.[] | select(.extension == "201") | .registered' >/dev/null ||
+  fail "the operator does not read the line as registered"
+
+step "the S-CSCF ends the registration (Expires 0, no body): both devices deregistered"
+third_party isc_deregister_uac.xml 200 "$stack_address" sip:001010000000001@ims.example.test ||
+  fail "the third-party de-REGISTER was not answered 200"
+devices_of 201 'length == 2 and all(.state == "deregistered")' ||
+  fail "the de-registration did not show for both devices"
+
+step "a registration whose refresh never comes: expired on time"
+third_party isc_register_uac.xml 200 "$stack_address" sip:001010000000001@ims.example.test -key expires 2 \
+  -key instance urn:gsma:imei:35-209900-176148-1 -key impi 001010000000001@ims.example.test \
+  -key access 3GPP-E-UTRAN-FDD || fail "the short third-party REGISTER was not answered 200"
+devices_of 201 '[.[] | select(.kind == "mobile")][0].state == "registered"' ||
+  fail "the short registration did not show"
+sleep 3
+devices_of 201 '[.[] | select(.kind == "mobile")][0].state == "expired"' ||
+  fail "the registration did not expire on time"
 
 step "a terminating call for an IMS line: rung back through the S-CSCF with its Route, the caller and the ICID"
 expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2eterm 'sip:\+15550142@ims\.example\.test' \

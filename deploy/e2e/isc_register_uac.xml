@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  An S-CSCF telling siphon-pbx of a user's registration with a third-party REGISTER (TS 24.229 §5.4.1.7):
+  From the S-CSCF, To the user's public identity, the Expires the S-CSCF granted, and the user's own REGISTER
+  in a message/sip body, with the Contact and +sip.instance that tell the device apart, the private identity
+  in its Authorization that tells the mobile from the desk phone, and its P-Access-Network-Info. ims.sh writes
+  the response the step expects over EXPECTED_STATUS.
+
+    -key impu <uri>        the public identity registered (its To)
+    -key associated <list> the P-Associated-URI: the identities registered with it
+    -key unique <token>    a token unique to this run, in the Via branch: SIPp's own [branch] is the same in
+                           every fresh container, and siphon-sip would answer a second run with the first's
+                           response as one transaction (RFC 3261 17.2.3)
+    -key expires <secs>    the Expires the S-CSCF granted
+    -key instance <urn>    the device's +sip.instance
+    -key impi <nai>        the private identity it registered with
+    -key access <type>     the access type of its P-Access-Network-Info
+-->
+<scenario name="An S-CSCF sends a third-party REGISTER">
+
+  <send retrans="500">
+    <![CDATA[
+
+REGISTER sip:[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[unique]
+From: <sip:scscf.ims.example.test:[local_port]>;tag=[pid]SIPpTag00[call_number]
+To: <[impu]>
+Call-ID: [call_id]
+CSeq: 1 REGISTER
+Contact: <sip:scscf.ims.example.test:[local_port]>
+P-Associated-URI: [associated]
+Expires: [expires]
+Event: registration
+P-Access-Network-Info: [access]; utran-cell-id-3gpp=0010100010019B01
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: message/sip
+Content-Length: [len]
+
+REGISTER sip:ims.example.test SIP/2.0
+From: <[impu]>;tag=ue-[call_number]
+To: <[impu]>
+Call-ID: ue-[call_id]
+CSeq: 2 REGISTER
+Contact: <sip:device@192.0.2.10:6886>;expires=600000;+sip.instance="<[instance]>"
+Authorization: Digest username="[impi]", realm="ims.example.test", uri="sip:ims.example.test", integrity-protected="yes"
+P-Access-Network-Info: [access]; utran-cell-id-3gpp=0010100010019B01
+Expires: 600000
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="EXPECTED_STATUS" rtd="true" />
+
+</scenario>

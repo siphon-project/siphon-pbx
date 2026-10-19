@@ -1361,13 +1361,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
     // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
-    // voice bot the operator provides, whether a new organisation starts with a flow to it, and what a bot
-    // is told about a call. No mailbox reads any of them.
+    // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
+    // is told about a call, and the IMS registrations of an IMS line's devices. No mailbox reads any of
+    // them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
         ]
     );
     drop(connection);
@@ -3417,13 +3418,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
-        // the voice bot the operator provides, whether a new organisation starts with a flow to it, and what a
-        // bot is told about a call, none of which a capture reads.
+        // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
+        // bot is told about a call, and the IMS registrations of an IMS line's devices, none of which a
+        // capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
             ]
         );
     }
@@ -23682,5 +23684,219 @@ async fn an_unresolved_name_withholds_the_trunk_only_from_an_organisation_with_a
             .expect("looked up"),
         Some((ours.id, "Carrier".to_owned()))
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// **An IMS line shows which of its devices are registered, from the S-CSCF's third-party REGISTERs.**
+///
+/// The mobile and the desk phone register under the line's one public identity and are told apart by the
+/// private identity each registered with. A refresh keeps a device; a device whose refresh never comes reads
+/// as expired once its time is up, with nothing having to run; `Expires: 0` ends the whole registration.
+/// Another organisation's lines see none of it, and unbinding the line takes the state with it.
+#[tokio::test]
+async fn an_ims_lines_devices_register_expire_and_deregister_as_the_s_cscf_reports() {
+    use siphon_pbx_core::ims_lines::{self, NewImsLine};
+    use siphon_pbx_core::ims_registrations::{self, Change, DeviceChange, DeviceKind, DeviceState};
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    ims_lines::bind(
+        database,
+        &operator,
+        &tenant,
+        "201",
+        &NewImsLine {
+            impu: "sip:+15550101@ims.example.test".to_owned(),
+            msisdn: None,
+            desk_impi: None,
+        },
+    )
+    .await
+    .expect("bind");
+    let device =
+        |name: &str, identity: &str, access: Option<&str>, expires_secs: u32| DeviceChange {
+            device: name.to_owned(),
+            contact: format!("sip:{name}@192.0.2.10:5060"),
+            private_identity: Some(identity.to_owned()),
+            access: access.map(str::to_owned),
+            expires_secs,
+        };
+    let mobile = device(
+        "urn:gsma:imei:35-209900-176148-1",
+        "001010000000001@ims.example.test",
+        Some("3GPP-E-UTRAN-FDD"),
+        600,
+    );
+    // The derived desk identity, which is the line's desk identity when none was named.
+    let desk = device("urn:uuid:desk", "+15550101@ims.example.test", None, 600);
+
+    // Before anything is told, the line is listed with no device.
+    let lines = ims_registrations::list(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(lines.len(), 1);
+    assert!(!lines[0].registered && lines[0].devices.is_empty());
+
+    for registered in [&mobile, &desk] {
+        ims_registrations::record(
+            database,
+            &tenant,
+            "201",
+            &Change::Devices(vec![registered.clone()]),
+        )
+        .await
+        .expect("record");
+    }
+    let lines = ims_registrations::list(database, &tenant)
+        .await
+        .expect("list");
+    assert!(lines[0].registered);
+    assert_eq!(lines[0].impu, "sip:+15550101@ims.example.test");
+    let kinds: Vec<(Option<DeviceKind>, DeviceState, Option<&str>)> = lines[0]
+        .devices
+        .iter()
+        .map(|device| (device.kind, device.state, device.access.as_deref()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (Some(DeviceKind::Desk), DeviceState::Registered, None),
+            (
+                Some(DeviceKind::Mobile),
+                DeviceState::Registered,
+                Some("3GPP-E-UTRAN-FDD")
+            ),
+        ]
+    );
+
+    // The mobile's refresh without an access type keeps the one it had.
+    ims_registrations::record(
+        database,
+        &tenant,
+        "201",
+        &Change::Devices(vec![DeviceChange {
+            access: None,
+            ..mobile.clone()
+        }]),
+    )
+    .await
+    .expect("refresh");
+    let lines = ims_registrations::list(database, &tenant)
+        .await
+        .expect("list");
+    let refreshed = lines[0]
+        .devices
+        .iter()
+        .find(|device| device.kind == Some(DeviceKind::Mobile))
+        .expect("the mobile");
+    assert_eq!(refreshed.access.as_deref(), Some("3GPP-E-UTRAN-FDD"));
+    assert_eq!(lines[0].devices.len(), 2);
+
+    // The desk phone's time runs out without a refresh: expired on time, and the mobile still registered.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE ims_registrations SET expires_at = now() - interval '1 second'
+             WHERE device = 'urn:uuid:desk'",
+            &[],
+        )
+        .await
+        .expect("lapse");
+    let lines = ims_registrations::list(database, &tenant)
+        .await
+        .expect("list");
+    let states: Vec<DeviceState> = lines[0].devices.iter().map(|device| device.state).collect();
+    assert!(states.contains(&DeviceState::Expired), "{states:?}");
+    assert!(states.contains(&DeviceState::Registered), "{states:?}");
+    assert!(lines[0].registered);
+
+    // A device the user's de-REGISTER names alone goes; the other stays.
+    ims_registrations::record(
+        database,
+        &tenant,
+        "201",
+        &Change::Devices(vec![DeviceChange {
+            expires_secs: 0,
+            ..desk.clone()
+        }]),
+    )
+    .await
+    .expect("one device deregistered");
+    let lines = ims_registrations::list(database, &tenant)
+        .await
+        .expect("list");
+    assert!(lines[0].registered);
+    assert!(
+        lines[0]
+            .devices
+            .iter()
+            .any(|device| device.kind == Some(DeviceKind::Desk)
+                && device.state == DeviceState::Deregistered)
+    );
+
+    // Expires 0 ends the registration: every device of the line.
+    ims_registrations::record(database, &tenant, "201", &Change::AllDeregistered)
+        .await
+        .expect("all deregistered");
+    let lines = ims_registrations::list(database, &tenant)
+        .await
+        .expect("list");
+    assert!(!lines[0].registered);
+    assert!(
+        lines[0]
+            .devices
+            .iter()
+            .all(|device| device.state == DeviceState::Deregistered)
+    );
+
+    // Another organisation sees none of it.
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    assert!(
+        ims_registrations::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    // Nothing is pruned that still matters; a day after it stopped mattering, it is.
+    assert_eq!(ims_registrations::prune(database).await.expect("prune"), 0);
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE ims_registrations SET expires_at = now() - interval '2 days',
+                                          updated_at = now() - interval '2 days'",
+            &[],
+        )
+        .await
+        .expect("age");
+    assert_eq!(ims_registrations::prune(database).await.expect("prune"), 2);
+
+    // Unbinding the line takes its state with it.
+    ims_registrations::record(
+        database,
+        &tenant,
+        "201",
+        &Change::Devices(vec![mobile.clone()]),
+    )
+    .await
+    .expect("record");
+    ims_lines::unbind(database, &operator, &tenant, "201")
+        .await
+        .expect("unbind");
+    let left: i64 = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT count(*) FROM ims_registrations", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(left, 0);
     test.finish().await.expect("cleanup");
 }

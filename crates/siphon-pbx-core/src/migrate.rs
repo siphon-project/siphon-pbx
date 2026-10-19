@@ -527,6 +527,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0057_voice_bot_context.sql"),
     },
+    // Expanding: a table of the IMS registration state of an IMS line's devices, which no older release
+    // reads. An older release answers no third-party REGISTER and shows no IMS registration state.
+    Migration {
+        version: 58,
+        name: "ims registrations",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0058_ims_registrations.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

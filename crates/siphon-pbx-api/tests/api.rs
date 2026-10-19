@@ -17635,3 +17635,189 @@ async fn what_each_context_setting_sends_is_served_and_is_the_text_the_console_p
     );
     test.finish().await.expect("cleanup");
 }
+
+/// **A third-party REGISTER from the S-CSCF shows the organisation and the operator which devices of an IMS
+/// line are registered; from anywhere else it is refused and changes nothing.**
+///
+/// The mobile and the desk phone register under the line's one public identity; the user's REGISTER in
+/// the body says which device it is and over which access. `Expires: 0` ends the registration of both.
+#[tokio::test]
+async fn an_s_cscfs_third_party_register_shows_the_lines_devices_and_a_strangers_changes_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let bound = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/ims-lines/201"),
+            json!({ "impu": "sip:+15550101@ims.example.test" }),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    let path = "/internal/ims-registrations";
+    let user_register = |contact: &str, identity: &str, access: &str| {
+        format!(
+            "REGISTER sip:ims.example.test SIP/2.0\r\n\
+             From: <sip:+15550101@ims.example.test>;tag=1\r\n\
+             To: <sip:+15550101@ims.example.test>\r\n\
+             Contact: {contact}\r\n\
+             Authorization: Digest username=\"{identity}\", realm=\"ims.example.test\"\r\n\
+             {access}Content-Length: 0\r\n\r\n"
+        )
+    };
+    let mobile = user_register(
+        "<sip:001010000000001@192.0.2.10:6886>;+sip.instance=\"<urn:gsma:imei:35-209900-176148-1>\"",
+        "001010000000001@ims.example.test",
+        "P-Access-Network-Info: 3GPP-E-UTRAN-FDD; utran-cell-id-3gpp=0010100010019B01\r\n",
+    );
+    let desk = user_register(
+        "<sip:+15550101@198.51.100.7:5061;transport=tls>;+sip.instance=\"<urn:uuid:desk>\"",
+        "+15550101@ims.example.test",
+        "",
+    );
+    // A handset without an ISIM registers an identity made from its IMSI; the line's identity is in the
+    // implicit registration set the S-CSCF lists beside it.
+    let push = |source: &str, expires: &str, body: Option<&str>| {
+        json!({
+            "source": source,
+            "to": "<sip:001010000000001@ims.example.test>",
+            "associated": "<sip:001010000000001@ims.example.test>, <sip:+15550101@ims.example.test>, <tel:+15550101>",
+            "expires": expires,
+            "body": body,
+        })
+    };
+    let registrations = "/api/v1/extensions/ims-registrations";
+    let operator_view = format!("/api/v1/operator/organisations/{office_id}/ims-registrations");
+    let mut office = office;
+
+    let mut ingest = office
+        .with_registration_token("t0ken")
+        .trusting_an_s_cscf_at("192.0.2.30");
+    let unauthenticated = ingest
+        .push(path, None, false, push("192.0.2.30", "3600", Some(&mobile)))
+        .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+
+    // From a source that is not the S-CSCF: refused, and nothing shows.
+    let stranger = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            push("203.0.113.66", "3600", Some(&mobile)),
+        )
+        .await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN, "{}", stranger.body);
+    let shown = office.get(registrations).await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.body[0]["extension"], json!("201"));
+    assert_eq!(shown.body[0]["registered"], json!(false));
+    assert_eq!(shown.body[0]["devices"], json!([]));
+
+    // ── THE POSITIVE CONTROL: the same from the S-CSCF, for the mobile and then the desk phone.
+    for body in [&mobile, &desk] {
+        let answered = ingest
+            .push(
+                path,
+                Some("t0ken"),
+                false,
+                push("192.0.2.30", "3600", Some(body)),
+            )
+            .await;
+        assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+        assert_eq!(answered.body["organisation"], json!(office_id.as_str()));
+        assert_eq!(answered.body["extension"], json!("201"));
+    }
+    let shown = office.get(registrations).await;
+    assert_eq!(shown.body[0]["registered"], json!(true), "{}", shown.body);
+    let devices = shown.body[0]["devices"]
+        .as_array()
+        .expect("devices")
+        .clone();
+    assert_eq!(devices.len(), 2, "{}", shown.body);
+    let by_kind = |kind: &str| {
+        devices
+            .iter()
+            .find(|device| device["kind"] == json!(kind))
+            .unwrap_or_else(|| panic!("no {kind} in {devices:?}"))
+            .clone()
+    };
+    assert_eq!(by_kind("mobile")["state"], json!("registered"));
+    assert_eq!(by_kind("mobile")["access"], json!("3GPP-E-UTRAN-FDD"));
+    assert_eq!(
+        by_kind("mobile")["device"],
+        json!("urn:gsma:imei:35-209900-176148-1")
+    );
+    assert_eq!(by_kind("desk")["state"], json!("registered"));
+    assert_eq!(by_kind("desk")["access"], Value::Null);
+    // No private identity leaves the server: the kind is what the console needs.
+    assert!(by_kind("mobile").get("private_identity").is_none());
+
+    // The operator reads the same, read-only.
+    let operated = operator.get(&operator_view).await;
+    assert_eq!(operated.status, StatusCode::OK, "{}", operated.body);
+    assert_eq!(operated.body, shown.body);
+
+    // An identity nobody has bound, alone or with a set that names no line either, is not this PBX's.
+    for associated in [
+        Value::Null,
+        json!("<sip:001010000000177@ims.example.test>, <tel:+15550177>"),
+    ] {
+        let unknown = ingest
+            .push(
+                path,
+                Some("t0ken"),
+                false,
+                json!({
+                    "source": "192.0.2.30",
+                    "to": "<sip:+15550177@ims.example.test>",
+                    "associated": associated,
+                    "expires": "3600",
+                    "body": mobile,
+                }),
+            )
+            .await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    }
+    // Without an Expires it is no third-party REGISTER.
+    let malformed = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            json!({ "source": "192.0.2.30", "to": "<sip:+15550101@ims.example.test>" }),
+        )
+        .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        malformed.body
+    );
+
+    // A stranger's Expires 0 changes nothing; the S-CSCF's ends the registration of both devices.
+    let refused = ingest
+        .push(path, Some("t0ken"), false, push("203.0.113.66", "0", None))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(
+        office.get(registrations).await.body[0]["registered"],
+        json!(true)
+    );
+    let ended = ingest
+        .push(path, Some("t0ken"), false, push("192.0.2.30", "0", None))
+        .await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
+    let shown = office.get(registrations).await;
+    assert_eq!(shown.body[0]["registered"], json!(false), "{}", shown.body);
+    assert!(
+        shown.body[0]["devices"]
+            .as_array()
+            .expect("devices")
+            .iter()
+            .all(|device| device["state"] == json!("deregistered")),
+        "{}",
+        shown.body
+    );
+    test.finish().await.expect("cleanup");
+}

@@ -39,6 +39,7 @@ import type {
   FlowSummary,
   FlowVersion,
   ImsLine,
+  ImsLineRegistrations,
   Invitation,
   InviteDetails,
   IssuedApiToken,
@@ -384,6 +385,9 @@ export const api = {
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/ims-domain`, { ims_domain: imsDomain }),
       /** Which extensions are reached through an IMS core, and at which public identity. */
       imsLines: (id: string) => get<ImsLine[]>(`/operator/organisations/${segment(id)}/ims-lines`),
+      /** Which devices of each IMS line are registered to the IMS. Read-only. */
+      imsRegistrations: (id: string) =>
+        get<ImsLineRegistrations[]>(`/operator/organisations/${segment(id)}/ims-registrations`),
       bindImsLine: (id: string, extension: string, impu: string, deskImpi: string | null) =>
         put<ImsLine>(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`, {
           impu,
@@ -460,6 +464,8 @@ export const api = {
     createMailbox: (number: string) => post<Mailbox>(`/extensions/${segment(number)}/mailbox`, {}),
     /** Which extensions' phones are registered right now; one not listed is offline. */
     registrations: () => get<ExtensionRegistration[]>("/extensions/registrations"),
+    /** Which devices of each IMS line are registered to the IMS, as the S-CSCF reported. */
+    imsRegistrations: () => get<ImsLineRegistrations[]>("/extensions/ims-registrations"),
     /** Who holds the extension, or null for nobody. */
     setHolder: (number: string, holder: string | null) =>
       put<Extension>(`/extensions/${segment(number)}/holder`, { holder }),

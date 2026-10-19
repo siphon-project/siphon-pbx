@@ -372,6 +372,31 @@ export interface ImsLine {
   desk_impi_derived: boolean;
 }
 
+/** One device of an IMS line (the mobile, the desk phone) and its IMS registration, as the S-CSCF reported
+ *  it in a third-party REGISTER. */
+export interface ImsDevice {
+  /** Its `+sip.instance`, else its Contact URI. */
+  device: string;
+  contact: string;
+  /** Which of the line's phones it is, when the REGISTER said which private identity it used. */
+  kind: "mobile" | "desk" | null;
+  /** The access type it registered over (`3GPP-E-UTRAN-FDD`, `IEEE-802.11`, ...), when the REGISTER said. */
+  access: string | null;
+  /** `expired`: its registration lapsed without a refresh reaching the PBX. */
+  state: "registered" | "deregistered" | "expired";
+  /** When it lapses unless refreshed; for a deregistered device, when it was deregistered. */
+  expires_at: string;
+  updated_at: string;
+}
+
+/** An IMS line's devices; `registered` when any of them is. */
+export interface ImsLineRegistrations {
+  extension: string;
+  impu: string;
+  registered: boolean;
+  devices: ImsDevice[];
+}
+
 /** An invite just issued. The link carries its token and is shown this once. */
 export interface Invitation {
   email: string;
