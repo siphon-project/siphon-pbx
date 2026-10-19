@@ -434,8 +434,9 @@ impl DatabaseResolver {
                     caller_extension: Some(extension.clone()),
                     ims: Some(session.clone()),
                 };
-                // The same lookup a registered phone's dial gets, so an IMS line's `*8201` aims at 201
-                // exactly as a desk phone's does.
+                // The same lookup a registered phone's dial gets. A pickup code found here still meets the
+                // Pick up block's own gate, which admits only the system's registered phones, so an IMS
+                // line dialling one is refused there with that reason logged.
                 if let Some(dialled) =
                     feature_codes::lookup_dialled(&self.database, &tenant, number).await?
                 {
