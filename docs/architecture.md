@@ -345,6 +345,35 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
     proxy and Contact host, and the call out dialled onto it to be answered back in SRTP; the placed-call
     path takes none of them yet.
 
+**Who does what.** The console carries each part to whoever holds it, with the values filled in.
+
+- **The operator**, once per deployment: the DNS for `<base>` and the certificate naming both `<base>` and
+  `*.<base>`; and, in the carrier's own Microsoft 365 tenant, the carrier trunk, once:
+  `New-CSOnlinePSTNGateway -FQDN <base> -SIPSignalingPort <port> -ForwardPAI $true`. The deployment as an
+  SBC is `GET /api/v1/operator/teams` (`enabled`, `sbc_fqdn`, `port`).
+- **The operator**, per organisation: its label (`PUT /api/v1/operator/organisations/{id}/teams-label`, body
+  `{ "teams_label": "office" }`; `DELETE` takes it away), shown as `teams_label` on the organisation, on the
+  organisation's Microsoft Teams card in the console. A label on a deployment that is no SBC is refused
+  `409 teams_not_enabled`, since it could reach nothing; one another organisation holds is `409`, one that
+  is not a DNS label `422`. Then the DNS for `<label>.<base>` (an A/AAAA record at the SBC, or a CNAME to
+  `<base>`) and the TXT record the organisation's Microsoft 365 tenant asks for to verify the domain, which
+  lives in the base domain's DNS and so is the operator's to publish.
+- **The organisation's administrator**, in their own Microsoft 365 tenant: add and verify the domain
+  `<label>.<base>`; activate it with one Teams-licensed user or resource account whose sign-in name is in it;
+  add it to a voice route as a derived trunk
+  (`Set-CsOnlineVoiceRoute -Identity <route> -OnlinePstnGatewayList @{add="<label>.<base>"}`); and give each
+  Teams user their number as a Direct Routing number with a voice routing policy holding that route
+  (`Set-CsPhoneNumberAssignment -Identity <user> -PhoneNumber <number> -PhoneNumberType DirectRouting`).
+- **The organisation's administrator**, in siphon-pbx: binds extensions on the Microsoft Teams page
+  (`GET /api/v1/teams` for the connection and the lines, `PUT /api/v1/teams/lines/{extension}` with
+  `{ "number": "+15550100" }`, `DELETE` to unbind). A binding is refused `409 teams_not_connected` until the
+  operator has given the organisation a label, and `409 teams_not_enabled` on a deployment that is no SBC.
+  An operator acting as the organisation may bind and unbind, recorded against them: unbinding is not a
+  carve-out, because nothing is lost that the audit log does not hold, and a bind already replaces a line.
+  A member is refused both. The Extensions page marks a bound extension "Teams" and says it rings in Teams
+  only. Teams lines are not in the MCP directory: a flow names the extension, never the Teams line behind
+  it.
+
 To confirm on a Microsoft 365 trial tenant before release: that Microsoft's INVITE names the derived-trunk
 FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted, and
 Microsoft's real SDP.

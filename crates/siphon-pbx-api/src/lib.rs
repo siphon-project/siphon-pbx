@@ -387,6 +387,13 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/ims-lines/{extension}",
             put(routes::operator::bind_ims_line).delete(routes::operator::unbind_ims_line),
         )
+        // An organisation's Microsoft Teams subdomain: it is `<label>.<base>` to Teams. The operator's alone,
+        // because the name has to be in DNS and in the SBC certificate. Refused where it could do nothing.
+        .route("/operator/teams", get(routes::teams::operator_status))
+        .route(
+            "/operator/organisations/{id}/teams-label",
+            put(routes::teams::set_label).delete(routes::teams::clear_label),
+        )
         .route(
             "/operator/organisations/{id}/invite",
             post(routes::operator::invite),
@@ -551,6 +558,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/extensions/{number}/provisioning",
             post(routes::provisioning::issue),
+        )
+        // The organisation's Microsoft Teams connection, and which of its extensions ring a Teams user. Its
+        // administrator's, because they hold the Teams tenant; a number only reaches its own extensions.
+        .route("/teams", get(routes::teams::connection))
+        .route(
+            "/teams/lines/{number}",
+            put(routes::teams::bind).delete(routes::teams::unbind),
         )
         .route(
             "/trunks",

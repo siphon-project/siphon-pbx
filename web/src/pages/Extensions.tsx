@@ -39,6 +39,7 @@ export function Extensions() {
   const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
   const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
   const [imsLines, setImsLines] = useState<Map<string, ImsLineRegistrations>>(new Map());
+  const [teamsNumbers, setTeamsNumbers] = useState<Map<string, string>>(new Map());
   const [filter, setFilter] = useState("");
   const [users, setUsers] = useState<OrganisationUser[]>([]);
 
@@ -87,6 +88,15 @@ export function Extensions() {
     load();
     const timer = window.setInterval(load, 5_000);
     return () => window.clearInterval(timer);
+  }, []);
+
+  // Which extensions ring a Teams user instead of a phone. Bound on the Teams page; an organisation not
+  // connected to Teams has none, so a failed read is ignored rather than toasted on every visit.
+  useEffect(() => {
+    api.teams.get().then(
+      (connection) => setTeamsNumbers(new Map(connection.lines.map((line) => [line.extension, line.number]))),
+      () => {},
+    );
   }, []);
 
   const shown = directory.extensions.filter((extension) => {
@@ -222,6 +232,15 @@ export function Extensions() {
                             {extension.name}
                           </span>
                         </button>
+                        {teamsNumbers.has(extension.number) ? (
+                          <span
+                            className="pill idle"
+                            style={{ marginLeft: 8 }}
+                            title={`Rings ${teamsNumbers.get(extension.number)} in Microsoft Teams, and no phone`}
+                          >
+                            Teams
+                          </span>
+                        ) : null}
                       </td>
                       <td className="mono muted">{extension.number}</td>
                       <td>
@@ -301,6 +320,7 @@ export function Extensions() {
           credential={credentials.get(detail.number)}
           registration={registrations.get(detail.number)}
           ims={imsLines.get(detail.number)}
+          teamsNumber={teamsNumbers.get(detail.number)}
           onProvision={() => void provision(detail)}
           onAddMailbox={() => void addMailbox(detail)}
           onRemoveMailbox={() => setUnmailing(detail)}
@@ -363,6 +383,7 @@ function ExtensionDetail({
   credential,
   registration,
   ims,
+  teamsNumber,
   onProvision,
   onAddMailbox,
   onRemoveMailbox,
@@ -372,6 +393,8 @@ function ExtensionDetail({
   credential: CredentialState | undefined;
   registration: ExtensionRegistration | undefined;
   ims: ImsLineRegistrations | undefined;
+  /** The Teams user's number, when the extension rings one. */
+  teamsNumber?: string;
   onProvision: () => void;
   onAddMailbox: () => void;
   onRemoveMailbox: () => void;
@@ -474,6 +497,8 @@ function ExtensionDetail({
 
         {ims ? <ImsRegistration line={ims} /> : null}
 
+        {teamsNumber ? <TeamsBinding number={teamsNumber} /> : null}
+
         <div className="stack-tight">
           <span className="section-title">Registration</span>
           {contacts.length > 0 ? (
@@ -519,6 +544,23 @@ function ExtensionDetail({
         </div>
       </div>
     </Modal>
+  );
+}
+
+/** An extension bound to a Microsoft Teams user: it rings there and nowhere else. */
+export function TeamsBinding({ number }: { number: string }) {
+  return (
+    <div className="stack-tight">
+      <span className="section-title">Microsoft Teams</span>
+      <span className="row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <span className="pill idle">Teams</span>
+        <span className="mono">{number}</span>
+      </span>
+      <span className="hint">
+        It rings this Teams user in Teams only: a phone registered to it is not rung. Calls the user places from
+        Teams leave as this extension's. Change it on the <Link to="/teams">Microsoft Teams</Link> page.
+      </span>
+    </div>
   );
 }
 

@@ -1,0 +1,24 @@
+{
+  "operator": {
+    "enabled": true,
+    "port": 5068,
+    "sbc_fqdn": "sbc.example.com"
+  },
+  "organisation": {
+    "enabled": true,
+    "fqdn": "office.sbc.example.com",
+    "label": "office",
+    "lines": [
+      {
+        "extension": "201",
+        "number": "+15550101"
+      },
+      {
+        "extension": "202",
+        "number": "+15550102"
+      }
+    ],
+    "port": 5068,
+    "sbc_fqdn": "sbc.example.com"
+  }
+}

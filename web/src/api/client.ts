@@ -99,6 +99,9 @@ import type {
   SipSystem,
   Status,
   SystemInfo,
+  TeamsConnection,
+  TeamsDeployment,
+  TeamsLine,
   Toggle,
   TranscriberSettings,
   TranscriberSettingsRead,
@@ -410,6 +413,12 @@ export const api = {
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),
       /** A one-time link into the organisation, to open on its own hostname and act as it there. */
       view: (id: string) => post<ViewLink>(`/operator/organisations/${segment(id)}/view`),
+      /** Its Microsoft Teams subdomain: it is `<label>.<base>` to Teams. Refused (409 `teams_not_enabled`)
+       *  on a deployment that is no Teams SBC, and (409) when another organisation holds the label. */
+      setTeamsLabel: (id: string, label: string) =>
+        put<OrganisationRecord>(`/operator/organisations/${segment(id)}/teams-label`, { teams_label: label }),
+      clearTeamsLabel: (id: string) =>
+        request<OrganisationRecord>("DELETE", `/operator/organisations/${segment(id)}/teams-label`),
     },
     /** The operator's API tokens, which a program presents to act as the operator who issued them. Only a
      *  session lists, issues and revokes them; a token never does. */
@@ -418,6 +427,8 @@ export const api = {
       issue: (token: NewOperatorToken) => post<IssuedOperatorToken>("/operator/tokens", token),
       revoke: (id: string) => remove(`/operator/tokens/${segment(id)}`),
     },
+    /** The deployment as a Microsoft Teams Direct Routing SBC. */
+    teams: () => get<TeamsDeployment>("/operator/teams"),
     /** The operators of this siphon-pbx. Nobody removes themselves; that is a 409. */
     operators: {
       list: () => get<OperatorRecord[]>("/operator/operators"),
@@ -485,6 +496,15 @@ export const api = {
     /** Who holds the extension, or null for nobody. */
     setHolder: (number: string, holder: string | null) =>
       put<Extension>(`/extensions/${segment(number)}/holder`, { holder }),
+  },
+
+  /** The organisation's Microsoft Teams connection and the extensions that ring a Teams user. Binding is
+   *  refused (409) until the operator has connected the organisation (`teams_not_connected`) and on a
+   *  deployment that is no Teams SBC (`teams_not_enabled`). */
+  teams: {
+    get: () => get<TeamsConnection>("/teams"),
+    bind: (extension: string, number: string) => put<TeamsLine>(`/teams/lines/${segment(extension)}`, { number }),
+    unbind: (extension: string) => remove(`/teams/lines/${segment(extension)}`),
   },
 
   /** The organisation's API tokens, which programs use to reach its MCP endpoint. */

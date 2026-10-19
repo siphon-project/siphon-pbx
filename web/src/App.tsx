@@ -37,6 +37,7 @@ import { SignIn } from "./pages/SignIn";
 import { FeatureCodes } from "./pages/FeatureCodes";
 import { Toggles } from "./pages/Toggles";
 import { Tokens } from "./pages/Tokens";
+import { Teams } from "./pages/Teams";
 import { Trunks } from "./pages/Trunks";
 import { UnknownSite } from "./pages/UnknownSite";
 import { Users } from "./pages/Users";
@@ -394,6 +395,7 @@ function Shell({
   else if (path.startsWith("/users")) page = <Users me={me} />;
   else if (path.startsWith("/prompts")) page = <Prompts />;
   else if (path.startsWith("/trunks")) page = <Trunks />;
+  else if (path.startsWith("/teams")) page = <Teams />;
   else if (path.startsWith("/ai-providers")) page = <AiProviders />;
   else if (path.startsWith("/voice-bots")) page = <VoiceBots />;
   else if (path.startsWith("/transcription")) page = <Transcription />;

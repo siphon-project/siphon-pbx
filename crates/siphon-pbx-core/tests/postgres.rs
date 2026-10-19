@@ -26166,6 +26166,23 @@ async fn a_teams_label_belongs_to_one_organisation_and_finds_it() {
             .as_deref(),
         Some("office")
     );
+    // The organisation's record carries it, which is what the operator console reads it from, and the
+    // record of an organisation without one says so.
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("record")
+            .teams_label
+            .as_deref(),
+        Some("office")
+    );
+    assert_eq!(
+        tenants::get(database, &other)
+            .await
+            .expect("record")
+            .teams_label,
+        None
+    );
     for spelling in ["office", "OFFICE"] {
         assert_eq!(
             tenants::tenant_for_teams_label(database, spelling)

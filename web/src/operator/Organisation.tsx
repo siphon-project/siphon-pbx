@@ -17,6 +17,7 @@ import { serviceActions } from "../organisationState";
 import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
 import { ImsCard } from "./ImsCard";
+import { TeamsCard } from "./TeamsCard";
 
 const EMAIL = /^[^@\s]+@[^@\s]+$/;
 
@@ -538,6 +539,7 @@ export function OrganisationPage({ id }: { id: string }) {
                 ) : null}
               </div>
             </div>
+            <TeamsCard id={id} record={record} onRecord={show} />
           </div>
         </div>
       </div>

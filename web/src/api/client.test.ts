@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, whenUnauthorized } from "./client";
+import teamsFixture from "./teams.fixture.json";
 import type { Prompt } from "./types";
 
 const prompt: Prompt = {
@@ -74,6 +75,45 @@ describe("an error answer", () => {
     answer(429, "second_factor_locked", { "Retry-After": "Wed, 14 Oct 2026 09:15:00 GMT" });
     expect(await failure(api.operator.completeSignIn("00ff", { recovery_code: "0a1b-2c3d-4e5f-6a7b" }))).toMatchObject({
       retryAfterSeconds: null,
+    });
+  });
+});
+
+describe("the Teams API", () => {
+  it("reads the connection the server emits and binds with the number as the body", async () => {
+    // What the Rust server answered in its own test (crates/siphon-pbx-api/tests/api.rs), byte for byte.
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async (url) =>
+        new Response(
+          JSON.stringify(url.endsWith("/lines/201") ? teamsFixture.organisation.lines[0] : teamsFixture.organisation),
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal("fetch", fetch);
+
+    const connection = await api.teams.get();
+    expect(connection.fqdn).toBe("office.sbc.example.com");
+    expect(connection.lines.map((line) => line.extension)).toEqual(["201", "202"]);
+    await expect(api.teams.bind("201", "+15550101")).resolves.toEqual({ extension: "201", number: "+15550101" });
+    expect(fetch).toHaveBeenLastCalledWith("/api/v1/teams/lines/201", {
+      method: "PUT",
+      headers: { "X-Requested-With": "siphon-pbx", "Content-Type": "application/json" },
+      body: JSON.stringify({ number: "+15550101" }),
+      credentials: "same-origin",
+    });
+  });
+
+  it("clears an organisation's label with a DELETE at the operator address", async () => {
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () => new Response(JSON.stringify({ teams_label: null }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    await api.operator.organisations.clearTeamsLabel("0f3a");
+    expect(fetch).toHaveBeenCalledWith("/api/v1/operator/organisations/0f3a/teams-label", {
+      method: "DELETE",
+      headers: { "X-Requested-With": "siphon-pbx" },
+      body: undefined,
+      credentials: "same-origin",
     });
   });
 });

@@ -172,6 +172,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   an IMS call does not ring Teams, a divert to Teams carries no diversion headers, and a call placed
   through the API to a Teams-bound extension rings its registered phones, not Teams. The new
   `deploy/e2e/teams.sh` proves it against a fake Microsoft with real SRTP.
+- **Microsoft Teams in the console.** The operator's organisation page has a Microsoft Teams card to give
+  the organisation its subdomain, showing its derived trunk `<label>.<base>`, the DNS record to create, the
+  two names the SBC certificate must carry (`<base>` and `*.<base>`) and the one carrier-trunk command. An
+  organisation's administrator has a Microsoft Teams page to bind extensions to Teams users' numbers, with
+  the Microsoft 365 steps for their own tenant filled in, and the Extensions page marks a bound extension.
+  API: `GET /api/v1/operator/teams`, `PUT`/`DELETE /api/v1/operator/organisations/{id}/teams-label`,
+  `GET /api/v1/teams`, `PUT`/`DELETE /api/v1/teams/lines/{extension}`; an organisation's record gains
+  `teams_label`. The two operator routes take an operator token's `organisations:read` and
+  `organisations:write` scopes, as the IMS ones do. A label on a deployment that is no Teams SBC, and a binding before the organisation has a
+  label, are refused rather than stored.
 - **A deployment can be configured as a Microsoft Teams Direct Routing SBC, and an extension bound to a
   Teams user.** With the new
   `docker-compose.teams.yml` layer and `SIPHON_PBX_TEAMS_SBC_FQDN` and `SIPHON_PBX_TEAMS_CERTIFICATE_DIR`
@@ -181,9 +191,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   (`SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS`), and Microsoft's three proxies as a `teams` gateway group probed
   with OPTIONS from the SBC FQDN. An operator gives an organisation a subdomain label, unique across the
   deployment, which makes it the derived trunk `<label>.<base>`; an organisation's administrator binds an
-  extension to a Teams user's E.164 number, unique within the organisation. Neither has a page or a route
-  yet. Without the layer nothing changes, and the proxied TLS listener phones reach is unchanged with it.
-  Migration 0066 is expanding.
+  extension to a Teams user's E.164 number, unique within the organisation. Without the layer nothing
+  changes, and the proxied TLS listener phones reach is unchanged with it. Migration 0066 is expanding.
 - **New organisations can start with a flow that hands every call to the operator's voice bot.** An operator
   setting, off by default: `default_flow_for_new_organisations` on the console's Voice bot page, in the
   operator API's voice-bot body, and as an optional key in `voice-bot.yaml` (left out keeps the value).

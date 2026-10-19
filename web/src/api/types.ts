@@ -355,11 +355,39 @@ export interface OrganisationRecord extends Organisation {
   ims_pcscf: string | null;
   /** The operator's own identifier for it, from their own systems; unique across the deployment. */
   external_ref: string | null;
+  /** Its Microsoft Teams subdomain label: it is `<label>.<base>` to Teams. Unique across the deployment. */
+  teams_label: string | null;
   has_administrator: boolean;
   open_invite: OpenInvite | null;
   /** When the operator disabled it, or null while it is enabled. A disabled organisation takes no new call
    *  and nobody signs in on its hostnames; its data is kept. */
   disabled_at: string | null;
+}
+
+/** The deployment as a Microsoft Teams Direct Routing SBC (`GET /operator/teams`). */
+export interface TeamsDeployment {
+  /** Whether it is one at all: an SBC FQDN is configured. */
+  enabled: boolean;
+  /** The base FQDN, the carrier trunk Microsoft sends OPTIONS to. */
+  sbc_fqdn: string | null;
+  /** The Teams listener's port, the carrier trunk's -SIPSignalingPort. */
+  port: number;
+}
+
+/** An extension that rings a Microsoft Teams user. */
+export interface TeamsLine {
+  extension: string;
+  /** The Teams user's number, E.164: `+` and digits. */
+  number: string;
+}
+
+/** An organisation's Microsoft Teams connection (`GET /teams`). */
+export interface TeamsConnection extends TeamsDeployment {
+  /** Its subdomain label, once the operator has given it one. */
+  label: string | null;
+  /** `<label>.<base>`: the domain and the derived trunk its Microsoft 365 tenant adds. */
+  fqdn: string | null;
+  lines: TeamsLine[];
 }
 
 /** An extension reached through an IMS core: the public identity the S-CSCF hands its calls over for. */

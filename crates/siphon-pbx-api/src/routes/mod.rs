@@ -22,6 +22,7 @@ pub mod queues;
 pub mod schedules;
 pub mod second_factor;
 pub mod system;
+pub mod teams;
 pub mod toggles;
 pub mod tokens;
 pub mod transcription;

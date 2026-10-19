@@ -11,6 +11,7 @@ const record = (change: Partial<OrganisationRecord> = {}): OrganisationRecord =>
   ims_domain: null,
   ims_pcscf: null,
   external_ref: null,
+  teams_label: null,
   has_administrator: true,
   open_invite: null,
   disabled_at: null,

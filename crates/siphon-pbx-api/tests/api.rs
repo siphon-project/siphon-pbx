@@ -17632,6 +17632,300 @@ async fn an_operator_binds_an_extension_to_an_ims_identity_and_an_organisation_c
     test.finish().await.expect("cleanup");
 }
 
+// ── Microsoft Teams ──────────────────────────────────────────────────────────────────────────────────
+
+/// **An operator gives an organisation its Teams subdomain label, on a deployment that is a Teams SBC and
+/// nowhere else; the organisation cannot.**
+///
+/// A label on a deployment that is no SBC would be a setting that does nothing, so it is refused, beside
+/// the same request succeeding on an SBC. A label another organisation holds is refused, beside a different
+/// one being taken.
+#[tokio::test]
+async fn an_operator_gives_an_organisation_a_teams_label_only_on_a_teams_sbc() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut plain_operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let label_path = format!("/api/v1/operator/organisations/{office_id}/teams-label");
+
+    // The deployment as the console reads it: no SBC here.
+    let status = plain_operator.get("/api/v1/operator/teams").await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(
+        status.body,
+        json!({ "enabled": false, "sbc_fqdn": null, "port": 5068 })
+    );
+    let refused = plain_operator
+        .json("PUT", &label_path, json!({ "teams_label": "office" }))
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::CONFLICT, "teams_not_enabled"),
+        "{}",
+        refused.body
+    );
+
+    let mut operator = plain_operator.as_a_teams_sbc("sbc.example.com");
+    let status = operator.get("/api/v1/operator/teams").await;
+    assert_eq!(
+        status.body,
+        json!({ "enabled": true, "sbc_fqdn": "sbc.example.com", "port": 5068 })
+    );
+    // Not served on an organisation's hostname at all, whoever asks.
+    let mut office_at_the_sbc = office.as_a_teams_sbc("sbc.example.com");
+    let theirs = office_at_the_sbc
+        .json("PUT", &label_path, json!({ "teams_label": "office" }))
+        .await;
+    assert_eq!(theirs.status, StatusCode::NOT_FOUND, "{}", theirs.body);
+
+    let set = operator
+        .json("PUT", &label_path, json!({ "teams_label": " Office " }))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["teams_label"], json!("office"));
+    assert_eq!(
+        operator
+            .get(&format!("/api/v1/operator/organisations/{office_id}"))
+            .await
+            .body["teams_label"],
+        json!("office")
+    );
+
+    // Not a label: refused, nothing changed.
+    let invalid = operator
+        .json(
+            "PUT",
+            &label_path,
+            json!({ "teams_label": "office.example.com" }),
+        )
+        .await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        invalid.body
+    );
+
+    // Another organisation is refused the same label, and takes another.
+    let (_other, other_id) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let other_path = format!("/api/v1/operator/organisations/{other_id}/teams-label");
+    let taken = operator
+        .json("PUT", &other_path, json!({ "teams_label": "office" }))
+        .await;
+    assert_eq!(
+        (taken.status, error_code(&taken)),
+        (StatusCode::CONFLICT, "conflict"),
+        "{}",
+        taken.body
+    );
+    assert!(
+        taken.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("another organisation")),
+        "{}",
+        taken.body
+    );
+    let own = operator
+        .json("PUT", &other_path, json!({ "teams_label": "branch" }))
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+
+    // Cleared, and clearing stays possible on a deployment that is no longer an SBC: taking a setting
+    // away is never a setting that does nothing.
+    let cleared = plain_operator.delete(&other_path).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["teams_label"], Value::Null);
+    let cleared = operator.delete(&label_path).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["teams_label"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+/// **An organisation's administrator binds its own extensions to Teams users once the operator has
+/// connected it, and a member cannot.**
+///
+/// Each refusal is beside the same request succeeding: an unconnected organisation is refused, then
+/// connected and allowed; a member is refused the path the administrator then uses; an organisation on a
+/// deployment that is no SBC is refused, beside the SBC. An operator acting as the organisation may bind
+/// and unbind, recorded against them.
+///
+/// What `GET /teams` and `GET /operator/teams` answer is pinned to `web/src/api/teams.fixture.json`, which
+/// the web app's tests read. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn an_administrator_binds_their_own_extensions_to_teams_users_once_connected() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (plain_operator, plain_office) = onboard(&test).await;
+    let mut operator = plain_operator.as_a_teams_sbc("sbc.example.com");
+    let mut office = plain_office.as_a_teams_sbc("sbc.example.com");
+    let office_id = tenant_of(&test, "office.test").await;
+    let line_201 = "/api/v1/teams/lines/201";
+
+    let unconnected = office.get("/api/v1/teams").await;
+    assert_eq!(unconnected.status, StatusCode::OK, "{}", unconnected.body);
+    assert_eq!(
+        unconnected.body,
+        json!({ "enabled": true, "sbc_fqdn": "sbc.example.com", "port": 5068, "label": null,
+                "fqdn": null, "lines": [] })
+    );
+    let refused = office
+        .json("PUT", line_201, json!({ "number": "+15550101" }))
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::CONFLICT, "teams_not_connected"),
+        "{}",
+        refused.body
+    );
+
+    let connected = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/teams-label"),
+            json!({ "teams_label": "office" }),
+        )
+        .await;
+    assert_eq!(connected.status, StatusCode::OK, "{}", connected.body);
+
+    // A member is refused the very request the administrator then makes.
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let as_member = member
+        .json("PUT", line_201, json!({ "number": "+15550101" }))
+        .await;
+    assert_eq!(
+        (as_member.status, error_code(&as_member)),
+        (StatusCode::FORBIDDEN, "admin_only"),
+        "{}",
+        as_member.body
+    );
+    let read_as_member = member.get("/api/v1/teams").await;
+    assert_eq!(
+        (read_as_member.status, error_code(&read_as_member)),
+        (StatusCode::FORBIDDEN, "admin_only")
+    );
+
+    let bound = office
+        .json("PUT", line_201, json!({ "number": "+1-555-0101" }))
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    assert_eq!(
+        bound.body,
+        json!({ "extension": "201", "number": "+15550101" })
+    );
+
+    // The same organisation on a deployment that is no SBC: its label is there, and still nothing could
+    // reach the line, so the binding is refused.
+    let mut office_without = office.at("office.test");
+    office_without.router = router(AppState {
+        teams: Arc::default(),
+        ..office.state.clone()
+    });
+    office_without.cookie = office.cookie.clone();
+    let not_enabled = office_without
+        .json(
+            "PUT",
+            "/api/v1/teams/lines/202",
+            json!({ "number": "+15550102" }),
+        )
+        .await;
+    assert_eq!(
+        (not_enabled.status, error_code(&not_enabled)),
+        (StatusCode::CONFLICT, "teams_not_enabled"),
+        "{}",
+        not_enabled.body
+    );
+
+    // Not an extension, not a number, and a number another extension has.
+    let missing = office
+        .json(
+            "PUT",
+            "/api/v1/teams/lines/299",
+            json!({ "number": "+15550109" }),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    let malformed = office
+        .json(
+            "PUT",
+            "/api/v1/teams/lines/202",
+            json!({ "number": "15550102" }),
+        )
+        .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        malformed.body
+    );
+    let taken = office
+        .json(
+            "PUT",
+            "/api/v1/teams/lines/202",
+            json!({ "number": "+15550101" }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+
+    // An operator acting as the organisation may bind and unbind: an ordinary change, recorded against
+    // them in the organisation's own log.
+    let id = organisation_id(&mut operator, "office.test").await;
+    let entered = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let mut inside = entered.as_a_teams_sbc("sbc.example.com");
+    let by_operator = inside
+        .json(
+            "PUT",
+            "/api/v1/teams/lines/202",
+            json!({ "number": "+15550102" }),
+        )
+        .await;
+    assert_eq!(by_operator.status, StatusCode::OK, "{}", by_operator.body);
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body.as_array().expect("a log").iter().any(|entry| {
+            entry["action"] == "teams_line.bound"
+                && entry["subject"] == "202 +15550102"
+                && entry["actor_kind"] == "operator"
+        }),
+        "{}",
+        log.body
+    );
+
+    let connection = office.get("/api/v1/teams").await;
+    assert_eq!(connection.status, StatusCode::OK, "{}", connection.body);
+    assert_eq!(
+        connection.body,
+        json!({ "enabled": true, "sbc_fqdn": "sbc.example.com", "port": 5068, "label": "office",
+                "fqdn": "office.sbc.example.com",
+                "lines": [{ "extension": "201", "number": "+15550101" },
+                          { "extension": "202", "number": "+15550102" }] })
+    );
+    let deployment = operator.get("/api/v1/operator/teams").await;
+    let pinned = json!({ "organisation": connection.body, "operator": deployment.body });
+    let expected = format!("{}\n", serde_json::to_string_pretty(&pinned).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/teams.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/teams.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+
+    let unbound_by_operator = inside.delete("/api/v1/teams/lines/202").await;
+    assert_eq!(
+        unbound_by_operator.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        unbound_by_operator.body
+    );
+    let unbound = office.delete(line_201).await;
+    assert_eq!(unbound.status, StatusCode::NO_CONTENT, "{}", unbound.body);
+    let again = office.delete(line_201).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    assert_eq!(office.get("/api/v1/teams").await.body["lines"], json!([]));
+    test.finish().await.expect("cleanup");
+}
+
 /// **An IMS subscriber's message-summary subscription is trusted by the S-CSCF's address and is its own
 /// mailbox's only; once recorded, the mailbox's changes reach it in its own IMS domain.**
 ///

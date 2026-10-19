@@ -189,7 +189,7 @@ pub async fn change_password(
 
 /// An organisation's id from a URL. One that is not a UUID is not found, rather than a database
 /// error.
-fn organisation_id(id: &str) -> ApiResult<TenantId> {
+pub(crate) fn organisation_id(id: &str) -> ApiResult<TenantId> {
     if is_uuid(id) {
         Ok(TenantId::new(id))
     } else {

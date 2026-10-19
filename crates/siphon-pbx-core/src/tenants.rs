@@ -35,6 +35,9 @@ pub struct Tenant {
     /// The operator's own identifier for it, from their own systems, once they have given it one. Unique
     /// across the deployment; told to a voice bot whose setting asks for whose call it is.
     pub external_ref: Option<String>,
+    /// Its Microsoft Teams subdomain label, once the operator has given it one: it is the derived trunk
+    /// `<label>.<base>` to Teams, where the base is the deployment's SBC FQDN. See `crate::teams`.
+    pub teams_label: Option<String>,
     /// Whether its first administrator has an account. Until then it takes an invite.
     pub has_administrator: bool,
     pub open_invite: Option<OpenInvite>,
@@ -58,7 +61,7 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
               ORDER BY tenant_hostnames.created_at, tenant_hostnames.hostname),
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
         tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain, tenants.ims_domain,
-        tenants.ims_pcscf, tenants.external_ref, tenants.disabled_at
+        tenants.ims_pcscf, tenants.external_ref, tenants.disabled_at, tenants.teams_label
     FROM tenants
     LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
         AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
@@ -925,6 +928,7 @@ fn tenant(row: &Row) -> Result<Tenant> {
         ims_domain: row.get::<_, Option<String>>(8).map(Hostname::from_stored),
         ims_pcscf: row.get::<_, Option<String>>(9).map(Hostname::from_stored),
         external_ref: row.get(10),
+        teams_label: row.get(12),
         has_administrator: row.get(4),
         open_invite,
         disabled_at: row
