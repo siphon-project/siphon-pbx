@@ -6222,6 +6222,9 @@ token_call() {
 created="$(token_call POST /operator/organisations '{"name": "Token Branch", "time_zone": "Europe/Amsterdam"}')"
 [ "$(tail -n 1 <<<"$created")" = 201 ] || fail "the token could not create an organisation: $created"
 token_branch_id="$(head -n -1 <<<"$created" | jq -r .id)"
+# A link into an organisation opens on its first hostname, so it gets one, from the token too.
+named="$(token_call POST "/operator/organisations/$token_branch_id/hostnames" '{"hostname": "token-branch.test"}')"
+[ "$(tail -n 1 <<<"$named")" = 201 ] || fail "the token could not give the organisation a hostname: $named"
 view="$(token_call POST "/operator/organisations/$token_branch_id/view")"
 [ "$(tail -n 1 <<<"$view")" = 403 ] || fail "the token entered an organisation: $view"
 head -n -1 <<<"$view" | jq -e '.error.code == "session_only"' >/dev/null ||
