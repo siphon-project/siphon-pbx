@@ -66,34 +66,22 @@ sips_port=""
 work="$(mktemp -d)"
 mkdir "$work/scenarios"
 root="$work/root.crt"
-# The image goes by the project's name too, so a stack never starts from an image another run built.
-image="siphon-pbx:$project"
-cat >"$work/image.yml" <<EOF
-services:
-  init:
-    image: $image
-  siphon-pbx:
-    image: $image
-  init-telephony:
-    image: $image
-  init-sip-tls:
-    image: $image
-  init-recordings:
-    image: $image
-  telephony-ready:
-    image: $image
-  apply-telephony:
-    image: $image
-EOF
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
+layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
+  -f "$deploy/docker-compose.tls.yml")
+if [ "$host_network" = 1 ]; then
+  layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.tls-host.yml")
+fi
+
+# The image goes by the project's name too, so a stack never starts from an image another run built. Which
+# services get it is read from the layers by image_override.py (see telephony.sh), not listed here.
+image="siphon-pbx:$project"
+python3 "$here/image_override.py" --run "$project" --out "$work/image.yml" -- \
+  --project-name "$project" "${layers[@]}" || exit 1
+
 compose() {
-  local layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
-    -f "$deploy/docker-compose.tls.yml")
-  if [ "$host_network" = 1 ]; then
-    layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.tls-host.yml")
-  fi
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
 }
 

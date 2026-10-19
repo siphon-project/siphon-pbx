@@ -81,31 +81,22 @@ port=""
 
 work="$(mktemp -d)"
 mkdir "$work/scenarios"
-image="siphon-pbx:$project"
-cat >"$work/image.yml" <<EOF
-services:
-  init:
-    image: $image
-  siphon-pbx:
-    image: $image
-  init-telephony:
-    image: $image
-  init-sip-tls:
-    image: $image
-  init-recordings:
-    image: $image
-  telephony-ready:
-    image: $image
-EOF
-if [ -n "$siphon_sip_image" ]; then
-  printf '  siphon-sip:\n    image: %s\n' "$siphon_sip_image" >>"$work/image.yml"
-fi
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
+layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml")
+# The image goes by the project's name, for every service built here: image_override.py reads which those
+# are from the layers (see telephony.sh), so a service added to them cannot be left on the shared tag.
+image="siphon-pbx:$project"
+override_arguments=(--run "$project" --out "$work/image.yml")
+if [ -n "$siphon_sip_image" ]; then
+  override_arguments+=(--image "siphon-sip=$siphon_sip_image")
+fi
+python3 "$here/image_override.py" "${override_arguments[@]}" -- \
+  --project-name "$project" "${layers[@]}" || exit 1
+
 compose() {
-  docker compose --project-name "$project" -f "$deploy/docker-compose.yml" \
-    -f "$deploy/docker-compose.telephony.yml" -f "$work/image.yml" "$@"
+  docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
 }
 
 sipp_network() { printf '%s' "--network container:$(compose ps --quiet telephony-net)"; }

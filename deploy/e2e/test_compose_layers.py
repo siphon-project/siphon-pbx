@@ -18,8 +18,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import image_override  # noqa: E402  (beside this file, so the path is set first)
 
 DEPLOY = Path(__file__).resolve().parent.parent
 
@@ -44,6 +51,12 @@ HOST_NAMESPACE = {
     "telephony+voice+tls+host": BASE + VOICE + TLS + HOST + TLS_HOST + VOICE_HOST,
 }
 
+# The two variables the layers refuse to load without. Documentation values: nothing starts.
+LAYER_ENVIRONMENT = {
+    "SIPHON_PBX_SIP_ADDRESS": "192.0.2.10",
+    "SIPHON_PBX_PUBLIC_URL": "https://pbx.example.com",
+}
+
 HAVE_DOCKER = shutil.which("docker") is not None
 IN_CI = os.environ.get("CI") == "true"
 
@@ -55,9 +68,7 @@ def config(files):
         command += ["-f", str(DEPLOY / name)]
     command += ["config", "--format", "json"]
     environment = dict(os.environ)
-    # The two variables the layers refuse to load without. Documentation values: nothing starts.
-    environment["SIPHON_PBX_SIP_ADDRESS"] = "192.0.2.10"
-    environment["SIPHON_PBX_PUBLIC_URL"] = "https://pbx.example.com"
+    environment.update(LAYER_ENVIRONMENT)
     # So the voice-runtime's build context is not resolved against a variable the caller happens to set.
     environment.pop("COMPOSE_FILE", None)
     result = subprocess.run(
@@ -142,6 +153,85 @@ class Layers(unittest.TestCase):
         self.assertNotEqual(project["services"]["brand-apply"].get("network_mode"), "host")
         self.assertNotIn("postgres", mapped_names(project["services"]["voice-bot-apply"]))
         self.assertNotEqual(project["services"]["voice-bot-apply"].get("network_mode"), "host")
+
+    def test_the_run_override_leaves_no_service_on_a_shared_local_tag(self):
+        # The end-to-end runs give every image built here the run's own tag through the layer
+        # image_override.py writes. A service it misses runs the shared `:local` tag, and a retag of that
+        # tag by another run or a deploy makes an unchanged `up` recreate it. So: resolve each documented
+        # combination WITH the generated layer, every profile included, and look at what every service
+        # actually runs.
+        run = "layers-check"
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files)
+            # The generator's own resolve(), exactly as the runs call it, so a generator that stopped
+            # asking for every profile would fail here and not only in a run.
+            arguments = ["--project-directory", str(DEPLOY)]
+            for name in files:
+                arguments += ["-f", str(DEPLOY / name)]
+            with mock.patch.dict(os.environ, LAYER_ENVIRONMENT):
+                layer = image_override.override(image_override.resolve(arguments), run)
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".yml", delete=False, encoding="utf-8"
+            ) as handle:
+                json.dump(layer, handle)
+                layer_path = handle.name
+            try:
+                merged = self.load(f"{label} with the run's layer", files + [layer_path])
+            finally:
+                os.unlink(layer_path)
+            for name, service in merged["services"].items():
+                image = service.get("image") or ""
+                with self.subTest(layers=label, service=name):
+                    self.assertFalse(
+                        image.endswith(":local"),
+                        f"{name} still runs {image}: the run's override does not cover it",
+                    )
+                    original = project["services"][name].get("image") or ""
+                    if original in image_override.BUILT_HERE:
+                        self.assertEqual(
+                            image, f"{image_override.BUILT_HERE[original]}:{run}"
+                        )
+            # The services that slipped a hand-written list before, named so a check that saw none of them
+            # cannot pass: init-prompts (the flake this exists for) and the one-shots profiled out of `up`.
+            covered = image_override.covered(project)
+            for name in ("init-prompts", "brand-apply", "voice-bot-apply"):
+                self.assertIn(name, covered, label)
+            if "voice-runtime" in project["services"]:
+                self.assertEqual(
+                    merged["services"]["voice-runtime"]["image"],
+                    f"siphon-pbx-voice-runtime:{run}",
+                )
+
+
+class Override(unittest.TestCase):
+    def test_an_unknown_local_image_is_refused_rather_than_left_on_the_shared_tag(self):
+        project = {"services": {"something-new": {"image": "something-new:local"}}}
+        with self.assertRaises(image_override.UnknownLocalImage):
+            image_override.override(project, "run")
+
+    def test_only_images_built_here_are_overridden(self):
+        # The positive control for the refusal above: a pinned third-party image passes through untouched,
+        # and an image built here gets the run's tag.
+        project = {
+            "services": {
+                "postgres": {"image": "postgres:17-alpine"},
+                "init-prompts": {"image": "siphon-pbx:local"},
+            }
+        }
+        layer = image_override.override(
+            project, "run", extra_hosts={"init-prompts": ["carrier.test:192.0.2.1"]}
+        )
+        self.assertEqual(
+            layer,
+            {
+                "services": {
+                    "init-prompts": {
+                        "image": "siphon-pbx:run",
+                        "extra_hosts": ["carrier.test:192.0.2.1"],
+                    }
+                }
+            },
+        )
 
 
 if __name__ == "__main__":

@@ -320,7 +320,7 @@ if [ "$host_network" = 1 ]; then
   # rather than from the row, and that name has to resolve to the address this run's calls come from.
   # `localhost` does not once a run has an address of its own, so siphon-pbx is given one.
   carrier_name=carrier.test
-  carrier_mapping=$'    extra_hosts:\n      - "carrier.test:'"$stack_address"'"'
+  carrier_mapping="carrier.test:$stack_address"
 else
   stack_address=127.0.0.1
   stranger_address=127.0.0.2
@@ -367,55 +367,42 @@ port=""
 
 work="$(mktemp -d)"
 mkdir "$work/scenarios"
-# The image goes by the project's name too, so a stack never starts from an image another run built.
+operator_cookies="$work/operator-cookies"
+office_cookies="$work/office-cookies"
+
+layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml")
+# The voice overlay, in every run. A bot this PBX runs is the one feature here whose whole point is the
+# container the overlay adds, so testing it without the overlay would test something else. It costs one
+# image build, cached between runs on its pinned requirements.
+#
+# **Before the host-namespace layer, and that order is load-bearing.** `network_mode` is a scalar, so the
+# last layer naming it wins: with these the other way round the runtime would keep
+# `service:telephony-net` in the host shape, sit alone in the pause container's namespace, and every call
+# to a bot this PBX runs would take the flow's unavailable port with the engine's dial reaching nothing.
+layers+=(-f "$deploy/docker-compose.voice.yml")
+# And the runtime's own host-namespace override after both, in its own layer: the host layer cannot carry
+# it, since a service it names it also defines, and without the voice layer that service has no image.
+if [ "$host_network" = 1 ]; then
+  layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.voice-host.yml")
+fi
+
+# The images go by the project's name too, so a stack never starts from an image another run built. The
+# services that get one are read from the layers above by image_override.py, never listed here: a list
+# kept by hand missed init-prompts, which then ran the shared tag and was recreated by an unchanged `up`
+# whenever another run retagged it.
 #
 # In the host-namespace shape the layer also gives siphon-pbx the name the DNS-named trunk is reached by,
 # pointing at this run's own address (see the address block above for why, and for why only that shape has
 # it). Compose merges extra_hosts across layers, so it adds to the ones the host-namespace layer sets.
 image="siphon-pbx:$project"
-cat >"$work/image.yml" <<EOF
-services:
-  init:
-    image: $image
-  siphon-pbx:
-    image: $image
-$carrier_mapping
-  init-telephony:
-    image: $image
-  init-sip-tls:
-    image: $image
-  init-recordings:
-    image: $image
-  telephony-ready:
-    image: $image
-  brand-apply:
-    image: $image
-  voice-bot-apply:
-    image: $image
-  apply-telephony:
-    image: $image
-  voice-runtime:
-    image: siphon-pbx-voice-runtime:$project
-EOF
-operator_cookies="$work/operator-cookies"
-office_cookies="$work/office-cookies"
+override_arguments=(--run "$project" --out "$work/image.yml")
+if [ -n "$carrier_mapping" ]; then
+  override_arguments+=(--extra-host "siphon-pbx=$carrier_mapping")
+fi
+python3 "$here/image_override.py" "${override_arguments[@]}" -- \
+  --project-name "$project" "${layers[@]}" || exit 1
 
 compose() {
-  local layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml")
-  # The voice overlay, in every run. A bot this PBX runs is the one feature here whose whole point is the
-  # container the overlay adds, so testing it without the overlay would test something else. It costs one
-  # image build, cached between runs on its pinned requirements.
-  #
-  # **Before the host-namespace layer, and that order is load-bearing.** `network_mode` is a scalar, so the
-  # last layer naming it wins: with these the other way round the runtime would keep
-  # `service:telephony-net` in the host shape, sit alone in the pause container's namespace, and every call
-  # to a bot this PBX runs would take the flow's unavailable port with the engine's dial reaching nothing.
-  layers+=(-f "$deploy/docker-compose.voice.yml")
-  # And the runtime's own host-namespace override after both, in its own layer: the host layer cannot carry
-  # it, since a service it names it also defines, and without the voice layer that service has no image.
-  if [ "$host_network" = 1 ]; then
-    layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.voice-host.yml")
-  fi
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
 }
 
