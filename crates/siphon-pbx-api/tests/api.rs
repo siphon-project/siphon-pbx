@@ -17108,3 +17108,94 @@ async fn read_session(app: &mut App, token: &str, credential: &str) -> Reply {
     app.as_a_bot(&format!("/voice/sessions/{token}"), Some(credential), false)
         .await
 }
+
+#[tokio::test]
+async fn an_organisation_created_with_the_setting_on_starts_with_an_editable_flow_to_the_operators_bot()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let flows_before = office.get("/api/v1/flows").await.body;
+
+    // Set without the setting: it reads back off, and an organisation created now starts with nothing.
+    let stored = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+                    "secret": "the-operators-bot-secret" }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["default_flow_for_new_organisations"], false);
+    let (mut quiet, _) = onboard_other(&mut operator, "quiet.test", "quiet@example.com").await;
+    assert_eq!(quiet.get("/api/v1/flows").await.body, json!([]));
+
+    // Turned on, leaving the bot's secret as it is.
+    let on = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+                    "default_flow_for_new_organisations": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["default_flow_for_new_organisations"], true);
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body["default_flow_for_new_organisations"],
+        true
+    );
+
+    // The organisations that already existed are as they were.
+    assert_eq!(office.get("/api/v1/flows").await.body, flows_before);
+    assert_eq!(quiet.get("/api/v1/flows").await.body, json!([]));
+
+    // The positive control: the next one starts with one published flow claiming its catch-all.
+    let (mut fresh, _) = onboard_other(&mut operator, "fresh.test", "fresh@example.com").await;
+    let listed = fresh.get("/api/v1/flows").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let flows = listed.body.as_array().expect("a list");
+    assert_eq!(flows.len(), 1, "{}", listed.body);
+    let flow = &flows[0];
+    assert_eq!(flow["name"], "Every call to the voice bot");
+    assert_eq!(flow["live_version"], 1);
+    assert_eq!(flow["catch_all"], true);
+    assert_eq!(flow["numbers"], json!([]));
+    assert_eq!(flow["draft_changed"], false);
+    let id = flow["id"].as_str().expect("id").to_owned();
+
+    // And it is the organisation's to change like any flow: a new draft publishes as version 2.
+    let record = fresh.get(&format!("/api/v1/flows/{id}")).await;
+    assert_eq!(record.status, StatusCode::OK, "{}", record.body);
+    let mut draft = record.body["draft"].clone();
+    draft["name"] = json!("Reception");
+    let saved = fresh
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{id}/draft"),
+            json!({ "revision": record.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = fresh
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{id}/publish"),
+            json!({ "revision": saved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    assert_eq!(published.body["result"], "published");
+    assert_eq!(published.body["version"], 2);
+
+    let audit = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    assert!(
+        audit.contains("deployment_voice_bot.default_flow_for_new_organisations"),
+        "{audit}"
+    );
+    test.finish().await.expect("cleanup");
+}

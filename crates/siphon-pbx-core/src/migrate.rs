@@ -511,6 +511,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0055_deployment_voice_bot.sql"),
     },
+    // Expanding: a column with a default on the operator's bot, which an older release neither reads nor
+    // writes; such a release creates organisations without a flow, as it always did.
+    Migration {
+        version: 56,
+        name: "default flow for new organisations",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0056_default_flow_for_new_organisations.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

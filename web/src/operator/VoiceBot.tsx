@@ -8,7 +8,7 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { DeploymentVoiceBot, DeploymentVoiceBotSettings } from "../api/types";
-import { Field } from "../components/Fields";
+import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
@@ -67,7 +67,7 @@ export function VoiceBotPage() {
       {removing ? (
         <Confirm
           title="Remove the voice bot?"
-          message="Its secret goes with it. A voice block that names no bot, in an organisation with no bot of its own, takes its unavailable output from then on."
+          message="Its secret goes with it, and so does the setting that starts new organisations with a flow to it. A voice block that names no bot, in an organisation with no bot of its own, takes its unavailable output from then on; the flow new organisations started with then hangs up."
           confirm="Remove"
           onConfirm={() => void remove()}
           onClose={() => setRemoving(false)}
@@ -99,6 +99,9 @@ function VoiceBotForm({
   const [name, setName] = useState(stored?.name ?? "");
   const [endpoint, setEndpoint] = useState(stored?.endpoint ?? "");
   const [secret, setSecret] = useState("");
+  const [startsNewOrganisations, setStartsNewOrganisations] = useState(
+    stored?.default_flow_for_new_organisations ?? false,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const host = endpointHost(endpoint);
@@ -113,6 +116,7 @@ function VoiceBotForm({
         name: name.trim(),
         endpoint: endpoint.trim(),
         secret: secret.trim() === "" ? null : secret.trim(),
+        default_flow_for_new_organisations: startsNewOrganisations,
       };
       const bot = await api.operator.voiceBot.set(settings);
       setSecret("");
@@ -167,6 +171,7 @@ function VoiceBotForm({
           onChange={(event) => setSecret(event.target.value)}
         />
       </Field>
+      <NewOrganisationsSetting checked={startsNewOrganisations} onChange={setStartsNewOrganisations} />
       {error ? (
         <div className="notice crit">
           <Icon name="warning" />
@@ -187,6 +192,28 @@ function VoiceBotForm({
         </button>
       </div>
     </form>
+  );
+}
+
+/** What the setting does, said beside it: which organisations it affects, and what the flow claims. */
+export const NEW_ORGANISATIONS_HINT =
+  "An organisation created from now on starts with a published flow, “Every call to the voice bot”, that takes every number of its own no other flow claims and hands the call to this bot. Its administrator can change or replace it like any flow. Organisations that already exist are not touched.";
+
+/** The setting, as a switch with what it does said beside it. */
+export function NewOrganisationsSetting({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <SwitchRow
+      label="New organisations start with a flow that hands every call to this bot"
+      hint={NEW_ORGANISATIONS_HINT}
+      on={checked}
+      onChange={onChange}
+    />
   );
 }
 

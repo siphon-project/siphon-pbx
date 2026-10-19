@@ -57,6 +57,10 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
 
 /// Create an organisation with no administrator and no hostname yet. The operator gives it a
 /// hostname, then invites its first administrator.
+///
+/// When the operator provides a voice bot and has said new organisations start with a flow to it, the
+/// organisation is created with that flow published, in this same transaction: both or neither
+/// (`new_organisation_flow`). Otherwise it is created with no flow at all.
 pub async fn create(
     database: &Database,
     by: &SessionOperator,
@@ -81,6 +85,7 @@ pub async fn create(
         &organisation.name,
     )
     .await?;
+    crate::new_organisation_flow::provision(&transaction, by, &tenant, &organisation.name).await?;
     transaction.commit().await?;
     Ok(tenant)
 }

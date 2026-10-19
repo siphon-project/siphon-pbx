@@ -44,6 +44,7 @@ pub mod mail;
 pub mod mailboxes;
 pub mod message_waiting;
 pub mod migrate;
+pub mod new_organisation_flow;
 pub mod operators;
 pub mod organisation;
 pub mod passkeys;

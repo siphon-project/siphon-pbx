@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { DeploymentVoiceBot } from "../api/types";
 import { ProvidedBot } from "../pages/VoiceBots";
-import { deploymentVoiceBotProblem, providedNotice } from "./VoiceBot";
+import { NewOrganisationsSetting, deploymentVoiceBotProblem, providedNotice } from "./VoiceBot";
 
 const STORED: DeploymentVoiceBot = {
   id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
@@ -11,6 +11,7 @@ const STORED: DeploymentVoiceBot = {
   endpoint: "wss://bot.example.com/stream",
   endpoint_host: "bot.example.com",
   has_secret: true,
+  default_flow_for_new_organisations: false,
   created_at: "2026-10-18T00:00:00Z",
   updated_at: "2026-10-18T00:00:00Z",
 };
@@ -38,6 +39,18 @@ describe("the operator's voice bot page", () => {
     expect(deploymentVoiceBotProblem({ ...form, endpoint: "bot.example.com" }, true)).toBe(
       "Give the address it is reached at.",
     );
+  });
+
+  /** The setting says that only organisations created from now on are affected, and what the flow takes. */
+  it("offers the new-organisation flow as a switch that shows its state and says existing ones are untouched", () => {
+    const off = renderToStaticMarkup(createElement(NewOrganisationsSetting, { checked: false, onChange: () => {} }));
+    expect(off).toContain('aria-checked="false"');
+    expect(off).toContain("created from now on");
+    expect(off).toContain("already exist are not touched");
+    expect(off).toContain("no other flow claims");
+    // The control: the same switch on says so, so the state above is read from the prop.
+    const on = renderToStaticMarkup(createElement(NewOrganisationsSetting, { checked: true, onChange: () => {} }));
+    expect(on).toContain('aria-checked="true"');
   });
 });
 

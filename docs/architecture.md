@@ -1009,8 +1009,9 @@ secret_file: secret
 - **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed
   by the tools that write it, and an argument is visible to every process on the host. A `secret` key is
   refused; the file must lie inside the directory, as a brand file must.
-- **Every key is required**, every refusal is named at once, and the checks are the console's own. One
-  transaction, under an operator who already exists, recorded as the console records it.
+- **Every key is required but one**, every refusal is named at once, and the checks are the console's own.
+  One transaction, under an operator who already exists, recorded as the console records it. The optional
+  key is `default_flow_for_new_organisations: true|false` (below); left out, the stored value is kept.
 - **Idempotent.** The name and address are compared by their checked values and the secret by opening the
   stored one, so it reads the master key. When nothing differs nothing is written and nothing is recorded.
   The last line is `voice-bot: unchanged`, `voice-bot: changed (<keys>)`, or with `--check`
@@ -1023,6 +1024,35 @@ SIPHON_PBX_VOICE_BOT_DIR=/srv/voice-bot SIPHON_PBX_VOICE_BOT_OPERATOR=operator@e
 ```
 
 No restart is needed: the next call reads it.
+
+### A new organisation can start with a flow to it
+
+`default_flow_for_new_organisations`, off by default, on the console's Voice bot page, in the operator API's
+settings body and in `voice-bot.yaml`. While it is on, an organisation the operator creates starts with one
+published inbound flow, "Every call to the voice bot", so an organisation given a trunk answers on its first
+number without anyone drawing a flow. Organisations that already exist are never touched, and nothing is
+created while it is off.
+
+- **What it claims: the catch-all.** The flow's entry takes every other number of the organisation, the least
+  specific of the three claims, so a number or block the administrator claims later wins over it. Its limits
+  are the catch-all's, and each one refuses a call rather than guessing whose it is: only a call from a
+  source no registration owns, arriving from an address where exactly one organisation has a trunk (the
+  trunk's host written as an address, or a source network declared on it), reaches it. Two organisations
+  behind one carrier address reach neither catch-all from there; a trunk named by DNS counts once the sweep
+  has resolved it, so right after a restart such a call is refused `404` until then; a carrier sending from
+  an address its trunk does not name needs that network declared.
+- **What it does.** A voice block naming no bot, so it reaches the operator's bot by the rule above, and the
+  organisation's own bot once it sets one up. Its `completed` and `unavailable` ports each end in a hang-up:
+  a new organisation has nothing else to send a call to, and an unavailable bot (removed, refusing, or out of
+  time after the longest conversation the validator allows) must not leave a caller waiting.
+- **An ordinary flow.** Created through the same insert and publish as any flow, validated by the same
+  validator, recorded in the organisation's audit log under the operator. The administrator edits, publishes
+  again or deletes it like any other.
+- **Atomic with the organisation.** Created in the organisation's own transaction: if the flow cannot be
+  created, the organisation is not either.
+- **It lives on the bot's row.** It cannot be on with no bot, and removing the bot removes it; set again, the
+  bot starts with it off. A change is recorded in the machine's audit log as
+  `deployment_voice_bot.default_flow_for_new_organisations`.
 
 ## First start
 

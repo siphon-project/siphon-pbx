@@ -1078,16 +1078,21 @@ export interface DeploymentVoiceBot {
   /** Where every organisation's callers' voices go, read off the address. */
   endpoint_host: string;
   has_secret: boolean;
+  /** Whether an organisation created from now on starts with an inbound flow handing every call to this
+   *  bot. Organisations that already exist are never touched by it. */
+  default_flow_for_new_organisations: boolean;
   created_at: string;
   updated_at: string;
 }
 
 /** The voice bot the deployment provides, as the operator sets it. `secret` is write-only: required the
- *  first time, and null (or empty) on a change keeps the stored one. */
+ *  first time, and null (or empty) on a change keeps the stored one. `default_flow_for_new_organisations`
+ *  left out keeps the stored value. */
 export interface DeploymentVoiceBotSettings {
   name: string;
   endpoint: string;
   secret: string | null;
+  default_flow_for_new_organisations?: boolean;
 }
 
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.

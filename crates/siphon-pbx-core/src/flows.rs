@@ -344,20 +344,34 @@ pub async fn create(
     direction: FlowDirection,
 ) -> Result<FlowRecord> {
     let name = clean_name("flow", name)?;
-    let draft = to_stored("flow", &starter(&name, direction))?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let id: String = transaction
+    let record = insert(&transaction, by, tenant, &starter(&name, direction)).await?;
+    transaction.commit().await?;
+    Ok(record)
+}
+
+/// Create a flow whose first draft is `draft`, in `client`'s transaction, and record it. What [`create`]
+/// does with a starter, and what an organisation's first flow is created through, so a flow made for a new
+/// organisation is a row exactly like one an administrator made.
+pub(crate) async fn insert(
+    client: &impl GenericClient,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    draft: &Flow,
+) -> Result<FlowRecord> {
+    let draft = cleaned(draft)?;
+    let stored = to_stored("flow", &draft)?;
+    let id: String = client
         .query_one(
             "INSERT INTO flows (tenant_id, draft) VALUES ($1::text::uuid, $2::text::jsonb) RETURNING id::text",
-            &[&tenant.as_str(), &draft],
+            &[&tenant.as_str(), &stored],
         )
         .await
-        .map_err(conflict_on_duplicate(duplicate(&name)))?
+        .map_err(conflict_on_duplicate(duplicate(&draft.name)))?
         .get(0);
-    let record = fetch(&transaction, tenant, &FlowId::new(id)).await?;
-    audit::record(&transaction, Some(tenant), by, "flow.created", &name).await?;
-    transaction.commit().await?;
+    let record = fetch(client, tenant, &FlowId::new(id)).await?;
+    audit::record(client, Some(tenant), by, "flow.created", &draft.name).await?;
     Ok(record)
 }
 
@@ -561,7 +575,27 @@ pub async fn publish(
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let row = transaction
+    let outcome = publish_in(&transaction, by, tenant, id, revision, directory).await?;
+    // A refused draft wrote nothing, so there is nothing to keep: the transaction is dropped unfinished.
+    if matches!(outcome, PublishOutcome::Published { .. }) {
+        transaction.commit().await?;
+    }
+    Ok(outcome)
+}
+
+/// [`publish`], in `client`'s transaction, which the caller commits. The one publish path, so a flow
+/// published for a new organisation is validated, versioned and claims its numbers exactly as one an
+/// administrator publishes.
+pub(crate) async fn publish_in(
+    client: &impl GenericClient,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &FlowId,
+    revision: i32,
+    directory: &(dyn Directory + Sync),
+) -> Result<PublishOutcome> {
+    check_id(id)?;
+    let row = client
         .query_opt(
             "SELECT draft::text, revision FROM flows
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
@@ -580,7 +614,7 @@ pub async fn publish(
     if !validation.is_publishable() {
         return Ok(PublishOutcome::Refused { validation });
     }
-    let version: i32 = transaction
+    let version: i32 = client
         .query_one(
             "SELECT COALESCE(MAX(version), 0) + 1 FROM flow_versions WHERE flow_id = $1::text::uuid",
             &[&id.as_str()],
@@ -593,7 +627,7 @@ pub async fn publish(
         Actor::User(user) => Some(user.user_id.as_str()),
         Actor::Operator(_) => None,
     };
-    transaction
+    client
         .execute(
             "INSERT INTO flow_versions (flow_id, tenant_id, version, document, published_by)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::jsonb, $5::text::uuid)",
@@ -606,22 +640,21 @@ pub async fn publish(
             ],
         )
         .await?;
-    transaction
+    client
         .execute(
             "UPDATE flows SET live_version = $2 WHERE id = $1::text::uuid",
             &[&id.as_str(), &version],
         )
         .await?;
-    claim_numbers(&transaction, tenant, id, &draft).await?;
+    claim_numbers(client, tenant, id, &draft).await?;
     audit::record(
-        &transaction,
+        client,
         Some(tenant),
         by,
         "flow.published",
         &format!("{} version {version}", draft.name),
     )
     .await?;
-    transaction.commit().await?;
     Ok(PublishOutcome::Published {
         version,
         validation,

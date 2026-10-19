@@ -103,6 +103,11 @@
 #                                      which has no bot of its own, now reaches it, and the bot reads its
 #                                      brief with the operator's bot's secret. The organisation sees the
 #                                      bot's name and nothing else
+#   a new organisation starts with    200: `voice-bot apply` turns the setting on and says only that
+#     a flow to that bot               changed; the organisation that existed keeps its flows unchanged; a
+#                                      new one starts with one published flow on its catch-all, and a call
+#                                      from its only trunk's address, for a number nobody claims, reaches
+#                                      the operator's bot and is heard
 #   a brief read without the          404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
@@ -2089,6 +2094,118 @@ jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
   fail "the operator's bot did not serve the call on its own secret: $(cat "$work/bot-operator.json")"
 printf '   (no bot of its own: the unnamed block reached the operator'"'"'s bot, which heard %s frames)\n' \
   "$(jq -r '.[0].audio_frames_in' <"$work/bot-operator.json")"
+
+step "an organisation created with the setting on answers its first number through the operator's bot"
+# Nobody draws a flow here. The operator turns the setting on with the YAML key, creates an organisation, and
+# that organisation's administrator only adds a trunk. A call from the trunk's address, for a number no flow
+# of anybody's names, then has to reach the operator's bot through the flow the organisation started with.
+#
+# The trunk sits at the stranger address, which no trunk names until now: so the call is recognised as this
+# organisation's only because of the trunk, and the organisation that existed before (whose carrier is on the
+# stack's own address) cannot be the one answering. The trunk is removed at the end, so the stranger steps
+# below still see a stranger.
+office_flows_before="$(api_call GET /flows)"
+printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\ndefault_flow_for_new_organisations: true\n' \
+  "$stack_address" "$BOT_PORT" >"$voice_bot_dir/voice-bot.yaml"
+export SIPHON_PBX_VOICE_BOT_DIR="$voice_bot_dir" SIPHON_PBX_VOICE_BOT_OPERATOR="operator@example.com"
+applied="$(compose run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" || {
+  cat "$work/voice-bot-apply.log" >&2
+  fail "voice-bot apply refused the setting: $applied"
+}
+unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: changed (default_flow_for_new_organisations)" ] ||
+  fail "voice-bot apply did not say it turned the setting on, and nothing else: $applied"
+operator_call GET /operator/voice-bot | jq -e '.default_flow_for_new_organisations == true' >/dev/null ||
+  fail "the setting does not read back on: $(operator_call GET /operator/voice-bot)"
+# The organisation that already existed is exactly as it was.
+[ "$(api_call GET /flows)" = "$office_flows_before" ] ||
+  fail "turning the setting on changed an organisation that already existed: $(api_call GET /flows)"
+
+fresh_cookies="$work/fresh-cookies"
+fresh_call() { request fresh.test "$fresh_cookies" "$@"; }
+fresh="$(operator_call POST /operator/organisations \
+  '{"name": "Fresh Office", "time_zone": "Europe/Amsterdam"}' | jq -r .id)"
+[ -n "$fresh" ] && [ "$fresh" != null ] || fail "the second organisation was not created"
+operator_call POST "/operator/organisations/$fresh/hostnames" '{"hostname": "fresh.test"}' >/dev/null
+link="$(operator_call POST "/operator/organisations/$fresh/invite" '{"email": "fresh@example.com"}' |
+  jq -r .link)"
+fresh_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Fresh Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Jo Fresh", password: "correct horse battery staple"}, extensions: null}}')" \
+  >/dev/null || fail "the second organisation's administrator could not be set up"
+fresh_flows="$(fresh_call GET /flows)"
+jq -e 'length == 1 and .[0].name == "Every call to the voice bot" and .[0].live_version == 1
+  and .[0].catch_all == true and .[0].numbers == [] and .[0].draft_changed == false' \
+  <<<"$fresh_flows" >/dev/null ||
+  fail "the new organisation did not start with one published flow on its catch-all: $fresh_flows"
+fresh_flow="$(jq -r '.[0].id' <<<"$fresh_flows")"
+
+fresh_trunk="$(fresh_call POST /trunks "$(jq -cn --arg host "$stranger_address" '{
+  name: "Fresh carrier",
+  direction: "outbound",
+  host: $host,
+  port: 5090,
+  transport: "udp",
+  authentication: "ip",
+  source_networks: [$host]
+}')" | jq -r .id)"
+[ -n "$fresh_trunk" ] && [ "$fresh_trunk" != null ] || fail "the new organisation's trunk was not created"
+
+operator_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$operator_bot_secret" --other-secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-fresh.json)"
+listening=""
+for _ in $(seq 40); do
+  if docker logs "$operator_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub standing in for the operator's bot did not start listening for the new organisation"
+}
+# +15550199: the number this run uses for "nobody's", refused 404 from the first organisation's carrier.
+call_id="e2e-fresh-catch-all-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stranger_address" -p 5083 -mi "$stranger_address" -mp 6083 \
+  -s +15550199 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the call to the new organisation's catch-all did not complete through the operator's bot"
+}
+timeout 30 docker wait "$operator_bot_container" >/dev/null 2>&1 || true
+docker logs "$operator_bot_container" >"$work/bot-fresh.log" 2>&1 || true
+docker rm --force "$operator_bot_container" >/dev/null 2>&1 || true
+operator_bot_container=""
+record=""
+for _ in $(seq 20); do
+  record="$(fresh_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')"
+  [ -n "$record" ] && break
+  sleep 0.5
+done
+[ -n "$record" ] || fail "the new organisation kept no record of the call $call_id"
+jq -e --arg flow "$fresh_flow" '.final_code == 200 and .flow_id == $flow and .flow_version == 1
+  and .outcome.outcome == "hung_up" and .outcome.node == "bot-finished"
+  and (.trace | any(.node == "voice-bot" and .step == "left" and .port == "completed"))' \
+  <<<"$record" >/dev/null || fail "the new organisation's call did not reach the operator's bot: $record"
+[ -s "$work/bot-fresh.json" ] || fail "the stub standing in for the operator's bot wrote no summary"
+jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
+  and .[0].other_secret_status == 404 and .[0].audio_frames_in > 25' \
+  <"$work/bot-fresh.json" >/dev/null ||
+  fail "the operator's bot did not serve the new organisation's call: $(cat "$work/bot-fresh.json")"
+# And the first organisation never saw it: the call is the new organisation's alone.
+api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -e 'length == 0' >/dev/null ||
+  fail "the new organisation's call was recorded against the first organisation as well"
+printf '   (a new organisation with only a trunk: its catch-all reached the operator'"'"'s bot, which heard %s frames)\n' \
+  "$(jq -r '.[0].audio_frames_in' <"$work/bot-fresh.json")"
+fresh_call DELETE "/trunks/$fresh_trunk" >/dev/null || fail "the new organisation's trunk could not be removed"
+
 # Removed again through the console's own route, so the steps below see the deployment they always did.
 operator_call DELETE /operator/voice-bot >/dev/null ||
   fail "the operator's bot could not be removed"

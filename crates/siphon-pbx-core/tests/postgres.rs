@@ -119,7 +119,8 @@ async fn set_up() -> (TestDatabase, TenantId, UserId) {
 
 /// The same organisation on a database migrated only as far as `version`, for a test that has to write
 /// the way the release before a migration wrote and then run it. Safe for any `version` whose schema
-/// still serves these calls: nothing here touches a table a later migration changes.
+/// still serves these calls: nothing here touches a table a later migration changes, except the
+/// organisation's own creation, which `set_up_on` writes the way the release before wrote it.
 async fn set_up_at(version: i32) -> (TestDatabase, TenantId, UserId) {
     set_up_on(
         TestDatabase::migrated_to(version)
@@ -141,9 +142,31 @@ async fn set_up_on(test: TestDatabase) -> (TestDatabase, TenantId, UserId) {
         name: "Robin Hale".to_owned(),
         email: "operator@example.com".to_owned(),
     };
-    let tenant = tenants::create(database, &issuer, &amsterdam("Example Office"))
+    // Creating an organisation reads whether it starts with a flow to the operator's bot (0055, 0056), so on
+    // a schema older than that its row is written directly, as the release before wrote it.
+    let schema = schema_version(&*database.get().await.expect("connection"))
         .await
-        .expect("organisation");
+        .expect("version");
+    let tenant = if schema >= 56 {
+        tenants::create(database, &issuer, &amsterdam("Example Office"))
+            .await
+            .expect("organisation")
+    } else {
+        TenantId::new(
+            database
+                .get()
+                .await
+                .expect("connection")
+                .query_one(
+                    "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'Europe/Amsterdam')
+                     RETURNING id::text",
+                    &[],
+                )
+                .await
+                .expect("organisation")
+                .get::<_, String>(0),
+        )
+    };
     hostnames::add(
         database,
         &issuer,
@@ -1336,13 +1359,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-    // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, and
-    // the voice bot the operator provides. No mailbox reads any of them.
+    // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
+    // voice bot the operator provides, and whether a new organisation starts with a flow to it. No mailbox
+    // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
         ]
     );
     drop(connection);
@@ -3392,12 +3416,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
-        // and the voice bot the operator provides, none of which a capture reads.
+        // the voice bot the operator provides, and whether a new organisation starts with a flow to it,
+        // none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55,
+                48, 49, 50, 51, 52, 53, 54, 55, 56,
             ]
         );
     }
@@ -22163,6 +22188,7 @@ fn deployment_bot(
         name: "Receptionist".to_owned(),
         endpoint: endpoint.to_owned(),
         secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
+        default_flow_for_new_organisations: None,
     }
 }
 
@@ -22727,6 +22753,384 @@ async fn a_voice_bot_applied_from_a_directory_is_written_once_and_then_unchanged
             .expect("set")
             .endpoint,
         "ws://127.0.0.1:9001/stream"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+// ── the flow a new organisation can start with ───────────────────────────────────────────────────────
+
+/// The operator's bot, set with `default_flow_for_new_organisations` as given (`None` keeps what is stored).
+async fn set_operator_bot(
+    database: &siphon_pbx_core::db::Database,
+    operator: &SessionOperator,
+    key: &MasterKey,
+    flow: Option<bool>,
+) -> siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBot {
+    siphon_pbx_core::deployment_voice_bot::set(
+        database,
+        operator,
+        Some(key),
+        &siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
+            default_flow_for_new_organisations: flow,
+            ..deployment_bot(
+                "ws://127.0.0.1:9001/stream",
+                Some("the-operators-bot-secret"),
+            )
+        },
+    )
+    .await
+    .expect("set the operator's bot")
+}
+
+/// What the audit log holds for one organisation, oldest first, as `action` names.
+async fn actions_of(database: &siphon_pbx_core::db::Database, tenant: &TenantId) -> Vec<String> {
+    let mut entries = audit::list(database, AuditScope::Tenant(tenant), None, 500)
+        .await
+        .expect("audit log");
+    entries.sort_by_key(|entry| entry.id);
+    entries.into_iter().map(|entry| entry.action).collect()
+}
+
+#[tokio::test]
+async fn a_new_organisation_starts_with_no_flow_unless_the_operator_said_otherwise() {
+    use siphon_pbx_core::new_organisation_flow;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    // No bot at all: created exactly as it always was, one audit entry and nothing else.
+    let bare = tenants::create(database, &operator, &amsterdam("No Bot Office"))
+        .await
+        .expect("created");
+    assert!(
+        flows::list(database, &bare)
+            .await
+            .expect("flows")
+            .is_empty()
+    );
+    assert_eq!(actions_of(database, &bare).await, ["organisation.created"]);
+
+    // A bot, with the setting left as it starts: off. Still nothing.
+    let bot = set_operator_bot(database, &operator, &key, None).await;
+    assert!(!bot.default_flow_for_new_organisations);
+    let off = tenants::create(database, &operator, &amsterdam("Setting Off Office"))
+        .await
+        .expect("created");
+    assert!(flows::list(database, &off).await.expect("flows").is_empty());
+    assert_eq!(actions_of(database, &off).await, ["organisation.created"]);
+    assert!(
+        flows::live_catch_all(database, &off)
+            .await
+            .expect("read")
+            .is_none()
+    );
+
+    // The positive control, which is the feature: with the setting on, the next one starts with the flow.
+    set_operator_bot(database, &operator, &key, Some(true)).await;
+    let on = tenants::create(database, &operator, &amsterdam("Setting On Office"))
+        .await
+        .expect("created");
+    let listed = flows::list(database, &on).await.expect("flows");
+    assert_eq!(listed.len(), 1, "{listed:#?}");
+    let flow = &listed[0];
+    assert_eq!(flow.name, new_organisation_flow::FLOW_NAME);
+    // Published, live, claiming the organisation's catch-all and no number, with nothing left in the draft.
+    assert_eq!(flow.live_version, Some(1));
+    assert_eq!(flow.latest_version, Some(1));
+    assert!(flow.catch_all);
+    assert!(flow.numbers.is_empty() && flow.ranges.is_empty());
+    assert!(!flow.draft_changed);
+    let live = flows::live_catch_all(database, &on)
+        .await
+        .expect("read")
+        .expect("the catch-all leads to it");
+    assert_eq!(live.flow_id, flow.id);
+    assert_eq!(
+        live.document,
+        new_organisation_flow::document("Setting On Office")
+    );
+    // Made the way any flow is, so the organisation's own log says so, under the operator who created it.
+    assert_eq!(
+        actions_of(database, &on).await,
+        ["organisation.created", "flow.created", "flow.published"]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn turning_the_setting_on_touches_no_organisation_that_already_exists() {
+    let (test, existing, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let before_existing = tenants::create(database, &operator, &amsterdam("Earlier Office"))
+        .await
+        .expect("created");
+    let flows_before = flows::list(database, &existing).await.expect("flows");
+    let actions_before = actions_of(database, &existing).await;
+
+    set_operator_bot(database, &operator, &key, Some(true)).await;
+
+    for tenant in [&existing, &before_existing] {
+        assert!(
+            flows::live_catch_all(database, tenant)
+                .await
+                .expect("read")
+                .is_none(),
+            "an organisation that existed was given the flow"
+        );
+    }
+    assert_eq!(
+        flows::list(database, &existing).await.expect("flows"),
+        flows_before
+    );
+    assert!(
+        flows::list(database, &before_existing)
+            .await
+            .expect("flows")
+            .is_empty()
+    );
+    assert_eq!(actions_of(database, &existing).await, actions_before);
+    // The positive control: an organisation created after it does get the flow.
+    let after = tenants::create(database, &operator, &amsterdam("Later Office"))
+        .await
+        .expect("created");
+    assert!(
+        flows::live_catch_all(database, &after)
+            .await
+            .expect("read")
+            .is_some()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_and_its_starting_flow_are_created_together_or_not_at_all() {
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    set_operator_bot(database, &operator, &key, Some(true)).await;
+    // Make the flow's insert fail, after the organisation's own insert in the same transaction has succeeded.
+    let connection = database.get().await.expect("connection");
+    connection
+        .batch_execute(
+            "CREATE FUNCTION refuse_flows() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'flows refused for this test'; END $$;
+             CREATE TRIGGER refuse_flows BEFORE INSERT ON flows
+                 FOR EACH ROW EXECUTE FUNCTION refuse_flows();",
+        )
+        .await
+        .expect("trigger");
+    let organisations_before = tenants::list(database).await.expect("organisations").len();
+    let audit_before = audit_entries(database).await.len();
+    assert!(
+        tenants::create(database, &operator, &amsterdam("Half Office"))
+            .await
+            .is_err(),
+        "the organisation was created although its flow could not be"
+    );
+    // Nothing of it is left: no organisation, and no entry saying one was created.
+    let organisations = tenants::list(database).await.expect("organisations");
+    assert_eq!(organisations.len(), organisations_before);
+    assert!(
+        organisations
+            .iter()
+            .all(|tenant| tenant.organisation.name != "Half Office")
+    );
+    assert_eq!(audit_entries(database).await.len(), audit_before);
+
+    // The positive control: the same request with the flow's insert allowed creates both.
+    connection
+        .batch_execute("DROP TRIGGER refuse_flows ON flows; DROP FUNCTION refuse_flows();")
+        .await
+        .expect("drop trigger");
+    drop(connection);
+    let whole = tenants::create(database, &operator, &amsterdam("Half Office"))
+        .await
+        .expect("created");
+    assert!(
+        flows::live_catch_all(database, &whole)
+            .await
+            .expect("read")
+            .is_some()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn removing_the_operators_bot_takes_the_setting_with_it_and_its_flow_then_hangs_up_at_once() {
+    use siphon_pbx_flow::executor::{Command, Outcome};
+    use siphon_pbx_flow::sim::{BotAnswer, Scenario, Simulation, simulate};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let bot = set_operator_bot(database, &operator, &key, Some(true)).await;
+    assert!(bot.default_flow_for_new_organisations);
+    let served = tenants::create(database, &operator, &amsterdam("Served Office"))
+        .await
+        .expect("created");
+    let live = flows::live_catch_all(database, &served)
+        .await
+        .expect("read")
+        .expect("the flow");
+
+    let mut scenario: Scenario = serde_json::from_value(json!({
+        "start": "2026-10-21T15:28:00Z",
+        "caller_number": "+15550142",
+        "dialled_number": "+15550177",
+    }))
+    .expect("scenario");
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    let run = |directory: &siphon_pbx_flow::directory::StaticDirectory| {
+        simulate(
+            std::sync::Arc::new(live.document.clone()),
+            directory,
+            &scenario,
+        )
+        .expect("simulation")
+    };
+    let started = |simulation: &Simulation| {
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::StartVoiceBot { .. }))
+    };
+    // The positive control, against the directory a live call is given: the bot is reached.
+    let reached = run(&siphon_pbx_core::directory::load(database, &served, now())
+        .await
+        .expect("directory"));
+    assert!(started(&reached));
+    assert!(
+        matches!(&reached.outcome, Outcome::HungUp { node } if node.as_str() == "bot-finished")
+    );
+
+    siphon_pbx_core::deployment_voice_bot::delete(database, &operator)
+        .await
+        .expect("removed");
+    // The organisation keeps its flow, live and unchanged; a call through it reaches no bot and ends at once
+    // by the unavailable port, rather than waiting on a bot that is not there.
+    let still = flows::live_catch_all(database, &served)
+        .await
+        .expect("read")
+        .expect("the flow is kept");
+    assert_eq!(still.flow_id, live.flow_id);
+    let orphaned = run(&siphon_pbx_core::directory::load(database, &served, now())
+        .await
+        .expect("directory"));
+    assert!(!started(&orphaned));
+    assert!(matches!(&orphaned.outcome, Outcome::HungUp { node } if node.as_str() == "no-bot"));
+    assert_eq!(orphaned.ended_at, scenario.start);
+
+    // The setting went with the bot: set again, it starts off, and the next organisation has no flow.
+    let again = set_operator_bot(database, &operator, &key, None).await;
+    assert!(!again.default_flow_for_new_organisations);
+    let later = tenants::create(database, &operator, &amsterdam("Later Office"))
+        .await
+        .expect("created");
+    assert!(
+        flows::list(database, &later)
+            .await
+            .expect("flows")
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_new_organisation_setting_is_recorded_when_it_moves_and_only_then() {
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let setting_entries = || async {
+        audit_entries(database)
+            .await
+            .into_iter()
+            .filter(|entry| {
+                entry.action == "deployment_voice_bot.default_flow_for_new_organisations"
+            })
+            .map(|entry| (entry.subject, entry.organisation_id))
+            .collect::<Vec<_>>()
+    };
+    // Set for the first time, off: nothing moved, so nothing about it is recorded.
+    set_operator_bot(database, &operator, &key, Some(false)).await;
+    assert!(setting_entries().await.is_empty());
+    let on = set_operator_bot(database, &operator, &key, Some(true)).await;
+    assert!(on.default_flow_for_new_organisations);
+    assert_eq!(setting_entries().await, [("on".to_owned(), None)]);
+    // Left out keeps it, and records nothing.
+    let kept = set_operator_bot(database, &operator, &key, None).await;
+    assert!(kept.default_flow_for_new_organisations);
+    assert_eq!(setting_entries().await.len(), 1);
+    set_operator_bot(database, &operator, &key, Some(false)).await;
+    assert_eq!(setting_entries().await.len(), 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn voice_bot_apply_sets_the_new_organisation_setting_and_a_file_without_it_keeps_it() {
+    use siphon_pbx_core::deployment_voice_bot;
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let directory = voice_bot_directory(
+        "default-flow",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let file = directory.join(voice_bot_apply::VOICE_BOT_FILE);
+    let base = "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\n";
+    let setting = || async {
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .default_flow_for_new_organisations
+    };
+    let mut applied = Vec::new();
+    for text in [
+        format!("{base}default_flow_for_new_organisations: true\n"),
+        // The same file again: unchanged.
+        format!("{base}default_flow_for_new_organisations: true\n"),
+        // The key left out keeps the value, so a file written before the setting existed does not turn
+        // it off.
+        base.to_owned(),
+        // And the key turns it off by name.
+        format!("{base}default_flow_for_new_organisations: false\n"),
+    ] {
+        std::fs::write(&file, text).expect("voice-bot.yaml");
+        let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+        let result =
+            voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+                .await
+                .expect("applied");
+        applied.push((result.changed, setting().await));
+    }
+    assert_eq!(
+        applied,
+        [
+            (
+                vec![
+                    "name",
+                    "endpoint",
+                    "secret",
+                    "default_flow_for_new_organisations"
+                ],
+                true
+            ),
+            (vec![], true),
+            (vec![], true),
+            (vec!["default_flow_for_new_organisations"], false),
+        ]
     );
     let _ = std::fs::remove_dir_all(&directory);
     test.finish().await.expect("cleanup");

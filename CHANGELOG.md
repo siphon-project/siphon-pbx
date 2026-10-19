@@ -8,6 +8,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **New organisations can start with a flow that hands every call to the operator's voice bot.** An operator
+  setting, off by default: `default_flow_for_new_organisations` on the console's Voice bot page, in the
+  operator API's voice-bot body, and as an optional key in `voice-bot.yaml` (left out keeps the value).
+  While it is on, an organisation created from then on starts with one published flow, "Every call to the
+  voice bot", claiming its catch-all: a voice block naming no bot, both of whose ports hang up. It is an
+  ordinary flow, made through the normal insert and publish and editable like any other, and it is created
+  in the organisation's own transaction, so neither exists without the other. Organisations that already
+  exist are never touched. The setting lives on the bot's row, so it cannot be on without a bot and
+  removing the bot removes it; the flow then takes its unavailable port and hangs up. The catch-all's limits
+  apply: it answers only for a call from an address exactly one organisation has a trunk at. Migration 0056
+  is expanding.
 - **A voice bot the operator provides for every organisation.** One bot for the whole deployment, set at the
   operator address (`/api/v1/operator/voice-bot`, the console's Voice bot page) or with
   `siphon-pbx voice-bot apply <dir> --as <operator email> [--check]` and the compose stack's

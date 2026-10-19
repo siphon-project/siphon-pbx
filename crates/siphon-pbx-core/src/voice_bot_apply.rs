@@ -15,7 +15,10 @@
 //! own can be written by a secret store with a mode only root reads, and is read here and sealed under the
 //! master key without ever being printed.
 //!
-//! Every key is required: the file describes the whole bot. Everything is checked before anything is
+//! Every key is required but one: the file describes the whole bot. The exception is
+//! `default_flow_for_new_organisations: true|false`, whether an organisation created from then on starts with
+//! an inbound flow handing every call to the bot; left out, the stored value is kept. Everything is checked
+//! before anything is
 //! written, by the checks the console's own save goes through (`deployment_voice_bot::check_each`), and
 //! every refusal is named at once; then the change is written in one transaction, exactly as the console
 //! writes it, so the audit log gains the same entry under the operator named with `--as`.
@@ -45,6 +48,8 @@ pub const MAX_VOICE_BOT_FILE_BYTES: usize = 16 * 1024;
 pub const MAX_SECRET_FILE_BYTES: usize = 4 * 1024;
 /// What a refusal calls the directory a file must lie inside.
 const DIRECTORY: &str = "voice-bot directory";
+/// The optional key saying whether a new organisation starts with a flow to the bot, as `changed` names it.
+const DEFAULT_FLOW_KEY: &str = "default_flow_for_new_organisations";
 
 /// `voice-bot.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -54,6 +59,11 @@ pub struct VoiceBotFile {
     pub endpoint: String,
     /// The file holding the secret, by a path relative to the directory.
     pub secret_file: String,
+    /// Whether a new organisation starts with an inbound flow handing every call to this bot. The one
+    /// optional key: left out, the stored value is kept (off for a bot set for the first time), so a file
+    /// written before the setting existed applies exactly as it did.
+    #[serde(default)]
+    pub default_flow_for_new_organisations: Option<bool>,
 }
 
 /// Why the bot was not applied. Whatever the reason, nothing was written.
@@ -190,6 +200,7 @@ pub fn prepare(directory: &Path) -> Result<Prepared, ApplyError> {
         name: file.name,
         endpoint: file.endpoint,
         secret,
+        default_flow_for_new_organisations: file.default_flow_for_new_organisations,
     };
     match deployment_voice_bot::check_each(&settings) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
@@ -210,8 +221,9 @@ pub fn prepare(directory: &Path) -> Result<Prepared, ApplyError> {
 /// What applying did, or with [`Mode::Check`] would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// Each key that differed — `name`, `endpoint`, `secret` — in that order; all three when no bot was set,
-    /// none when the bot already was what the directory describes.
+    /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations` — in that
+    /// order; the first three always when no bot was set, none when the bot already was what the directory
+    /// describes. The last only when the file names it and it moves the stored value.
     pub changed: Vec<&'static str>,
     /// Whether anything was written: false when nothing differed, and always false with [`Mode::Check`].
     pub written: bool,
@@ -244,12 +256,29 @@ pub async fn apply(
         (Some(stored), Some(wanted)) => !stored.matches(wanted.expose()),
         (None, _) | (_, None) => true,
     };
+    // Left out keeps what is stored, which for a bot not yet set is off: only a value that moves it differs.
+    let flow_before = current
+        .as_ref()
+        .is_some_and(|current| current.default_flow_for_new_organisations);
+    let flow_differs = wanted
+        .default_flow_for_new_organisations
+        .is_some_and(|wanted| wanted != flow_before);
     let changed: Vec<&'static str> = match &current {
-        None => vec!["name", "endpoint", "secret"],
+        None => [
+            ("name", true),
+            ("endpoint", true),
+            ("secret", true),
+            (DEFAULT_FLOW_KEY, flow_differs),
+        ]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(key, _)| key)
+        .collect(),
         Some(current) => [
             ("name", current.name != wanted.name),
             ("endpoint", current.endpoint != wanted.endpoint.as_str()),
             ("secret", secret_differs),
+            (DEFAULT_FLOW_KEY, flow_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)

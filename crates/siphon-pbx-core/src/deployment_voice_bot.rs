@@ -50,6 +50,9 @@ pub struct DeploymentVoiceBot {
     /// Always true: one is required to store it. Said anyway, so the console reads it the way it reads an
     /// organisation's bot.
     pub has_secret: bool,
+    /// Whether an organisation created from now on starts with an inbound flow handing every call to this
+    /// bot (`crate::new_organisation_flow`). Organisations that already exist are never touched by it.
+    pub default_flow_for_new_organisations: bool,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -73,6 +76,10 @@ pub struct DeploymentVoiceBotSettings {
     /// Write-only. Required the first time; on a change none (or an empty one) keeps the stored secret.
     #[serde(default)]
     pub secret: Option<BotSecret>,
+    /// Whether a new organisation starts with a flow handing every call to this bot. Left out, the stored
+    /// value is kept; the first time, left out is off.
+    #[serde(default)]
+    pub default_flow_for_new_organisations: Option<bool>,
 }
 
 /// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
@@ -81,6 +88,8 @@ pub(crate) struct Checked {
     pub(crate) name: String,
     pub(crate) endpoint: Endpoint,
     pub(crate) secret: Option<BotSecret>,
+    /// `None` keeps what is stored.
+    pub(crate) default_flow_for_new_organisations: Option<bool>,
 }
 
 /// One setting that was refused, by the field it is about.
@@ -133,6 +142,7 @@ pub(crate) fn check_each(
             name,
             endpoint,
             secret,
+            default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
         }),
         _ => Err(refused),
     }
@@ -148,7 +158,8 @@ pub(crate) fn check(settings: &DeploymentVoiceBotSettings) -> Result<Checked> {
     })
 }
 
-const COLUMNS: &str = "id::text, name, endpoint, created_at, updated_at";
+const COLUMNS: &str =
+    "id::text, name, endpoint, created_at, updated_at, default_flow_for_new_organisations";
 
 fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
     let endpoint: String = row.get(2);
@@ -160,6 +171,7 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
             .map_or_else(|_| endpoint.clone(), |parsed| parsed.host().to_owned()),
         endpoint,
         has_secret: true,
+        default_flow_for_new_organisations: row.get(5),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
     })
@@ -275,12 +287,17 @@ pub(crate) async fn store(
     key: Option<&MasterKey>,
     checked: &Checked,
 ) -> Result<DeploymentVoiceBot> {
-    let stored: Option<String> = client
-        .query_opt("SELECT id::text FROM deployment_voice_bot", &[])
+    let stored: Option<(String, bool)> = client
+        .query_opt(
+            "SELECT id::text, default_flow_for_new_organisations FROM deployment_voice_bot",
+            &[],
+        )
         .await?
-        .map(|row| row.get(0));
+        .map(|row| (row.get(0), row.get(1)));
+    // What the setting was before this write: off while there was no bot, since a new row starts off.
+    let flow_before = stored.as_ref().is_some_and(|(_, flow)| *flow);
     match stored {
-        Some(id) => {
+        Some((id, _)) => {
             let sealed = checked
                 .secret
                 .as_ref()
@@ -289,8 +306,16 @@ pub(crate) async fn store(
             client
                 .execute(
                     "UPDATE deployment_voice_bot SET name = $1, endpoint = $2,
-                         secret = COALESCE($3::bytea, secret), updated_at = now()",
-                    &[&checked.name, &checked.endpoint.as_str(), &sealed],
+                         secret = COALESCE($3::bytea, secret),
+                         default_flow_for_new_organisations =
+                             COALESCE($4::boolean, default_flow_for_new_organisations),
+                         updated_at = now()",
+                    &[
+                        &checked.name,
+                        &checked.endpoint.as_str(),
+                        &sealed,
+                        &checked.default_flow_for_new_organisations,
+                    ],
                 )
                 .await?;
         }
@@ -308,9 +333,16 @@ pub(crate) async fn store(
             let sealed = seal_secret(sealing_key(key)?, &id, secret)?;
             client
                 .execute(
-                    "INSERT INTO deployment_voice_bot (id, name, endpoint, secret)
-                     VALUES ($1::text::uuid, $2, $3, $4)",
-                    &[&id, &checked.name, &checked.endpoint.as_str(), &sealed],
+                    "INSERT INTO deployment_voice_bot
+                         (id, name, endpoint, secret, default_flow_for_new_organisations)
+                     VALUES ($1::text::uuid, $2, $3, $4, $5)",
+                    &[
+                        &id,
+                        &checked.name,
+                        &checked.endpoint.as_str(),
+                        &sealed,
+                        &checked.default_flow_for_new_organisations.unwrap_or(false),
+                    ],
                 )
                 .await?;
         }
@@ -326,7 +358,41 @@ pub(crate) async fn store(
         &bot.name,
     )
     .await?;
+    // Its own entry, because it changes what every organisation created from now on starts with, which is a
+    // different thing from changing the bot.
+    if bot.default_flow_for_new_organisations != flow_before {
+        audit::record(
+            client,
+            None,
+            Actor::Operator(by),
+            "deployment_voice_bot.default_flow_for_new_organisations",
+            if bot.default_flow_for_new_organisations {
+                "on"
+            } else {
+                "off"
+            },
+        )
+        .await?;
+    }
     Ok(bot)
+}
+
+/// The operator's bot, when a new organisation is to start with a flow handing every call to it: `None`
+/// when no bot is set or the setting is off.
+///
+/// Read in the transaction creating the organisation, and held there (`FOR SHARE`), so the bot cannot be
+/// removed or the setting turned off between this answer and the organisation being committed with its flow.
+pub(crate) async fn for_new_organisation(
+    client: &impl GenericClient,
+) -> Result<Option<VoiceBotId>> {
+    Ok(client
+        .query_opt(
+            "SELECT id::text FROM deployment_voice_bot
+             WHERE default_flow_for_new_organisations FOR SHARE",
+            &[],
+        )
+        .await?
+        .map(|row| VoiceBotId::new(row.get::<_, String>(0))))
 }
 
 /// Set the bot, or change it. Given no secret it keeps the stored one; the first time, one is required.
@@ -350,6 +416,10 @@ pub async fn set(
 /// Nothing names it, so nothing stands in the way: a flow cannot reference it. A voice block that reached it
 /// because it names no bot, in an organisation with none of its own, takes its unavailable port from then on,
 /// which is what it did before the bot was set, and what the validator warns about again.
+///
+/// Whether a new organisation starts with a flow to it goes with it: the setting is a column of this row, so
+/// it cannot be on while there is no bot. An organisation already created with that flow keeps it; its block
+/// then takes the unavailable port, which the flow ends with a hang-up, so no call is left waiting.
 pub async fn delete(database: &Database, by: &SessionOperator) -> Result<()> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
@@ -422,6 +492,7 @@ mod tests {
             name: "Receptionist".to_owned(),
             endpoint: endpoint.to_owned(),
             secret: secret.map(BotSecret::new),
+            default_flow_for_new_organisations: None,
         }
     }
 
@@ -478,6 +549,32 @@ mod tests {
                 r#"{"name":"Receptionist","endpoint":"wss://bot.example.com/stream"}"#,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_new_organisation_setting_left_out_keeps_what_is_stored() {
+        let read = |body: &str| {
+            check(&serde_json::from_str::<DeploymentVoiceBotSettings>(body).expect("read"))
+                .expect("accepted")
+                .default_flow_for_new_organisations
+        };
+        // Left out is "keep", which is not "off": a client that predates the setting must not turn it off.
+        assert_eq!(
+            read(r#"{"name":"Receptionist","endpoint":"wss://bot.example.com/stream"}"#),
+            None
+        );
+        assert_eq!(
+            read(
+                r#"{"name":"Receptionist","endpoint":"wss://bot.example.com/stream","default_flow_for_new_organisations":true}"#
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            read(
+                r#"{"name":"Receptionist","endpoint":"wss://bot.example.com/stream","default_flow_for_new_organisations":false}"#
+            ),
+            Some(false)
         );
     }
 
