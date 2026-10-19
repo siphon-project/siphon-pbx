@@ -150,6 +150,7 @@ pub async fn exchange(
         operator_id: OperatorId::new(row.get::<_, String>(1)),
         name: row.get(2),
         email: row.get(3),
+        via_token: None,
     };
     transaction
         .execute(
@@ -205,6 +206,7 @@ pub async fn viewer(
             operator_id: OperatorId::new(row.get::<_, String>(0)),
             name: row.get(1),
             email: row.get(2),
+            via_token: None,
         },
         expires_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
     }))

@@ -535,6 +535,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0058_ims_registrations.sql"),
     },
+    // Expanding: a table of operator tokens and two nullable columns on the audit log naming the token a
+    // change was made with. An older release reads neither, accepts no operator token, and still reads
+    // every entry, whose actor kind is the operator's as before.
+    Migration {
+        version: 59,
+        name: "operator tokens",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0059_operator_tokens.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

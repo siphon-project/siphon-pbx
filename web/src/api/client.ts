@@ -43,6 +43,7 @@ import type {
   Invitation,
   InviteDetails,
   IssuedApiToken,
+  IssuedOperatorToken,
   IssuedCredential,
   IssuedProvisioningLink,
   LiveCall,
@@ -57,10 +58,12 @@ import type {
   MediaSystem,
   NewApiToken,
   NewExtension,
+  NewOperatorToken,
   NumberPlan,
   OperatorInviteDetails,
   OperatorMe,
   OperatorRecord,
+  OperatorToken,
   Organisation,
   OrganisationMail,
   OrganisationRecord,
@@ -401,6 +404,13 @@ export const api = {
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),
       /** A one-time link into the organisation, to open on its own hostname and act as it there. */
       view: (id: string) => post<ViewLink>(`/operator/organisations/${segment(id)}/view`),
+    },
+    /** The operator's API tokens, which a program presents to act as the operator who issued them. Only a
+     *  session lists, issues and revokes them; a token never does. */
+    tokens: {
+      list: () => get<OperatorToken[]>("/operator/tokens"),
+      issue: (token: NewOperatorToken) => post<IssuedOperatorToken>("/operator/tokens", token),
+      revoke: (id: string) => remove(`/operator/tokens/${segment(id)}`),
     },
     /** The operators of this siphon-pbx. Nobody removes themselves; that is a 409. */
     operators: {

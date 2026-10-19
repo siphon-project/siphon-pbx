@@ -925,6 +925,60 @@ and its own hostnames.
   one. Link and session are both tied by foreign key to the operator session they were made in, so signing
   out of the console ends them. `SECURITY.md` has the rest.
 
+### Operator tokens
+
+A program, such as a provisioning system, works with the operator address through an **operator token**
+rather than a session. A token is issued on the console's API tokens page, or once from configuration
+management:
+
+```sh
+siphon-pbx operator-token issue --as operator@example.com \
+  --scope organisations:read --scope organisations:write --expires 90 --out /run/secrets/pbx-token
+# the compose stack's one-shot, writing into SIPHON_PBX_OPERATOR_TOKEN_DIR:
+SIPHON_PBX_OPERATOR_TOKEN_OPERATOR=operator@example.com \
+SIPHON_PBX_OPERATOR_TOKEN_SCOPES=organisations:read,organisations:write \
+  docker compose run --rm operator-token
+```
+
+The command writes the token to a file it creates new with mode 0600, refuses an existing file, and never
+prints the token; its last line names it by its last four characters. Made like an organisation's API token
+(`spbx_op_` and 64 hex characters, kept only as a SHA-256 and a four-character hint, 1 to 365 days, 90 by
+default), it **acts as the operator who issued it**: sent as `Authorization: Bearer <token>`, it reaches the
+same handlers through the same extractor (`CurrentOperator`) and gets the same answers the console does.
+Removing an operator removes their tokens. Revoking one keeps it listed, marked, so a later use of it is
+still recorded as that token's.
+
+Which route a token may use is one table, `ROUTES` in `crates/siphon-pbx-api/src/operator_access.rs`, looked
+up by the route the request matched. A test reads the router's own source and fails on any `/operator` route
+the table does not name, and a route missing from it is closed to tokens.
+
+| Scope | Routes |
+| --- | --- |
+| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines` |
+| `organisations:write` | `POST /operator/organisations`, `PUT …/{id}`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `invite` |
+| `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts` |
+| no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |
+
+IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP
+domain. There is no scope for numbers yet, because there is no model of an operator's numbers to scope. On an
+organisation's own hostname a token is nobody: those routes resolve who is asking from the organisation's
+sessions only, so a token reads none of its calls, recordings, transcripts or voicemail and sets none of its
+secrets.
+
+A request presenting an `Authorization` header is decided by it alone; the session cookie beside it is never
+read. A missing scope is 403 `missing_scope`, a route no token may use 403 `session_only`, a token sent with an
+`Origin` 403 `token_from_a_browser`, and an unknown, revoked or expired token 401 `invalid_token`, one answer
+for all three. A token request with no cookie and no `Origin` needs no `X-Requested-With`: that header stops a
+cookie a browser attaches by itself from making a change from another site, and such a request carries none,
+while a page on another site cannot add an `Authorization` header without the browser asking this server
+first. With either header present the request is treated as a browser's and needs it as before.
+
+Every change made with a token is in the audit log as the operator (`actor_kind` stays `operator`, so an
+older release still reads the entry) with the token's name in `token`. Every refusal of a token that exists,
+whether revoked, expired, missing a scope or on a route no token may use, is an `operator_token.refused` entry
+in the deployment's own log naming the route and why. A read changes nothing and is not an entry; it is
+stamped on the token as its last use.
+
 ## Branding
 
 A deployment has one brand, set by an operator at runtime (`/api/v1/operator/branding`), with no rebuild:

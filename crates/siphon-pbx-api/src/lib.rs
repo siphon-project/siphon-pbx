@@ -16,6 +16,7 @@ mod error;
 mod internal;
 mod mcp;
 mod metrics;
+mod operator_access;
 mod rate_limit;
 mod routes;
 mod session;
@@ -40,6 +41,7 @@ use siphon_pbx_core::seal::MasterKey;
 
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
+pub use operator_access::{Access as OperatorAccess, ROUTES as OPERATOR_ROUTES};
 pub use rate_limit::{TOKEN_REQUESTS_PER_MINUTE, TokenLimits};
 pub use session::{OPERATOR_COOKIE, SESSION_COOKIE};
 pub use ui::ui_is_built;
@@ -247,6 +249,16 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/operators/{id}",
             delete(routes::operator::remove_operator),
+        )
+        // The operator's API tokens, which a program presents to act as the operator who issued them.
+        // Issued and revoked only in a session: a token never mints another.
+        .route(
+            "/operator/tokens",
+            get(routes::operator_tokens::list).post(routes::operator_tokens::issue),
+        )
+        .route(
+            "/operator/tokens/{id}",
+            delete(routes::operator_tokens::revoke),
         )
         .route(
             "/operator/session",
@@ -857,6 +869,11 @@ async fn api_not_found() -> ApiError {
 /// Refuse changing requests that lack the `X-Requested-With` header. The refusal names the header but not
 /// the value it takes: it is answered before the request is resolved to a site, so a host that is no site
 /// would otherwise read the product's name in it.
+///
+/// A program presenting an operator token, with no cookie and no `Origin`, needs no such header: it carries
+/// no credential a browser would attach by itself, which is all the header guards against (see
+/// `operator_access::is_a_token_request`). Whether the token may make the change is still decided by
+/// the route, like any other request's.
 async fn require_requested_with(request: Request, next: Next) -> Response {
     let safe = matches!(
         *request.method(),
@@ -866,7 +883,7 @@ async fn require_requested_with(request: Request, next: Next) -> Response {
         .headers()
         .get(REQUESTED_WITH)
         .is_some_and(|value| value == REQUESTED_WITH_VALUE);
-    if safe || marked {
+    if safe || marked || operator_access::is_a_token_request(request.headers()) {
         next.run(request).await
     } else {
         ApiError::new(

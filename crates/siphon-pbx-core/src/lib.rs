@@ -47,6 +47,7 @@ pub mod mailboxes;
 pub mod message_waiting;
 pub mod migrate;
 pub mod new_organisation_flow;
+pub mod operator_tokens;
 pub mod operators;
 pub mod organisation;
 pub mod passkeys;
@@ -136,6 +137,10 @@ uuid_id!(
 uuid_id!(
     /// An API token of an organisation.
     ApiTokenId
+);
+uuid_id!(
+    /// An API token an operator issued, which acts as that operator at the operator address.
+    OperatorTokenId
 );
 uuid_id!(
     /// A passkey of a user or an operator.

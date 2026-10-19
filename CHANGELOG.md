@@ -8,6 +8,24 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Operator API tokens**, so a program can provision organisations at the operator address without a
+  browser session. Issued on the console's API tokens page or with
+  `siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...] [--expires <days>]
+  [--name <name>] --out <file>` and the compose stack's `operator-token` one-shot, which writes the token to a
+  file made new with mode 0600, refuses to overwrite one, and never prints it. A token starts `spbx_op_`, is
+  kept only as its SHA-256 and last four characters, expires (1 to 365 days, 90 by default), can be revoked,
+  and acts as the operator who issued it: sent as `Authorization: Bearer`, it gets the same answers the
+  console does. Scopes: `organisations:read`, `organisations:write` (creating organisations and everything
+  the operator sets on one, IMS included, and the first administrator's invite) and `voice-bot:write` (the
+  deployment's voice bot). No token may enter an organisation, reach its calls, recordings, transcripts,
+  voicemail or secrets, manage operators, sessions or tokens, set the mail server or the brand, or reach the
+  System view, the audit log or the captures; on an organisation's own hostname a token is nobody. Which
+  route needs which scope is one table, and a route missing from it is closed to tokens. A missing scope is
+  403 `missing_scope`, a route no token may use 403 `session_only`, an unknown, revoked or expired token 401
+  `invalid_token`. Every change made with a token is in the audit log under the operator and the token's name
+  (a new `token` field on each entry), and every refusal of a known token is recorded as
+  `operator_token.refused`. A token request with no cookie and no `Origin` needs no `X-Requested-With`; with
+  either, it is treated as a browser's. Migration 0059 is expanding.
 - **New organisations can start with a flow that hands every call to the operator's voice bot.** An operator
   setting, off by default: `default_flow_for_new_organisations` on the console's Voice bot page, in the
   operator API's voice-bot body, and as an optional key in `voice-bot.yaml` (left out keeps the value).

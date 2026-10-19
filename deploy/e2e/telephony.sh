@@ -6170,4 +6170,68 @@ operator_call GET '/operator/audit?limit=20' |
   jq -e 'any(.[]; .action == "password.reset" and .subject == "operator@example.com")' >/dev/null ||
   fail "the audit log does not show the operator's reset"
 
+# The operator-token one-shot is profiled out of `up` like brand-apply, and in the host-namespace shape it
+# is another database client that could be left where `postgres` resolves to nothing, so it runs here in
+# both shapes. What it proves end to end: the token lands in a file made new with mode 0600 and nowhere in
+# what the command prints, a second run refuses to overwrite it, and a program holding it creates an
+# organisation with no cookie and no X-Requested-With, is refused 403 where only a session may go, and is
+# named in the audit log beside the operator it acts as.
+step "an operator token from the one-shot creates an organisation, and is refused where only a session may go"
+operator_token_dir="$work/operator-token"
+mkdir -p "$operator_token_dir"
+issue_operator_token() {
+  SIPHON_PBX_OPERATOR_TOKEN_DIR="$operator_token_dir" \
+    SIPHON_PBX_OPERATOR_TOKEN_OPERATOR=operator@example.com \
+    SIPHON_PBX_OPERATOR_TOKEN_SCOPES=organisations:read,organisations:write \
+    compose --profile operator-token run --rm --no-deps -T operator-token 2>&1
+}
+issued_line="$(issue_operator_token)" || {
+  printf '%s\n' "$issued_line" >&2
+  fail "the operator-token one-shot could not issue a token"
+}
+token_file="$operator_token_dir/operator-token"
+[ "$(stat -c '%a' "$token_file")" = 600 ] || fail "the token file is not mode 0600: $(stat -c '%a' "$token_file")"
+# The file is root's, as it would be under configuration management, so it is read the way that would read
+# it: as root, from the same image.
+operator_token="$(SIPHON_PBX_OPERATOR_TOKEN_DIR="$operator_token_dir" \
+  compose --profile operator-token run --rm --no-deps -T --entrypoint cat operator-token /out/operator-token)" ||
+  fail "the token file could not be read"
+[[ "$operator_token" == spbx_op_* ]] || fail "the token file does not hold an operator token"
+[[ "$issued_line" != *"${operator_token#spbx_op_}"* ]] || fail "the one-shot printed the token it issued"
+[[ "$(tail -n 1 <<<"$issued_line")" == "operator-token: issued "* ]] ||
+  fail "the one-shot did not say what it issued: $issued_line"
+if again="$(issue_operator_token)"; then
+  fail "a second run overwrote the token file: $again"
+fi
+[[ "$again" == *"never overwrites"* ]] || fail "a second run was refused for the wrong reason: $again"
+[ "$(SIPHON_PBX_OPERATOR_TOKEN_DIR="$operator_token_dir" \
+  compose --profile operator-token run --rm --no-deps -T --entrypoint cat operator-token /out/operator-token)" = "$operator_token" ] ||
+  fail "the refused second run changed the token file"
+
+# token_call <method> <path> [json body]: as a program holding the token, at the operator address. No cookie
+# and no X-Requested-With, which is what a program sends. Prints the body, then the status on its own line.
+token_call() {
+  local method="$1" path="$2" body="${3:-}"
+  local arguments=(--silent --show-error --resolve "pbx.test:$port:$stack_address" --request "$method"
+    --header "authorization: Bearer $operator_token" --write-out '\n%{http_code}')
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "http://pbx.test:$port/api/v1$path"
+}
+created="$(token_call POST /operator/organisations '{"name": "Token Branch", "time_zone": "Europe/Amsterdam"}')"
+[ "$(tail -n 1 <<<"$created")" = 201 ] || fail "the token could not create an organisation: $created"
+token_branch_id="$(head -n -1 <<<"$created" | jq -r .id)"
+view="$(token_call POST "/operator/organisations/$token_branch_id/view")"
+[ "$(tail -n 1 <<<"$view")" = 403 ] || fail "the token entered an organisation: $view"
+head -n -1 <<<"$view" | jq -e '.error.code == "session_only"' >/dev/null ||
+  fail "the token was refused the view for the wrong reason: $view"
+# The control on the same path: the operator's session makes the link the token was refused.
+operator_call POST "/operator/organisations/$token_branch_id/view" | jq -e '.link | test("/view\\?token=")' >/dev/null ||
+  fail "the operator's session could not make the link the token was refused"
+operator_call GET '/operator/audit?limit=50' |
+  jq -e '[.[] | select(.action == "organisation.created" and .subject == "Token Branch")][0]
+    | .actor == "Robin Hale" and (.token | startswith("issued by siphon-pbx operator-token"))' >/dev/null ||
+  fail "the audit log does not name the token beside the operator for the organisation it created"
+
 step "passed"

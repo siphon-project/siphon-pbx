@@ -134,10 +134,11 @@ class Layers(unittest.TestCase):
         for label, files in HOST_NAMESPACE.items():
             project = self.load(label, files)
             clients = database_clients(project)
-            # brand-apply and voice-bot-apply are profiled out of `up`, and are exactly the clients a check
-            # that forgot the profiles would never see, so say they were looked at.
+            # brand-apply, voice-bot-apply and operator-token are profiled out of `up`, and are exactly the
+            # clients a check that forgot the profiles would never see, so say they were looked at.
             self.assertIn("brand-apply", clients, label)
             self.assertIn("voice-bot-apply", clients, label)
+            self.assertIn("operator-token", clients, label)
             for name in clients:
                 service = project["services"][name]
                 with self.subTest(layers=label, service=name):
@@ -153,6 +154,8 @@ class Layers(unittest.TestCase):
         self.assertNotEqual(project["services"]["brand-apply"].get("network_mode"), "host")
         self.assertNotIn("postgres", mapped_names(project["services"]["voice-bot-apply"]))
         self.assertNotEqual(project["services"]["voice-bot-apply"].get("network_mode"), "host")
+        self.assertNotIn("postgres", mapped_names(project["services"]["operator-token"]))
+        self.assertNotEqual(project["services"]["operator-token"].get("network_mode"), "host")
 
     def test_the_run_override_leaves_no_service_on_a_shared_local_tag(self):
         # The end-to-end runs give every image built here the run's own tag through the layer

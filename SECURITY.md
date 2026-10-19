@@ -42,6 +42,13 @@ until the first tagged release.
   flows took, from shortly before each call reached the flow; only the operator reads the rest.
 - **Behind a reverse proxy, pass Host through unchanged.** A proxy that rewrites Host to one name makes
   every request look like that one site.
+- **An operator token is the operator, within its scopes, at the operator address only.** It can create
+  organisations and set them up, and manage the deployment's voice bot, and nothing else: no token enters an
+  organisation, reaches its calls, recordings, transcripts, voicemail or secrets, manages operators, sessions
+  or tokens, or reaches the mail server, the brand, the System view, the audit log or the captures. A route
+  nobody classified is closed to tokens. A request carrying a token is decided by the token alone, never by a
+  cookie beside it; one with an `Origin` is refused. Every change made with one is audited under the operator
+  and the token, and every refusal of a known token is audited too. Only a SHA-256 of it is stored.
 
 ## Roles inside an organisation
 

@@ -1214,6 +1214,7 @@ async fn find_passkey(
             operator_id: OperatorId::new(row.get::<_, String>(6)),
             name: row.get(7),
             email: row.get(8),
+            via_token: None,
         }),
     };
     Ok(Some(Found {

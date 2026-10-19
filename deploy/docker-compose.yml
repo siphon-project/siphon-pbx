@@ -179,6 +179,52 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # One-shot, and never part of `up` (its profile is never activated): issues an operator token, which a
+  # program presents as `Authorization: Bearer ...` to act as that operator at the operator address, within
+  # its scopes. For configuration management that provisions organisations through the API. Run it by name:
+  #
+  #   SIPHON_PBX_OPERATOR_TOKEN_OPERATOR=operator@example.com \
+  #   SIPHON_PBX_OPERATOR_TOKEN_SCOPES=organisations:read,organisations:write \
+  #     docker compose run --rm operator-token
+  #
+  # The token is written to SIPHON_PBX_OPERATOR_TOKEN_FILE (default `operator-token`) in the directory
+  # SIPHON_PBX_OPERATOR_TOKEN_DIR (default ./operator-token beside this file), made new with mode 0600; an
+  # existing file is refused rather than overwritten, so a second run cannot replace a token a system
+  # already holds. It is never printed: the last line names the token by its last four characters. It runs
+  # as root, like brand-apply, so it can write into a directory the host's configuration management owns.
+  # SIPHON_PBX_OPERATOR_TOKEN_DAYS sets its lifetime (default 90, at most 365). The issue is recorded in the
+  # audit log against that operator, who must already exist; the console's API tokens page lists and revokes
+  # it like one issued there.
+  operator-token:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    profiles: ["operator-token"]
+    command:
+      - operator-token
+      - issue
+      - --as
+      - ${SIPHON_PBX_OPERATOR_TOKEN_OPERATOR:-}
+      - --scope
+      - ${SIPHON_PBX_OPERATOR_TOKEN_SCOPES:-}
+      - --expires
+      - ${SIPHON_PBX_OPERATOR_TOKEN_DAYS:-90}
+      - --out
+      - /out/${SIPHON_PBX_OPERATOR_TOKEN_FILE:-operator-token}
+    environment:
+      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
+      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+    volumes:
+      - secrets:/secrets:ro
+      - ${SIPHON_PBX_OPERATOR_TOKEN_DIR:-./operator-token}:/out
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   # What the stack graphs: siphon-pbx here, and siphon-sip and siphon-rtp too in the telephony stack
   # (prometheus.telephony.yml).
   prometheus:

@@ -719,6 +719,7 @@ async fn complete(
                     operator_id: OperatorId::new(row.get::<_, String>(0)),
                     name: row.get(1),
                     email: row.get(2),
+                    via_token: None,
                 };
                 (Account::Operator(operator), row.get(3), row.get(4))
             }),

@@ -356,6 +356,34 @@ impl App {
         let request = builder.body(Body::empty()).unwrap();
         self.send(request).await
     }
+
+    /// A request shaped as a program sends it with an operator token: the token as a bearer credential, no
+    /// cookie and no `X-Requested-With`, a JSON body for anything but a GET or a DELETE. The browser's cookie
+    /// is left alone, so the same `App` can still act as the console afterwards.
+    async fn as_a_program(
+        &mut self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> Reply {
+        let builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, &self.host)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        let request = match body {
+            Some(body) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())),
+            None => builder.body(Body::empty()),
+        }
+        .unwrap();
+        let cookie = self.cookie.clone();
+        let reply = self.send(request).await;
+        self.cookie = cookie;
+        reply
+    }
 }
 
 /// The master key of the servers in these tests.
@@ -17818,6 +17846,712 @@ async fn an_s_cscfs_third_party_register_shows_the_lines_devices_and_a_strangers
             .all(|device| device["state"] == json!("deregistered")),
         "{}",
         shown.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+// ── operator tokens ──────────────────────────────────────────────────────────────────────────────────────
+
+/// An operator token issued at the console by `operator`'s session with `scopes`: the token and its id.
+async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (String, String) {
+    let issued = operator
+        .json(
+            "POST",
+            "/api/v1/operator/tokens",
+            json!({ "name": name, "scopes": scopes }),
+        )
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    (
+        issued.body["token"].as_str().expect("token").to_owned(),
+        issued.body["id"].as_str().expect("id").to_owned(),
+    )
+}
+
+/// Every scope an operator token can carry.
+const EVERY_OPERATOR_SCOPE: [&str; 3] = [
+    "organisations:read",
+    "organisations:write",
+    "voice-bot:write",
+];
+
+/// The operator audit log's entries for `action`, newest first.
+async fn operator_audit(operator: &mut App, action: &str) -> Vec<Value> {
+    let log = operator.get("/api/v1/operator/audit?limit=500").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    log.body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["action"] == action)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn an_operator_issues_lists_and_revokes_operator_tokens_at_the_console() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    let issued = operator
+        .json(
+            "POST",
+            "/api/v1/operator/tokens",
+            json!({ "name": "Provisioning", "scopes": ["organisations:write", "organisations:read"], "expires_in_days": 30 }),
+        )
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert_eq!(issued.cache_control.as_deref(), Some("no-store"));
+    let token = issued.body["token"].as_str().expect("token").to_owned();
+    assert!(token.starts_with("spbx_op_"), "{token}");
+    assert_eq!(
+        issued.body["scopes"],
+        json!(["organisations:read", "organisations:write"])
+    );
+    assert_eq!(issued.body["created_by"], "Robin Hale");
+    assert_eq!(issued.body["revoked_at"], Value::Null);
+    let id = issued.body["id"].as_str().expect("id").to_owned();
+
+    // A scope nothing has a model for is refused rather than stored; so is an organisation token's.
+    for refused in ["numbers:write", "flows:read"] {
+        let answer = operator
+            .json(
+                "POST",
+                "/api/v1/operator/tokens",
+                json!({ "name": refused, "scopes": [refused] }),
+            )
+            .await;
+        assert!(
+            answer.status.is_client_error(),
+            "{refused}: {}",
+            answer.body
+        );
+    }
+
+    // Listed by its last characters, never with the token.
+    let listed = operator.get("/api/v1/operator/tokens").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.as_array().expect("tokens").len(), 1);
+    assert_eq!(listed.body[0]["hint"], token[token.len() - 4..]);
+    assert!(!listed.body.to_string().contains(&token["spbx_op_".len()..]));
+
+    // An organisation's hostname has no operator tokens; the operator address listing them just above is what
+    // makes this 404 a refusal and not a route that is missing everywhere.
+    assert_eq!(
+        office.get("/api/v1/operator/tokens").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // The token itself cannot issue another, list them or revoke one; the session beside it does all three.
+    for (method, path, body) in [
+        (
+            "POST",
+            "/api/v1/operator/tokens".to_owned(),
+            Some(json!({ "name": "Minted", "scopes": ["organisations:read"] })),
+        ),
+        ("GET", "/api/v1/operator/tokens".to_owned(), None),
+        ("DELETE", format!("/api/v1/operator/tokens/{id}"), None),
+    ] {
+        let refused = operator.as_a_program(method, &path, &token, body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{method} {path}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"]["code"], "session_only");
+    }
+
+    // Revoked, it stays listed as revoked, and is used no more.
+    assert_eq!(
+        operator
+            .delete(&format!("/api/v1/operator/tokens/{id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        operator
+            .delete(&format!("/api/v1/operator/tokens/{id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let listed = operator.get("/api/v1/operator/tokens").await;
+    assert!(listed.body[0]["revoked_at"].is_string(), "{}", listed.body);
+    // The name is free again once its token is revoked.
+    let again = operator_token(&mut operator, "Provisioning", &["organisations:read"]).await;
+    assert_ne!(again.1, id);
+
+    for action in ["operator_token.issued", "operator_token.revoked"] {
+        let entries = operator_audit(&mut operator, action).await;
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["subject"] == "Provisioning" && entry["actor"] == "Robin Hale"),
+            "{action}: {entries:?}"
+        );
+    }
+
+    // What the console reads a token as, kept for the web client's own tests to read.
+    let mut shown = issued.body.clone();
+    for (field, placeholder) in [
+        ("id", json!("00000000-0000-4000-8000-0000000000a1")),
+        ("operator_id", json!("00000000-0000-4000-8000-0000000000a2")),
+        (
+            "token",
+            json!(format!("spbx_op_{}", "0".repeat(60) + "c0de")),
+        ),
+        ("hint", json!("c0de")),
+        ("created_at", json!("2026-10-01T09:00:00Z")),
+        ("expires_at", json!("2026-10-31T09:00:00Z")),
+    ] {
+        shown[field] = placeholder;
+    }
+    let expected = format!("{}\n", serde_json::to_string_pretty(&shown).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/operator-token.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/operator-token.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_acts_as_its_operator_and_is_answered_as_the_console_is() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["organisations:read", "organisations:write"],
+    )
+    .await;
+
+    // The same answer as the console's, byte for byte.
+    let by_session = operator.get("/api/v1/operator/organisations").await;
+    let by_token = operator
+        .as_a_program("GET", "/api/v1/operator/organisations", &token, None)
+        .await;
+    assert_eq!(by_session.status, StatusCode::OK);
+    assert_eq!(by_token.status, StatusCode::OK, "{}", by_token.body);
+    assert_eq!(by_token.body, by_session.body);
+
+    // A change, with no X-Requested-With and no cookie: what a program sends.
+    let created = operator
+        .as_a_program(
+            "POST",
+            "/api/v1/operator/organisations",
+            &token,
+            Some(json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam" })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let hostname = operator
+        .as_a_program(
+            "POST",
+            &format!("/api/v1/operator/organisations/{id}/hostnames"),
+            &token,
+            Some(json!({ "hostname": "branch.test" })),
+        )
+        .await;
+    assert_eq!(hostname.status, StatusCode::CREATED, "{}", hostname.body);
+    let invited = operator
+        .as_a_program(
+            "POST",
+            &format!("/api/v1/operator/organisations/{id}/invite"),
+            &token,
+            Some(json!({ "email": "branch@example.com" })),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    assert!(
+        invited.body["link"]
+            .as_str()
+            .is_some_and(|link| link.contains("invite="))
+    );
+
+    // Recorded against the operator the token acts as and the token, in the organisation's own log too.
+    for (action, subject) in [
+        ("organisation.created", "Example Branch"),
+        ("hostname.added", "branch.test"),
+    ] {
+        let entries = operator_audit(&mut operator, action).await;
+        let entry = entries
+            .iter()
+            .find(|entry| entry["subject"] == subject)
+            .unwrap_or_else(|| panic!("no {action} for {subject}: {entries:?}"));
+        assert_eq!(entry["actor_kind"], "operator");
+        assert_eq!(entry["actor"], "Robin Hale");
+        assert_eq!(entry["token"], "Provisioning");
+        assert_eq!(entry["organisation_id"], json!(id));
+    }
+    // The control: a change made in the session names no token.
+    let in_session = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{id}/sip-domain"),
+            json!({ "sip_domain": "branch.example.com" }),
+        )
+        .await;
+    assert_eq!(in_session.status, StatusCode::OK, "{}", in_session.body);
+    let entries = operator_audit(&mut operator, "sip_domain.set").await;
+    assert_eq!(entries[0]["token"], Value::Null, "{entries:?}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_without_the_scope_a_route_needs_is_refused_and_the_refusal_recorded() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (reader, _) = operator_token(&mut operator, "Reader", &["organisations:read"]).await;
+    let (writer, _) = operator_token(&mut operator, "Writer", &["organisations:write"]).await;
+    let body = json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam" });
+
+    let refused = operator
+        .as_a_program(
+            "POST",
+            "/api/v1/operator/organisations",
+            &reader,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "missing_scope");
+    // Nothing was made.
+    assert!(
+        !operator
+            .get("/api/v1/operator/organisations")
+            .await
+            .body
+            .to_string()
+            .contains("Example Branch")
+    );
+    // The same request with the scope succeeds, which is what makes the refusal about the scope.
+    let created = operator
+        .as_a_program(
+            "POST",
+            "/api/v1/operator/organisations",
+            &writer,
+            Some(body),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    // And write does not imply read: each scope is its own.
+    let unread = operator
+        .as_a_program("GET", "/api/v1/operator/organisations", &writer, None)
+        .await;
+    assert_eq!(unread.status, StatusCode::FORBIDDEN, "{}", unread.body);
+    let read = operator
+        .as_a_program("GET", "/api/v1/operator/organisations", &reader, None)
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+
+    let entries = operator_audit(&mut operator, "operator_token.refused").await;
+    let subjects: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["subject"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        subjects.contains(&"POST /operator/organisations: needs organisations:write"),
+        "{subjects:?}"
+    );
+    assert!(
+        subjects.contains(&"GET /operator/organisations: needs organisations:read"),
+        "{subjects:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["actor"] == "Robin Hale" && entry["token"].is_string()),
+        "{entries:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_revoked_an_expired_or_an_unknown_operator_token_is_answered_401() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (working, _) = operator_token(&mut operator, "Working", &["organisations:read"]).await;
+    let (revoked, revoked_id) =
+        operator_token(&mut operator, "Revoked", &["organisations:read"]).await;
+    let (expired, expired_id) =
+        operator_token(&mut operator, "Expired", &["organisations:read"]).await;
+    let path = "/api/v1/operator/organisations";
+
+    // Each worked before, on the very path it is refused on below.
+    for token in [&working, &revoked, &expired] {
+        assert_eq!(
+            operator.as_a_program("GET", path, token, None).await.status,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        operator
+            .delete(&format!("/api/v1/operator/tokens/{revoked_id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE operator_tokens SET expires_at = now() - interval '1 minute' WHERE id = $1::text::uuid",
+            &[&expired_id],
+        )
+        .await
+        .expect("expire");
+
+    let unknown = format!("spbx_op_{}", "0".repeat(64));
+    for (label, token) in [
+        ("revoked", revoked.as_str()),
+        ("expired", expired.as_str()),
+        ("unknown", unknown.as_str()),
+        ("an organisation token's shape", "spbx_00ff"),
+    ] {
+        let answer = operator.as_a_program("GET", path, token, None).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNAUTHORIZED,
+            "{label}: {}",
+            answer.body
+        );
+        assert_eq!(answer.body["error"]["code"], "invalid_token", "{label}");
+    }
+    // A header that is not one bearer credential is no token either, and never falls back to the cookie.
+    let mut malformed = operator
+        .builder("GET", path)
+        .header(header::AUTHORIZATION, "Basic c3BieF9vcF8=")
+        .body(Body::empty())
+        .unwrap();
+    malformed.headers_mut().remove(header::ORIGIN);
+    assert_eq!(
+        operator.send(malformed).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // The working one still works, alongside.
+    assert_eq!(
+        operator
+            .as_a_program("GET", path, &working, None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // The revoked and the expired one are recorded as theirs; the unknown one is nobody's to record against.
+    let subjects: Vec<(String, String)> = operator_audit(&mut operator, "operator_token.refused")
+        .await
+        .iter()
+        .map(|entry| {
+            (
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+                entry["subject"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        subjects.contains(&(
+            "Revoked".to_owned(),
+            "GET /operator/organisations: revoked".to_owned()
+        )),
+        "{subjects:?}"
+    );
+    assert!(
+        subjects.contains(&(
+            "Expired".to_owned(),
+            "GET /operator/organisations: expired".to_owned()
+        )),
+        "{subjects:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let (every, _) = operator_token(&mut operator, "Every scope", &EVERY_OPERATOR_SCOPE).await;
+    let mut alone = std::collections::HashMap::new();
+    let mut without = std::collections::HashMap::new();
+    for scope in EVERY_OPERATOR_SCOPE {
+        alone.insert(
+            scope,
+            operator_token(&mut operator, &format!("Only {scope}"), &[scope])
+                .await
+                .0,
+        );
+        let others: Vec<&str> = EVERY_OPERATOR_SCOPE
+            .into_iter()
+            .filter(|other| *other != scope)
+            .collect();
+        without.insert(
+            scope,
+            operator_token(&mut operator, &format!("All but {scope}"), &others)
+                .await
+                .0,
+        );
+    }
+    // A body every JSON route refuses for its unknown field, so walking a write route changes nothing.
+    let refused_body = json!({ "walked_by_a_test": true });
+    let concrete = |path: &str| {
+        format!("/api/v1{path}")
+            .replace("{id}", &office_id)
+            .replace("{hostname}", "nothing.test")
+            .replace("{extension}", "999")
+            .replace("{kind}", "logo")
+            .replace("{name}", "calls")
+            .replace("{address}", "192.0.2.1")
+    };
+    // Reached its handler: neither the token refusals, nor 401, nor the answer an unmounted route gets.
+    let reached = |reply: &Reply| {
+        reply.status != StatusCode::UNAUTHORIZED
+            && !matches!(
+                reply.body["error"]["code"].as_str(),
+                Some("session_only" | "missing_scope" | "invalid_token")
+            )
+            && reply.body["error"]["message"] != "no such endpoint"
+    };
+    let mut walked = 0;
+    for route in siphon_pbx_api::OPERATOR_ROUTES {
+        let path = concrete(route.path);
+        let body = (!matches!(route.method, "GET" | "DELETE")).then(|| refused_body.clone());
+        match route.access {
+            siphon_pbx_api::OperatorAccess::Open => continue,
+            siphon_pbx_api::OperatorAccess::Session => {
+                let refused = operator
+                    .as_a_program(route.method, &path, &every, body.clone())
+                    .await;
+                assert_eq!(
+                    (refused.status, refused.body["error"]["code"].clone()),
+                    (StatusCode::FORBIDDEN, json!("session_only")),
+                    "{} {path}: {}",
+                    route.method,
+                    refused.body
+                );
+            }
+            siphon_pbx_api::OperatorAccess::Token(scope) => {
+                let name = scope.as_str();
+                let refused = operator
+                    .as_a_program(route.method, &path, &without[name], body.clone())
+                    .await;
+                assert_eq!(
+                    (refused.status, refused.body["error"]["code"].clone()),
+                    (StatusCode::FORBIDDEN, json!("missing_scope")),
+                    "{} {path} without {name}: {}",
+                    route.method,
+                    refused.body
+                );
+                let allowed = operator
+                    .as_a_program(route.method, &path, &alone[name], body.clone())
+                    .await;
+                assert!(
+                    reached(&allowed),
+                    "{} {path} with {name} alone: {} {}",
+                    route.method,
+                    allowed.status,
+                    allowed.body
+                );
+            }
+        }
+        // The control on the same path: the console's session reaches the handler.
+        let request = match &body {
+            Some(body) => operator
+                .builder(route.method, &path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string())),
+            None => operator.builder(route.method, &path).body(Body::empty()),
+        }
+        .unwrap();
+        let cookie = operator.cookie.clone();
+        let control = operator.send(request).await;
+        operator.cookie = cookie;
+        assert!(
+            reached(&control),
+            "{} {path} in a session: {} {}",
+            route.method,
+            control.status,
+            control.body
+        );
+        walked += 1;
+    }
+    assert!(walked > 50, "walked only {walked} routes");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_cannot_enter_an_organisation_read_its_calls_or_set_its_secrets() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(&mut operator, "Every scope", &EVERY_OPERATOR_SCOPE).await;
+
+    // Entering the organisation to act as it: refused to the token, made by the session on the same path.
+    let view = format!("/api/v1/operator/organisations/{office_id}/view");
+    let refused = operator.as_a_program("POST", &view, &token, None).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "session_only");
+    assert_eq!(operator.post(&view).await.status, StatusCode::CREATED);
+
+    // A token beside a valid session cookie is still the token's request: the cookie is never consulted.
+    let mut both = operator
+        .builder("POST", &view)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert!(both.headers().contains_key(header::COOKIE));
+    both.headers_mut().remove(header::ORIGIN);
+    let cookie = operator.cookie.clone();
+    let both = operator.send(both).await;
+    operator.cookie = cookie;
+    assert_eq!(both.status, StatusCode::FORBIDDEN, "{}", both.body);
+    assert_eq!(both.body["error"]["code"], "session_only");
+
+    // On the organisation's own hostname a token is nobody: its calls, its secrets and its tokens are its
+    // administrator's, who reaches each of them on the same paths.
+    let mut program = operator.at("office.test");
+    for (method, path, body) in [
+        ("GET", "/api/v1/calls", None),
+        ("GET", "/api/v1/mailboxes", None),
+        (
+            "POST",
+            "/api/v1/tokens",
+            Some(json!({ "name": "Flow builder", "scopes": ["flows:read"] })),
+        ),
+        (
+            "PUT",
+            "/api/v1/transcriber",
+            Some(
+                json!({ "endpoint": "wss://transcriber.example.com/stream", "secret": "s3cret-value-for-tests" }),
+            ),
+        ),
+    ] {
+        let answer = program
+            .as_a_program(method, path, &token, body.clone())
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}: {}",
+            answer.body
+        );
+        let control = match body {
+            Some(body) => office.json(method, path, body).await,
+            None => office.get(path).await,
+        };
+        assert!(
+            control.status.is_success(),
+            "{method} {path} as the administrator: {} {}",
+            control.status,
+            control.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_request_needs_no_requested_with_header_unless_a_cookie_or_an_origin_rides_with_it()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (token, _) = operator_token(&mut operator, "Provisioning", &["organisations:write"]).await;
+    let path = "/api/v1/operator/organisations";
+    let body = |name: &str| json!({ "name": name, "time_zone": "Europe/Amsterdam" }).to_string();
+    let request = |extra: &[(header::HeaderName, String)], requested_with: bool, name: &str| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::HOST, "pbx.test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        for (header_name, value) in extra {
+            builder = builder.header(header_name, value);
+        }
+        if requested_with {
+            builder = builder.header(REQUESTED_WITH, REQUESTED_WITH_VALUE);
+        }
+        builder.body(Body::from(body(name))).unwrap()
+    };
+    let cookie = operator.cookie.clone().expect("the operator's cookie");
+
+    // A program: no cookie, no Origin, no X-Requested-With.
+    let plain = operator.send(request(&[], false, "Program")).await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+
+    // With a cookie beside it, the request is something a browser could have sent, and needs the header.
+    let with_cookie = operator
+        .send(request(
+            &[(header::COOKIE, cookie.clone())],
+            false,
+            "Cookie",
+        ))
+        .await;
+    assert_eq!(
+        with_cookie.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        with_cookie.body
+    );
+    assert_eq!(with_cookie.body["error"]["code"], "forbidden");
+    let with_cookie_marked = operator
+        .send(request(
+            &[(header::COOKIE, cookie.clone())],
+            true,
+            "Cookie marked",
+        ))
+        .await;
+    assert_eq!(
+        with_cookie_marked.status,
+        StatusCode::CREATED,
+        "{}",
+        with_cookie_marked.body
+    );
+
+    // With an Origin it is a browser's, which no token is for, header or not.
+    let origin = (header::ORIGIN, "https://attacker.test".to_owned());
+    let from_page = operator
+        .send(request(std::slice::from_ref(&origin), false, "Origin"))
+        .await;
+    assert_eq!(
+        from_page.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        from_page.body
+    );
+    assert_eq!(from_page.body["error"]["code"], "forbidden");
+    let from_page_marked = operator
+        .send(request(&[origin], true, "Origin marked"))
+        .await;
+    assert_eq!(
+        from_page_marked.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        from_page_marked.body
+    );
+    assert_eq!(
+        from_page_marked.body["error"]["code"],
+        "token_from_a_browser"
+    );
+
+    // The gate itself still stands for a session: the same change without the header is refused.
+    let mut session_only = operator
+        .builder("POST", path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body("Session")))
+        .unwrap();
+    session_only.headers_mut().remove(REQUESTED_WITH);
+    assert_eq!(
+        operator.send(session_only).await.status,
+        StatusCode::FORBIDDEN
     );
     test.finish().await.expect("cleanup");
 }

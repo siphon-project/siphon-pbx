@@ -115,6 +115,12 @@ services:
     extra_hosts:
       - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
 
+  # The operator-token one-shot reaches the database the same way, for the same reason.
+  operator-token:
+    network_mode: host
+    extra_hosts:
+      - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
+
   # Holds nothing now. See the header.
   telephony-net:
     ports: !reset []

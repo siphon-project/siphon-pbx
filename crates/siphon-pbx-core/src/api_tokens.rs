@@ -85,13 +85,20 @@ pub struct IssuedToken {
 
 /// A new token and the hash to keep of it.
 fn generate() -> Result<(String, Vec<u8>)> {
-    let token = format!("{PREFIX}{}", password::random_hex(TOKEN_BYTES)?);
+    generate_prefixed(PREFIX)
+}
+
+/// A new token starting with `prefix`, and the hash to keep of it. Shared with the operator's tokens
+/// (`crate::operator_tokens`), which differ from an organisation's in their prefix and nothing about how
+/// they are made.
+pub(crate) fn generate_prefixed(prefix: &str) -> Result<(String, Vec<u8>)> {
+    let token = format!("{prefix}{}", password::random_hex(TOKEN_BYTES)?);
     let hash = password::token_hash(&token);
     Ok((token, hash))
 }
 
 /// The last characters of a token, kept to tell it apart.
-fn hint(token: &str) -> &str {
+pub(crate) fn hint(token: &str) -> &str {
     token
         .get(token.len().saturating_sub(HINT_CHARS)..)
         .unwrap_or_default()
@@ -105,18 +112,7 @@ fn checked(new: &NewToken) -> Result<(String, Vec<&'static str>, i32)> {
             "a token needs at least one scope".to_owned(),
         ));
     }
-    let days = new.expires_in_days.unwrap_or(DEFAULT_LIFETIME_DAYS);
-    if !LIFETIME_DAYS.contains(&days) {
-        return Err(Error::Invalid(format!(
-            "a token lasts between {} and {} days",
-            LIFETIME_DAYS.start(),
-            LIFETIME_DAYS.end()
-        )));
-    }
-    // Hours rather than days: a day in timestamp arithmetic follows the session's time zone, and an
-    // expiry should not move by an hour because a daylight saving change falls in between.
-    let hours = i32::try_from(days.saturating_mul(24))
-        .map_err(|_| Error::Invalid("the lifetime is out of range".to_owned()))?;
+    let hours = lifetime_hours(new.expires_in_days)?;
     let scopes = new
         .scopes
         .iter()
@@ -126,6 +122,23 @@ fn checked(new: &NewToken) -> Result<(String, Vec<&'static str>, i32)> {
         .map(Scope::as_str)
         .collect();
     Ok((name, scopes, hours))
+}
+
+/// A token's lifetime in hours, from the days it was asked for ([`DEFAULT_LIFETIME_DAYS`] when none), or
+/// why it is refused. Shared with the operator's tokens, so both kinds last within the same bounds.
+pub(crate) fn lifetime_hours(days: Option<u32>) -> Result<i32> {
+    let days = days.unwrap_or(DEFAULT_LIFETIME_DAYS);
+    if !LIFETIME_DAYS.contains(&days) {
+        return Err(Error::Invalid(format!(
+            "a token lasts between {} and {} days",
+            LIFETIME_DAYS.start(),
+            LIFETIME_DAYS.end()
+        )));
+    }
+    // Hours rather than days: a day in timestamp arithmetic follows the session's time zone, and an
+    // expiry should not move by an hour because a daylight saving change falls in between.
+    i32::try_from(days.saturating_mul(24))
+        .map_err(|_| Error::Invalid("the lifetime is out of range".to_owned()))
 }
 
 const COLUMNS: &str = "api_tokens.id::text, api_tokens.name, api_tokens.hint, api_tokens.scopes,

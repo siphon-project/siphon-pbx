@@ -198,6 +198,7 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
         .expect("operator"),
         name: "Robin Hale".to_owned(),
         email: "operator@example.com".to_owned(),
+        via_token: None,
     };
     let tenant = tenants::create(
         database,

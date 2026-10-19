@@ -141,6 +141,7 @@ async fn set_up_on(test: TestDatabase) -> (TestDatabase, TenantId, UserId) {
         .expect("operator"),
         name: "Robin Hale".to_owned(),
         email: "operator@example.com".to_owned(),
+        via_token: None,
     };
     // Creating an organisation reads whether it starts with a flow to the operator's bot (0055, 0056), so on
     // a schema older than that its row is written directly, as the release before wrote it.
@@ -1362,13 +1363,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
     // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
     // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
-    // is told about a call, and the IMS registrations of an IMS line's devices. No mailbox reads any of
-    // them.
+    // is told about a call, the IMS registrations of an IMS line's devices, and the operator's own tokens.
+    // No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
         ]
     );
     drop(connection);
@@ -3419,13 +3420,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
         // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
-        // bot is told about a call, and the IMS registrations of an IMS line's devices, none of which a
-        // capture reads.
+        // bot is told about a call, the IMS registrations of an IMS line's devices, and the operator's own
+        // tokens, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
             ]
         );
     }
@@ -5718,6 +5719,165 @@ fn joining(name: &str, password: &str) -> operators::JoiningOperator {
     }
 }
 
+#[tokio::test]
+async fn an_operator_token_acts_as_its_operator_until_it_is_revoked_expires_or_its_operator_goes() {
+    use siphon_pbx_core::operator_tokens::{
+        self, NewOperatorToken, Presented, Scope as OperatorScope,
+    };
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let robin = first_operator(database).await;
+    let sam = invite_operator(database, &robin, "Sam Carter", "sam@example.com").await;
+    let new = |name: &str| NewOperatorToken {
+        name: name.to_owned(),
+        scopes: vec![
+            OperatorScope::OrganisationsWrite,
+            OperatorScope::OrganisationsRead,
+        ],
+        expires_in_days: None,
+    };
+
+    let issued = operator_tokens::issue(database, &sam, &new("Provisioning"))
+        .await
+        .expect("issued");
+    // Only the hash is kept: the token's text is nowhere in its row.
+    let kept: bool = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT strpos(operator_tokens::text, $2) = 0 FROM operator_tokens WHERE id = $1::text::uuid",
+            &[&issued.details.id.as_str(), &&issued.token["spbx_op_".len()..]],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert!(kept, "the token's text is stored");
+    // A second working token cannot take the name.
+    assert!(matches!(
+        operator_tokens::issue(database, &robin, &new("Provisioning")).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // It works, as Sam, with the token named on it, and its use is stamped.
+    let Presented::Valid(grant) = operator_tokens::authenticate(database, &issued.token)
+        .await
+        .expect("authenticate")
+    else {
+        panic!("the token does not work");
+    };
+    assert_eq!(grant.operator.operator_id, sam.operator_id);
+    assert_eq!(grant.operator.name, "Sam Carter");
+    assert_eq!(
+        grant
+            .operator
+            .via_token
+            .as_ref()
+            .map(|token| token.name.as_str()),
+        Some("Provisioning")
+    );
+    assert!(grant.allows(OperatorScope::OrganisationsWrite));
+    assert!(!grant.allows(OperatorScope::VoiceBotWrite));
+    let listed = operator_tokens::list(database).await.expect("list");
+    assert!(listed[0].last_used_at.is_some(), "{listed:?}");
+    assert_eq!(listed[0].created_by, "Sam Carter");
+
+    // A change made with it names the token beside the operator; one made in Sam's session does not.
+    let tenant = tenants::create(database, &grant.operator, &amsterdam("Example Branch"))
+        .await
+        .expect("created");
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(entry.action, "organisation.created");
+    assert_eq!(entry.actor, "Sam Carter");
+    assert_eq!(entry.token.as_deref(), Some("Provisioning"));
+    tenants::set_external_ref(database, &sam, &tenant, Some("CUST-0001"))
+        .await
+        .expect("set");
+    assert_eq!(
+        latest_entry(&test, AuditScope::Tenant(&tenant)).await.token,
+        None
+    );
+
+    // A token cannot issue or revoke a token, whatever route reached the core.
+    assert!(matches!(
+        operator_tokens::issue(database, &grant.operator, &new("Minted")).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        operator_tokens::revoke(database, &grant.operator, &issued.details.id).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Something that is no token, or another table's, is unknown.
+    for unknown in [
+        format!("spbx_op_{}", "0".repeat(64)),
+        "spbx_00ff".to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(
+            operator_tokens::authenticate(database, &unknown)
+                .await
+                .expect("authenticate"),
+            Presented::Unknown
+        );
+    }
+
+    // Expired: still known, and known as expired.
+    let expiring = operator_tokens::issue(database, &sam, &new("Expiring"))
+        .await
+        .expect("issued");
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE operator_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::text::uuid",
+            &[&expiring.details.id.as_str()],
+        )
+        .await
+        .expect("expire");
+    assert!(matches!(
+        operator_tokens::authenticate(database, &expiring.token).await.expect("authenticate"),
+        Presented::Expired(operator) if operator.operator_id == sam.operator_id
+    ));
+
+    // Revoked by another operator: known as revoked, still listed, and its name free again.
+    operator_tokens::revoke(database, &robin, &issued.details.id)
+        .await
+        .expect("revoked");
+    assert!(matches!(
+        operator_tokens::authenticate(database, &issued.token).await.expect("authenticate"),
+        Presented::Revoked(operator) if operator.via_token.is_some()
+    ));
+    assert!(matches!(
+        operator_tokens::revoke(database, &robin, &issued.details.id).await,
+        Err(Error::NotFound(_))
+    ));
+    operator_tokens::issue(database, &sam, &new("Provisioning"))
+        .await
+        .expect("the name is free once its token is revoked");
+    assert!(
+        operator_tokens::list(database)
+            .await
+            .expect("list")
+            .iter()
+            .any(|token| token.id == issued.details.id && token.revoked_at.is_some())
+    );
+
+    // Sam removed: every token that acted as Sam goes with Sam.
+    operators::remove(database, &robin, &sam.operator_id)
+        .await
+        .expect("removed");
+    assert_eq!(operator_tokens::list(database).await.expect("list"), vec![]);
+    assert_eq!(
+        operator_tokens::authenticate(database, &expiring.token)
+            .await
+            .expect("authenticate"),
+        Presented::Unknown
+    );
+    test.finish().await.expect("cleanup");
+}
+
 fn operator_emails(list: &[operators::OperatorRecord]) -> Vec<&str> {
     list.iter()
         .map(|operator| operator.email.as_str())
@@ -6329,6 +6489,7 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
         .expect("operator"),
         name: "Robin Hale".to_owned(),
         email: "operator@example.com".to_owned(),
+        via_token: None,
     };
     let organisation = amsterdam("Example Office");
     let tenant = tenants::create(database, &issuer, &organisation)

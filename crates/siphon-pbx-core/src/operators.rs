@@ -19,7 +19,7 @@ use crate::invites::IssuedInvite;
 use crate::second_factor::{self, SignedIn, SigningIn};
 use crate::sessions::{NewSession, check_password, hash_password};
 use crate::setup::clean_email;
-use crate::{OperatorId, clean_name, password, time};
+use crate::{OperatorId, OperatorTokenId, clean_name, password, time};
 
 /// How long an operator's session lasts: shorter than a user's, since an operator can read every
 /// organisation's calls.
@@ -46,6 +46,19 @@ pub struct SessionOperator {
     pub operator_id: OperatorId,
     pub name: String,
     pub email: String,
+    /// The operator token the request was made with, when it was made with one rather than in a session.
+    /// Every change it makes is recorded against both: the operator it acts as, and this token
+    /// (`crate::audit`). Never serialised: it is about the request, not the account.
+    #[serde(skip)]
+    pub via_token: Option<ViaToken>,
+}
+
+/// The operator token a request was made with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaToken {
+    pub id: OperatorTokenId,
+    /// The token's name, as it is now; the audit log keeps it as it was.
+    pub name: String,
 }
 
 /// Whether any operator exists. Until one does, the operator address offers only setup.
@@ -91,6 +104,7 @@ pub async fn create_first(database: &Database, operator: &NewOperator) -> Result
         operator_id: OperatorId::new(id),
         name,
         email,
+        via_token: None,
     };
     audit::record(
         &transaction,
@@ -180,6 +194,7 @@ pub async fn session_operator(database: &Database, token: &str) -> Result<Option
         operator_id: OperatorId::new(row.get::<_, String>(0)),
         name: row.get(1),
         email: row.get(2),
+        via_token: None,
     }))
 }
 
@@ -200,6 +215,7 @@ pub async fn by_email(database: &Database, email: &str) -> Result<Option<Session
         operator_id: OperatorId::new(row.get::<_, String>(0)),
         name: row.get(1),
         email: row.get(2),
+        via_token: None,
     }))
 }
 
@@ -388,6 +404,7 @@ pub async fn accept_invite(
         operator_id: OperatorId::new(id),
         name,
         email,
+        via_token: None,
     };
     audit::record(
         &transaction,

@@ -837,6 +837,39 @@ export interface IssuedApiToken extends ApiToken {
   token: string;
 }
 
+/** What an operator token may do at the operator address. */
+export type OperatorTokenScope = "organisations:read" | "organisations:write" | "voice-bot:write";
+
+/** An operator token as the list shows it: never the token itself. It acts as the operator who issued it. */
+export interface OperatorToken {
+  id: string;
+  name: string;
+  /** The token's last four characters, to tell tokens apart. */
+  hint: string;
+  scopes: OperatorTokenScope[];
+  operator_id: string;
+  /** The operator who issued it, whom it acts as. */
+  created_by: string;
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+  /** When it was revoked; a revoked token stays listed. */
+  revoked_at: string | null;
+}
+
+/** An operator token to issue. */
+export interface NewOperatorToken {
+  name: string;
+  scopes: OperatorTokenScope[];
+  /** Days until it expires; the server takes 1 to 365, and 90 when this is left out. */
+  expires_in_days?: number;
+}
+
+/** An operator token just issued: this is the only time the token itself is shown. */
+export interface IssuedOperatorToken extends OperatorToken {
+  token: string;
+}
+
 export interface Prompt {
   id: string;
   name: string;

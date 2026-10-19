@@ -16,6 +16,9 @@
 //! siphon-pbx voice-bot apply <dir> --as <operator email> [--check]
 //!                                            set the voice bot the deployment provides from
 //!                                            <dir>/voice-bot.yaml
+//! siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
+//!                                 [--expires <days>] [--name <name>] --out <file>
+//!                                            issue an operator token, written to <file> only
 //! siphon-pbx --version
 //! ```
 //!
@@ -29,6 +32,7 @@ mod brand;
 mod capture;
 mod log_ring;
 mod one_shot;
+mod operator_token;
 mod probe;
 mod recording_retention;
 mod reset;
@@ -105,6 +109,13 @@ usage:
                                              from the file that names, recorded against that
                                              operator; --check writes nothing and says what would
                                              change; reads the server's configuration and master key
+  siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
+                                  [--expires <days>] [--name <name>] --out <file>
+                                             issue an operator token acting as that operator, with
+                                             those scopes (organisations:read, organisations:write,
+                                             voice-bot:write), and write it to <file>, made new with
+                                             mode 0600; an existing file is refused, and the token is
+                                             never printed; reads the server's configuration
   siphon-pbx --version
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
@@ -124,6 +135,7 @@ enum Command {
     ResetPassword(reset::Account),
     BrandApply(brand::Apply),
     VoiceBotApply(voice_bot::Apply),
+    OperatorTokenIssue(operator_token::Issue),
     Version,
     Help,
 }
@@ -200,6 +212,13 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         }
         [command, subcommand, rest @ ..] if command == "voice-bot" && subcommand == "apply" => {
             Ok(Command::VoiceBotApply(voice_bot::parse_apply(rest)?))
+        }
+        [command, subcommand, rest @ ..]
+            if command == "operator-token" && subcommand == "issue" =>
+        {
+            Ok(Command::OperatorTokenIssue(operator_token::parse_issue(
+                rest,
+            )?))
         }
         [flag] if flag == "--version" || flag == "-V" => Ok(Command::Version),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
@@ -413,6 +432,7 @@ fn main() -> ExitCode {
         }
         Command::BrandApply(apply) => print_lines(brand::run(&apply)),
         Command::VoiceBotApply(apply) => print_lines(voice_bot::run(&apply)),
+        Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
         Command::Serve { config } => {
             // The ring the operator console's System view reads this process's own log from. Installed
             // BESIDE the formatting layer, never instead of it, so `docker logs` is unchanged: the whole
@@ -1207,6 +1227,33 @@ mod tests {
             "{without_operator:?}"
         );
         for refused in [&["voice-bot"][..], &["voice-bot", "show", "/voice-bot"]] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn operator_token_issue_is_its_own_command() {
+        match parse(&arguments(&[
+            "operator-token",
+            "issue",
+            "--as",
+            "operator@example.com",
+            "--scope",
+            "organisations:write",
+            "--out",
+            "/out/token",
+        ])) {
+            Ok(Command::OperatorTokenIssue(issue)) => {
+                assert_eq!(issue.operator, "operator@example.com");
+                assert_eq!(issue.out, PathBuf::from("/out/token"));
+            }
+            other => panic!("expected operator-token issue, got {other:?}"),
+        }
+        for refused in [
+            &["operator-token"][..],
+            &["operator-token", "list"],
+            &["operator-token", "issue"],
+        ] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

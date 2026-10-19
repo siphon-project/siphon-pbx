@@ -38,7 +38,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::StatusCode;
-use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
@@ -457,8 +457,14 @@ impl OfTheOrganisation for Acting {
 }
 refusing_members!(Acting);
 
-/// The signed-in operator. Handlers that take it answer 404 anywhere but the operator address, and 401
-/// without a valid operator session.
+/// The signed-in operator, or an operator token acting as one. Handlers that take it answer 404 anywhere but
+/// the operator address, and 401 without a valid operator session or token.
+///
+/// A request presenting an `Authorization` header is decided by that alone, and never by the session
+/// cookie beside it: the token must be valid, and the route the request matched must be one
+/// [`crate::operator_access::ROUTES`] opens to a token with a scope it carries. What it gets is the same
+/// operator a session would give, with the token named on it ([`SessionOperator::via_token`]), so the
+/// handler answers exactly as it does for the console and the audit log records both.
 pub struct CurrentOperator(pub SessionOperator);
 
 impl FromRequestParts<AppState> for CurrentOperator {
@@ -466,6 +472,11 @@ impl FromRequestParts<AppState> for CurrentOperator {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         OperatorSite::from_request_parts(parts, state).await?;
+        if parts.headers.contains_key(AUTHORIZATION) {
+            return crate::operator_access::by_token(parts, state)
+                .await
+                .map(Self);
+        }
         let token = token(&parts.headers, operator_cookie(state.secure_cookies))
             .ok_or_else(ApiError::unauthorized)?;
         let operator = operators::session_operator(&state.database, &token)

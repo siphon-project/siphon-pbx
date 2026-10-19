@@ -9,7 +9,7 @@ use tokio_postgres::GenericClient;
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::operators::SessionOperator;
+use crate::operators::{SessionOperator, ViaToken};
 use crate::sessions::SessionUser;
 use crate::{TenantId, time};
 
@@ -118,6 +118,15 @@ impl<'a> Actor<'a> {
             Self::Operator(_) => None,
         }
     }
+
+    /// The operator token the change is being made with, if it is: an operator's request authenticated by
+    /// one of their tokens rather than by their session.
+    fn token(self) -> Option<&'a ViaToken> {
+        match self {
+            Self::User(_) => None,
+            Self::Operator(operator) => operator.via_token.as_ref(),
+        }
+    }
 }
 
 /// One change.
@@ -132,6 +141,9 @@ pub struct Entry {
     pub actor_kind: ActorKind,
     /// The name of whoever made the change, as it was then.
     pub actor: String,
+    /// The name of the operator token the change was made with, as it was then; none for a change made in
+    /// a session. The actor is still the operator the token acts as.
+    pub token: Option<String>,
     /// What happened, such as `hostname.added`.
     pub action: String,
     /// What it happened to, such as the hostname.
@@ -155,20 +167,41 @@ pub(crate) async fn record(
     action: &str,
     subject: &str,
 ) -> Result<()> {
-    client
-        .execute(
-            "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
-             VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6)",
-            &[
-                &tenant.map(TenantId::as_str),
-                &actor.kind().as_str(),
-                &actor.id(),
-                &actor.name(),
-                &action,
-                &subject,
-            ],
-        )
-        .await?;
+    let tenant = tenant.map(TenantId::as_str);
+    let kind = actor.kind().as_str();
+    let (id, name) = (actor.id(), actor.name());
+    // A change made in a session names no token and writes exactly the row it always wrote, so nothing but
+    // a token's own change depends on the columns migration 0059 added.
+    match actor.token() {
+        None => {
+            client
+                .execute(
+                    "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+                     VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6)",
+                    &[&tenant, &kind, &id, &name, &action, &subject],
+                )
+                .await?;
+        }
+        Some(token) => {
+            client
+                .execute(
+                    "INSERT INTO audit_log
+                         (tenant_id, actor_kind, actor_id, actor_name, action, subject, token_id, token_name)
+                     VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6, $7::text::uuid, $8)",
+                    &[
+                        &tenant,
+                        &kind,
+                        &id,
+                        &name,
+                        &action,
+                        &subject,
+                        &token.id.as_str(),
+                        &token.name.as_str(),
+                    ],
+                )
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -216,7 +249,8 @@ pub async fn list(
     let rows = connection
         .query(
             "SELECT audit_log.id, audit_log.at, audit_log.tenant_id::text, tenants.name,
-                    audit_log.actor_kind, audit_log.actor_name, audit_log.action, audit_log.subject
+                    audit_log.actor_kind, audit_log.actor_name, audit_log.action, audit_log.subject,
+                    audit_log.token_name
              FROM audit_log LEFT JOIN tenants ON tenants.id = audit_log.tenant_id
              WHERE ($1::text IS NULL OR audit_log.tenant_id = $1::text::uuid)
                AND ($2::bigint IS NULL OR audit_log.id < $2)
@@ -244,6 +278,7 @@ pub async fn list(
                 organisation: row.get(3),
                 actor_kind,
                 actor: row.get(5),
+                token: row.get(8),
                 action: row.get(6),
                 subject: row.get(7),
             })

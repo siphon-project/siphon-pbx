@@ -1,0 +1,479 @@
+//! Which routes at the operator address an operator token may use, and with which scope.
+//!
+//! **One table, [`ROUTES`], is the whole decision.** Every route under `/operator` is in it, with one of
+//! three answers: [`Access::Open`] (it needs nobody signed in, such as signing in), [`Access::Session`] (an
+//! operator signed in at the console, never a token) or [`Access::Token`] (a session, or a token carrying
+//! that scope). [`crate::session::CurrentOperator`] reads it for every request that presents a token, by the
+//! route the request matched, and a route missing from it is answered as [`Access::Session`]: closed to
+//! tokens until somebody decides otherwise. A test reads the router's own source for every `/operator`
+//! route and fails on one the table does not name, so that decision cannot be skipped by adding a route.
+//!
+//! What stays [`Access::Session`] on purpose: an operator's own account and sessions; the other operators;
+//! issuing and revoking tokens (a token must not mint one that outlives it); entering an organisation to act
+//! as it, which is an organisation's whole configuration and its call content behind one link; the
+//! deployment's mail server, whose password a write sets; the brand; the System view, which lists and ends
+//! every organisation's live calls; the audit log; and the captures, which are every organisation's SIP.
+//!
+//! A token is never accepted on an organisation's own hostname at all: those routes resolve who is asking
+//! from the organisation's sessions only, so an operator token reads no organisation's calls, recordings,
+//! transcripts or voicemail there and sets none of its secrets.
+
+use axum::extract::MatchedPath;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode, header};
+use siphon_pbx_core::operator_tokens::{self, Presented, Scope};
+use siphon_pbx_core::operators::SessionOperator;
+
+use crate::AppState;
+use crate::error::ApiError;
+
+/// Who may use a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Nobody needs to be signed in: setting up, joining and signing in.
+    Open,
+    /// An operator signed in at the console, and never a token.
+    Session,
+    /// An operator signed in at the console, or a token carrying this scope.
+    Token(Scope),
+}
+
+/// One route at the operator address: its method, its path as the router writes it (under `/api/v1`), and
+/// who may use it.
+#[derive(Debug, Clone, Copy)]
+pub struct Route {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub access: Access,
+}
+
+const fn route(method: &'static str, path: &'static str, access: Access) -> Route {
+    Route {
+        method,
+        path,
+        access,
+    }
+}
+
+const READ: Access = Access::Token(Scope::OrganisationsRead);
+const WRITE: Access = Access::Token(Scope::OrganisationsWrite);
+const VOICE_BOT: Access = Access::Token(Scope::VoiceBotWrite);
+const SESSION: Access = Access::Session;
+const OPEN: Access = Access::Open;
+
+/// Every route at the operator address. IMS routes are part of how the operator sets an organisation up, so
+/// they take the organisations scopes rather than one of their own.
+pub const ROUTES: &[Route] = &[
+    // Setting up, joining and signing in: nobody is signed in yet.
+    route("POST", "/operator/setup", OPEN),
+    route("POST", "/operator/join/invite", OPEN),
+    route("POST", "/operator/join", OPEN),
+    route("POST", "/operator/session", OPEN),
+    route("DELETE", "/operator/session", OPEN),
+    route("POST", "/operator/session/second-factor", OPEN),
+    route("POST", "/operator/session/passkey/options", OPEN),
+    route("POST", "/operator/session/passkey", OPEN),
+    // The signed-in operator's own account.
+    route("GET", "/operator/session", SESSION),
+    route("PUT", "/operator/session/password", SESSION),
+    route("PUT", "/operator/session/locale", SESSION),
+    route("GET", "/operator/session/second-factor", SESSION),
+    route("DELETE", "/operator/session/second-factor", SESSION),
+    route("POST", "/operator/session/second-factor/enrolment", SESSION),
+    route(
+        "POST",
+        "/operator/session/second-factor/enrolment/confirm",
+        SESSION,
+    ),
+    route(
+        "POST",
+        "/operator/session/second-factor/recovery-codes",
+        SESSION,
+    ),
+    route("GET", "/operator/session/passkeys", SESSION),
+    route("POST", "/operator/session/passkeys", SESSION),
+    route("POST", "/operator/session/passkeys/registration", SESSION),
+    route("PUT", "/operator/session/passkeys/{id}", SESSION),
+    route("DELETE", "/operator/session/passkeys/{id}", SESSION),
+    // The other operators, and the tokens.
+    route("GET", "/operator/operators", SESSION),
+    route("POST", "/operator/operators/invite", SESSION),
+    route("DELETE", "/operator/operators/{id}", SESSION),
+    route("GET", "/operator/tokens", SESSION),
+    route("POST", "/operator/tokens", SESSION),
+    route("DELETE", "/operator/tokens/{id}", SESSION),
+    // The organisations, as the operator sets them up.
+    route("GET", "/operator/organisations", READ),
+    route("POST", "/operator/organisations", WRITE),
+    route("GET", "/operator/organisations/{id}", READ),
+    route("PUT", "/operator/organisations/{id}", WRITE),
+    route("POST", "/operator/organisations/{id}/hostnames", WRITE),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/hostnames/{hostname}",
+        WRITE,
+    ),
+    route("PUT", "/operator/organisations/{id}/sip-domain", WRITE),
+    route("PUT", "/operator/organisations/{id}/external-ref", WRITE),
+    route("PUT", "/operator/organisations/{id}/ims-domain", WRITE),
+    route("PUT", "/operator/organisations/{id}/ims-pcscf", WRITE),
+    route("GET", "/operator/organisations/{id}/ims-lines", READ),
+    // Which devices of each IMS line are registered: how the operator's IMS set-up stands, not a call.
+    route("GET", "/operator/organisations/{id}/ims-registrations", READ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/ims-lines/{extension}",
+        WRITE,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/ims-lines/{extension}",
+        WRITE,
+    ),
+    route("POST", "/operator/organisations/{id}/invite", WRITE),
+    // Entering an organisation to act as it.
+    route("POST", "/operator/organisations/{id}/view", SESSION),
+    // The mail server, whose password a write sets.
+    route("GET", "/operator/mail", SESSION),
+    route("PUT", "/operator/mail", SESSION),
+    route("DELETE", "/operator/mail", SESSION),
+    route("POST", "/operator/mail/test", SESSION),
+    // The voice bot the deployment provides.
+    route("GET", "/operator/voice-bot-contexts", VOICE_BOT),
+    route("GET", "/operator/voice-bot", VOICE_BOT),
+    route("PUT", "/operator/voice-bot", VOICE_BOT),
+    route("DELETE", "/operator/voice-bot", VOICE_BOT),
+    // The brand.
+    route("GET", "/operator/branding", SESSION),
+    route("PUT", "/operator/branding", SESSION),
+    route("PUT", "/operator/branding/mark", SESSION),
+    route("DELETE", "/operator/branding/mark", SESSION),
+    route("PUT", "/operator/branding/assets/{kind}", SESSION),
+    route("DELETE", "/operator/branding/assets/{kind}", SESSION),
+    // The System view, which reads and ends every organisation's live calls.
+    route("GET", "/operator/system", SESSION),
+    route("GET", "/operator/system/sip", SESSION),
+    route("GET", "/operator/system/sip/log", SESSION),
+    route("GET", "/operator/system/media", SESSION),
+    route("GET", "/operator/system/pbx", SESSION),
+    route("GET", "/operator/system/pbx/log", SESSION),
+    route("GET", "/operator/system/registrations", SESSION),
+    route("DELETE", "/operator/system/registrations", SESSION),
+    route("GET", "/operator/system/bans", SESSION),
+    route("DELETE", "/operator/system/bans/{address}", SESSION),
+    route("GET", "/operator/system/calls", SESSION),
+    route("POST", "/operator/system/calls/hangup", SESSION),
+    route("GET", "/operator/system/series/{name}", SESSION),
+    // The audit log and the captures: every organisation's changes and SIP.
+    route("GET", "/operator/audit", SESSION),
+    route("GET", "/operator/captures", SESSION),
+    route("GET", "/operator/captures/exchange", SESSION),
+    route("GET", "/operator/captures/exchange.pcap", SESSION),
+];
+
+/// The prefix the API is mounted under, which a matched path carries and [`ROUTES`] does not.
+const MOUNT: &str = "/api/v1";
+
+/// Who may use the route `path` (as the router matched it) with `method`. A route the table does not name
+/// is [`Access::Session`]: closed to tokens.
+pub fn access(method: &str, path: &str) -> Access {
+    let path = path.strip_prefix(MOUNT).unwrap_or(path);
+    ROUTES
+        .iter()
+        .find(|route| route.method == method && route.path == path)
+        .map_or(Access::Session, |route| route.access)
+}
+
+/// The token in the request's one `Authorization: Bearer` header; `None` when there is no such header,
+/// there are several, or it is not a bearer credential.
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// Whether a request is a program presenting an operator token and nothing a browser would add: an
+/// operator token, no cookie and no `Origin`. Such a request needs no `X-Requested-With` (see `lib.rs`).
+///
+/// That header exists so a session cookie, which a browser attaches by itself, can never make a change from
+/// another site. A request with no cookie has no ambient credential to abuse, and a page on another site
+/// cannot add an `Authorization` header without the browser asking this server first, which it never agrees
+/// to; the missing `Origin` keeps a browser out altogether, as `/mcp` does.
+pub fn is_a_token_request(headers: &HeaderMap) -> bool {
+    !headers.contains_key(header::COOKIE)
+        && !headers.contains_key(header::ORIGIN)
+        && bearer(headers).is_some_and(|token| token.starts_with(operator_tokens::PREFIX))
+}
+
+/// 401 for a token that is not one, has been revoked or has expired. One answer for all three, so a token
+/// does not tell its holder which; the audit log does tell the operator.
+fn invalid_token() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "invalid_token",
+        "the operator token is not valid: it is unknown, revoked or expired",
+    )
+}
+
+/// 403 for a route no token may use.
+fn session_only() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "session_only",
+        "this needs an operator signed in at the operator console; an operator token cannot do it",
+    )
+}
+
+/// 403 for a token without the scope a route needs.
+fn missing_scope(scope: Scope) -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "missing_scope",
+        format!(
+            "this operator token does not have the {} scope",
+            scope.as_str()
+        ),
+    )
+}
+
+/// 403 for a token sent by a browser.
+fn from_a_browser() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "token_from_a_browser",
+        "an operator token is for programs: send it without an Origin header",
+    )
+}
+
+/// Record a refusal of a token that exists, and answer it. A refusal that cannot be recorded is still
+/// answered: the request is refused whatever the audit log does.
+async fn refuse(
+    state: &AppState,
+    operator: &SessionOperator,
+    asked: &str,
+    reason: &str,
+    answer: ApiError,
+) -> ApiError {
+    if let Err(error) =
+        operator_tokens::record_refusal(&state.database, operator, &format!("{asked}: {reason}"))
+            .await
+    {
+        tracing::error!(%error, operator = %operator.operator_id, asked, reason, "a refused operator token could not be recorded in the audit log");
+    }
+    answer
+}
+
+/// The operator a request presenting an `Authorization` header acts as, if its token may use the route it
+/// matched; otherwise the refusal, recorded when the token exists. The session cookie is never read here:
+/// a request that presents a token is the token's, whatever else it carries.
+pub async fn by_token(parts: &Parts, state: &AppState) -> Result<SessionOperator, ApiError> {
+    if parts.headers.contains_key(header::ORIGIN) {
+        return Err(from_a_browser());
+    }
+    let presented = bearer(&parts.headers).ok_or_else(invalid_token)?;
+    let path = parts
+        .extensions
+        .get::<MatchedPath>()
+        .map_or("", MatchedPath::as_str);
+    let method = parts.method.as_str();
+    let asked = format!("{method} {}", path.strip_prefix(MOUNT).unwrap_or(path));
+    match operator_tokens::authenticate(&state.database, presented).await? {
+        Presented::Unknown => {
+            tracing::info!(asked, "an unknown operator token was refused");
+            Err(invalid_token())
+        }
+        Presented::Revoked(operator) => {
+            Err(refuse(state, &operator, &asked, "revoked", invalid_token()).await)
+        }
+        Presented::Expired(operator) => {
+            Err(refuse(state, &operator, &asked, "expired", invalid_token()).await)
+        }
+        Presented::Valid(grant) => match access(method, path) {
+            Access::Token(scope) if grant.allows(scope) => Ok(grant.operator),
+            Access::Token(scope) => Err(refuse(
+                state,
+                &grant.operator,
+                &asked,
+                &format!("needs {}", scope.as_str()),
+                missing_scope(scope),
+            )
+            .await),
+            Access::Session | Access::Open => Err(refuse(
+                state,
+                &grant.operator,
+                &asked,
+                "not for tokens",
+                session_only(),
+            )
+            .await),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    /// Every `(method, path)` the router mounts under `/operator`, read from the router's own source: each
+    /// `.route(` call's path and the method routers chained on it. Reading the source rather than a list kept
+    /// beside it is the point: a route added to the router is in this set whether or not anyone thought of
+    /// the table.
+    fn mounted_operator_routes() -> BTreeSet<(String, String)> {
+        let source = include_str!("lib.rs");
+        let mut mounted = BTreeSet::new();
+        for chunk in source.split(".route(").skip(1) {
+            let Some(path) = chunk
+                .split('"')
+                .nth(1)
+                .filter(|path| path.starts_with("/operator"))
+            else {
+                continue;
+            };
+            // The method routers sit between the path and the next route; a nested call such as
+            // `.layer(DefaultBodyLimit::max(..))` holds none of these words.
+            let body = chunk.split(".route(").next().unwrap_or(chunk);
+            for (word, method) in [
+                ("get(", "GET"),
+                ("post(", "POST"),
+                ("put(", "PUT"),
+                ("delete(", "DELETE"),
+            ] {
+                let named = body.match_indices(word).any(|(at, _)| {
+                    at == 0 || matches!(body.as_bytes()[at - 1], b'.' | b'(' | b' ' | b'\n' | b',')
+                });
+                if named {
+                    mounted.insert((method.to_owned(), path.to_owned()));
+                }
+            }
+        }
+        mounted
+    }
+
+    #[test]
+    fn every_operator_route_the_router_mounts_is_in_the_table_and_nothing_else_is() {
+        let mounted = mounted_operator_routes();
+        // A positive control on the reader itself: it finds routes, including ones it would be easy to miss.
+        assert!(mounted.len() > 60, "{mounted:?}");
+        for expected in [
+            ("POST", "/operator/organisations"),
+            (
+                "DELETE",
+                "/operator/organisations/{id}/ims-lines/{extension}",
+            ),
+            ("PUT", "/operator/branding/mark"),
+            ("GET", "/operator/captures/exchange.pcap"),
+        ] {
+            assert!(
+                mounted.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+                "the reader missed {expected:?}"
+            );
+        }
+        let table: BTreeSet<(String, String)> = ROUTES
+            .iter()
+            .map(|route| (route.method.to_owned(), route.path.to_owned()))
+            .collect();
+        assert_eq!(table.len(), ROUTES.len(), "a route is in the table twice");
+        let unclassified: Vec<_> = mounted.difference(&table).collect();
+        assert!(
+            unclassified.is_empty(),
+            "operator routes with no entry in ROUTES (decide who may use each): {unclassified:?}"
+        );
+        let stale: Vec<_> = table.difference(&mounted).collect();
+        assert!(
+            stale.is_empty(),
+            "ROUTES names routes the router does not mount: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn a_route_the_table_does_not_name_is_closed_to_tokens() {
+        assert_eq!(
+            access("GET", "/api/v1/operator/organisations"),
+            Access::Token(Scope::OrganisationsRead)
+        );
+        assert_eq!(
+            access("POST", "/api/v1/operator/organisations"),
+            Access::Token(Scope::OrganisationsWrite)
+        );
+        assert_eq!(
+            access("POST", "/api/v1/operator/organisations/{id}/view"),
+            Access::Session
+        );
+        assert_eq!(
+            access("PATCH", "/api/v1/operator/organisations"),
+            Access::Session
+        );
+        assert_eq!(
+            access("GET", "/api/v1/operator/unheard-of"),
+            Access::Session
+        );
+        assert_eq!(access("GET", ""), Access::Session);
+    }
+
+    #[test]
+    fn the_routes_no_token_may_use_are_the_ones_named_for_it() {
+        for (method, path) in [
+            ("POST", "/operator/organisations/{id}/view"),
+            ("GET", "/operator/session"),
+            ("PUT", "/operator/session/password"),
+            ("POST", "/operator/tokens"),
+            ("DELETE", "/operator/tokens/{id}"),
+            ("POST", "/operator/operators/invite"),
+            ("PUT", "/operator/mail"),
+            ("GET", "/operator/system/calls"),
+            ("POST", "/operator/system/calls/hangup"),
+            ("GET", "/operator/captures/exchange.pcap"),
+            ("GET", "/operator/audit"),
+        ] {
+            assert_eq!(access(method, path), Access::Session, "{method} {path}");
+        }
+    }
+
+    fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(name.clone(), HeaderValue::from_str(value).expect("header"));
+        }
+        headers
+    }
+
+    #[test]
+    fn only_an_operator_token_with_no_cookie_and_no_origin_is_a_token_request() {
+        let token = "Bearer spbx_op_00ff";
+        assert!(is_a_token_request(&headers(&[(
+            header::AUTHORIZATION,
+            token
+        )])));
+        assert!(!is_a_token_request(&headers(&[
+            (header::AUTHORIZATION, token),
+            (header::COOKIE, "siphon_pbx_operator=00ff"),
+        ])));
+        assert!(!is_a_token_request(&headers(&[
+            (header::AUTHORIZATION, token),
+            (header::ORIGIN, "https://pbx.example.com"),
+        ])));
+        // An organisation's token, or something else entirely, is not an operator token.
+        assert!(!is_a_token_request(&headers(&[(
+            header::AUTHORIZATION,
+            "Bearer spbx_00ff"
+        )])));
+        assert!(!is_a_token_request(&headers(&[(
+            header::AUTHORIZATION,
+            "Basic c3BieF9vcF8="
+        )])));
+        assert!(!is_a_token_request(&headers(&[
+            (header::AUTHORIZATION, token),
+            (header::AUTHORIZATION, token),
+        ])));
+        assert!(!is_a_token_request(&HeaderMap::new()));
+    }
+}

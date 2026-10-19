@@ -245,6 +245,7 @@ pub async fn reset_password(
                 operator_id: OperatorId::new(row.get::<_, String>(0)),
                 name: row.get(1),
                 email: row.get(2),
+                via_token: None,
             };
             transaction
                 .execute(
