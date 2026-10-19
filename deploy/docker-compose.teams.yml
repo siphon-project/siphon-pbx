@@ -64,9 +64,11 @@ services:
   # Published directly, not through the TLS proxy: the proxy's certificates are the wrong ones, and its PROXY
   # hop would put the proxy's address where Microsoft's has to be judged. The same number on both sides of
   # the colon, because the port siphon-sip binds is the port it advertises.
+  # SIPHON_PBX_TEAMS_BIND holds it to one address, as "127.0.0.1:" does for a test run; a deployment leaves
+  # it unset, because Microsoft reaches it from outside.
   telephony-net:
     ports:
-      - "${SIPHON_PBX_TEAMS_PORT:-5068}:${SIPHON_PBX_TEAMS_PORT:-5068}/tcp"
+      - "${SIPHON_PBX_TEAMS_BIND:-}${SIPHON_PBX_TEAMS_PORT:-5068}:${SIPHON_PBX_TEAMS_PORT:-5068}/tcp"
 
   siphon-sip:
     volumes:

@@ -1137,16 +1137,27 @@ struct ProxyProtocol<'a> {
 
 /// The certificate `listen.tls` presents. siphon-sip reads both as file paths. See [`TLS_CERTIFICATE`].
 ///
-/// The internal certificate stays the default, served to every client whose server name matches no entry
-/// in `certificates` — which is what the proxy's hop is. A Teams SBC adds one entry, for its FQDN and every
-/// subdomain of it, and the same pair as the client certificate siphon-sip presents when Microsoft's proxy
-/// asks for one on an outbound connection. **That client certificate is global** in siphon-sip: a TLS trunk
-/// that asks for one is shown the SBC certificate too. No such trunk is configured through this PBX, and a
-/// trunk that did ask would otherwise be shown nothing.
+/// Without Teams the default is the internal certificate, and it is the only one.
+///
+/// **A Teams SBC makes its own certificate the default**, served to every client whose server name matches
+/// no entry in `certificates` and to every client that sends none. A Microsoft proxy that connected without
+/// SNI would otherwise be shown the internal self-signed certificate and fail the handshake, and nothing on
+/// a loopback test can say whether Microsoft always sends one. The only other client of the default is the
+/// proxy's re-encrypted hop to the internal listener, and that hop skips verifying what it is shown
+/// (`tls_insecure_skip_verify` in `deploy/caddy/Caddyfile`), so which certificate it gets changes nothing.
+/// The internal certificate is therefore not rendered at all on an SBC; no entry is kept for whatever name
+/// the hop sends, because nothing would read it.
+///
+/// The SNI entry for the FQDN and every subdomain of it stays beside the default, so the names Microsoft
+/// does send select the SBC certificate explicitly rather than by falling through. The same pair is the
+/// client certificate siphon-sip presents when Microsoft's proxy asks for one on an outbound connection.
+/// **That client certificate is global** in siphon-sip: a TLS trunk that asks for one is shown the SBC
+/// certificate too. No such trunk is configured through this PBX, and a trunk that did ask would otherwise
+/// be shown nothing.
 #[derive(Serialize)]
 struct TlsServer<'a> {
-    certificate: &'static str,
-    private_key: &'static str,
+    certificate: &'a str,
+    private_key: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     certificates: Vec<SniCertificate<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1936,6 +1947,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             advertise: Some(format!("{}:{}", teams.fqdn, teams.port)),
             proxy_protocol: None,
         });
+        // The default too, so a client that sends no server name gets it. See `TlsServer`.
+        tls.certificate = &teams.certificate;
+        tls.private_key = &teams.private_key;
         tls.certificates.push(SniCertificate {
             server_names: vec![teams.fqdn.clone(), format!("*.{}", teams.fqdn)],
             certificate: &teams.certificate,
@@ -4125,11 +4139,35 @@ mod tests {
         assert_eq!(with["advertised_address"], without["advertised_address"]);
         assert_eq!(with["listen"]["udp"], without["listen"]["udp"]);
         assert_eq!(with["listen"]["tcp"], without["listen"]["tcp"]);
-        // The certificate the proxy's hop is served stays the default one, which is what a client whose
-        // server name matches no SNI entry gets.
-        assert_eq!(with["tls"]["certificate"], without["tls"]["certificate"]);
-        assert_eq!(with["tls"]["private_key"], without["tls"]["private_key"]);
+        // The certificate the proxy's hop is shown is the default, which on an SBC is the SBC's own. That is
+        // deliberate and harmless: the hop skips verifying it (`TlsServer`), and it is asserted in
+        // `a_teams_sbc_presents_its_certificate_to_a_client_that_names_no_server`.
         assert_eq!(proxy_protocol_from(&with), vec!["192.0.2.7/32"]);
+    }
+
+    #[test]
+    fn a_teams_sbc_presents_its_certificate_to_a_client_that_names_no_server() {
+        // A Microsoft proxy that sends no SNI gets the default, so on an SBC the default is the SBC pair and
+        // not the internal self-signed one, which no Microsoft proxy would accept.
+        let config = rendered_as_teams_sbc();
+        assert_eq!(
+            text(&config["tls"]["certificate"]),
+            "/etc/siphon/teams/fullchain.pem"
+        );
+        assert_eq!(
+            text(&config["tls"]["private_key"]),
+            "/etc/siphon/teams/privkey.pem"
+        );
+        // The positive control: without Teams the default is the internal pair, as it always was.
+        let without = rendered();
+        assert_eq!(
+            text(&without["tls"]["certificate"]),
+            "/etc/siphon/tls/tls.crt"
+        );
+        assert_eq!(
+            text(&without["tls"]["private_key"]),
+            "/etc/siphon/tls/tls.key"
+        );
     }
 
     #[test]

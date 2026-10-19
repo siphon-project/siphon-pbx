@@ -15,6 +15,12 @@
 #   siphon-sip records the phone's own address for that REGISTER, not the proxy's (PROXY protocol on the
 #     hop), and takes a header from — and exempts — the proxy's network alone
 #
+# TEAMS=1 runs all of it with docker-compose.teams.yml on top, with a throwaway SBC certificate, and then
+# asserts that the Teams listener presents that certificate to a client naming the SBC, a derived trunk,
+# or no server at all. Every step before it then also proves the proxied phone is unaffected by the Teams
+# listener and by the SBC certificate being siphon-sip's default. Microsoft's proxies are replaced by a
+# closed loopback port, so a run never reaches the internet. Not with HOST_NETWORK=1.
+#
 # A certificate from Let's Encrypt itself needs a name the internet resolves to the machine, so that is
 # checked where siphon-pbx is deployed, not here.
 #
@@ -40,6 +46,7 @@ project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
 # since its HTTPS site and its layer4 block bind every interface rather than a named one. The second is
 # the load-bearing half — without it two proxies collide on 80, 443 and 5061 whatever the rest does.
 host_network="${HOST_NETWORK:-0}"
+teams="${TEAMS:-0}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 
 export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
@@ -71,15 +78,13 @@ office_cookies="$work/office-cookies"
 
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
   -f "$deploy/docker-compose.tls.yml")
+if [ "$teams" = 1 ]; then
+  layers+=(-f "$deploy/docker-compose.teams.yml")
+fi
 if [ "$host_network" = 1 ]; then
   layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.tls-host.yml")
 fi
-
-# The image goes by the project's name too, so a stack never starts from an image another run built. Which
-# services get it is read from the layers by image_override.py (see telephony.sh), not listed here.
 image="siphon-pbx:$project"
-python3 "$here/image_override.py" --run "$project" --out "$work/image.yml" -- \
-  --project-name "$project" "${layers[@]}" || exit 1
 
 compose() {
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
@@ -192,6 +197,33 @@ sip_tls_register_challenged() {
   )" || true
   grep -q '^SIP/2.0 401' <<<"$response"
 }
+
+if [ "$teams" = 1 ]; then
+  [ "$host_network" = 1 ] && fail "TEAMS=1 runs in the published-port shape only"
+  # A throwaway SBC certificate for the base and every subdomain of it, mounted at its own path as the
+  # layer mounts a real one. Its key is readable by anyone: it secures nothing outside this run.
+  teams_sbc=sbc.example.test
+  mkdir "$work/teams"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$teams_sbc" \
+    -addext "subjectAltName=DNS:$teams_sbc,DNS:*.$teams_sbc" \
+    -keyout "$work/teams/privkey.pem" -out "$work/teams/fullchain.pem" >/dev/null 2>&1 ||
+    fail "could not make the SBC certificate"
+  chmod 0755 "$work" "$work/teams"
+  chmod 0644 "$work/teams/privkey.pem" "$work/teams/fullchain.pem"
+  export SIPHON_PBX_TEAMS_SBC_FQDN="$teams_sbc"
+  export SIPHON_PBX_TEAMS_CERTIFICATE_DIR="$work/teams"
+  # A port of the project's own, on loopback, so runs sharing a machine do not collide on it.
+  export SIPHON_PBX_TEAMS_PORT=$((20000 + $(cksum <<<"$project" | cut -d' ' -f1) % 1000))
+  export SIPHON_PBX_TEAMS_BIND=127.0.0.1:
+  # Port 9 on loopback is closed: siphon-sip's OPTIONS probes go nowhere instead of to Microsoft.
+  export SIPHON_PBX_TEAMS_PROXIES=127.0.0.1:9
+fi
+
+# The image goes by the project's name too, so a stack never starts from an image another run built. Which
+# services get it is read from the layers by image_override.py (see telephony.sh), not listed here. It runs after the
+# Teams variables are set, because the Teams layer refuses to load without them.
+python3 "$here/image_override.py" --run "$project" --out "$work/image.yml" -- \
+  --project-name "$project" "${layers[@]}" || exit 1
 
 step "starting the telephony stack behind the TLS proxy"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -422,8 +454,13 @@ allowed="$(awk '/^      from:/ { in_from = 1; next }
 exempt="$(awk '/^security:/ { in_security = 1; next }
   in_security && /^[^ ]/ { in_security = 0 }
   in_security && /^  - / { print $2 }' <<<"$rendered")"
-[ "$exempt" = "$stack_subnet" ] ||
-  fail "siphon-sip exempts \"$exempt\", not the network the proxy is on ($stack_subnet)"
+expected_exempt="$stack_subnet"
+if [ "$teams" = 1 ]; then
+  # An SBC exempts Microsoft's published ranges too, after the proxy's network, and nothing else.
+  expected_exempt="$(printf '%s\n' "$stack_subnet" 52.112.0.0/14 52.120.0.0/14 2603:1063:400::/40)"
+fi
+[ "$exempt" = "$expected_exempt" ] ||
+  fail "siphon-sip exempts \"$exempt\", not the network the proxy is on ($stack_subnet) and no more"
 case "$exempt" in
   10.0.0.0/8 | 172.16.0.0/12 | 192.168.0.0/16)
     fail "siphon-sip still exempts a whole private address family ($exempt)"
@@ -463,8 +500,8 @@ grep -E '^(REMOTE_TARGET|ROUTE) ' "$work/phone.log" || true
 
 step "the phone can hang the call up itself, over the connection the ring arrived on"
 # The other half of the re-encrypted hop, and the half a ring does not prove. siphon-sip writes the
-# port it BOUND into the Contact and Record-Route it sends a phone (`advertise` sets the host only,
-# `SendSocket::via_sent_by`), and behind this proxy that is the internal hop's port, not the 5061 the
+# port it BOUND into the Contact and Record-Route it sends a phone (this hop's listener advertises no
+# port, `SendSocket::via_sent_by`), and behind this proxy that is the internal hop's port, not the 5061 the
 # phone dialled -- so a request sent to the address it was handed would arrive nowhere. A BYE gets
 # through only because the phone reuses the connection the INVITE came down. If that ever regresses,
 # a phone can answer a call but never end one, and the leg stays up with nothing driving it.
@@ -474,5 +511,25 @@ if [ "$result" != HUNGUP ]; then
   fail "the proxied phone could not end the call it answered (it reached: ${result:-nothing}); an in-dialog request from a phone is not surviving the re-encrypted hop"
 fi
 printf 'the proxied phone ended its own call: siphon-sip answered the BYE it sent up the reused connection\n'
+
+if [ "$teams" = 1 ]; then
+  step "the Teams listener presents the SBC certificate for the base, a derived trunk, and no server name at all"
+  # No server name is the case that matters: siphon-sip's default is what such a client gets, and the
+  # default was the internal self-signed certificate before an SBC made its own the default.
+  for server in "$teams_sbc" "office.$teams_sbc" ""; do
+    if [ -n "$server" ]; then
+      name=(-servername "$server")
+    else
+      name=(-noservername)
+    fi
+    subject="$(echo | openssl s_client -connect "127.0.0.1:$SIPHON_PBX_TEAMS_PORT" "${name[@]}" 2>/dev/null |
+      openssl x509 -noout -subject 2>/dev/null || true)"
+    case "$subject" in
+    *"CN = $teams_sbc"* | *"CN=$teams_sbc"*) ;;
+    *) fail "the Teams listener showed ${subject:-nothing} to a client naming ${server:-no server}" ;;
+    esac
+    printf 'server name %s: %s\n' "${server:-(none)}" "$subject"
+  done
+fi
 
 step "passed"

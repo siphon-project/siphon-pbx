@@ -150,8 +150,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   Teams user. Calls through Teams are not handled yet; they are the next change.** With the new
   `docker-compose.teams.yml` layer and `SIPHON_PBX_TEAMS_SBC_FQDN` and `SIPHON_PBX_TEAMS_CERTIFICATE_DIR`
   set, siphon-sip gets a second TLS listener on `SIPHON_PBX_TEAMS_PORT` (default 5068) advertising the SBC
-  FQDN and taking no PROXY header, the SBC certificate for the FQDN and every subdomain of it (and as its
-  client certificate), Microsoft's signalling ranges exempt from the abuse controls
+  FQDN and taking no PROXY header, the SBC certificate for the FQDN and every subdomain of it (also as its
+  default, so a client sending no server name gets it, and as its client certificate), Microsoft's signalling ranges exempt from the abuse controls
   (`SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS`), and Microsoft's three proxies as a `teams` gateway group probed
   with OPTIONS from the SBC FQDN. An operator gives an organisation a subdomain label, unique across the
   deployment, which makes it the derived trunk `<label>.<base>`; an organisation's administrator binds an

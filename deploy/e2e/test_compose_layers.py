@@ -61,6 +61,7 @@ TEAMS_VARIABLES = [
     "SIPHON_PBX_TEAMS_PORT",
     "SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS",
     "SIPHON_PBX_TEAMS_PROXIES",
+    "SIPHON_PBX_TEAMS_BIND",
 ]
 # Documentation values for the Teams layer, which refuses to load without the first two.
 TEAMS_CERTIFICATE_DIR = "/etc/letsencrypt/live/sbc.example.com"

@@ -271,9 +271,10 @@ call through Teams yet.** Calls in both directions are the next change.
   TLS proxy: the proxy's certificates are the wrong ones and its PROXY hop would hide Microsoft's address.
   It takes no PROXY header. The proxied listener phones reach is unchanged.
 - **The certificate.** One certificate for `<base>` and `*.<base>`, both named: a wildcard covers exactly
-  one label, so it does not cover the base the OPTIONS use. It is served by SNI for those names, leaving the
-  internal certificate the default for the proxy's hop, and presented as siphon-sip's client certificate
-  when Microsoft asks for one. That client certificate is global in siphon-sip, so a TLS trunk that asked
+  one label, so it does not cover the base the OPTIONS use. It is served by SNI for those names and is also
+  siphon-sip's default certificate, so a Microsoft proxy that sends no server name still gets it. The only
+  other client of the default is the TLS proxy's hop, which does not verify what it is shown. It is also
+  presented as siphon-sip's client certificate when Microsoft asks for one. That client certificate is global in siphon-sip, so a TLS trunk that asked
   for one would be shown it too. siphon-sip reloads it when the files are replaced. A Let's Encrypt
   certificate works in practice and is not one Microsoft lists as supported.
 - **Microsoft's addresses.** `52.112.0.0/14`, `52.120.0.0/14` and `2603:1063:400::/40` by default
