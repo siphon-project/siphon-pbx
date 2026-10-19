@@ -31,6 +31,12 @@
 #                                          organisation's console and the operator API within seconds, Expires 0
 #                                          deregisters both, a registration nobody refreshes expires on time, and
 #                                          a stranger's is refused 403 and changes nothing
+#   a ringing IMS line picked up at      the S-CSCF forks the line's leg to the user's mobile and desk in
+#     another desk                         parallel (two early dialogs); a phone registered at the PBX dials
+#                                          *8201, the caller is answered and joined to it with audio both
+#                                          ways, the IMS leg gets one CANCEL, its 487 is ACKed and nothing
+#                                          more reaches either fork, and the call log reads answered by the
+#                                          picking extension with the IMS line's leg cancelled
 #   siphon-pbx away                      the S-CSCF's INVITE is answered at once
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
@@ -61,6 +67,8 @@ stranger_address=127.0.0.2
 # The S-CSCF's receiving side, at an address of its own: a Route entry naming the stack's address is the
 # PBX's own, so one at the same host would be read as the PBX's and skipped.
 scscf_address=127.0.0.3
+# A desk phone registered at the PBX itself, at an address that is neither the S-CSCF's nor the stranger's.
+desk_address=127.0.0.4
 # Whether the handed-over INVITE carries the PBX's own Route entry on top of the S-CSCF's (`as-on-top`, TS
 # 24.229 5.4.3.2 step 5) or the S-CSCF's alone (`scscf-only`).
 route_form=as-on-top
@@ -111,6 +119,9 @@ finish() {
   local status=$?
   if [ -n "${scscf_container:-}" ]; then
     docker rm --force "$scscf_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${pickup_caller_container:-}" ]; then
+    docker rm --force "$pickup_caller_container" >/dev/null 2>&1 || true
   fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
@@ -163,15 +174,15 @@ wait_until_connected() {
 }
 
 # The S-CSCF's receiving side, detached and listening on 5096 before the call that reaches it is placed.
-# expect_leg <request line> <odi> <asserted> <icid> [from]: each a regular expression; the From is the
-# asserted identity unless named.
+# expect_leg <request line> <odi> <asserted> <icid> [from] [scenario]: each a regular expression; the From
+# is the asserted identity unless named, and the scenario isc_scscf_uas.xml unless named.
 expect_leg() {
-  local scenario="$work/scenarios/isc_scscf_uas-$2.xml" from="${5:-$3}"
+  local template="${6:-isc_scscf_uas.xml}" scenario="$work/scenarios/isc_scscf_uas-$2.xml" from="${5:-$3}"
   # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
   # written: without it `\+` arrived as `+` and the request-line check matched nothing.
   sed -e "s|EXPECT_REQUEST_LINE|${1//\\/\\\\}|" -e "s|EXPECT_ODI|$2|" \
     -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" -e "s|EXPECT_FROM|${from//\\/\\\\}|" \
-    "$here/isc_scscf_uas.xml" >"$scenario"
+    "$here/$template" >"$scenario"
   scscf_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$(basename "$scenario")" -i "$scscf_address" -p 5096 -mi "$scscf_address" \
@@ -203,6 +214,25 @@ hand_over() {
     -sf "/scenarios/$status-$scenario" -i "$from" -p 5094 -s "$user" -cid_str "$call_id" \
     -key served "$served" -key sescase "$sescase" -key odi "$odi" -key asserted "$asserted" \
     -key icid "icid-$odi" -key scscf "$scscf_address" -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1
+}
+
+# call_record <call id>: the organisation's record of the call, once it has been written.
+call_record() {
+  local record
+  for _ in $(seq 20); do
+    record="$(api_call GET "/calls?call_id=$(jq -rn --arg value "$1" '$value | @uri')" | jq -c '.[0] // empty')"
+    if [ -n "$record" ]; then
+      printf '%s' "$record"
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "siphon-pbx kept no record of the call $1"
+}
+
+# engine_log: siphon-rtp's log with the ANSI escapes stripped, so a grep for `field=value` matches.
+engine_log() {
+  compose logs --no-color siphon-rtp | sed "s/$(printf '\033')\[[0-9;]*m//g"
 }
 
 step "starting the telephony stack, trusting an S-CSCF at $stack_address"
@@ -417,5 +447,131 @@ hand_over isc_invite_uac.xml 200 +15550177 sip:+15550177@ims.example.test term e
   sip:+15550142@ims.example.test "ims-continue-$run@example.invalid" ||
   fail "the session handed back was not answered through the S-CSCF"
 leg_arrived "session handed back unchanged"
+
+step "a ringing IMS line picked up at another desk: the S-CSCF's forks are cancelled and the two talk"
+# The S-CSCF forks an IMS line's leg in parallel to every registered device of the public identity: here
+# the user's mobile and the desk phone beside it, which isc_scscf_forks_uas.xml alerts as two early
+# dialogs. While they ring, a desk phone registered at the PBX itself dials the pickup code with the line's
+# extension after it, the busy-lamp form. What has to come out of that:
+#
+#   - the IMS leg is CANCELled once, its 487 ACKed, and nothing more reaches either fork branch (the
+#     S-CSCF stand-in's own exit status, see the scenario);
+#   - the caller is answered and re-INVITEd onto the picking phone (isc_picked_up_uac.xml), and the
+#     engine's per-leg counters show audio crossing both ways;
+#   - the call log reads as a ring that extension answered, with the IMS line's leg kept as cancelled.
+#
+# The picking phone registers from an address of its own: the S-CSCF's address is the ISC trusted source,
+# where a REGISTER is read as a third-party one. It needs the organisation's SIP domain to register under.
+operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
+pickup_password="$(api_call POST /extensions/203/credential | jq -r .password)"
+[ -n "$pickup_password" ] && [ "$pickup_password" != null ] || fail "no credential was issued for 203"
+api_call POST /feature-codes '{"code": "*8", "name": "Pick up", "action": {"kind": "pick_up"}}' >/dev/null ||
+  fail "*8 was not claimed as a pickup code"
+cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
+printf 'SEQUENTIAL\noffice.test;203;r%s\n' "$(date +%s%N)" >"$work/scenarios/register.csv"
+docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au 203 -ap "$pickup_password" \
+  -m 1 -timeout 30s -i "$desk_address" -p 5106 "$stack_address:5060" >"$work/sipp-register-203.log" 2>&1 || {
+  tail -n 40 "$work/sipp-register-203.log" >&2
+  fail "the picking desk phone 203 did not register"
+}
+# The binding has to have reached siphon-pbx: the code is found only for a call tied to it.
+pickup_seen=""
+for _ in $(seq 40); do
+  pickup_seen="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "203") | .contacts[] | .source // empty |
+      select(contains(":5106"))] | first // empty')"
+  [ -n "$pickup_seen" ] && break
+  sleep 0.5
+done
+[ -n "$pickup_seen" ] || fail "203's binding from port 5106 never reached siphon-pbx"
+
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2epickup 'sip:\+15550142@ims\.example\.test' \
+  icid-e2epickup 'sip:\+15550142@ims\.example\.test' isc_scscf_forks_uas.xml
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/invite_picks_up_uac.xml" "$work/scenarios/invite_picks_up_uac.xml"
+sed -e 's|AS_ENTRY|<sip:[remote_ip]:[remote_port];lr>, |' "$here/isc_picked_up_uac.xml" \
+  >"$work/scenarios/isc_picked_up_uac.xml"
+pickup_call="ims-picked-up-$run@example.invalid"
+pickup_caller_container="$(docker run --detach $(sipp_network) --volume "$work/scenarios:/scenarios:ro" \
+  "$sipp_image" -sf /scenarios/isc_picked_up_uac.xml -i "$stack_address" -p 5094 -mi "$stack_address" \
+  -mp 6190 -s +15550101 -cid_str "$pickup_call" -key served sip:+15550101@ims.example.test -key sescase term \
+  -key odi e2epickup -key asserted sip:+15550142@ims.example.test -key icid icid-e2epickup \
+  -key scscf "$scscf_address" -m 1 -timeout 120s -timeout_error "$stack_address:5060")"
+
+# The forks have to be alerting before the code is dialled, or the pickup finds nothing ringing. A branch
+# shows in siphon-sip's live-call list only once the flow has rung the line.
+pickup_ringing=""
+for _ in $(seq 60); do
+  pickup_ringing="$(operator_call GET /operator/system/calls |
+    jq -c --arg id "$pickup_call" 'first(.value[] | select(.call_id == $id)) // empty')"
+  [ -n "$pickup_ringing" ] && [ "$(jq '.branches | length' <<<"$pickup_ringing")" -ge 1 ] && break
+  sleep 0.5
+done
+[ -n "$pickup_ringing" ] && [ "$(jq '.branches | length' <<<"$pickup_ringing")" -ge 1 ] || {
+  docker logs "$pickup_caller_container" 2>&1 | tail -n 30 >&2 || true
+  fail "the IMS line was not being rung, so there was nothing to pick up"
+}
+engine_lines_before="$(engine_log | wc -l)"
+
+printf 'SEQUENTIAL\n203;office.test\n' >"$work/scenarios/pickup.csv"
+pickup_picker_call="ims-picks-up-$run@example.invalid"
+docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_picks_up_uac.xml -inf /scenarios/pickup.csv -i "$desk_address" -p 5106 \
+  -mi "$desk_address" -mp 6194 -s '*8201' -cid_str "$pickup_picker_call" -m 1 -timeout 90s \
+  -timeout_error "$stack_address:5060" >"$work/sipp-$pickup_picker_call.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$pickup_picker_call.log" >&2
+  docker logs "$pickup_caller_container" 2>&1 | tail -n 30 >&2 || true
+  fail "dialling *8201 at the desk did not take the call ringing on the IMS line"
+}
+leg_arrived "IMS line's forked leg cancelled by the pickup"
+pickup_caller_status="$(timeout 120 docker wait "$pickup_caller_container" 2>/dev/null || echo "did not finish")"
+docker logs "$pickup_caller_container" >"$work/sipp-$pickup_call.log" 2>&1 || true
+docker rm --force "$pickup_caller_container" >/dev/null 2>&1 || true
+pickup_caller_container=""
+[ "$pickup_caller_status" = 0 ] || {
+  tail -n 40 "$work/sipp-$pickup_call.log" >&2
+  fail "the picked-up IMS caller failed its own checks (exit: $pickup_caller_status)"
+}
+
+# The audio, from the engine's per-leg counters, each party's leg found by its own media socket.
+pickup_legs=""
+for _ in $(seq 30); do
+  pickup_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="(near|far)"' || true)"
+  printf '%s\n' "$pickup_legs" | grep -q 'leg="far"' && break
+  sleep 1
+done
+printf '%s\n' "$pickup_legs" | grep -q 'leg="far"' ||
+  fail "siphon-rtp reported no two-leg call for the pickup: $pickup_legs"
+# <address> <media port> <counter>: that party's own leg, last reported.
+pickup_field() {
+  printf '%s\n' "$pickup_legs" | grep "remote=${1//./\\.}:$2\\b" | grep -o "$3=[0-9]\+" | cut -d= -f2 |
+    tail -n 1
+}
+pickup_caller_in="$(pickup_field "$stack_address" 6190 packets_in)"
+pickup_caller_out="$(pickup_field "$stack_address" 6190 packets_out)"
+pickup_picker_in="$(pickup_field "$desk_address" 6194 packets_in)"
+pickup_picker_out="$(pickup_field "$desk_address" 6194 packets_out)"
+[ -n "$pickup_caller_in" ] && [ -n "$pickup_caller_out" ] && [ -n "$pickup_picker_in" ] &&
+  [ -n "$pickup_picker_out" ] ||
+  fail "siphon-rtp reported no leg at one of the two parties' own media sockets: $pickup_legs"
+# All four, because any three hold for a pair heard in one direction only.
+[ "$pickup_caller_in" -gt 0 ] && [ "$pickup_caller_out" -gt 0 ] && [ "$pickup_picker_in" -gt 0 ] &&
+  [ "$pickup_picker_out" -gt 0 ] ||
+  fail "the picked-up pair did not carry audio both ways: caller in $pickup_caller_in out $pickup_caller_out, \
+desk in $pickup_picker_in out $pickup_picker_out"
+printf '   (the picked-up pair: the caller sent %s and was sent %s; the desk sent %s and was sent %s)\n' \
+  "$pickup_caller_in" "$pickup_caller_out" "$pickup_picker_in" "$pickup_picker_out"
+
+record="$(call_record "$pickup_call")"
+jq -e '.final_code == 200 and .outcome.outcome == "answered" and .outcome.by == "203"' <<<"$record" \
+  >/dev/null || fail "the picked-up IMS call was kept as $record"
+jq -e '(.legs | length) == 1 and .legs[0].extension_number == "201" and .legs[0].outcome == "cancelled"' \
+  <<<"$record" >/dev/null ||
+  fail "the IMS line's leg of a picked-up call is not kept as cancelled: $(jq -c .legs <<<"$record")"
+record="$(call_record "$pickup_picker_call")"
+jq -e '.caller_extension == "203" and .dialled_number == "*8201" and .final_code == 200
+  and .outcome.outcome == "answered"' <<<"$record" >/dev/null ||
+  fail "the pickup's own call was kept as $record"
 
 step "all IMS steps passed"

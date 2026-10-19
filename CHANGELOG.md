@@ -44,6 +44,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   it alerts, the first desk's own `CANCEL` read off that phone's exit status, and audio crossing in both
   directions on the engine's own per-leg counters.
 
+  A call ringing on an IMS line is offered for pickup the same way, and so is one diverted to an
+  extension. Picking up an IMS line's call cancels the one leg sent back through the S-CSCF, which ends
+  every device it forked to; `deploy/e2e/ims.sh` proves it with the line forked to a mobile and a desk
+  phone. The pickup itself still has to come from a phone registered here: an IMS line dialling the code
+  is refused by the block's gate, like any caller that is not one of the system's registered phones.
+  Migration 0062 is **contracting**: the release before it cannot list an organisation's feature codes
+  once one of them is a pickup, so rolling back past it is a restore.
+
 - **An organisation's own backend can ask the PBX to place a call** that one of its voice bots or extensions
   takes on answer: `POST /api/v1/calls` with an API token carrying the new `calls:originate` scope, and a body
   of `{"to": "<number>", "destination": {"voice_bot": "<id>", "instructions": "..."} | {"extension": "<number>"}}`.

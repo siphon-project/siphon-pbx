@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  The S-CSCF's receiving side for an IMS line whose devices it forks to in parallel: the user's mobile and
+  the desk phone beside it, two registrations of one public identity. It checks the leg the way
+  isc_scscf_uas.xml does, then alerts on two early dialogs, one per fork branch, each with its own To tag
+  and Contact, and never answers: the call is taken at another desk instead.
+
+    recv INVITE -> 180 (mobile) -> 180 (desk) -> recv CANCEL -> 200 (to the CANCEL) -> 487 -> recv ACK
+                -> nothing more for three seconds
+
+  **One CANCEL ends both branches.** A CANCEL names the INVITE transaction, not a dialog (RFC 3261 §9.1),
+  so the PBX sends one and the S-CSCF cancels every branch it forked, then forwards the single best final
+  response (§16.7), the 487. That is all a stand-in for the S-CSCF can see of the forks, and it is what
+  this asserts: the CANCEL arrives, the 487 is ACKed, and **nothing is sent to either early dialog
+  afterwards**. A PRACK, UPDATE or BYE on one of them in the closing pause is a message this scenario does
+  not expect, which fails its exit status: a B2BUA that tore the early dialogs down one by one, or
+  confirmed one of them, is what it is there to catch.
+
+  ims.sh writes the same placeholders over this file that it writes over isc_scscf_uas.xml.
+
+    EXPECT_REQUEST_LINE    the Request-URI: the public identity rung
+    EXPECT_ODI             the original dialog identifier, which only the S-CSCF's own Route entry carries
+    EXPECT_ASSERTED        the identity asserted to the core: the caller
+    EXPECT_FROM            what the leg's From must name
+    EXPECT_ICID            the charging identifier
+
+  The 487 names `CSeq: 1 INVITE` outright: `[last_CSeq:]` would reflect the CANCEL's method.
+-->
+<scenario name="The S-CSCF forks the leg to two devices and has it cancelled">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="EXPECT_REQUEST_LINE" search_in="msg" check_it="true" assign_to="request_line" />
+      <ereg regexp="odi=EXPECT_ODI" search_in="hdr" header="Route:" check_it="true" assign_to="route" />
+      <ereg regexp="EXPECT_ASSERTED" search_in="hdr" header="P-Asserted-Identity:" check_it="true"
+            assign_to="asserted" />
+      <ereg regexp="EXPECT_FROM" search_in="hdr" header="From:" check_it="true" assign_to="from" />
+      <ereg regexp="icid-value=EXPECT_ICID" search_in="hdr" header="P-Charging-Vector:" check_it="true"
+            assign_to="icid" />
+      <log message="leg back into the IMS, forked: [$request_line] route [$route] asserted [$asserted] from [$from] [$icid]" />
+    </action>
+  </recv>
+
+  <!-- The mobile's branch alerting. -->
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=mobile[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:mobile@[local_ip]:[local_port];transport=[transport]>
+P-Early-Media: sendrecv
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The desk phone's branch alerting: a second early dialog of the same INVITE. -->
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=desk[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:desk@[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Required: a pickup that joined the caller elsewhere and left this line's devices ringing is the
+       fault the step is there to catch. -->
+  <recv request="CANCEL" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=mobile[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 487 Request Terminated
+[last_Via:]
+[last_From:]
+[last_To:];tag=mobile[call_number]
+[last_Call-ID:]
+CSeq: 1 INVITE
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" timeout="30000" />
+
+  <!-- Nothing more may reach either branch once the INVITE is over. -->
+  <pause milliseconds="3000" />
+
+</scenario>
