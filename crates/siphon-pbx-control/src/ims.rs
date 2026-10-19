@@ -16,6 +16,9 @@ use siphon_pbx_flow::model::CallerId;
 use crate::control::ImsLeg;
 use crate::incoming::{IscRequest, SessionCase};
 
+/// The From of a leg whose caller asked to be withheld (RFC 3323 §4.1.1.3).
+const ANONYMOUS: &str = "sip:anonymous@anonymous.invalid";
+
 /// The header that carries a session's charging identifier across every leg (RFC 7315 §4.6).
 const CHARGING_VECTOR: &str = "P-Charging-Vector";
 
@@ -81,6 +84,23 @@ impl ImsSession {
         }
     }
 
+    /// An identity as the From of a leg: a SIP URI as it is, a `tel:` number as that number in the IMS
+    /// domain (siphon-sip takes a SIP URI alone there). Whatever it is, it is the party's own identity:
+    /// left to siphon-sip, a From keeps the user part and takes this server's host, `pbx.<realm>`, which a
+    /// handset then shows and names when it merges the call into a conference — and nobody answers there.
+    fn presented_from(&self, identity: &str) -> String {
+        let bare = identity
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>');
+        match bare.split_once(':') {
+            Some((scheme, number)) if scheme.eq_ignore_ascii_case("tel") => {
+                phone_uri(number.split(';').next().unwrap_or(number), self.domain())
+            }
+            _ => bare.to_owned(),
+        }
+    }
+
     /// The charging vector every leg carries, so one session is charged once under one identifier.
     fn charging_headers(&self) -> Vec<(String, String)> {
         self.charging_vector
@@ -101,6 +121,9 @@ impl ImsSession {
         ImsLeg {
             uri: impu.to_owned(),
             route: self.return_route.clone(),
+            from: p_asserted_identity
+                .as_deref()
+                .map(|identity| self.presented_from(identity)),
             p_asserted_identity,
             headers: self.charging_headers(),
         }
@@ -123,13 +146,17 @@ impl ImsSession {
             CallerId::Trunk | CallerId::Caller | CallerId::Withheld => self.served_identity(),
         };
         let mut headers = self.charging_headers();
-        if matches!(caller_id, CallerId::Withheld) {
+        let from = if matches!(caller_id, CallerId::Withheld) {
             headers.push(("Privacy".to_owned(), "id".to_owned()));
-        }
+            ANONYMOUS.to_owned()
+        } else {
+            self.presented_from(&presented)
+        };
         ImsLeg {
             uri: phone_uri(number, domain),
             route: self.return_route.clone(),
             p_asserted_identity: Some(presented),
+            from: Some(from),
             headers,
         }
     }
@@ -144,6 +171,7 @@ pub fn continue_leg(request: &IscRequest, return_route: Vec<String>) -> ImsLeg {
         uri: request.request_uri.clone(),
         route: return_route,
         p_asserted_identity: request.asserted_identity.clone(),
+        from: None,
         headers: request
             .charging_vector
             .iter()
@@ -206,9 +234,51 @@ mod tests {
                 uri: "sip:+15550101@ims.example.test".to_owned(),
                 route: vec![ROUTE.to_owned()],
                 p_asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+                from: Some("sip:+15550142@ims.example.test".to_owned()),
                 headers: vec![charging()],
             }
         );
+    }
+
+    /// The From of a leg back into the IMS is the party's own identity, never this server's host: a
+    /// handset reads it as who it is talking to, and names it in a REFER when it merges its calls into a
+    /// conference, which the focus then dials (TS 24.147 §5.3.1.5.3). `pbx.<realm>` reaches nobody.
+    #[test]
+    fn every_leg_back_into_the_ims_names_the_party_in_its_from_never_this_server() {
+        let terminating = session(SessionCase::Terminating, None);
+        let originating = session(SessionCase::Originating, Some("ims.example.test"));
+        for leg in [
+            terminating.ring_leg("sip:+15550101@ims.example.test"),
+            originating.ring_leg("sip:+15550102@ims.example.test"),
+            originating.outbound_leg("+15550199", &CallerId::Caller),
+        ] {
+            let from = leg.from.as_deref().expect("a From");
+            assert!(from.starts_with("sip:+1555"), "{from}");
+            assert!(from.contains("@ims.example.test"), "{from}");
+        }
+        // A caller the core asserted as a tel URI is written in the IMS domain, since From must be SIP.
+        let mut request = request(SessionCase::Terminating);
+        request.asserted_identity = Some("tel:+15550142".to_owned());
+        let tel = ImsSession::new(
+            &request,
+            vec![ROUTE.to_owned()],
+            ExtensionId::from("201"),
+            "sip:+15550101@ims.example.test".to_owned(),
+            Some("ims.example.test".to_owned()),
+        );
+        assert_eq!(
+            tel.ring_leg("sip:+15550101@ims.example.test")
+                .from
+                .as_deref(),
+            Some("sip:+15550142@ims.example.test;user=phone")
+        );
+        // A withheld caller is anonymous in From (RFC 3323 §4.1.1.3), the identity kept for the core.
+        let withheld = originating.outbound_leg("+15550199", &CallerId::Withheld);
+        assert_eq!(
+            withheld.from.as_deref(),
+            Some("sip:anonymous@anonymous.invalid")
+        );
+        assert!(withheld.p_asserted_identity.is_some());
     }
 
     #[test]
@@ -238,6 +308,7 @@ mod tests {
                 uri: "sip:+15550199@ims.example.test;user=phone".to_owned(),
                 route: vec![ROUTE.to_owned()],
                 p_asserted_identity: Some("sip:+15550100@ims.example.test;user=phone".to_owned()),
+                from: Some("sip:+15550100@ims.example.test;user=phone".to_owned()),
                 headers: vec![charging()],
             }
         );
@@ -297,6 +368,8 @@ mod tests {
                 uri: "sip:+15550199@ims.example.test;user=phone".to_owned(),
                 route: vec![ROUTE.to_owned()],
                 p_asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+                // Handed back on `route`, which takes no From: the request's own goes on.
+                from: None,
                 headers: vec![charging()],
             }
         );

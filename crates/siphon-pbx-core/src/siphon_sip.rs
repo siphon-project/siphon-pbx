@@ -971,10 +971,19 @@ struct HeaderPolicyDirection {
 /// so it is `null` for an ordinary two-leg consultation call, which is the shape an attended transfer
 /// always has. So the flag is turned on in the same release that can act on it and not before. See
 /// `siphon_pbx_control::transfer::Unserved::AttendedTransfer`, and siphon-sip P19 for the gate itself.
+///
+/// **An IMS application server turns it on.** There the INVITE with `Replaces` is a conference focus
+/// pulling in a party whose leg this PBX carries, sent by the S-CSCF, the only peer its listener has;
+/// and from siphon-sip #693 the takeover runs on the script-free path (`accept_replaces` being the
+/// admission), so the leg is taken over in siphon-sip with no controller verb and the call goes on.
 #[derive(Serialize)]
 struct B2bua {
     default_header_policy: &'static str,
     max_call_duration_secs: u32,
+    /// On for an IMS application server alone: see the note above and
+    /// `an_isc_application_server_lets_an_ims_party_take_over_a_leg_it_carries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accept_replaces: Option<bool>,
 }
 
 /// RFC 4028 session timers. Present at all because absent means off: siphon-sip holds this block as an
@@ -1883,6 +1892,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 HEADER_POLICY
             },
             max_call_duration_secs: MAX_CALL_DURATION_SECS,
+            accept_replaces: telephony.isc_application_server.then_some(true),
         },
         session_timer: SessionTimer {
             enabled: true,
@@ -2962,7 +2972,7 @@ mod tests {
         );
         assert_eq!(
             top_level_block(&text, "b2bua"),
-            "b2bua:\n  default_header_policy: ims-application-server@1\n  max_call_duration_secs: 14400\n"
+            "b2bua:\n  default_header_policy: ims-application-server@1\n  max_call_duration_secs: 14400\n  accept_replaces: true\n"
         );
     }
 
@@ -3248,6 +3258,18 @@ mod tests {
         // transfer needs none of it: no INVITE with a `Replaces` arrives for one.
         let config = rendered();
         assert!(config["b2bua"].get("accept_replaces").is_none());
+    }
+
+    #[test]
+    fn an_isc_application_server_lets_an_ims_party_take_over_a_leg_it_carries() {
+        // A handset merging its calls into a conference REFERs the focus to the other party with the
+        // Replaces of its own call, and the focus INVITEs that party with it (TS 24.147 §5.3.1.5.3, RFC
+        // 4579 §5.5). With this PBX in the path that dialog is one of its legs, and the INVITE reaches it
+        // through the S-CSCF: it has to take that leg over (RFC 3891 §3), which siphon-sip does on the
+        // script-free path from siphon-sip #693 when `accept_replaces` is on. Only for an application
+        // server, whose listener the S-CSCF alone reaches; a PBX facing phones keeps the refusal above.
+        let config = rendered_as_isc_application_server();
+        assert_eq!(config["b2bua"]["accept_replaces"].as_bool(), Some(true));
     }
 
     /// The rendered document for `telephony`, parsed.

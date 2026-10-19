@@ -425,6 +425,9 @@ pub struct ImsLeg {
     /// The identity asserted to the S-CSCF (RFC 3325): the caller on a terminating session, the served
     /// user or the company number on an originating one.
     pub p_asserted_identity: Option<String>,
+    /// The leg's From: the party's own identity as a SIP URI, so the far phone never sees this server's
+    /// host. `None` leaves siphon-sip's own, for a session handed back on `route`, which takes none.
+    pub from: Option<String>,
     /// Headers the leg carries besides: the session's charging vector, and `Privacy` for a withheld caller.
     pub headers: Vec<(String, String)>,
 }

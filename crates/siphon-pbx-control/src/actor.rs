@@ -11590,6 +11590,7 @@ mod tests {
             uri: uri.to_owned(),
             route: vec![ISC_ROUTE.to_owned()],
             p_asserted_identity: Some(asserted.to_owned()),
+            from: Some(asserted.to_owned()),
             headers: vec![(
                 "P-Charging-Vector".to_owned(),
                 "icid-value=abc123".to_owned(),

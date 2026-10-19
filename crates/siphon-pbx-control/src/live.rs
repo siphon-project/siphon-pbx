@@ -1041,6 +1041,10 @@ fn ims_target(leg: &ImsLeg) -> serde_json::Value {
     if let Some(identity) = &leg.p_asserted_identity {
         target["p_asserted_identity"] = serde_json::json!(identity);
     }
+    // The target's own `from` pins its host (siphon-sip's From rewrite would put this server's in).
+    if let Some(from) = &leg.from {
+        target["from"] = serde_json::json!(from);
+    }
     if !leg.headers.is_empty() {
         target["headers"] = header_object(&leg.headers);
     }
@@ -1552,6 +1556,7 @@ mod tests {
             uri: impu.to_owned(),
             route: vec!["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>".to_owned()],
             p_asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+            from: Some("sip:+15550142@ims.example.test".to_owned()),
             headers: vec![(
                 "P-Charging-Vector".to_owned(),
                 "icid-value=abc123".to_owned(),
@@ -1579,6 +1584,8 @@ mod tests {
                 "uri": "sip:+15550100@ims.example.test",
                 "route": ["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>"],
                 "p_asserted_identity": "sip:+15550142@ims.example.test",
+                // The caller's own identity pins the From, never this server's host.
+                "from": "sip:+15550142@ims.example.test",
                 "headers": {"P-Charging-Vector": "icid-value=abc123"},
             }])
         );

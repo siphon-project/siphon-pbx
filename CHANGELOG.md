@@ -179,6 +179,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A handset can merge a call that runs through the PBX on ISC into a conference.** Every leg the PBX
+  sends back into the IMS now has the party's own identity in its From (the asserted caller, the served
+  user, or the company number; a `tel:` identity written in the IMS domain; a withheld caller anonymous),
+  where siphon-sip put this server's `pbx.<realm>` host, which a handset showed and named in the REFER
+  that merges it, and nobody answers there. And an IMS application server renders
+  `b2bua.accept_replaces: true`, so the conference focus's INVITE with `Replaces`, which the S-CSCF hands
+  over for the leg the handset named, takes that leg over (RFC 3891) instead of being declined. Needs
+  siphon-sip with siphon-sip#693, which runs that takeover on the script-free `control.inbound` path.
+
 - **A call out and a forward to a number tell the carrier the number they were sent to in `To`, not the
   one the caller dialled.** A carrier leg kept the caller's `To` user and took only the trunk's host, so
   with the trunk set to send numbers as international a national `0…` reached the carrier as `0…` in
