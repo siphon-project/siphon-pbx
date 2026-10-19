@@ -299,24 +299,51 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
 - **A call to Teams.** An extension bound to a Teams user rings Teams and only Teams:
   `sip:+E164@<proxy>;user=phone`, sent to the proxy over TLS with the SBC certificate as the client
   certificate, the derived trunk in the Contact, the caller in `From` and `P-Asserted-Identity` at that
-  host. One Teams user is hunted down Microsoft's proxies in order; several in one ring take the first
-  proxy each. A hunt moves on whenever a proxy's attempt ends unanswered, a Teams user who simply did not
-  pick up included, because a `dial` target has no "stop after a provisional" (`route` has); that is
-  upstream's to add.
+  host. **A ring goes through the first configured proxy only**, one target per Teams user, never a hunt
+  down `sip2` and `sip3`: siphon-sip's sequential `dial` moves on whenever a target ends unanswered, so a
+  hunt would ring a Teams user again after they did not pick up or were busy. `sip.pstnhub.microsoft.com`
+  routes to Microsoft's nearest healthy region and redirects on a regional failure, so that is the failover
+  this release has. Failover beyond Microsoft's own DNS waits on siphon-sip: a `dial` target
+  `reroute_after_progress` (which a `route` target has) has been asked for upstream. All three proxies stay
+  the probed `teams` gateway group.
+- **A queue offers a Teams-bound agent the caller in Teams**, through the same target selection and media
+  profile as a ring, and counts such an agent as reachable although no phone of theirs is registered here
+  (Teams presence is not read; a busy Teams user declines and is rested like a busy phone).
 - **A ring cannot reach Teams and a phone at once.** One `dial` names one media profile for every leg, and
   the two need different ones, so the validator refuses such a ring group (`mixed_teams_ring`) and tells the
   administrator to split it into two ring blocks. A per-target profile on `dial` has been asked of
   siphon-sip. A flow published before one of its extensions was bound reaches such a ring on a live call;
   it is refused there too, taking the ring's unavailable port with an error, rather than ringing only some
   of the people it names.
+- **Nor can one queue offer.** A ring-all queue offers every free agent of a priority tier at once, so one
+  whose tier holds Teams users and phones is refused at publish (`mixed_teams_queue`); the other strategies
+  offer one agent at a time and never mix. Who is free and who is logged in is only known on the call, so
+  every member of a tier counts. A queue or a binding changed after the flow was published reaches it live:
+  the offer is refused with an error, the queue rests those agents and offers again, and the caller hears
+  the hold music until the queue's maximum wait sends them out by its failover route.
 - **What Teams is trusted by.** The source networks, and nothing else: siphon-sip's `verify_client` is one
   setting for every TLS listener, so Microsoft's client certificate cannot be required on the Teams
   listener alone without requiring one of every phone behind the TLS proxy. Asked of siphon-sip as a
   per-listener setting. siphon-sip does not verify a server certificate on its own outbound TLS either, so
   the proxies' certificates are not checked.
-- **Not yet.** Transfers: a REFER from a Teams leg is declined `603` at once. A queue still offers a caller
-  to an agent's phone even when the agent is bound to Teams, an Extension status block reads a Teams-bound
-  extension as unavailable, and a call an S-CSCF handed over does not ring Teams.
+- **Known limits.**
+  - Transfers: a REFER from a Teams leg is declined `603` at once.
+  - Pickup from Teams: a Teams user may dial the organisation's feature codes, but a Pick up block reached
+    from a call that came in from Teams takes its `failed` port and asks no ringing call, for the same
+    reason a transfer is declined. The other way works: a call ringing a Teams-bound extension is in the
+    pickup registry under that extension, and one of the organisation's phones picking it up stops the
+    Teams ring with the rest of the dial and takes the caller, as it would from a desk phone.
+  - An Extension status block reads a Teams-bound extension as unavailable: it has no phone registered here,
+    and Teams presence is not read.
+  - A call an S-CSCF handed over does not ring Teams: an extension with an IMS line rings it, and one
+    without rings its registered phone.
+  - A divert to a Teams-bound extension carries no `History-Info` or `Diversion` header: which of the two
+    Microsoft reads from an SBC is to be settled on a trial tenant.
+  - A call placed through the API to an extension (`POST /api/v1/calls` with an `extension` destination)
+    rings that extension's registered phones and never Teams, so for a Teams-bound extension, which has
+    none, it ends unanswered with `480`. Ringing Teams there needs the placed leg to carry the Teams profile,
+    proxy and Contact host, and the call out dialled onto it to be answered back in SRTP; the placed-call
+    path takes none of them yet.
 
 To confirm on a Microsoft 365 trial tenant before release: that Microsoft's INVITE names the derived-trunk
 FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted, and

@@ -475,47 +475,44 @@ pub enum RingTarget {
     Aor(String),
     /// An IMS public identity, rung back through the S-CSCF that handed the call over.
     Ims(ImsLeg),
-    /// A Microsoft Teams user, rung through Microsoft's SIP proxies.
+    /// A Microsoft Teams user, rung through Microsoft's SIP proxy.
     Teams(TeamsLeg),
 }
 
 impl RingTarget {
-    /// What the control plane will name the branch by: the address-of-record for a registered phone, the
-    /// Request-URI for an IMS line, and the Request-URI of the first proxy for a Teams user. How an
-    /// answering branch is traced back to the extension it rang.
+    /// What the control plane will name the branch by: the address-of-record for a registered phone, and
+    /// the Request-URI for an IMS line or a Teams user. How an answering branch is traced back to the
+    /// extension it rang.
     pub fn key(&self) -> &str {
         match self {
             Self::Aor(aor) => aor,
             Self::Ims(leg) => &leg.uri,
-            Self::Teams(leg) => leg.first_hop().uri.as_str(),
-        }
-    }
-
-    /// Every name the control plane may give this target's branches: [`Self::key`], and for a Teams user
-    /// the Request-URI through each of Microsoft's proxies, since a hunt down them is a branch per proxy.
-    pub fn keys(&self) -> Vec<&str> {
-        match self {
-            Self::Teams(leg) => leg.hops().iter().map(|hop| hop.uri.as_str()).collect(),
-            other => vec![other.key()],
+            Self::Teams(leg) => &leg.hop.uri,
         }
     }
 }
 
-/// One Microsoft Teams user to ring: their number, the way to them through each of Microsoft's proxies in
-/// the order Direct Routing tries them, the Contact host Microsoft finds the organisation by, and who the
-/// Teams user is shown as calling.
+/// One Microsoft Teams user to ring: their number, the way to them through Microsoft's proxy, the Contact
+/// host Microsoft finds the organisation by, and who the Teams user is shown as calling.
 ///
-/// Built only through [`TeamsLeg::new`], which refuses a leg with no proxy, so a ring always has a first
-/// hop to go to.
+/// **One proxy, and that is the type's job to say.** Direct Routing names three proxies, `sip`, `sip2` and
+/// `sip3.pstnhub.microsoft.com`, and a ring that hunted down them would ring the same person again each
+/// time one ended unanswered: siphon-sip's sequential `dial` moves on whenever a target ends without an
+/// answer, a Teams user who did not pick up or was busy included, and a `dial` target has no
+/// `reroute_after_progress` to stop it once someone has been alerted (a `route` target has). So a ring
+/// goes through the first configured proxy alone, which Microsoft routes to its nearest healthy region and
+/// redirects on a regional failure. Failover beyond Microsoft's own DNS waits on siphon-sip taking that
+/// field on a `dial` target, which has been asked for upstream. All three stay the probed `teams` gateway
+/// group, which keeps the carrier trunk healthy on Microsoft's side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamsLeg {
     number: String,
-    hops: Vec<TeamsHop>,
+    hop: TeamsHop,
     contact_host: String,
     presented: Option<PresentedCaller>,
 }
 
-/// One way to a Teams user: through one of Microsoft's proxies.
+/// The way to a Teams user: through Microsoft's proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamsHop {
     /// `sip:<E.164>@<proxy host>;user=phone`: a telephone number, at the proxy, which is the Request-URI
@@ -526,33 +523,27 @@ pub struct TeamsHop {
 }
 
 impl TeamsLeg {
-    /// The Teams user `number` (E.164) of the organisation whose derived-trunk FQDN is `contact_host`, through
-    /// `proxies` (`host`, `port`) in order. `None` when there is no proxy to go through.
+    /// The Teams user `number` (E.164) of the organisation whose derived-trunk FQDN is `contact_host`,
+    /// through the proxy at `proxy_host`:`proxy_port`.
     ///
     /// `presented` is who the Teams user sees calling; see [`PresentedCaller`]. For Teams it is named at the
     /// organisation's derived-trunk FQDN rather than its SIP domain, which Microsoft knows nothing about.
     pub fn new(
         number: &str,
-        proxies: &[(String, u16)],
+        proxy_host: &str,
+        proxy_port: u16,
         contact_host: &str,
         presented: Option<PresentedCaller>,
-    ) -> Option<Self> {
-        if proxies.is_empty() {
-            return None;
-        }
-        let hops = proxies
-            .iter()
-            .map(|(host, port)| TeamsHop {
-                uri: format!("sip:{number}@{host};user=phone"),
-                next_hop: format!("sip:{host}:{port};transport=tls"),
-            })
-            .collect();
-        Some(Self {
+    ) -> Self {
+        Self {
             number: number.to_owned(),
-            hops,
+            hop: TeamsHop {
+                uri: format!("sip:{number}@{proxy_host};user=phone"),
+                next_hop: format!("sip:{proxy_host}:{proxy_port};transport=tls"),
+            },
             contact_host: contact_host.to_owned(),
             presented,
-        })
+        }
     }
 
     /// The Teams user's number, E.164.
@@ -560,21 +551,9 @@ impl TeamsLeg {
         &self.number
     }
 
-    /// Every way to the Teams user, in the order they are tried.
-    pub fn hops(&self) -> &[TeamsHop] {
-        &self.hops
-    }
-
-    /// The first proxy's way to the Teams user, which is the only one tried when a ring reaches several
-    /// Teams users at once.
-    pub fn first_hop(&self) -> &TeamsHop {
-        // `new` refuses a leg with no hop, so there is always a first; the fallback is unreachable and is
-        // here only so this is not a panic.
-        static NONE: TeamsHop = TeamsHop {
-            uri: String::new(),
-            next_hop: String::new(),
-        };
-        self.hops.first().unwrap_or(&NONE)
+    /// The way to the Teams user.
+    pub fn hop(&self) -> &TeamsHop {
+        &self.hop
     }
 
     /// The host this PBX presents in its Contact on the leg: `<label>.<base>`, the organisation's derived

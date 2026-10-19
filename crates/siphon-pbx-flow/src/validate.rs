@@ -116,6 +116,9 @@ pub enum IssueCode {
     /// A ring that reaches Microsoft Teams users and phones at once, which one ring cannot place: a dial
     /// names one media profile for every leg, and Teams and a phone need different ones.
     MixedTeamsRing,
+    /// A ring-all queue whose agents in one priority tier include both Microsoft Teams users and phones,
+    /// so one offer would ring both: the same one-profile-per-dial limit as [`IssueCode::MixedTeamsRing`].
+    MixedTeamsQueue,
 }
 
 /// One problem found in a flow.
@@ -947,6 +950,7 @@ fn check_block(
                 // the same queue reached from three flows is announced the same way in all three, and
                 // whoever publishes any of them is the person who can turn it off.
                 Some(queue) => {
+                    check_teams_queue(node, queue, directory, validation);
                     if queue
                         .announcements
                         .as_ref()
@@ -1369,6 +1373,54 @@ fn check_teams_ring(
     );
 }
 
+/// Refuse a queue whose one offer could ring a Microsoft Teams user and a phone together, for the reason
+/// [`check_teams_ring`] refuses a ring group.
+///
+/// **Only what one offer can hold is checked, and that is all the validator can see.** A ring-all queue
+/// offers every free agent of the best free priority tier at once; every other strategy offers one agent
+/// at a time, so it can never mix. Which agents are free, and which dynamic members are logged in, is only
+/// known on the call — so every member of a tier counts here, logged in or not. A queue that changes after
+/// the flow was published, or an agent bound to Teams after it, reaches the live call instead, which
+/// refuses that offer and moves on.
+fn check_teams_queue(
+    node: &NodeId,
+    queue: &crate::queue::QueueSettings,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    if queue.strategy != crate::queue::QueueStrategy::RingAll {
+        return;
+    }
+    let tiers: BTreeSet<u8> = queue.members.iter().map(|member| member.priority).collect();
+    for tier in tiers {
+        let (teams, phones): (Vec<_>, Vec<_>) = queue
+            .members
+            .iter()
+            .filter(|member| member.priority == tier)
+            .map(|member| member.extension.as_str())
+            .partition(|extension| {
+                directory.rings_teams(&crate::ids::ExtensionId::from(*extension))
+            });
+        if teams.is_empty() || phones.is_empty() {
+            continue;
+        }
+        validation.error(
+            IssueCode::MixedTeamsQueue,
+            Some(node),
+            None,
+            format!(
+                "queue {} rings everyone free at once, and its priority {tier} holds Microsoft Teams users \
+                 ({}) and phones ({}): one offer can only name one media profile for every leg it rings, \
+                 which Teams and a phone cannot share. Put the Teams users and the phones in different \
+                 priorities, or choose a strategy that offers one agent at a time",
+                queue.name,
+                teams.join(", "),
+                phones.join(", ")
+            ),
+        );
+    }
+}
+
 fn check_ring_timeout(node: &NodeId, timeout_secs: u16, validation: &mut Validation) {
     if timeout_secs == 0 || timeout_secs > MAX_RING_SECS {
         validation.error(
@@ -1584,6 +1636,81 @@ mod tests {
             timeout_secs: 20,
         }));
         assert_eq!(validate(&rung, &directory_with_a_queue()).issues, vec![]);
+    }
+
+    /// **A queue that would offer a caller to a Teams user and a desk phone in one ring is refused at
+    /// publish**, the way a mixed ring group is. Only ring-all can offer several agents at once, and only
+    /// agents of one priority tier together, so those are the only queues refused; the controls show a
+    /// Teams-only tier, a mixed queue that offers one agent at a time, and a queue whose Teams users and
+    /// phones sit in different tiers all publishing.
+    #[test]
+    fn a_ring_all_queue_mixing_teams_users_and_phones_in_one_tier_is_refused() {
+        use crate::queue::{QueueMember, QueueStrategy};
+        let member = |extension: &str, priority: u8| QueueMember {
+            extension: ExtensionId::from(extension),
+            priority,
+            dynamic: extension == "206",
+        };
+        let validate_queue = |strategy: QueueStrategy, members: Vec<QueueMember>| {
+            let directory = directory()
+                .with_extension("205", false)
+                .with_extension("206", false)
+                .with_teams_line("205")
+                .with_teams_line("206")
+                .with_queue(
+                    "sales",
+                    crate::queue::QueueSettings {
+                        strategy,
+                        members,
+                        ..queue_settings()
+                    },
+                );
+            validate(
+                &queue_line(Block::Queue(crate::model::QueueBlock {
+                    queue: crate::ids::QueueId::from("sales"),
+                    breakout_key: None,
+                })),
+                &directory,
+            )
+        };
+        // The refusal: ring-all, one tier, a Teams user (a dynamic member counts as much as a static one,
+        // since who logs in is not known at publish) beside the phone 204.
+        let mixed = validate_queue(
+            QueueStrategy::RingAll,
+            vec![member("204", 1), member("206", 1)],
+        );
+        let refused: Vec<&Issue> = mixed.with_code(IssueCode::MixedTeamsQueue).collect();
+        assert_eq!(refused.len(), 1, "{:?}", mixed.issues);
+        assert_eq!(refused[0].severity, Severity::Error);
+        assert_eq!(
+            refused[0].node.as_ref().map(NodeId::as_str),
+            Some("waiting")
+        );
+        for said in ["206", "204", "media profile"] {
+            assert!(
+                refused[0].message.contains(said),
+                "{said:?}: {}",
+                refused[0].message
+            );
+        }
+        // The controls.
+        for (strategy, members) in [
+            (
+                QueueStrategy::RingAll,
+                vec![member("205", 1), member("206", 1)],
+            ),
+            (
+                QueueStrategy::Linear,
+                vec![member("204", 1), member("205", 1)],
+            ),
+            (
+                QueueStrategy::RingAll,
+                vec![member("204", 1), member("205", 2)],
+            ),
+        ] {
+            let validation = validate_queue(strategy, members.clone());
+            assert_eq!(validation.issues, vec![], "{strategy:?} {members:?}");
+        }
     }
 
     /// A queue that reads callers their place in the line says so, because that place is not spoken.

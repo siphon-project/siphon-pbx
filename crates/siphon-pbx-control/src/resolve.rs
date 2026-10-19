@@ -181,8 +181,8 @@ pub struct TeamsDestination {
     pub number: String,
     /// `<label>.<base>`: the organisation's derived trunk, presented in every Contact toward Microsoft.
     pub contact_host: String,
-    /// Microsoft's proxies as `(host, port)`, in order.
-    pub proxies: Vec<(String, u16)>,
+    /// The proxy a ring goes through, `(host, port)`: the first one configured.
+    pub proxy: (String, u16),
 }
 
 /// An extension's way into Microsoft Teams, once it has been looked up.
@@ -1104,15 +1104,17 @@ impl FlowResolver for DatabaseResolver {
                     "this deployment is not a Microsoft Teams SBC",
                 ));
             };
+            // The first configured proxy, and no other: see `crate::control::TeamsLeg` for why a ring does
+            // not hunt down the rest.
+            let Some(proxy) = self.teams.proxies.first() else {
+                return Ok(TeamsReach::Unreachable(
+                    "no Microsoft Teams proxy is configured",
+                ));
+            };
             Ok(TeamsReach::Reach(TeamsDestination {
                 number: line.number,
                 contact_host,
-                proxies: self
-                    .teams
-                    .proxies
-                    .iter()
-                    .map(|proxy| (proxy.host.clone(), proxy.port))
-                    .collect(),
+                proxy: (proxy.host.clone(), proxy.port),
             }))
         })
     }

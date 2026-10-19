@@ -263,6 +263,7 @@ def serve(arguments):
         subject = dict(item[0] for item in sock.getpeercert().get("subject", ()))
         connection = Connection(sock)
         calls = {}
+        late_offers = {}
         try:
             while True:
                 message = connection.read()
@@ -279,7 +280,10 @@ def serve(arguments):
                     "contact": header(message, "Contact"),
                     "p_asserted_identity": header(message, "P-Asserted-Identity"),
                     "client_certificate": subject.get("commonName"),
-                    "sdp": media_of(body_of(message)) if method == "INVITE" else None,
+                    "call_id": header(message, "Call-ID"),
+                    # An INVITE's offer, or for an INVITE that came without one (a late offer, RFC 3264
+                    # section 5) the answer the ACK carries to the offer this side made in its 200.
+                    "sdp": media_of(body_of(message)) if method in ("INVITE", "ACK") else None,
                 })
                 if method == "OPTIONS":
                     connection.send(response(message, "200 OK"))
@@ -298,8 +302,17 @@ def serve(arguments):
                         thread = threading.Thread(target=media.run, args=(offer, arguments.talk), daemon=True)
                         thread.start()
                         calls[header(message, "Call-ID")] = (media, thread)
+                    else:
+                        late_offers[header(message, "Call-ID")] = media
                 elif method == "ACK":
-                    pass
+                    # A late offer's answer arrives here, and only now is there an address to send to.
+                    media = late_offers.pop(header(message, "Call-ID"), None)
+                    answered = media_of(body_of(message))
+                    if media is not None and answered:
+                        thread = threading.Thread(target=media.run, args=(answered, arguments.talk),
+                                                  daemon=True)
+                        thread.start()
+                        calls[header(message, "Call-ID")] = (media, thread)
                 elif method == "BYE":
                     connection.send(response(message, "200 OK"))
                     entry = calls.pop(header(message, "Call-ID"), None)

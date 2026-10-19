@@ -652,7 +652,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::OverlappingRanges
         // Which extensions ring a Microsoft Teams user is the organisation's binding, not something the
         // flow language says, so a model that was not told it cannot see which ring is mixed.
-        | IssueCode::MixedTeamsRing => true,
+        | IssueCode::MixedTeamsRing
+        | IssueCode::MixedTeamsQueue => true,
         // Everything else is the flow language: the model has the schema and the catalogue, so it could
         // have got these right from what it was given, whatever it was told about the organisation.
         //

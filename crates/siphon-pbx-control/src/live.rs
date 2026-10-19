@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::actor::CallInput;
 use crate::control::{
     CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture, RingTarget,
-    TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
+    TeamsCaller, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -1031,14 +1031,6 @@ fn looping_play_arguments(path: &str) -> serde_json::Value {
 /// call by siphon-sip, as the host later legs of that call present, and nothing clears it: a ring that
 /// went unanswered would leave the organisation's domain behind for a call out placed afterwards. A
 /// target's own identity is that branch's alone.
-///
-/// **A Teams user alone is hunted down Microsoft's proxies in order**, one target per proxy and
-/// `sequential`, which is how Direct Routing asks an SBC to fail over. Several Teams users at once are
-/// rung in parallel through the first proxy each: a fork of every user through every proxy would ring each
-/// of them several times over. A hunt advances whenever a target ends unanswered, including on a Teams
-/// user who did not pick up, because siphon-sip's `dial` has no "stop once a proxy has answered with a
-/// provisional" for a target (its `route` has, as `reroute_after_progress`); that is a known limit of the
-/// hunt, said where it is decided.
 fn ring_arguments(
     targets: &[RingTarget],
     timeout_ms: u64,
@@ -1047,29 +1039,22 @@ fn ring_arguments(
     when_answered: WhenAnswered,
     caller: CallerOrigin,
 ) -> serde_json::Value {
-    let hunt = matches!(targets, [RingTarget::Teams(leg)] if leg.hops().len() > 1);
     let branches: Vec<serde_json::Value> = targets
         .iter()
-        .flat_map(|target| match (target, presented) {
-            (RingTarget::Aor(aor), Some(caller)) => vec![serde_json::json!({
+        .map(|target| match (target, presented) {
+            (RingTarget::Aor(aor), Some(caller)) => serde_json::json!({
                 "aor": aor,
                 "from": caller.uri,
                 "from_display": caller.display,
-            })],
-            (RingTarget::Aor(aor), None) => vec![serde_json::json!({ "aor": aor })],
+            }),
+            (RingTarget::Aor(aor), None) => serde_json::json!({ "aor": aor }),
             // An IMS line is shown the caller the S-CSCF asserted, which the leg carries; the
             // organisation's SIP domain means nothing inside the IMS, so `presented` is not applied.
-            (RingTarget::Ims(leg), _) => vec![ims_target(leg)],
+            (RingTarget::Ims(leg), _) => ims_target(leg),
             // A Teams user is shown the caller the leg carries, named at the organisation's derived
-            // trunk; the organisation's SIP domain means nothing to Microsoft either.
-            (RingTarget::Teams(leg), _) => {
-                let hops = if hunt {
-                    leg.hops()
-                } else {
-                    std::slice::from_ref(leg.first_hop())
-                };
-                hops.iter().map(|hop| teams_target(leg, hop)).collect()
-            }
+            // trunk; the organisation's SIP domain means nothing to Microsoft either. One target per
+            // Teams user, through one proxy: see `TeamsLeg` for why there is no hunt.
+            (RingTarget::Teams(leg), _) => teams_target(leg),
         })
         .collect();
     // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring is not
@@ -1077,7 +1062,7 @@ fn ring_arguments(
     let timeout_secs = timeout_ms.div_ceil(1000).max(1);
     let mut arguments = serde_json::json!({
         "targets": branches,
-        "strategy": if hunt { "sequential" } else { "parallel" },
+        "strategy": "parallel",
         "timeout": timeout_secs,
     });
     if let Some(profile) = ring_profile(targets, when_answered, caller) {
@@ -1137,7 +1122,8 @@ fn ring_profile(
 /// `contact_host` is the organisation's derived-trunk FQDN, which is how Microsoft finds the customer
 /// tenant the INVITE is for. The caller is presented in `From` and asserted in `P-Asserted-Identity` with
 /// the same URI: the carrier trunk is created with `-ForwardPAI $true`.
-fn teams_target(leg: &TeamsLeg, hop: &TeamsHop) -> serde_json::Value {
+fn teams_target(leg: &TeamsLeg) -> serde_json::Value {
+    let hop = leg.hop();
     let mut target = serde_json::json!({
         "uri": hop.uri,
         "to": hop.uri,
@@ -2977,27 +2963,21 @@ mod tests {
     const TRUNK: &str = "office.sbc.example.test";
 
     fn teams_user(number: &str) -> RingTarget {
-        let proxies = [
-            ("sip.pstnhub.microsoft.com".to_owned(), 5061),
-            ("sip2.pstnhub.microsoft.com".to_owned(), 5061),
-            ("sip3.pstnhub.microsoft.com".to_owned(), 5061),
-        ];
-        RingTarget::Teams(
-            TeamsLeg::new(
-                number,
-                &proxies,
-                TRUNK,
-                PresentedCaller::at("+15550142", "Test Caller", TRUNK),
-            )
-            .expect("a proxy"),
-        )
+        RingTarget::Teams(TeamsLeg::new(
+            number,
+            "sip.pstnhub.microsoft.com",
+            5061,
+            TRUNK,
+            PresentedCaller::at("+15550142", "Test Caller", TRUNK),
+        ))
     }
 
-    /// **One Teams user is hunted down Microsoft's proxies in order**: one target per proxy, sequential,
-    /// each a telephone number at that proxy, sent to it over TLS, presenting the organisation's derived
-    /// trunk as its Contact host and the caller in From and P-Asserted-Identity.
+    /// **A Teams user is rung through one proxy, once**: one target, a telephone number at the proxy, sent
+    /// to it over TLS, presenting the organisation's derived trunk as its Contact host and the caller in
+    /// From and P-Asserted-Identity. Never a second target for the same user: a hunt down a second proxy
+    /// rings the same person again whenever they did not answer.
     #[test]
-    fn a_teams_user_is_rung_through_each_of_microsofts_proxies_in_order() {
+    fn a_teams_user_is_rung_once_through_one_proxy() {
         let arguments = ring_arguments(
             &[teams_user("+15550101")],
             20_000,
@@ -3006,33 +2986,28 @@ mod tests {
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
         );
-        assert_eq!(arguments["strategy"], "sequential");
-        let targets = arguments["targets"].as_array().expect("targets");
-        assert_eq!(targets.len(), 3);
-        for (target, host) in targets.iter().zip(["sip", "sip2", "sip3"]) {
-            assert_eq!(
-                *target,
-                serde_json::json!({
-                    "uri": format!("sip:+15550101@{host}.pstnhub.microsoft.com;user=phone"),
-                    "to": format!("sip:+15550101@{host}.pstnhub.microsoft.com;user=phone"),
-                    "next_hop": format!("sip:{host}.pstnhub.microsoft.com:5061;transport=tls"),
-                    "contact_host": TRUNK,
-                    "from": "sip:+15550142@office.sbc.example.test",
-                    "from_display": "Test Caller",
-                    "p_asserted_identity": "sip:+15550142@office.sbc.example.test",
-                })
-            );
-        }
+        assert_eq!(arguments["strategy"], "parallel");
+        assert_eq!(
+            arguments["targets"],
+            serde_json::json!([{
+                "uri": "sip:+15550101@sip.pstnhub.microsoft.com;user=phone",
+                "to": "sip:+15550101@sip.pstnhub.microsoft.com;user=phone",
+                "next_hop": "sip:sip.pstnhub.microsoft.com:5061;transport=tls",
+                "contact_host": TRUNK,
+                "from": "sip:+15550142@office.sbc.example.test",
+                "from_display": "Test Caller",
+                "p_asserted_identity": "sip:+15550142@office.sbc.example.test",
+            }])
+        );
         assert_eq!(
             arguments["profile"],
             siphon_pbx_core::siphon_sip::TEAMS_PROFILE
         );
     }
 
-    /// Several Teams users at once are rung in parallel through the first proxy each, rather than every
-    /// user through every proxy.
+    /// Several Teams users at once are rung in parallel, one target each.
     #[test]
-    fn several_teams_users_are_rung_at_once_through_the_first_proxy() {
+    fn several_teams_users_are_rung_at_once_one_target_each() {
         let arguments = ring_arguments(
             &[teams_user("+15550101"), teams_user("+15550102")],
             20_000,

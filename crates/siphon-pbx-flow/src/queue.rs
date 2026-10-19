@@ -508,7 +508,7 @@ impl QueueEngine {
     fn is_free(&self, member: &QueueMember, now: Timestamp, directory: &dyn Directory) -> bool {
         let logged_in =
             !member.dynamic || directory.queue_member_logged_in(&self.id, &member.extension);
-        let available = directory.extension_state(&member.extension) == ExtensionState::Available;
+        let available = agent_state(directory, &member.extension) == ExtensionState::Available;
         let resting = self.agents.get(&member.extension).is_some_and(|state| {
             state.talking_to.is_some()
                 || state.offered_to.is_some()
@@ -524,7 +524,7 @@ impl QueueEngine {
             let logged_in =
                 !member.dynamic || directory.queue_member_logged_in(&self.id, &member.extension);
             let reachable =
-                directory.extension_state(&member.extension) != ExtensionState::Unavailable;
+                agent_state(directory, &member.extension) != ExtensionState::Unavailable;
             let on_a_queue_call = self
                 .agents
                 .get(&member.extension)
@@ -550,8 +550,7 @@ impl QueueEngine {
             .filter(|member| {
                 let logged_in = !member.dynamic
                     || directory.queue_member_logged_in(&self.id, &member.extension);
-                logged_in
-                    && directory.extension_state(&member.extension) == ExtensionState::Available
+                logged_in && agent_state(directory, &member.extension) == ExtensionState::Available
             })
             .filter_map(|member| self.agents.get(&member.extension))
             .filter(|state| state.talking_to.is_none() && state.offered_to.is_none())
@@ -639,6 +638,21 @@ impl QueueEngine {
 
 fn seconds(value: u16) -> SignedDuration {
     SignedDuration::from_secs(i64::from(value))
+}
+
+/// Whether an agent can be offered a caller, as far as this side can tell.
+///
+/// **An agent who rings in Microsoft Teams counts as available.** Their extension has no phone of its own
+/// registered here — that is what binding it to Teams means — so the registrar reads it as switched off, and
+/// a queue that went by that alone would never offer a caller to anybody who works in Teams. Teams' own
+/// presence is not something this PBX reads, so the honest answer is "reachable": a Teams user who is busy
+/// declines the offer, and the queue rests them as it rests a busy desk phone.
+fn agent_state(directory: &dyn Directory, extension: &ExtensionId) -> ExtensionState {
+    if directory.rings_teams(extension) {
+        ExtensionState::Available
+    } else {
+        directory.extension_state(extension)
+    }
 }
 
 #[cfg(test)]
@@ -762,6 +776,35 @@ mod tests {
             prompt: PromptId::from("hold")
         }));
         assert_eq!(offers(&actions), vec![vec!["201", "202"]]);
+    }
+
+    #[test]
+    fn an_agent_who_rings_in_teams_is_offered_though_no_phone_of_theirs_is_registered() {
+        // 201 rings a Teams user and has no phone registered, which is what a Teams-bound extension looks
+        // like to the registrar; 202 is an ordinary phone that is switched off.
+        let directory = states(&[
+            ("201", ExtensionState::Unavailable),
+            ("202", ExtensionState::Unavailable),
+        ])
+        .with_teams_line("201");
+        let mut queue = engine(settings(
+            QueueStrategy::RingAll,
+            vec![member("201", 1), member("202", 1)],
+        ));
+        assert_eq!(
+            offers(&queue.join(CALLER, at(T0), &directory)),
+            vec![vec!["201"]]
+        );
+        // The control: unbound, the same 201 is a phone that is switched off, and nobody is offered.
+        let unbound = states(&[
+            ("201", ExtensionState::Unavailable),
+            ("202", ExtensionState::Unavailable),
+        ]);
+        let mut queue = engine(settings(
+            QueueStrategy::RingAll,
+            vec![member("201", 1), member("202", 1)],
+        ));
+        assert!(offers(&queue.join(CALLER, at(T0), &unbound)).is_empty());
     }
 
     #[test]

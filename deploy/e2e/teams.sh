@@ -28,6 +28,8 @@
 #     bound to Teams               host the derived trunk, RTP/SAVP with a=crypto, over a connection that
 #                                  presented the SBC certificate; SRTP both ways, transcrypted from and to
 #                                  the carrier's plain RTP
+#   a queue with a Teams agent   the offer reaches the fake proxy as the Teams user, never the agent's
+#                                  desk address, and the call is recorded as answered by that agent
 #   an unknown derived trunk     404
 #   an unbound Teams number      404, and the carrier sees nothing (the positive control is the call out)
 #   a source outside Microsoft's no final response at all: the same INVITE that rings the colleague is a
@@ -521,5 +523,56 @@ printf '   (Teams received %s SRTP packets that authenticated, sent %s; the call
 record="$(call_record "$to_teams_call")"
 jq -e --arg flow "$teams_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "201"' \
   <<<"$record" >/dev/null || fail "the call to the Teams user was recorded as $record"
+
+step "a queue offers its caller to an agent bound to Teams in Teams, never at the agent's desk"
+# The agent has no phone registered here — that is what being bound to Teams means — so this also proves
+# the queue counts them as reachable rather than reading them as switched off and offering nobody.
+prompt_id="$(curl --silent --show-error --fail-with-body --cookie "$office_cookies" \
+  --cookie-jar "$office_cookies" --resolve "office.test:$port:$stack_address" \
+  --header "x-requested-with: siphon-pbx" --header "content-type: audio/wav" \
+  --data-binary "@$here/prompt.wav" "http://office.test:$port/api/v1/prompts?name=Hold" | jq -r .id)"
+[ -n "$prompt_id" ] && [ "$prompt_id" != null ] || fail "the hold music was not uploaded"
+queue="$(api_call POST /queues "$(jq -cn --arg music "$prompt_id" '{
+  name: "Teams agents", strategy: "ring_all", max_wait_secs: 30, join_when_empty: true,
+  leave_when_empty: false, hold_music: $music, agent_ring_secs: 20, agent_retry_secs: 1,
+  wrap_up_secs: 0, members: [{extension: "201", priority: 1}]}')" | jq -r .id)"
+[ -n "$queue" ] && [ "$queue" != null ] || fail "the queue was not created"
+queue_flow="$(publish_flow "$(jq -cn --arg queue "$queue" '{
+  name: "Teams queue line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550140"]}},
+    {id: "line", position: {x: 200, y: 0}, block: {type: "queue", queue: $queue}},
+    {id: "gave-up", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [{from: "inbound", port: "next", to: "line"}, {from: "line", port: "failover", to: "gave-up"}]
+}')")"
+invites_before="$(proxy_log '[.[] | select(.event == "request" and .method == "INVITE")] | length')"
+queue_call="queue-to-teams-$run@example.invalid"
+# The queue block answers the caller for its hold music, so the agent who picks up is bridged onto that
+# answer with a re-INVITE: the caller's scenario has to take one, which the prompt-then-ring caller does.
+cp "$here/invite_prompt_then_ring_uac.xml" "$work/scenarios/invite_prompt_then_ring_uac.xml"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550140 -cid_str "$queue_call" -m 1 -timeout 60s -timeout_error "$stack_address:5060" \
+  >"$work/sipp-$queue_call.log" 2>&1 ||
+  { tail -n 30 "$work/sipp-$queue_call.log" >&2; fail "the queued call was not answered"; }
+offer="$(proxy_log "[.[] | select(.event == \"request\" and .method == \"INVITE\")][$invites_before]")"
+[ "$offer" != null ] || fail "the queue's offer did not reach Microsoft: $(proxy_log .)"
+jq -e --arg proxy "$microsoft_address" --arg host "$derived" --arg port "$teams_port" \
+  '.uri == ("sip:+15550101@" + $proxy + ";user=phone") and (.contact | contains($host + ":" + $port))' \
+  <<<"$offer" >/dev/null || fail "the queue's offer to the Teams agent was $offer"
+# The caller was answered for the hold music, so the agent is rung by a bridging dial, and that INVITE
+# carries no offer of its own: Teams offers in its 200 and the answer rides the ACK (RFC 3264 late offer).
+# Which is a thing to confirm Microsoft accepts on a trial tenant; what is asserted here is that the media
+# negotiated with Teams is still SDES-SRTP.
+offer_call_id="$(jq -r .call_id <<<"$offer")"
+answer="$(proxy_log "[.[] | select(.event == \"request\" and .method == \"ACK\"
+  and .call_id == \"$offer_call_id\" and .sdp != null)][0].sdp")"
+jq -e '.transport == "RTP/SAVP" and .suite == "AES_CM_128_HMAC_SHA1_80" and (.inline | length) > 0' \
+  <<<"$answer" >/dev/null || fail "the media the queue's offer settled with Teams is not SDES-SRTP: $answer"
+record="$(call_record "$queue_call")"
+jq -e --arg flow "$queue_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "201"
+  and (.legs | length) == 1 and .legs[0].extension_number == "201"' <<<"$record" >/dev/null ||
+  fail "the queued call answered in Teams was kept as $record"
 
 step "all Teams steps passed"

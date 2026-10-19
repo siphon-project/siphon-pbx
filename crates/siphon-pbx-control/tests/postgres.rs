@@ -3177,10 +3177,14 @@ fn teams_resolver(database: &Database) -> DatabaseResolver {
             siphon_pbx_core::trunks::SourceNetwork::parse_deployment_network("52.112.0.0/14")
                 .expect("network"),
         ],
-        proxies: vec![siphon_pbx_core::config::TeamsProxy {
-            host: "sip.pstnhub.microsoft.com".to_owned(),
-            port: 5061,
-        }],
+        // All three, as the deployment configures them by default: what a ring is placed through is the
+        // first of them alone, and the test below holds it to that.
+        proxies: ["sip", "sip2", "sip3"]
+            .map(|name| siphon_pbx_core::config::TeamsProxy {
+                host: format!("{name}.pstnhub.microsoft.com"),
+                port: 5061,
+            })
+            .to_vec(),
     })
 }
 
@@ -3376,8 +3380,10 @@ async fn a_bound_teams_user_calls_out_through_the_outbound_flow_and_nobody_else_
     test.finish().await.expect("cleanup");
 }
 
-/// An extension bound to a Teams user is reached through Microsoft's proxies at the organisation's derived
-/// trunk; one with no binding rings its phone; and a binding the deployment cannot serve says why.
+/// An extension bound to a Teams user is reached through the **first** of Microsoft's proxies, and only
+/// that one, at the organisation's derived trunk; one with no binding rings its phone; and a binding the
+/// deployment cannot serve says why. One proxy, because a hunt down the others rings the same person again
+/// whenever they did not answer; `sip.pstnhub.microsoft.com` does its own regional failover.
 #[tokio::test]
 async fn an_extension_bound_to_teams_is_reached_at_the_derived_trunk_and_says_why_when_it_cannot_be()
  {
@@ -3390,7 +3396,7 @@ async fn an_extension_bound_to_teams_is_reached_at_the_derived_trunk_and_says_wh
         TeamsReach::Reach(TeamsDestination {
             number: "+15550101".to_owned(),
             contact_host: DERIVED_TRUNK.to_owned(),
-            proxies: vec![("sip.pstnhub.microsoft.com".to_owned(), 5061)],
+            proxy: ("sip.pstnhub.microsoft.com".to_owned(), 5061),
         })
     );
     assert_eq!(

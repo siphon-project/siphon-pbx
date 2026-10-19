@@ -154,16 +154,23 @@ All notable changes to siphon-pbx are documented here. The format follows
   is routed as any stranger's. Every Contact the Teams caller is shown names the derived trunk
   (`contact_host` / `caller_contact_host`, siphon-sip 1.15.0), and a call out from Teams is answered back in
   SRTP (`teams_to_trunk`). Ringing an extension bound to a Teams user rings Teams and nothing else:
-  `sip:+E164@<proxy>;user=phone` through Microsoft's proxies over TLS, hunted in order for one user and the
-  first proxy each for several, with the derived trunk in the Contact and the `teams` or `phone_to_teams`
-  profile; a divert to such an extension does the same. **A ring that reaches a Teams user and a phone at
-  once is refused at publish** (`mixed_teams_ring`): a dial names one media profile for every leg, and
-  siphon-sip has no per-target profile yet. A flow published before an extension of it was bound refuses
-  that ring on the call instead, taking its unavailable port with an error naming why. A transfer asked for
-  on a Teams leg is declined `603` at once; transfers through Teams come later. Known limits: a queue offer
-  still rings an agent's phone even if the agent is bound to Teams, an Extension status block reads a
-  Teams-bound extension as unavailable, an IMS call does not ring Teams, and a hunt down Microsoft's proxies
-  moves on whenever one ends unanswered, a Teams user who did not pick up included. The new
+  `sip:+E164@<proxy>;user=phone` over TLS through the first configured proxy only, one target per Teams
+  user, with the derived trunk in the Contact and the `teams` or `phone_to_teams` profile; a divert to such
+  an extension, and a queue's offer to such an agent, do the same. There is no hunt down `sip2` and `sip3`:
+  siphon-sip's sequential `dial` would ring a Teams user again after they did not answer or were busy, and
+  `sip.pstnhub.microsoft.com` does its own regional failover. Failover beyond that waits on siphon-sip
+  (a `dial` target `reroute_after_progress`, asked for upstream); all three proxies are still probed. A
+  queue counts a Teams-bound agent as reachable although no phone of theirs is registered. **A ring, or a
+  ring-all queue tier, that reaches a Teams user and a phone at once is refused at publish**
+  (`mixed_teams_ring`, `mixed_teams_queue`): a dial names one media profile for every leg, and siphon-sip
+  has no per-target profile yet. A flow published before a binding or a queue change refuses it on the call
+  instead, with an error naming why: a ring takes its unavailable port, a queue's caller keeps waiting until
+  the queue's failover. A transfer asked for on a Teams leg is declined `603` at once; transfers through
+  Teams come later, and so does pickup from a Teams leg: a Teams user dialling the pickup code takes the
+  block's `failed` port, while a call ringing a Teams user can be picked up from a desk phone as any ring
+  can. Known limits: an Extension status block reads a Teams-bound extension as unavailable,
+  an IMS call does not ring Teams, a divert to Teams carries no diversion headers, and a call placed
+  through the API to a Teams-bound extension rings its registered phones, not Teams. The new
   `deploy/e2e/teams.sh` proves it against a fake Microsoft with real SRTP.
 - **A deployment can be configured as a Microsoft Teams Direct Routing SBC, and an extension bound to a
   Teams user.** With the new
