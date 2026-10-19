@@ -319,6 +319,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-sip 1.14.0 -> 1.15.0 and siphon-rtp 0.15.0 -> 0.15.2** in the telephony stack, by digest.
+  siphon-sip 1.15.0 lets `originate` carry a route set, answers a Replaces takeover on the control
+  path, sends a 2xx ACK over the flow its INVITE took, and reloads its security and APIBAN settings
+  without a restart. siphon-rtp 0.15.2 drops a stale latch when a re-answer moves the far peer, so
+  audio no longer goes one way after a 183 and a 200 from different addresses.
+
 - **siphon-rtp 0.12.2 -> 0.15.0**, the engine siphon-sip 1.14.0 is built against (`siphon-rtp-proto 0.15`).
   A transcription keeps streaming when a call is put on hold, resumed or re-negotiated, where the tee used
   to fall silent at the first re-offer with no `ws_tee_ended`. A carrier offering a codec the engine relays
