@@ -3,7 +3,7 @@
 //! administrators.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +23,7 @@ use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn;
 use siphon_pbx_core::tenants::{self, Tenant};
 use siphon_pbx_core::{Error, OperatorId, TenantId, invites, is_uuid, views};
+use siphon_pbx_flow::schedule::ZoneName;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -196,26 +197,148 @@ fn organisation_id(id: &str) -> ApiResult<TenantId> {
     }
 }
 
-/// Every organisation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListQuery {
+    /// Only the organisation with this external reference.
+    #[serde(default)]
+    external_ref: Option<String>,
+}
+
+/// Every organisation; with `?external_ref=`, the one organisation that has it, or none.
 pub async fn list(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
+    Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<Tenant>>> {
-    Ok(Json(tenants::list(&state.database).await?))
+    match query.external_ref {
+        Some(reference) => Ok(Json(
+            tenants::with_external_ref(&state.database, &reference)
+                .await?
+                .into_iter()
+                .collect(),
+        )),
+        None => Ok(Json(tenants::list(&state.database).await?)),
+    }
 }
 
-/// Create an organisation. It has no hostname and no administrator yet.
+/// An organisation to create, and optionally what the operator would otherwise set on it one request at a
+/// time afterwards: its first hostname, its SIP domain, its IMS domain, and the invite for its first
+/// administrator. All of it or none of it is created.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewOrganisation {
+    name: String,
+    time_zone: ZoneName,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    sip_domain: Option<String>,
+    #[serde(default)]
+    ims_domain: Option<String>,
+    #[serde(default)]
+    invite: Option<OrganisationInvite>,
+}
+
+impl NewOrganisation {
+    /// What to provision, each part read by the function its own route reads it with.
+    fn provision(self, external_ref: Option<String>) -> ApiResult<tenants::Provision> {
+        let hostname = |text: Option<String>| text.as_deref().map(Hostname::parse).transpose();
+        Ok(tenants::Provision {
+            organisation: Organisation {
+                name: self.name,
+                time_zone: self.time_zone,
+            },
+            external_ref,
+            hostname: hostname(self.hostname)?,
+            sip_domain: hostname(self.sip_domain)?,
+            ims_domain: hostname(self.ims_domain)?,
+            invite: self.invite.map(|invite| tenants::NewInvite {
+                email: invite.email,
+                locale: invite.locale,
+            }),
+        })
+    }
+}
+
+/// An organisation just created, with the invite for its first administrator when one was asked for. The
+/// invite's link carries a token that is not kept, so this answer is the only time it is shown: an answer
+/// about an organisation that already existed never carries one.
+#[derive(Serialize)]
+pub struct CreatedOrganisation {
+    #[serde(flatten)]
+    organisation: Tenant,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invitation: Option<Invitation>,
+}
+
+/// Create what `provision` says and answer as both create routes do: 201 with the organisation, and the
+/// invite's link when one was issued; 200 with the organisation alone when its external reference already
+/// named one.
+async fn provisioned(
+    state: &AppState,
+    operator: &SessionOperator,
+    provision: &tenants::Provision,
+) -> ApiResult<Response> {
+    match tenants::provision(
+        &state.database,
+        operator,
+        state.public_address.host(),
+        provision,
+    )
+    .await?
+    {
+        tenants::Provisioned::Existing(tenant) => {
+            tracing::info!(organisation = %tenant, operator = %operator.operator_id, "organisation already provisioned under its external reference");
+            Ok((
+                StatusCode::OK,
+                Json(tenants::get(&state.database, &tenant).await?),
+            )
+                .into_response())
+        }
+        tenants::Provisioned::Created { tenant, invite } => {
+            tracing::info!(organisation = %tenant, operator = %operator.operator_id, invited = invite.is_some(), "organisation created");
+            let invitation = match invite {
+                Some(issued) => Some(invitation(state, operator, &tenant, issued).await?),
+                None => None,
+            };
+            Ok((
+                StatusCode::CREATED,
+                [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(CreatedOrganisation {
+                    organisation: tenants::get(&state.database, &tenant).await?,
+                    invitation,
+                }),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Create an organisation, with whatever else the body names in the same transaction. Without those it has
+/// no hostname and no administrator yet. Not idempotent: each request makes another organisation, which is
+/// what `PUT /operator/organisations/by-ref/{external_ref}` is for.
 pub async fn create(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
-    ApiJson(body): ApiJson<Organisation>,
-) -> ApiResult<impl IntoResponse> {
-    let tenant = tenants::create(&state.database, &operator, &body).await?;
-    tracing::info!(organisation = %tenant, operator = %operator.operator_id, "organisation created");
-    Ok((
-        StatusCode::CREATED,
-        Json(tenants::get(&state.database, &tenant).await?),
-    ))
+    ApiJson(body): ApiJson<NewOrganisation>,
+) -> ApiResult<Response> {
+    let provision = body.provision(None)?;
+    provisioned(&state, &operator, &provision).await
+}
+
+/// Create the organisation with this external reference unless one already has it: 201 and the new
+/// organisation the first time, 200 and the existing one, **unchanged**, every time after. The body is read
+/// and checked each time and applied only when the organisation is created; this never updates one, so a
+/// retried or replayed request is harmless. Two requests racing with one reference make one organisation.
+pub async fn provision_by_reference(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(external_ref): Path<String>,
+    ApiJson(body): ApiJson<NewOrganisation>,
+) -> ApiResult<Response> {
+    let provision = body.provision(Some(external_ref))?;
+    provisioned(&state, &operator, &provision).await
 }
 
 /// One organisation.
@@ -446,6 +569,16 @@ pub struct InviteRequest {
     email: String,
 }
 
+/// An invite for an organisation's first administrator.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganisationInvite {
+    email: String,
+    /// The language the administrator starts in once they accept it; none leaves it to them.
+    #[serde(default)]
+    locale: Option<Locale>,
+}
+
 /// An invite just issued. The link carries its token, which is not kept, so this is the only time it
 /// is shown.
 #[derive(Serialize)]
@@ -489,11 +622,34 @@ pub async fn invite(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<InviteRequest>,
+    ApiJson(body): ApiJson<OrganisationInvite>,
 ) -> ApiResult<impl IntoResponse> {
     let tenant = organisation_id(&id)?;
-    let issued = invites::issue(&state.database, &tenant, &body.email, &operator).await?;
-    let hostname = hostnames::list(&state.database, &tenant)
+    let issued = invites::issue_with_locale(
+        &state.database,
+        &tenant,
+        &body.email,
+        body.locale,
+        &operator,
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, "invite issued");
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(invitation(&state, &operator, &tenant, issued).await?),
+    ))
+}
+
+/// What the operator is answered for an invite just issued: its link, on the organisation's first hostname
+/// with the operator address's scheme and port, and whether it was emailed. Never logged.
+async fn invitation(
+    state: &AppState,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    issued: invites::IssuedInvite,
+) -> ApiResult<Invitation> {
+    let hostname = hostnames::list(&state.database, tenant)
         .await?
         .into_iter()
         .next()
@@ -503,30 +659,25 @@ pub async fn invite(
                     .to_owned(),
             )
         })?;
-    tracing::info!(organisation = %tenant, operator = %operator.operator_id, "invite issued");
     let link = state
         .public_address
         .link(&hostname, &format!("/setup?invite={}", issued.token));
     let emailed = email_invite(
-        &state,
-        &operator,
+        state,
+        operator,
         &issued,
         Invited::SetUp {
-            organisation: &tenant,
+            organisation: tenant,
         },
         &link,
     )
     .await;
-    Ok((
-        StatusCode::CREATED,
-        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(Invitation {
-            email: issued.email,
-            expires_at: issued.expires_at,
-            link,
-            emailed,
-        }),
-    ))
+    Ok(Invitation {
+        email: issued.email,
+        expires_at: issued.expires_at,
+        link,
+        emailed,
+    })
 }
 
 /// Every operator of this siphon-pbx.

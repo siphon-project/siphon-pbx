@@ -11598,27 +11598,48 @@ async fn an_operator_gives_an_organisation_an_external_reference_unique_across_t
         .await;
     assert_eq!(theirs_to_set.status, StatusCode::NOT_FOUND);
 
-    // Cleared with null, and both changes are in the organisation's own audit log against the operator.
-    let cleared = operator
-        .json("PUT", &path, json!({ "external_ref": null }))
+    // Once set it stays: the same value again changes nothing, any other value or null is refused, and the
+    // stored one is left alone. The first set above succeeding on this path is the control for each refusal.
+    let again = operator
+        .json("PUT", &path, json!({ "external_ref": " CUST-0042" }))
         .await;
-    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
-    assert_eq!(cleared.body["external_ref"], Value::Null);
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["external_ref"], "CUST-0042");
+    for refused in [json!("CUST-9999"), json!(null)] {
+        let answer = operator
+            .json("PUT", &path, json!({ "external_ref": refused }))
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::CONFLICT,
+            "{refused}: {}",
+            answer.body
+        );
+    }
+    assert_eq!(
+        operator
+            .get(&format!("/api/v1/operator/organisations/{office_id}"))
+            .await
+            .body["external_ref"],
+        "CUST-0042"
+    );
+    // The one change is in the organisation's own audit log against the operator, once: neither the repeat
+    // nor the refusals wrote anything.
     let log = office.get("/api/v1/audit").await;
     assert_eq!(log.status, StatusCode::OK, "{}", log.body);
     let entries = log.body.as_array().expect("entries");
-    for (action, subject) in [
-        ("external_ref.set", "CUST-0042"),
-        ("external_ref.cleared", "CUST-0042"),
-    ] {
-        assert!(
-            entries.iter().any(|entry| entry["action"] == action
-                && entry["subject"] == subject
-                && entry["actor_kind"] == "operator"),
-            "{action}: {}",
-            log.body
-        );
-    }
+    let references: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            entry["action"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("external_ref."))
+        })
+        .collect();
+    assert_eq!(references.len(), 1, "{references:?}");
+    assert_eq!(references[0]["action"], "external_ref.set");
+    assert_eq!(references[0]["subject"], "CUST-0042");
+    assert_eq!(references[0]["actor_kind"], "operator");
     test.finish().await.expect("cleanup");
 }
 
@@ -18308,6 +18329,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{id}", &office_id)
             .replace("{hostname}", "nothing.test")
             .replace("{extension}", "999")
+            .replace("{external_ref}", "WALK-REF")
             .replace("{kind}", "logo")
             .replace("{name}", "calls")
             .replace("{address}", "192.0.2.1")
@@ -18553,5 +18575,286 @@ async fn a_token_request_needs_no_requested_with_header_unless_a_cookie_or_an_or
         operator.send(session_only).await.status,
         StatusCode::FORBIDDEN
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── provisioning by external reference ───────────────────────────────────────────────────────────────────
+
+/// The body a provisioning system sends to make sure an organisation exists, everything in one request.
+fn branch_body(name: &str, hostname: &str) -> Value {
+    json!({
+        "name": name,
+        "time_zone": "Europe/Amsterdam",
+        "hostname": hostname,
+        "sip_domain": hostname,
+        "ims_domain": "ims.example.com",
+        "invite": { "email": "branch@example.com", "locale": "nl" },
+    })
+}
+
+/// How many organisations the operator sees.
+async fn organisation_count(operator: &mut App) -> usize {
+    operator
+        .get("/api/v1/operator/organisations")
+        .await
+        .body
+        .as_array()
+        .expect("organisations")
+        .len()
+}
+
+#[tokio::test]
+async fn an_organisation_is_provisioned_by_reference_once_with_everything_in_one_request() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["organisations:read", "organisations:write"],
+    )
+    .await;
+    let path = "/api/v1/operator/organisations/by-ref/CUST-0100";
+
+    let created = operator
+        .as_a_program(
+            "PUT",
+            path,
+            &token,
+            Some(branch_body("Example Branch", "branch.test")),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    assert_eq!(created.body["external_ref"], "CUST-0100");
+    assert_eq!(created.body["hostnames"], json!(["branch.test"]));
+    assert_eq!(created.body["sip_domain"], "branch.test");
+    assert_eq!(created.body["ims_domain"], "ims.example.com");
+    assert_eq!(created.body["open_invite"]["email"], "branch@example.com");
+    let link = created.body["invitation"]["link"]
+        .as_str()
+        .expect("the invite's link, this once")
+        .to_owned();
+    assert!(
+        link.starts_with("http://branch.test/setup?invite="),
+        "{link}"
+    );
+
+    // Again, with a body that says something else: the same organisation, unchanged, and no invite at all,
+    // neither shown again nor issued again.
+    let replayed = operator
+        .as_a_program(
+            "PUT",
+            path,
+            &token,
+            Some(branch_body("Renamed Branch", "elsewhere.test")),
+        )
+        .await;
+    assert_eq!(replayed.status, StatusCode::OK, "{}", replayed.body);
+    assert_eq!(replayed.body["id"], json!(id));
+    assert_eq!(replayed.body["name"], "Example Branch");
+    assert_eq!(replayed.body["hostnames"], json!(["branch.test"]));
+    assert!(
+        replayed.body.get("invitation").is_none(),
+        "{}",
+        replayed.body
+    );
+    assert!(!replayed.body.to_string().contains(&invite_token(&link)));
+    let issued: Vec<Value> = operator_audit(&mut operator, "invite.issued")
+        .await
+        .into_iter()
+        .filter(|entry| entry["organisation_id"] == json!(id))
+        .collect();
+    assert_eq!(issued.len(), 1, "{issued:?}");
+    assert_eq!(issued[0]["token"], "Provisioning");
+
+    // Found by its reference, read as a reference is read; nothing for one nobody has.
+    let found = operator
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/organisations?external_ref=%20CUST-0100",
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+    assert_eq!(
+        found.body.as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        found.body
+    );
+    assert_eq!(found.body[0]["id"], json!(id));
+    let nobody = operator
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/organisations?external_ref=CUST-9999",
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(nobody.body, json!([]));
+    let invalid = operator
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/organisations?external_ref=%E2%80%AE",
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        invalid.body
+    );
+    // And without the filter, every organisation, as before.
+    assert_eq!(organisation_count(&mut operator).await, 2);
+
+    // The link sets the organisation up on the hostname the same request gave it, and its administrator
+    // starts in the language the invite named.
+    let mut branch = operator.at("branch.test");
+    let accepted = branch
+        .json(
+            "POST",
+            "/api/v1/setup",
+            json!({
+                "invite": invite_token(&link),
+                "setup": {
+                    "organisation": { "name": "Example Branch", "time_zone": "Europe/Amsterdam" },
+                    "administrator": { "name": "Kim Lee", "password": PASSWORD }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    assert_eq!(branch.get("/api/v1/session").await.body["locale"], "nl");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_part_of_a_one_request_create_that_fails_creates_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let before = organisation_count(&mut operator).await;
+
+    for (label, body, status) in [
+        (
+            "a hostname another organisation has",
+            branch_body("Example Branch", "office.test"),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "an invite with no hostname to accept it on",
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam",
+                    "invite": { "email": "branch@example.com" } }),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "an invite to something that is no address",
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "hostname": "branch.test",
+                    "invite": { "email": "nobody" } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "a SIP domain that is an address",
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "hostname": "branch.test",
+                    "sip_domain": "192.0.2.10" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "a field nobody reads",
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "plan": "gold" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        for (method, path) in [
+            ("POST", "/api/v1/operator/organisations"),
+            ("PUT", "/api/v1/operator/organisations/by-ref/CUST-0200"),
+        ] {
+            let refused = operator.json(method, path, body.clone()).await;
+            assert_eq!(
+                refused.status, status,
+                "{label} at {path}: {}",
+                refused.body
+            );
+            assert_eq!(
+                organisation_count(&mut operator).await,
+                before,
+                "{label} at {path} left an organisation behind"
+            );
+        }
+    }
+    // Nothing took the reference either.
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/organisations?external_ref=CUST-0200")
+            .await
+            .body,
+        json!([])
+    );
+    // The control: the same request with every part right creates it, through either route.
+    let posted = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            branch_body("Example Branch", "branch.test"),
+        )
+        .await;
+    assert_eq!(posted.status, StatusCode::CREATED, "{}", posted.body);
+    assert!(
+        posted.body["invitation"]["link"].is_string(),
+        "{}",
+        posted.body
+    );
+    let put = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/organisations/by-ref/CUST-0200",
+            branch_body("Example Annex", "annex.test"),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::CREATED, "{}", put.body);
+    // A create with only a name answers as it always did: the organisation, and no invitation key.
+    let bare = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": "Example Bare", "time_zone": "Europe/Amsterdam" }),
+        )
+        .await;
+    assert_eq!(bare.status, StatusCode::CREATED, "{}", bare.body);
+    assert!(bare.body.get("invitation").is_none(), "{}", bare.body);
+    assert_eq!(organisation_count(&mut operator).await, before + 3);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn two_provisions_racing_with_one_reference_make_one_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (token, _) = operator_token(&mut operator, "Provisioning", &["organisations:write"]).await;
+    let before = organisation_count(&mut operator).await;
+    let body = json!({ "name": "Example Race", "time_zone": "Europe/Amsterdam" });
+    let mut first = operator.at("pbx.test");
+    let mut second = operator.at("pbx.test");
+    for round in 0..5 {
+        let path = format!("/api/v1/operator/organisations/by-ref/CUST-RACE-{round}");
+        let (one, two) = tokio::join!(
+            first.as_a_program("PUT", &path, &token, Some(body.clone())),
+            second.as_a_program("PUT", &path, &token, Some(body.clone())),
+        );
+        let mut statuses = [one.status.as_u16(), two.status.as_u16()];
+        statuses.sort_unstable();
+        assert_eq!(
+            statuses,
+            [200, 201],
+            "round {round}: {} {}",
+            one.body,
+            two.body
+        );
+        assert_eq!(one.body["id"], two.body["id"], "round {round}");
+    }
+    assert_eq!(organisation_count(&mut operator).await, before + 5);
     test.finish().await.expect("cleanup");
 }

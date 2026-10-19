@@ -9,7 +9,7 @@ import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
-import { readExternalRef } from "../externalRef";
+import { externalRefIsOpen, readExternalRef } from "../externalRef";
 import { day } from "../format";
 import { inviteNotice } from "../invites";
 import { toHostname } from "../hostname";
@@ -92,13 +92,15 @@ export function OrganisationPage({ id }: { id: string }) {
   const invalidDomain = sipDomain.trim() !== "" && domainValue === null;
   const domainChanged = !invalidDomain && domainValue !== record.sip_domain;
   const typedRef = readExternalRef(externalRef);
-  const refChanged = typedRef.problem === null && typedRef.value !== record.external_ref;
+  const refOpen = externalRefIsOpen(record);
+  const refReady = refOpen && typedRef.problem === null && typedRef.value !== null;
 
   const saveExternalRef = async () => {
+    if (typedRef.value === null) return;
     setBusy("ref");
     try {
       show(await api.operator.organisations.setExternalRef(id, typedRef.value));
-      toast(typedRef.value ? `External reference set to ${typedRef.value}` : "External reference removed");
+      toast(`External reference set to ${typedRef.value}`);
     } catch (error) {
       toastError(error);
     } finally {
@@ -432,23 +434,33 @@ export function OrganisationPage({ id }: { id: string }) {
                 <h2>External reference</h2>
               </div>
               <p className="muted" style={{ margin: 0 }}>
-                Your own identifier for this organisation, from your own systems. No two organisations can share one. A
-                voice bot set to be told whose call it is receives it with every call.
+                Your own identifier for this organisation, from your own systems. No two organisations can share one, and
+                once it is set it is neither changed nor removed, because your systems find the organisation by it. A voice
+                bot set to be told whose call it is receives it with every call.
               </p>
-              <Field label="Reference" hint={typedRef.problem ?? undefined}>
-                <input
-                  className={typedRef.problem ? "input mono invalid" : "input mono"}
-                  placeholder="CUST-0042"
-                  value={externalRef}
-                  onChange={(event) => setExternalRef(event.target.value)}
-                  spellCheck={false}
-                />
-              </Field>
-              <div className="panel-foot">
-                <button className="btn" type="button" disabled={!refChanged || busy === "ref"} onClick={() => void saveExternalRef()}>
-                  {busy === "ref" ? "Saving…" : !refChanged ? "Saved" : typedRef.value ? "Save reference" : "Remove reference"}
-                </button>
-              </div>
+              {refOpen ? (
+                <>
+                  <Field label="Reference" hint={typedRef.problem ?? undefined}>
+                    <input
+                      className={typedRef.problem ? "input mono invalid" : "input mono"}
+                      placeholder="CUST-0042"
+                      value={externalRef}
+                      onChange={(event) => setExternalRef(event.target.value)}
+                      spellCheck={false}
+                    />
+                  </Field>
+                  <div className="panel-foot">
+                    <button className="btn" type="button" disabled={!refReady || busy === "ref"} onClick={() => void saveExternalRef()}>
+                      {busy === "ref" ? "Saving…" : "Set reference"}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <dl className="review">
+                  <dt>Reference</dt>
+                  <dd className="mono">{record.external_ref}</dd>
+                </dl>
+              )}
             </div>
 
             <ImsCard id={id} record={record} onRecord={show} />

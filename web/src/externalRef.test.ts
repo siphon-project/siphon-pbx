@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { MAX_EXTERNAL_REF, readExternalRef } from "./externalRef";
+import { externalRefIsOpen, MAX_EXTERNAL_REF, readExternalRef } from "./externalRef";
 
 describe("an organisation's external reference", () => {
-  it("is trimmed, and an empty field clears it", () => {
+  it("can be given once, to an organisation that has none, and is then neither changed nor removed", () => {
+    expect(externalRefIsOpen({ external_ref: null })).toBe(true);
+    expect(externalRefIsOpen({ external_ref: "CUST-0042" })).toBe(false);
+  });
+
+  it("is trimmed, and an empty field is nothing to save", () => {
     expect(readExternalRef("  CUST-0042 ")).toEqual({ value: "CUST-0042", problem: null });
     expect(readExternalRef("acct 42/a")).toEqual({ value: "acct 42/a", problem: null });
     expect(readExternalRef("   ")).toEqual({ value: null, problem: null });

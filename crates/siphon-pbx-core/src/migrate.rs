@@ -544,6 +544,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0059_operator_tokens.sql"),
     },
+    // Expanding: a nullable language on an organisation's invite, which an older release neither reads nor
+    // writes; such a release accepts the invite and leaves the administrator's language unchosen.
+    Migration {
+        version: 60,
+        name: "invite locale",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0060_invite_locale.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

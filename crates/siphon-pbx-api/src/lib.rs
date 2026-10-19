@@ -317,6 +317,12 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations",
             get(routes::operator::list).post(routes::operator::create),
         )
+        // Create an organisation unless one already has this external reference: what a provisioning
+        // system calls, as often as it likes, to make sure an organisation exists. It never updates one.
+        .route(
+            "/operator/organisations/by-ref/{external_ref}",
+            put(routes::operator::provision_by_reference),
+        )
         .route(
             "/operator/organisations/{id}",
             get(routes::operator::get).put(routes::operator::update),

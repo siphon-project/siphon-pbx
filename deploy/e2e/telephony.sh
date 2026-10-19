@@ -2137,8 +2137,15 @@ jq -e --arg call "$withheld_call_id" '.[1].brief | .call_id == $call
   fail "a withheld caller's number reached the bot: $(jq -c '.[1].brief' <"$work/bot-operator.json")"
 [ "$(call_record "$withheld_call_id" | jq -r '.final_code')" = "200" ] ||
   fail "the withheld caller's call was not answered by the operator's bot"
-operator_call PUT "/operator/organisations/$organisation/external-ref" '{"external_ref": null}' >/dev/null ||
-  fail "the organisation's external reference could not be cleared"
+# Once set, an external reference is neither changed nor removed: other systems find the organisation by it.
+# So clearing it is refused, and it stays; the set above, on this same path, is the control.
+cleared_status="$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$operator_cookies" \
+  --resolve "pbx.test:$port:$stack_address" --request PUT --header "x-requested-with: siphon-pbx" \
+  --header "content-type: application/json" --data '{"external_ref": null}' \
+  "http://pbx.test:$port/api/v1/operator/organisations/$organisation/external-ref")"
+[ "$cleared_status" = 409 ] || fail "clearing a set external reference was answered $cleared_status, not 409"
+[ "$(operator_call GET "/operator/organisations/$organisation" | jq -r .external_ref)" = "$external_ref" ] ||
+  fail "the refused clear changed the organisation's external reference"
 api_call PUT /organisation/default-locale '{"locale": null}' >/dev/null ||
   fail "the organisation's language could not be cleared"
 printf '   (no bot of its own: the unnamed block reached the operator'"'"'s bot, which heard %s frames)\n' \
@@ -6236,5 +6243,46 @@ operator_call GET '/operator/audit?limit=50' |
   jq -e '[.[] | select(.action == "organisation.created" and .subject == "Token Branch")][0]
     | .actor == "Robin Hale" and (.token | startswith("issued by siphon-pbx operator-token"))' >/dev/null ||
   fail "the audit log does not name the token beside the operator for the organisation it created"
+
+# What a provisioning system does with that token: make sure an organisation exists, by its own reference, in
+# one request, as often as it runs. The first run creates it with its hostname, SIP domain and invite, and is
+# the only answer that carries the invite's link; every run after is answered with the same organisation,
+# unchanged, whatever its body says. The link then really sets the organisation up, on the hostname the same
+# request gave it, and its administrator starts in the language the invite named.
+step "an organisation provisioned by reference is created once with its hostname, SIP domain and invite, then answered unchanged"
+provision_ref="E2E-PROVISION-$run"
+provision_path="/operator/organisations/by-ref/$(uri_encoded "$provision_ref")"
+provision_body='{"name": "Provisioned Branch", "time_zone": "Europe/Amsterdam", "hostname": "provisioned.test",
+  "sip_domain": "provisioned.test", "invite": {"email": "provisioned@example.com", "locale": "nl"}}'
+first="$(token_call PUT "$provision_path" "$provision_body")"
+[ "$(tail -n 1 <<<"$first")" = 201 ] || fail "provisioning by reference did not create the organisation: $first"
+first="$(head -n -1 <<<"$first")"
+jq -e --arg ref "$provision_ref" '.external_ref == $ref and .hostnames == ["provisioned.test"]
+  and .sip_domain == "provisioned.test" and .invitation.email == "provisioned@example.com"
+  and (.invitation.link | startswith("http://provisioned.test:8080/setup?invite="))' <<<"$first" >/dev/null ||
+  fail "the organisation was not created with every part the request named: $first"
+provisioned_id="$(jq -r .id <<<"$first")"
+again="$(token_call PUT "$provision_path" "$(jq -c '.name = "Renamed Branch" | .hostname = "elsewhere.test"' <<<"$provision_body")")"
+[ "$(tail -n 1 <<<"$again")" = 200 ] || fail "provisioning the same reference again was not answered 200: $again"
+head -n -1 <<<"$again" | jq -e --arg id "$provisioned_id" '.id == $id and .name == "Provisioned Branch"
+  and .hostnames == ["provisioned.test"] and (has("invitation") | not)' >/dev/null ||
+  fail "provisioning again changed the organisation or handed out its invite again: $again"
+found="$(token_call GET "/operator/organisations?external_ref=$(uri_encoded "$provision_ref")")"
+[ "$(tail -n 1 <<<"$found")" = 200 ] || fail "the organisation could not be looked up by its reference: $found"
+head -n -1 <<<"$found" | jq -e --arg id "$provisioned_id" 'length == 1 and .[0].id == $id' >/dev/null ||
+  fail "looking the reference up did not answer the one organisation: $found"
+head -n -1 <<<"$(token_call GET "/operator/organisations?external_ref=E2E-NOBODY-$run")" | jq -e '. == []' >/dev/null ||
+  fail "a reference nobody has did not answer an empty list"
+[ "$(operator_call GET '/operator/audit?limit=100' | jq --arg id "$provisioned_id" \
+  '[.[] | select(.organisation_id == $id and .action == "invite.issued")] | length')" = 1 ] ||
+  fail "the replay issued a second invite"
+provisioned_link="$(jq -r .invitation.link <<<"$first")"
+provisioned_cookies="$work/provisioned-cookies"
+request provisioned.test "$provisioned_cookies" POST /setup "$(jq -cn --arg invite "${provisioned_link##*invite=}" '{invite: $invite,
+  setup: {organisation: {name: "Provisioned Branch", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Kim Lee", password: "correct horse battery staple"}}}')" >/dev/null ||
+  fail "the provisioned invite did not set the organisation up on the hostname provisioned with it"
+request provisioned.test "$provisioned_cookies" GET /session | jq -e '.locale == "nl"' >/dev/null ||
+  fail "the administrator did not start in the language the invite named"
 
 step "passed"

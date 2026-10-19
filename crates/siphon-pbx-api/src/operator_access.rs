@@ -105,6 +105,11 @@ pub const ROUTES: &[Route] = &[
     // The organisations, as the operator sets them up.
     route("GET", "/operator/organisations", READ),
     route("POST", "/operator/organisations", WRITE),
+    route(
+        "PUT",
+        "/operator/organisations/by-ref/{external_ref}",
+        WRITE,
+    ),
     route("GET", "/operator/organisations/{id}", READ),
     route("PUT", "/operator/organisations/{id}", WRITE),
     route("POST", "/operator/organisations/{id}/hostnames", WRITE),

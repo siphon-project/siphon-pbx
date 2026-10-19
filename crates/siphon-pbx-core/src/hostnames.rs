@@ -197,6 +197,22 @@ pub async fn add(
     hostname: &Hostname,
     operator_host: &Hostname,
 ) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    add_in(&transaction, by, tenant, hostname, operator_host).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// [`add`], in a transaction the caller commits: so an organisation can be created with its hostname in
+/// one, and neither exists without the other.
+pub(crate) async fn add_in(
+    transaction: &impl GenericClient,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    hostname: &Hostname,
+    operator_host: &Hostname,
+) -> Result<()> {
     if hostname.is_ip_address() {
         return Err(Error::Invalid(format!(
             "{hostname} is an IP address; an organisation answers on a name"
@@ -207,8 +223,6 @@ pub async fn add(
             "{hostname} is the operator's own address"
         )));
     }
-    let mut connection = database.get().await?;
-    let transaction = connection.transaction().await?;
     transaction
         .execute(
             "INSERT INTO tenant_hostnames (hostname, tenant_id) VALUES ($1, $2::text::uuid)",
@@ -225,15 +239,13 @@ pub async fn add(
             }
         })?;
     audit::record(
-        &transaction,
+        transaction,
         Some(tenant),
         Actor::Operator(by),
         "hostname.added",
         hostname.as_str(),
     )
-    .await?;
-    transaction.commit().await?;
-    Ok(())
+    .await
 }
 
 /// How many of the passkeys made for a first hostname its refused removal names.

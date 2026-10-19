@@ -2,10 +2,17 @@
 // is what decides (`tenants::check_external_ref`); this only says why a value would be refused, beside the
 // field, so a typo is caught before the round trip.
 
+/** Whether an organisation can still be given an external reference. Once set it is neither changed nor
+ *  removed (the server answers 409), because other systems find the organisation by it. */
+export function externalRefIsOpen(record: { external_ref: string | null }): boolean {
+  return record.external_ref === null;
+}
+
 /** The longest external reference, in characters: the server's own limit. */
 export const MAX_EXTERNAL_REF = 128;
 
-/** A value typed into the field, read: what would be stored (null clears it), or why it would be refused. */
+/** A value typed into the field, read: what would be stored (null when nothing was typed), or why it would
+ *  be refused. */
 export type ExternalRefInput = { value: string | null; problem: null } | { value: null; problem: string };
 
 export function readExternalRef(typed: string): ExternalRefInput {

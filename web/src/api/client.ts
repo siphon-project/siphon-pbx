@@ -380,8 +380,9 @@ export const api = {
         remove(`/operator/organisations/${segment(id)}/hostnames/${segment(hostname)}`),
       setSipDomain: (id: string, sipDomain: string | null) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/sip-domain`, { sip_domain: sipDomain }),
-      /** The operator's own identifier for the organisation; null takes it away. Unique across the deployment. */
-      setExternalRef: (id: string, externalRef: string | null) =>
+      /** Give the organisation the operator's own identifier, once: unique across the deployment, and a 409
+       *  for any change to one already set, clearing it included. */
+      setExternalRef: (id: string, externalRef: string) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/external-ref`, { external_ref: externalRef }),
       /** The IMS home domain, which several organisations may share; null takes it away. */
       setImsDomain: (id: string, imsDomain: string | null) =>

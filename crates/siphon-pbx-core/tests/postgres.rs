@@ -1363,13 +1363,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
     // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
     // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
-    // is told about a call, the IMS registrations of an IMS line's devices, and the operator's own tokens.
-    // No mailbox reads any of them.
+    // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, and
+    // the language an invite was issued in. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
         ]
     );
     drop(connection);
@@ -3420,13 +3420,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
         // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
-        // bot is told about a call, the IMS registrations of an IMS line's devices, and the operator's own
-        // tokens, none of which a capture reads.
+        // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
+        // and the language an invite was issued in, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
             ]
         );
     }
@@ -23308,7 +23308,7 @@ async fn voice_bot_apply_sets_the_new_organisation_setting_and_a_file_without_it
 // ── what a voice bot is told about whose call it is ───────────────────────────────────────────────────
 
 #[tokio::test]
-async fn an_organisations_external_reference_is_set_unique_cleared_and_audited() {
+async fn an_organisations_external_reference_is_set_once_unique_and_audited() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
@@ -23364,19 +23364,26 @@ async fn an_organisations_external_reference_is_set_unique_cleared_and_audited()
     );
     drop(connection);
 
-    // Setting the same one again writes nothing; clearing it is recorded with the one it had.
+    // Setting the same one again writes nothing. Changing it or clearing it is refused, whoever asks, and
+    // leaves it as it was: the set above, on the same organisation, is the control for both.
     tenants::set_external_ref(database, &operator, &tenant, Some("CUST-0042"))
         .await
         .expect("unchanged");
-    tenants::set_external_ref(database, &operator, &tenant, None)
-        .await
-        .expect("cleared");
+    for refused in [Some("CUST-0044"), None] {
+        match tenants::set_external_ref(database, &operator, &tenant, refused).await {
+            Err(Error::Conflict(message)) => {
+                assert!(message.contains("CUST-0042"), "{message}");
+            }
+            result => panic!("{refused:?} changed a set reference: {result:?}"),
+        }
+    }
     assert_eq!(
         tenants::get(database, &tenant)
             .await
             .expect("read")
-            .external_ref,
-        None
+            .external_ref
+            .as_deref(),
+        Some("CUST-0042")
     );
     let ours: Vec<(String, String)> = audit_entries(database)
         .await
@@ -23386,12 +23393,182 @@ async fn an_organisations_external_reference_is_set_unique_cleared_and_audited()
         .map(|entry| (entry.action, entry.subject))
         .collect();
     assert_eq!(
-        ours.len(),
-        2,
-        "one entry each for the set and the clear, none for the unchanged write: {ours:?}"
+        ours,
+        vec![("external_ref.set".to_owned(), "CUST-0042".to_owned())],
+        "one entry for the set, none for the unchanged write or the refusals"
     );
-    assert!(ours.contains(&("external_ref.set".to_owned(), "CUST-0042".to_owned())));
-    assert!(ours.contains(&("external_ref.cleared".to_owned(), "CUST-0042".to_owned())));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_provisioned_by_reference_is_created_once_with_every_part_or_not_at_all() {
+    use siphon_pbx_core::locale::Locale;
+    let (test, _office, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let operator_host = Hostname::parse("pbx.test").unwrap();
+    let organisations = || async { tenants::list(database).await.expect("list").len() };
+    let before = organisations().await;
+    let provision = |reference: &str, hostname: &str, email: &str| tenants::Provision {
+        organisation: amsterdam("Example Branch"),
+        external_ref: Some(reference.to_owned()),
+        hostname: Some(Hostname::parse(hostname).unwrap()),
+        sip_domain: Some(Hostname::parse("sip.branch.test").unwrap()),
+        ims_domain: Some(Hostname::parse("ims.example.com").unwrap()),
+        invite: Some(tenants::NewInvite {
+            email: email.to_owned(),
+            locale: Some(Locale::Nl),
+        }),
+    };
+
+    // A part that fails takes the whole organisation with it: a hostname another organisation has, and an
+    // invite to an address that is none. Each is checked by the function its own route uses.
+    for (label, failing) in [
+        (
+            "a taken hostname",
+            provision("CUST-0100", "office.test", "branch@example.com"),
+        ),
+        (
+            "a bad address",
+            provision("CUST-0100", "branch.test", "not an address"),
+        ),
+    ] {
+        assert!(
+            tenants::provision(database, &operator, &operator_host, &failing)
+                .await
+                .is_err(),
+            "{label} was provisioned"
+        );
+        assert_eq!(
+            organisations().await,
+            before,
+            "{label} left an organisation behind"
+        );
+        assert!(
+            tenants::with_external_ref(database, "CUST-0100")
+                .await
+                .expect("look up")
+                .is_none(),
+            "{label} left the reference taken"
+        );
+    }
+    // An invite with no hostname to accept it on is refused the same way.
+    let mut no_hostname = provision("CUST-0100", "branch.test", "branch@example.com");
+    no_hostname.hostname = None;
+    assert!(matches!(
+        tenants::provision(database, &operator, &operator_host, &no_hostname).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(organisations().await, before);
+
+    // The same request that succeeds: every part is there.
+    let created = provision("CUST-0100", "branch.test", "branch@example.com");
+    let tenants::Provisioned::Created { tenant, invite } =
+        tenants::provision(database, &operator, &operator_host, &created)
+            .await
+            .expect("provisioned")
+    else {
+        panic!("the first provision found an organisation");
+    };
+    let invite = invite.expect("an invite");
+    let record = tenants::get(database, &tenant).await.expect("read");
+    assert_eq!(record.external_ref.as_deref(), Some("CUST-0100"));
+    assert_eq!(
+        record.hostnames,
+        vec![Hostname::parse("branch.test").unwrap()]
+    );
+    assert_eq!(
+        record.sip_domain,
+        Some(Hostname::parse("sip.branch.test").unwrap())
+    );
+    assert_eq!(
+        record.ims_domain,
+        Some(Hostname::parse("ims.example.com").unwrap())
+    );
+    assert_eq!(
+        record.open_invite.map(|open| open.email),
+        Some("branch@example.com".to_owned())
+    );
+    assert_eq!(
+        tenants::with_external_ref(database, " CUST-0100 ")
+            .await
+            .expect("look up")
+            .map(|found| found.id),
+        Some(tenant.clone())
+    );
+
+    // Again, with a different body: the same organisation, untouched, and no second invite.
+    let mut different = provision("CUST-0100", "elsewhere.test", "someone@example.com");
+    different.organisation = amsterdam("Renamed Branch");
+    assert!(matches!(
+        tenants::provision(database, &operator, &operator_host, &different).await,
+        Ok(tenants::Provisioned::Existing(existing)) if existing == tenant
+    ));
+    let unchanged = tenants::get(database, &tenant).await.expect("read");
+    assert_eq!(unchanged.organisation.name, "Example Branch");
+    assert_eq!(unchanged.hostnames, record.hostnames);
+    assert_eq!(
+        unchanged.open_invite.map(|open| open.email),
+        Some("branch@example.com".to_owned())
+    );
+    assert_eq!(organisations().await, before + 1);
+
+    // Two at once with one reference make one organisation, and both are told which.
+    let racing = |reference: &'static str| tenants::Provision {
+        organisation: amsterdam("Example Race"),
+        external_ref: Some(reference.to_owned()),
+        hostname: None,
+        sip_domain: None,
+        ims_domain: None,
+        invite: None,
+    };
+    let (first, second) = (racing("CUST-0200"), racing("CUST-0200"));
+    let (one, two) = tokio::join!(
+        tenants::provision(database, &operator, &operator_host, &first),
+        tenants::provision(database, &operator, &operator_host, &second),
+    );
+    let id = |provisioned: tenants::Provisioned| match provisioned {
+        tenants::Provisioned::Created { tenant, .. } | tenants::Provisioned::Existing(tenant) => {
+            tenant
+        }
+    };
+    let (one, two) = (one.expect("one"), two.expect("two"));
+    let created_count = [&one, &two]
+        .iter()
+        .filter(|provisioned| matches!(provisioned, tenants::Provisioned::Created { .. }))
+        .count();
+    assert_eq!(created_count, 1, "exactly one of them created it");
+    assert_eq!(id(one), id(two));
+    assert_eq!(organisations().await, before + 2);
+
+    // The administrator who accepts the invite starts in the language it was issued in.
+    let user = invites::accept(
+        database,
+        &tenant,
+        &invite.token,
+        &TenantSetup {
+            organisation: amsterdam("Example Branch"),
+            administrator: InvitedAdministrator {
+                name: "Kim Lee".to_owned(),
+                password: PASSWORD.to_owned(),
+            },
+            extensions: None,
+        },
+    )
+    .await
+    .expect("accepted");
+    let locale: Option<String> = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT locale FROM users WHERE id = $1::text::uuid",
+            &[&user.as_str()],
+        )
+        .await
+        .expect("user")
+        .get(0);
+    assert_eq!(locale.as_deref(), Some("nl"));
     test.finish().await.expect("cleanup");
 }
 

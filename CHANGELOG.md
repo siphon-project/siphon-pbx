@@ -49,8 +49,22 @@ All notable changes to siphon-pbx are documented here. The format follows
   The shape is documented in `docs/architecture.md` and pinned by `deploy/e2e/voice-brief.fixture.json`.
 - **An operator's own identifier for an organisation**: `external_ref`, set on the console's
   organisation page or at `PUT /api/v1/operator/organisations/{id}/external-ref`, printable ASCII up to 128
-  characters, unique across the deployment and audited. Migration 0057 is expanding: a nullable column on
-  organisations and a `context` defaulting to `none` on both kinds of bot.
+  characters, unique across the deployment and audited. **Set once:** an organisation without one takes one,
+  the same value again is a 200 that changes nothing, and changing or clearing one already set is a 409, so the
+  console shows a set reference read-only. This changes the behaviour this entry first described, which let
+  a reference be changed or cleared with `null`; that was never released. Migration 0057 is expanding: a
+  nullable column on organisations and a `context` defaulting to `none` on both kinds of bot.
+- **Organisations provisioned by external reference, in one request.**
+  `PUT /api/v1/operator/organisations/by-ref/{external_ref}` creates the organisation unless one already has
+  that reference: 201 the first time, 200 with the existing organisation, unchanged, every time after,
+  whatever the body says (it never updates one). Two requests racing with one reference make one
+  organisation. `GET /api/v1/operator/organisations?external_ref=` answers that one organisation or an empty
+  list. The create body, here and on `POST /api/v1/operator/organisations`, may carry `hostname`,
+  `sip_domain`, `ims_domain` and `invite: {email, locale}`, all applied in one transaction with the checks
+  their own routes make: if any part fails, nothing is created. The invite's one-time link is in the 201
+  answer (`invitation`) and nowhere else, never logged, never in a 200 replay, which issues no second invite.
+  An invite's `locale` (also on `POST …/{id}/invite`) is the administrator's own language once they accept
+  it. Migration 0060 is expanding. Disabling and deleting organisations through the API are not here yet.
 - **A voice bot the operator provides for every organisation.** One bot for the whole deployment, set at the
   operator address (`/api/v1/operator/voice-bot`, the console's Voice bot page) or with
   `siphon-pbx voice-bot apply <dir> --as <operator email> [--check]` and the compose stack's

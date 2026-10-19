@@ -4,12 +4,14 @@
 use std::time::SystemTime;
 
 use serde::Serialize;
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row};
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::hostnames::Hostname;
+use crate::invites::IssuedInvite;
+use crate::locale::Locale;
 use crate::operators::SessionOperator;
 use crate::organisation::{Organisation, zone};
 use crate::{TenantId, is_uuid, time};
@@ -80,17 +82,29 @@ pub async fn create(
         .await?
         .get(0);
     let tenant = TenantId::new(id);
-    audit::record(
-        &transaction,
-        Some(&tenant),
-        Actor::Operator(by),
-        "organisation.created",
-        &organisation.name,
-    )
-    .await?;
-    crate::new_organisation_flow::provision(&transaction, by, &tenant, &organisation.name).await?;
+    created_in(&transaction, by, &tenant, &organisation.name).await?;
     transaction.commit().await?;
     Ok(tenant)
+}
+
+/// What every way of creating an organisation does once its row is in: record it, and give it the flow to
+/// the operator's voice bot when the operator has said new organisations start with one.
+async fn created_in(
+    transaction: &impl GenericClient,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    name: &str,
+) -> Result<()> {
+    audit::record(
+        transaction,
+        Some(tenant),
+        Actor::Operator(by),
+        "organisation.created",
+        name,
+    )
+    .await?;
+    crate::new_organisation_flow::provision(transaction, by, tenant, name).await?;
+    Ok(())
 }
 
 /// Every organisation, in order of name.
@@ -161,6 +175,20 @@ pub async fn set_sip_domain(
     id: &TenantId,
     domain: Option<&Hostname>,
 ) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    set_sip_domain_in(&transaction, by, id, domain).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// [`set_sip_domain`], in a transaction the caller commits.
+async fn set_sip_domain_in(
+    transaction: &impl GenericClient,
+    by: &SessionOperator,
+    id: &TenantId,
+    domain: Option<&Hostname>,
+) -> Result<()> {
     if let Some(domain) = domain
         && domain.is_ip_address()
     {
@@ -171,8 +199,6 @@ pub async fn set_sip_domain(
     if !is_uuid(id.as_str()) {
         return Err(Error::NotFound("organisation"));
     }
-    let mut connection = database.get().await?;
-    let transaction = connection.transaction().await?;
     let previous: Option<String> = transaction
         .query_opt(
             "SELECT sip_domain FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
@@ -202,9 +228,7 @@ pub async fn set_sip_domain(
         (None, Some(previous)) => ("sip_domain.cleared", previous),
         (None, None) => ("sip_domain.cleared", ""),
     };
-    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
-    transaction.commit().await?;
-    Ok(())
+    audit::record(transaction, Some(id), Actor::Operator(by), action, subject).await
 }
 
 /// An organisation's IMS home domain, for writing an IMS URI of its own. `None` when it has none.
@@ -231,6 +255,20 @@ pub async fn set_ims_domain(
     id: &TenantId,
     domain: Option<&Hostname>,
 ) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    set_ims_domain_in(&transaction, by, id, domain).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// [`set_ims_domain`], in a transaction the caller commits.
+async fn set_ims_domain_in(
+    transaction: &impl GenericClient,
+    by: &SessionOperator,
+    id: &TenantId,
+    domain: Option<&Hostname>,
+) -> Result<()> {
     if let Some(domain) = domain
         && domain.is_ip_address()
     {
@@ -241,8 +279,6 @@ pub async fn set_ims_domain(
     if !is_uuid(id.as_str()) {
         return Err(Error::NotFound("organisation"));
     }
-    let mut connection = database.get().await?;
-    let transaction = connection.transaction().await?;
     let previous: Option<String> = transaction
         .query_opt(
             "SELECT ims_domain FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
@@ -266,9 +302,7 @@ pub async fn set_ims_domain(
         (None, Some(previous)) => ("ims_domain.cleared", previous),
         (None, None) => ("ims_domain.cleared", ""),
     };
-    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
-    transaction.commit().await?;
-    Ok(())
+    audit::record(transaction, Some(id), Actor::Operator(by), action, subject).await
 }
 
 /// Give an organisation the internet-facing P-CSCF its IMS desk phones register through, or take it
@@ -343,8 +377,12 @@ pub fn check_external_ref(reference: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Give an organisation the operator's own identifier for it, or take it away with `None`. One another
-/// organisation already has is refused. Recorded in the organisation's audit log against the operator.
+/// Give an organisation the operator's own identifier for it, **once**. An organisation that has none takes
+/// one; the one it has, sent again, changes nothing; any other value, `None` included, is refused while it
+/// has one, because a reference other systems hold is how they find the organisation again (see
+/// [`provision`]), and one that could be moved or taken away would make that lookup name a different
+/// organisation, or none, from one request to the next. One another organisation already has is refused.
+/// Recorded in the organisation's audit log against the operator.
 pub async fn set_external_ref(
     database: &Database,
     by: &SessionOperator,
@@ -365,29 +403,195 @@ pub async fn set_external_ref(
         .await?
         .ok_or(Error::NotFound("organisation"))?
         .get(0);
-    if previous == next {
-        return Ok(());
-    }
+    let reference = match (previous.as_deref(), next.as_deref()) {
+        (previous, next) if previous == next => return Ok(()),
+        (Some(previous), _) => {
+            return Err(Error::Conflict(format!(
+                "the organisation's external reference is {previous}, and once set it is neither changed nor removed"
+            )));
+        }
+        (None, Some(next)) => next,
+        (None, None) => return Ok(()),
+    };
+    set_external_ref_in(&transaction, by, id, reference).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Write an external reference onto an organisation that has none, in a transaction the caller commits.
+async fn set_external_ref_in(
+    transaction: &impl GenericClient,
+    by: &SessionOperator,
+    id: &TenantId,
+    reference: &str,
+) -> Result<()> {
     transaction
         .execute(
             "UPDATE tenants SET external_ref = $2 WHERE id = $1::text::uuid",
-            &[&id.as_str(), &next],
+            &[&id.as_str(), &reference],
         )
         .await
         .map_err(conflict_on_duplicate(|| {
-            format!(
-                "{} is already another organisation's external reference",
-                next.as_deref().unwrap_or_default()
-            )
+            format!("{reference} is already another organisation's external reference")
         }))?;
-    let (action, subject) = match (next.as_deref(), previous.as_deref()) {
-        (Some(reference), _) => ("external_ref.set", reference),
-        (None, Some(previous)) => ("external_ref.cleared", previous),
-        (None, None) => ("external_ref.cleared", ""),
+    audit::record(
+        transaction,
+        Some(id),
+        Actor::Operator(by),
+        "external_ref.set",
+        reference,
+    )
+    .await
+}
+
+/// The organisation whose external reference is `reference`, if one is. `reference` is read as
+/// [`check_external_ref`] reads it, so it finds the organisation by the value that was stored.
+pub async fn with_external_ref(database: &Database, reference: &str) -> Result<Option<Tenant>> {
+    let reference = check_external_ref(reference)?;
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            &format!("{SELECT_TENANTS} WHERE tenants.external_ref = $1"),
+            &[&reference],
+        )
+        .await?;
+    row.as_ref().map(tenant).transpose()
+}
+
+/// An invite to issue with a new organisation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInvite {
+    pub email: String,
+    /// The language the administrator starts in once they accept it.
+    pub locale: Option<Locale>,
+}
+
+/// An organisation as one request creates it: its settings, and optionally everything the operator would
+/// otherwise set one call at a time afterwards. Each part is checked by the same function its own route uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provision {
+    pub organisation: Organisation,
+    /// When given, the organisation is created only if no organisation has it (see [`provision`]).
+    pub external_ref: Option<String>,
+    pub hostname: Option<Hostname>,
+    pub sip_domain: Option<Hostname>,
+    pub ims_domain: Option<Hostname>,
+    /// Issued last, so it is accepted on the hostname given here.
+    pub invite: Option<NewInvite>,
+}
+
+/// What [`provision`] did.
+pub enum Provisioned {
+    /// It created the organisation, with every part it was given, and the invite when one was asked for. The
+    /// invite's token is in this and nowhere else.
+    Created {
+        tenant: TenantId,
+        invite: Option<IssuedInvite>,
+    },
+    /// An organisation already has the external reference: it is this one, and nothing was written. Not even
+    /// compared with what was asked for: creating is what this does, and changing an organisation is done
+    /// through the routes that change each thing.
+    Existing(TenantId),
+}
+
+/// Create an organisation with everything `provision` names, in one transaction: every part or none, so a
+/// failure in any of them (a hostname another organisation has, an invite with no hostname to accept it on)
+/// leaves nothing behind. With an external reference it is **idempotent**: an organisation that already has
+/// the reference is answered as [`Provisioned::Existing`] and nothing is written, including when two requests
+/// race to create it, since the reference's unique index lets one commit and the other finds the first's.
+///
+/// When the operator has said new organisations start with a flow to their voice bot, that flow is created in
+/// this same transaction, as [`create`] does.
+pub async fn provision(
+    database: &Database,
+    by: &SessionOperator,
+    operator_host: &Hostname,
+    provision: &Provision,
+) -> Result<Provisioned> {
+    let organisation = provision.organisation.cleaned()?;
+    let reference = provision
+        .external_ref
+        .as_deref()
+        .map(check_external_ref)
+        .transpose()?;
+    if let Some(reference) = &reference
+        && let Some(existing) = existing_with(database, reference).await?
+    {
+        return Ok(Provisioned::Existing(existing));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let inserted = transaction
+        .query_one(
+            "INSERT INTO tenants (name, time_zone, external_ref) VALUES ($1, $2, $3) RETURNING id::text",
+            &[
+                &organisation.name,
+                &organisation.time_zone.as_str(),
+                &reference,
+            ],
+        )
+        .await;
+    let id: String = match inserted {
+        Ok(row) => row.get(0),
+        // Another request created it between the lookup above and this insert, and has committed: its
+        // organisation is the answer. Looked up outside this transaction, which the refused insert aborted.
+        Err(error) if crate::error::is_unique_violation(&error) && reference.is_some() => {
+            drop(transaction);
+            drop(connection);
+            let reference = reference.as_deref().unwrap_or_default();
+            return existing_with(database, reference)
+                .await?
+                .map(Provisioned::Existing)
+                .ok_or_else(|| {
+                    Error::Conflict(format!(
+                        "{reference} was taken by an organisation that is gone again; send the request again"
+                    ))
+                });
+        }
+        Err(error) => return Err(error.into()),
     };
-    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
+    let tenant = TenantId::new(id);
+    created_in(&transaction, by, &tenant, &organisation.name).await?;
+    if let Some(reference) = &reference {
+        audit::record(
+            &transaction,
+            Some(&tenant),
+            Actor::Operator(by),
+            "external_ref.set",
+            reference,
+        )
+        .await?;
+    }
+    if let Some(hostname) = &provision.hostname {
+        crate::hostnames::add_in(&transaction, by, &tenant, hostname, operator_host).await?;
+    }
+    if let Some(domain) = &provision.sip_domain {
+        set_sip_domain_in(&transaction, by, &tenant, Some(domain)).await?;
+    }
+    if let Some(domain) = &provision.ims_domain {
+        set_ims_domain_in(&transaction, by, &tenant, Some(domain)).await?;
+    }
+    let invite = match &provision.invite {
+        Some(invite) => Some(
+            crate::invites::issue_in(&transaction, &tenant, &invite.email, invite.locale, by)
+                .await?,
+        ),
+        None => None,
+    };
     transaction.commit().await?;
-    Ok(())
+    Ok(Provisioned::Created { tenant, invite })
+}
+
+/// The id of the organisation with external reference `reference`, already checked.
+async fn existing_with(database: &Database, reference: &str) -> Result<Option<TenantId>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT id::text FROM tenants WHERE external_ref = $1",
+            &[&reference],
+        )
+        .await?;
+    Ok(row.map(|row| TenantId::new(row.get::<_, String>(0))))
 }
 
 fn tenant(row: &Row) -> Result<Tenant> {

@@ -5,10 +5,12 @@
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
+use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::locale::Locale;
 use crate::operators::SessionOperator;
 use crate::organisation::{Organisation, zone};
 use crate::sessions::{SessionUser, hash_password};
@@ -44,12 +46,37 @@ pub async fn issue(
     email: &str,
     by: &SessionOperator,
 ) -> Result<IssuedInvite> {
+    issue_with_locale(database, tenant, email, None, by).await
+}
+
+/// [`issue`], with the language the administrator starts in once they accept it.
+pub async fn issue_with_locale(
+    database: &Database,
+    tenant: &TenantId,
+    email: &str,
+    locale: Option<Locale>,
+    by: &SessionOperator,
+) -> Result<IssuedInvite> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let issued = issue_in(&transaction, tenant, email, locale, by).await?;
+    transaction.commit().await?;
+    Ok(issued)
+}
+
+/// [`issue`], in a transaction the caller commits: so an organisation can be created with its invite in
+/// one, and neither exists without the other.
+pub(crate) async fn issue_in(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    email: &str,
+    locale: Option<Locale>,
+    by: &SessionOperator,
+) -> Result<IssuedInvite> {
     let email = clean_email(email)?;
     let (token, token_hash) = password::new_token()?;
     let expires_at = SystemTime::now() + INVITE_LIFETIME;
 
-    let mut connection = database.get().await?;
-    let transaction = connection.transaction().await?;
     // The organisation's row is locked first, here and in `accept`, so the two never wait on each other.
     let row = transaction
         .query_opt(
@@ -76,28 +103,49 @@ pub async fn issue(
             &[&tenant.as_str()],
         )
         .await?;
-    transaction
-        .execute(
-            "INSERT INTO tenant_invites (token_hash, tenant_id, email, issued_by, expires_at)
-             VALUES ($1, $2::text::uuid, $3, $4::text::uuid, $5)",
-            &[
-                &token_hash,
-                &tenant.as_str(),
-                &email,
-                &by.operator_id.as_str(),
-                &expires_at,
-            ],
-        )
-        .await?;
+    // An invite with no language writes the row it always wrote, so only a chosen language needs 0060's column.
+    let inserted = match locale {
+        None => {
+            transaction
+                .execute(
+                    "INSERT INTO tenant_invites (token_hash, tenant_id, email, issued_by, expires_at)
+                     VALUES ($1, $2::text::uuid, $3, $4::text::uuid, $5)",
+                    &[
+                        &token_hash,
+                        &tenant.as_str(),
+                        &email,
+                        &by.operator_id.as_str(),
+                        &expires_at,
+                    ],
+                )
+                .await
+        }
+        Some(locale) => {
+            transaction
+                .execute(
+                    "INSERT INTO tenant_invites (token_hash, tenant_id, email, issued_by, expires_at, locale)
+                     VALUES ($1, $2::text::uuid, $3, $4::text::uuid, $5, $6)",
+                    &[
+                        &token_hash,
+                        &tenant.as_str(),
+                        &email,
+                        &by.operator_id.as_str(),
+                        &expires_at,
+                        &locale.as_str(),
+                    ],
+                )
+                .await
+        }
+    };
+    inserted?;
     audit::record(
-        &transaction,
+        transaction,
         Some(tenant),
         Actor::Operator(by),
         "invite.issued",
         &email,
     )
     .await?;
-    transaction.commit().await?;
     Ok(IssuedInvite {
         token,
         email,
@@ -159,17 +207,28 @@ pub async fn accept(
         .await?
         .ok_or(Error::NotFound("invitation"))?
         .get(0);
-    let email: String = transaction
+    // The language is read through the row as JSON, which names a column only if the schema has it, so a
+    // database not yet at 0060 accepts an invite exactly as before rather than failing on a missing column.
+    let invited = transaction
         .query_opt(
-            "SELECT email FROM tenant_invites
+            "SELECT email, to_jsonb(tenant_invites) ->> 'locale' FROM tenant_invites
              WHERE token_hash = $1 AND tenant_id = $2::text::uuid
                AND accepted_at IS NULL AND expires_at > now()
              FOR UPDATE",
             &[&token_hash, &tenant.as_str()],
         )
         .await?
-        .ok_or(Error::NotFound("invitation"))?
-        .get(0);
+        .ok_or(Error::NotFound("invitation"))?;
+    let email: String = invited.get(0);
+    let locale = invited
+        .get::<_, Option<String>>(1)
+        .map(|code| {
+            Locale::parse(&code).ok_or_else(|| Error::Corrupt {
+                what: "invitation",
+                reason: format!("{code} is not a language this release knows"),
+            })
+        })
+        .transpose()?;
     if has_administrator {
         return Err(Error::Conflict(
             "this organisation already has an administrator".to_owned(),
@@ -196,6 +255,16 @@ pub async fn accept(
             format!("{email} already has an administrator account")
         }))?
         .get(0);
+    // The language the operator issued the invite in is the administrator's own from the start, as if they
+    // had chosen it; they can change it like any other choice of theirs.
+    if let Some(locale) = locale {
+        transaction
+            .execute(
+                "UPDATE users SET locale = $2 WHERE id = $1::text::uuid",
+                &[&user, &locale.as_str()],
+            )
+            .await?;
+    }
     for (number, name) in &extensions {
         transaction
             .execute(

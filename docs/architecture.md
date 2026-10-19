@@ -845,10 +845,24 @@ and its own hostnames.
   lock as creating the first operator, so two operators removing each other at once leave one, never
   none. Removing an operator ends their sessions, and their second factor and passkeys go with them.
 - **External reference.** An operator may give an organisation an identifier of their own systems'
-  (`PUT /api/v1/operator/organisations/{id}/external-ref`, body `{ "external_ref": "CUST-0042" }`, `null` to
-  clear it; the console's organisation page). Printable ASCII, 1 to 128 characters once trimmed, unique
-  across the deployment (another organisation's is a 409), and recorded in the organisation's audit log
-  against the operator. A voice bot set to be told whose call it is receives it.
+  (`PUT /api/v1/operator/organisations/{id}/external-ref`, body `{ "external_ref": "CUST-0042" }`; the
+  console's organisation page). Printable ASCII, 1 to 128 characters once trimmed, unique across the
+  deployment (another organisation's is a 409), and recorded in the organisation's audit log against the
+  operator. **It is set once**: the same value again changes nothing, and any other value or `null` is a 409,
+  because other systems find the organisation by it and a reference that moved would make that lookup name a
+  different organisation. A voice bot set to be told whose call it is receives it.
+- **Provisioning by reference.** `PUT /api/v1/operator/organisations/by-ref/{external_ref}` makes sure an
+  organisation with that reference exists: it creates one (201) unless an organisation has it already, and
+  then answers that organisation as it is (200) without reading the body any further than to check it. It
+  never updates, so a provisioning system can send it on every run. The reference's unique index is what
+  makes it race-safe: of two requests creating one reference, one commits and the other finds it.
+  `GET /api/v1/operator/organisations?external_ref=` answers that one organisation, or `[]`. The body is the
+  create body of `POST /api/v1/operator/organisations`, which may also carry the organisation's first
+  `hostname`, its `sip_domain` and `ims_domain`, and `invite: { email, locale }`; every part goes through the
+  function its own route uses, in one transaction, so a part that fails creates nothing. The invite's link
+  carries a token that is not kept, so it is in the 201 answer's `invitation` and nowhere else: not in a log,
+  not in a 200 replay, and a replay issues no invite. An invite's `locale` becomes the administrator's own
+  language when they accept it. Disabling and deleting organisations are not on the API yet.
 - **Onboarding.** An operator creates an organisation, gives it a hostname and issues an invite for its
   first administrator. The invite works once, for seven days, on the organisation's own hostname; only
   a hash of it is stored, and issuing another voids it.
@@ -955,7 +969,7 @@ the table does not name, and a route missing from it is closed to tokens.
 | Scope | Routes |
 | --- | --- |
 | `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines` |
-| `organisations:write` | `POST /operator/organisations`, `PUT …/{id}`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `invite` |
+| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `invite` |
 | `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts` |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |
 
