@@ -15,6 +15,7 @@ pub mod operator;
 pub mod operator_system;
 pub mod operator_tokens;
 pub mod passkeys;
+pub mod placed_calls;
 pub mod prompts;
 pub mod provisioning;
 pub mod queues;

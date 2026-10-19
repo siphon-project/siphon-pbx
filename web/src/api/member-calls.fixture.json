@@ -1,5 +1,6 @@
 [
   {
+    "api_token": null,
     "caller_extension": "201",
     "caller_name": "Test Caller",
     "caller_number": "+15550142",
@@ -12,15 +13,19 @@
     "id": "00000000-0000-4000-8000-000000000001",
     "legs": [],
     "missed": false,
+    "origin": "sip",
     "outcome": {
       "number": "+15550199",
       "outcome": "dialled_out"
     },
     "sip_call_id": "placed@example.invalid",
     "started_at": "2026-09-29T09:00:00Z",
-    "trace": []
+    "trace": [],
+    "trunk_id": null,
+    "trunk_name": null
   },
   {
+    "api_token": null,
     "caller_extension": null,
     "caller_name": "Test Caller",
     "caller_number": "+15550142",
@@ -46,12 +51,15 @@
       }
     ],
     "missed": true,
+    "origin": "sip",
     "outcome": {
       "by": "202",
       "outcome": "answered"
     },
     "sip_call_id": "group@example.invalid",
     "started_at": "2026-09-29T09:00:00Z",
-    "trace": []
+    "trace": [],
+    "trunk_id": null,
+    "trunk_name": null
   }
 ]

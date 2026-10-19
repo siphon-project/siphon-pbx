@@ -1,13 +1,13 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { ApiToken, IssuedApiToken } from "../api/types";
+import type { ApiToken, ApiTokenScope, IssuedApiToken } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { ago, day } from "../format";
-import { DEFAULT_LIFETIME, expired, LIFETIMES, mcpEndpoint } from "../tokens";
+import { DEFAULT_LIFETIME, expired, LIFETIMES, mcpEndpoint, scopeSummary, TOKEN_SCOPES } from "../tokens";
 import { unavailable, useViewing } from "../view";
 
 export function Tokens() {
@@ -80,7 +80,9 @@ export function Tokens() {
                     <td>
                       <span className="stack-tight" style={{ gap: 0 }}>
                         <span style={{ fontWeight: 500 }}>{token.name}</span>
-                        <span className="faint mono">…{token.hint} · reads flows</span>
+                        <span className="faint mono">
+                          …{token.hint} · {token.scopes.map(scopeSummary).join(", ")}
+                        </span>
                       </span>
                     </td>
                     <td>
@@ -132,13 +134,17 @@ export function Tokens() {
 function IssueToken({ onIssued, onClose }: { onIssued: (token: IssuedApiToken) => void; onClose: () => void }) {
   const [name, setName] = useState("");
   const [lifetime, setLifetime] = useState<number>(DEFAULT_LIFETIME);
+  const [scopes, setScopes] = useState<ApiTokenScope[]>(["flows:read"]);
   const [busy, setBusy] = useState(false);
+
+  const toggle = (scope: ApiTokenScope, on: boolean) =>
+    setScopes((current) => (on ? [...current.filter((each) => each !== scope), scope] : current.filter((each) => each !== scope)));
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     try {
-      onIssued(await api.tokens.issue({ name, scopes: ["flows:read"], expires_in_days: lifetime }));
+      onIssued(await api.tokens.issue({ name, scopes, expires_in_days: lifetime }));
     } catch (error) {
       toastError(error);
       setBusy(false);
@@ -150,6 +156,20 @@ function IssueToken({ onIssued, onClose }: { onIssued: (token: IssuedApiToken) =
       <form className="stack" onSubmit={submit}>
         <Field label="Name" hint="What uses it, so you know which token to revoke.">
           <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="Flow assistant" />
+        </Field>
+        <Field label="It may" hint="Placing calls costs the organisation money: give it only to a program that needs it.">
+          <span className="stack-tight">
+            {TOKEN_SCOPES.map((scope) => (
+              <label key={scope.scope} className="row" style={{ gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={scopes.includes(scope.scope)}
+                  onChange={(event) => toggle(scope.scope, event.target.checked)}
+                />
+                {scope.label}
+              </label>
+            ))}
+          </span>
         </Field>
         <Field label="Expires after">
           <select className="select" value={lifetime} onChange={(event) => setLifetime(Number(event.target.value))}>
@@ -164,7 +184,7 @@ function IssueToken({ onIssued, onClose }: { onIssued: (token: IssuedApiToken) =
           <button className="btn" type="button" onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" type="submit" disabled={busy || !name.trim()}>
+          <button className="btn primary" type="submit" disabled={busy || !name.trim() || scopes.length === 0}>
             Issue token
           </button>
         </div>

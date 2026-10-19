@@ -32,6 +32,14 @@ pub type ClaimFuture<'a> =
 pub trait CallHistory: Send + Sync + 'static {
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a>;
 
+    /// Write a finished call this PBX placed because an API token asked it to, under the id the request
+    /// was answered with and naming the token and the trunk.
+    fn record_originated<'a>(
+        &'a self,
+        call: &'a CallRecord,
+        origination: &'a calls::Origination,
+    ) -> RecordFuture<'a>;
+
     /// Store one part of a recorded call's audio against the call `call_id` of the organisation
     /// `tenant`, and answer how long it measured.
     ///
@@ -69,6 +77,14 @@ impl DatabaseHistory {
 impl CallHistory for DatabaseHistory {
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a> {
         Box::pin(calls::record(&self.database, call))
+    }
+
+    fn record_originated<'a>(
+        &'a self,
+        call: &'a CallRecord,
+        origination: &'a calls::Origination,
+    ) -> RecordFuture<'a> {
+        Box::pin(calls::record_originated(&self.database, call, origination))
     }
 
     fn store_recording_part<'a>(

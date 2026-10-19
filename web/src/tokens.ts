@@ -1,6 +1,22 @@
 // API tokens on their page: whether one still works, and where a program points its MCP client.
 
-import type { ApiToken } from "./api/types";
+import type { ApiToken, ApiTokenScope } from "./api/types";
+
+/** What a token may be given, as the issue form offers it. */
+export const TOKEN_SCOPES: { scope: ApiTokenScope; label: string }[] = [
+  { scope: "flows:read", label: "Read call flows through MCP" },
+  { scope: "calls:originate", label: "Place calls to a voice bot or an extension (POST /api/v1/calls)" },
+];
+
+/** What one of a token's scopes lets it do, in a few words for its row in the list. */
+export function scopeSummary(scope: ApiTokenScope): string {
+  switch (scope) {
+    case "flows:read":
+      return "reads flows";
+    case "calls:originate":
+      return "places calls";
+  }
+}
 
 /** The lifetimes a token can be given, in days. The server takes 1 to 365. */
 export const LIFETIMES = [30, 90, 365] as const;

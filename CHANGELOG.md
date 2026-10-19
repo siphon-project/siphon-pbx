@@ -8,6 +8,28 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An organisation's own backend can ask the PBX to place a call** that one of its voice bots or extensions
+  takes on answer: `POST /api/v1/calls` with an API token carrying the new `calls:originate` scope, and a body
+  of `{"to": "<number>", "destination": {"voice_bot": "<id>", "instructions": "..."} | {"extension": "<number>"}}`.
+  Answered `202` with the id the call's record is written under; `GET /api/v1/calls/{id}` with the same token
+  answers `in_progress` and then the record, for calls that token placed and no other. The PBX places the call
+  itself on its own control-plane connection, so a bot gets no control-plane access of its own. The number is
+  routed by the organisation's published outbound flow, exactly as a phone's call out is: its trunks, number
+  form and caller ID, with no `from` in the request (one is refused). A voice bot is dialled by the media
+  engine on the answer, through each trunk in turn on the same causes a phone's call out moves on for (408,
+  including a ring that runs out, and 500, 502, 503, 504), and speaks first; its brief carries the request's instructions and, for a bot set to be told, `direction: outbound`.
+  An extension's phones ring first and the number is dialled onto the one that answers. Every outcome is in
+  the call history, with `origin: "api"`, the token and the trunk: answered, busy or refused with its code,
+  unanswered (408), refused by the outbound flow, a bot that could not be reached or failed. The emergency
+  services cannot be called this way whatever the flow allows. Each organisation may have 5 such calls up and
+  ask for 20 a minute (`SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`, `SIPHON_PBX_ORIGINATE_CALLS_PER_MINUTE`), and
+  is refused `429` past either. Each call is audited as `call.originated` with the token in the entry's
+  `token` field, under the administrator who issued it, as an operator token's changes are. The token needs
+  no `X-Requested-With` when it is sent with no cookie and no `Origin`, the rule operator tokens follow. A
+  call placed this way that siphon-sip hands back after a reconnect carries on; one placed before siphon-pbx
+  restarted is hung up, as no state for it survives the restart. No webhook reports the outcome yet.
+  Migration 0061 is **contracting**: the release before it cannot list any of an organisation's API tokens
+  once one carries `calls:originate`, so rolling back past it is a restore.
 - **Operator API tokens**, so a program can provision organisations at the operator address without a
   browser session. Issued on the console's API tokens page or with
   `siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...] [--expires <days>]

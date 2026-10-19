@@ -5183,6 +5183,176 @@ jq -e --arg flow "$transfer_out_line" --arg from "$transfer_from" \
 # after this step is placing calls out through a flow it did not set.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+step "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"
+# **An organisation's own backend asks the PBX to place a call**, with an API token that may, and the PBX
+# places it itself: the bot it is handed to holds no control-plane access of its own. What is proven on the
+# wire, rather than in a log: the call left by the trunk the organisation's outbound flow names, it answered
+# that trunk's digest challenge with the trunk's own credential, it presented the number the flow chose and
+# not one the program could have, the bot heard the called party and spoke to them, and the history keeps the
+# call with its token and its trunk. Then the same request to a number that is busy, which is recorded busy
+# and called no second time.
+# The carriers' scenarios go in the directory they write into, not the read-only /scenarios: SIPp writes a
+# scenario's message trace beside the scenario file, and one it cannot create makes it exit before it
+# answers anything. The audio it plays is read from /scenarios as for every other carrier.
+cp "$here/carrier_busy_uas.xml" "$work/carrier/carrier_busy_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+originate_password="a carrier secret only the database holds"
+sed -e "s#CARRIER_PASSWORD#$originate_password#" "$here/carrier_challenges_uas.xml" \
+  >"$work/carrier/carrier_challenges_uas.xml"
+configure_stub_bots
+asked_gateways="$(logged siphon-sip "admin: gateway source refreshed")"
+originate_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stack_address" \
+  --arg password "$originate_password" '{
+  name: "Carrier that challenges",
+  direction: "outbound",
+  host: $host,
+  port: 5093,
+  transport: "udp",
+  authentication: "digest",
+  username: "office-pbx",
+  password: $password,
+  realm: "carrier.example",
+  registers: false,
+  source_networks: []
+}')" | jq -r .id)"
+[ -n "$originate_trunk" ] && [ "$originate_trunk" != null ] || fail "the digest trunk was not created"
+# The credential reaches siphon-sip as the gateway's, over the provisioning route: never on the control rail.
+wait_for_logged siphon-sip "admin: gateway source refreshed" $((asked_gateways + 1))
+originate_flow="$(publish_flow "$(jq -cn --arg trunk "$originate_trunk" '{
+  name: "Calls going out for the backend",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "fixed", number: "+15550119"}, ring_secs: 20}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$originate_flow" '{flow_id: $flow}')" >/dev/null
+originate_token="$(api_call POST /tokens '{"name": "Backend", "scopes": ["calls:originate"]}' | jq -r .token)"
+[ -n "$originate_token" ] && [ "$originate_token" != null ] || fail "no token that may place calls was issued"
+
+# place_through_the_api <number> <destination json>: the request a backend sends, printing the status and the
+# body on two lines. No cookie and no X-Requested-With: what vouches for it is the token alone.
+place_through_the_api() {
+  curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+    --header "authorization: Bearer $originate_token" --header "content-type: application/json" \
+    --data "$(jq -cn --arg to "$1" --argjson destination "$2" '{to: $to, destination: $destination}')" \
+    --write-out '\n%{http_code}' "http://office.test:$port/api/v1/calls"
+}
+
+# placed_call_ended <call id>: polls what the token is told about its call until the call is over, and prints
+# it. Through the token's own route, which is what the backend that asked reads.
+placed_call_ended() {
+  local reply
+  for _ in $(seq 90); do
+    reply="$(curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+      --header "authorization: Bearer $originate_token" \
+      "http://office.test:$port/api/v1/calls/$1")"
+    if jq -e '.state == "ended"' <<<"$reply" >/dev/null 2>&1; then
+      printf '%s' "$reply"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "the call placed through the API never ended: $reply"
+}
+
+rm -f "$work"/carrier/carrier_challenges_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_challenges_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6193 -m 10 -timeout 180s -trace_msg)"
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+engine_lines_before="$(engine_log | wc -l)"
+placed="$(place_through_the_api +15550130 "$(jq -cn --arg bot "$bot_id" \
+  '{voice_bot: $bot, instructions: "Remind them of their appointment tomorrow."}')")"
+[ "$(tail -n 1 <<<"$placed")" = 202 ] || fail "the call was not accepted: $placed"
+placed_id="$(head -n 1 <<<"$placed" | jq -r .id)"
+record="$(placed_call_ended "$placed_id")"
+timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
+seen="$(docker logs "$bot_container" 2>&1 | sed -n 's/^served: //p' | tail -n 1)"
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+received="$(cat "$work"/carrier/carrier_challenges_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+
+# **The trunk and its credential.** The carrier listens only on the port this trunk names, and it answered 200
+# only after verifying the digest against the password the trunk was given; a missing or wrong one is answered
+# 403, which it never sent.
+grep -qE "^INVITE sip:\+15550130@${stack_address//./\\.}(:5093)? SIP/2\.0\$" <<<"$received" ||
+  fail "the placed call did not reach the trunk's carrier as a call to the number: $received"
+grep -qE '^Authorization: Digest .*username="office-pbx"' <<<"$received" ||
+  fail "the placed call did not answer the carrier's challenge with the trunk's credential: $received"
+grep -q '^SIP/2.0 403' <<<"$received" && fail "the carrier refused the placed call's credential: $received"
+grep -q '^SIP/2.0 200 OK' <<<"$received" || fail "the carrier never took the placed call: $received"
+# **The number shown is the outbound flow's**, which the request could not have named: a `from` in it is
+# refused outright.
+grep -qE '^From: .*<sip:\+15550119@' <<<"$received" ||
+  fail "the placed call did not present the number its outbound flow chose: $received"
+
+# **The bot.** It read the brief the token's request set, and the media path carried audio both ways: the
+# called party's voice reached it, and its own reached the engine from its first frame, which is the bot
+# speaking first — the stub sends its tone as soon as the socket opens, before it has heard anything.
+[ -n "$seen" ] || fail "the stub bot said nothing about the call it served"
+jq -e '.brief_status == 200 and .report_status == 204
+  and (.brief.instructions | contains("appointment tomorrow"))
+  and .brief.options == []' <<<"$seen" >/dev/null || fail "the bot's view of the placed call was $seen"
+jq -e '.audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null ||
+  fail "the bot's socket carried no audio on the placed call: $seen"
+
+# **The record**, read through the token's own route: placed through the API, by that token, through that
+# trunk, routed by that outbound flow, and answered.
+jq -e --arg trunk "$originate_trunk" --arg flow "$originate_flow" --arg id "$placed_id" \
+  '.id == $id and .origin == "api" and .api_token.name == "Backend" and .trunk_id == $trunk
+   and .flow_id == $flow and .final_code == 200 and .dialled_number == "+15550130"
+   and .outcome.outcome == "dialled_out"' <<<"$record" >/dev/null ||
+  fail "the placed call was kept as $record"
+# And the audit log names the token as the one that asked, beside the account that issued it, the way an
+# operator token's changes are recorded.
+api_call GET "/audit?limit=20" | jq -e 'any(.[]; .action == "call.originated" and .token == "Backend"
+  and .actor_kind == "user")' >/dev/null || fail "the placed call was not audited against its token"
+printf '   (the bot heard %s frames and spoke %s; the call left by the digest trunk and ended %s)\n' \
+  "$(jq -r '.audio_frames_in' <<<"$seen")" "$(jq -r '.audio_frames_out' <<<"$seen")" \
+  "$(jq -r '.outcome.outcome' <<<"$record")"
+
+# **Busy.** The same request to a number whose called party is busy: recorded busy with its code, and the
+# number is called once, not again through another trunk.
+rm -f "$work"/carrier/carrier_busy_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_busy_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6193 -m 10 -timeout 120s -trace_msg)"
+placed="$(place_through_the_api +15550131 "$(jq -cn --arg bot "$bot_id" '{voice_bot: $bot}')")"
+[ "$(tail -n 1 <<<"$placed")" = 202 ] || fail "the call to a busy number was not accepted: $placed"
+busy_record="$(placed_call_ended "$(head -n 1 <<<"$placed" | jq -r .id)")"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+jq -e '.origin == "api" and .final_code == 486 and .outcome.outcome == "relayed"
+  and .outcome.code == 486' <<<"$busy_record" >/dev/null ||
+  fail "the call to a busy number was kept as $busy_record"
+invites="$(cat "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null | tr -d '\r' |
+  grep -c '^INVITE sip:+15550131' || true)"
+[ "$invites" = 1 ] || fail "the busy number was called $invites times, not once"
+
+# The organisation's own outbound flow goes back to the one the rest of this run published.
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 step "a recorded call joined to a plain-RTP carrier: the recording carries on across the bridge as a second part, and both parts hold audio"
 # **THE STEP THIS FEATURE EXISTS FOR.** A recording is attached to the media engine's session for a call,
 # and bridging a second party onto an answered caller REPLACES that session: siphon-sip mints a fresh

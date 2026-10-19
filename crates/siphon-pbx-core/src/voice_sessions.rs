@@ -200,6 +200,22 @@ impl VoiceSessions {
         receiver
     }
 
+    /// Name the SIP Call-ID of the call a session serves, once it is known.
+    ///
+    /// For a call this PBX places itself: the session has to exist before the call does, because the
+    /// address the media engine dials on the answer carries its token, and the Call-ID is siphon-sip's to
+    /// choose and arrives with the reply. A session that is gone is left alone.
+    pub fn name_call(&self, token: &SessionToken, call_id: &str) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(token)
+        {
+            call_id.clone_into(&mut session.brief.call_id);
+        }
+    }
+
     /// Close a session. Called when the call leaves the block, whichever way it left, so a token never
     /// outlives the thing it names.
     pub fn close(&self, token: &SessionToken) {
@@ -339,6 +355,38 @@ mod tests {
             tenant: tenant.clone(),
             bot: bot.clone(),
         }
+    }
+
+    #[test]
+    fn a_call_placed_here_names_its_call_id_in_the_brief_once_it_has_one() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let placed = SessionToken::new("placed");
+        let other = SessionToken::new("other");
+        let _reports = sessions.open(
+            placed.clone(),
+            &owner(&office, &assistant),
+            SessionBrief {
+                call_id: String::new(),
+                ..brief()
+            },
+        );
+        let _others = sessions.open(other.clone(), &owner(&office, &assistant), brief());
+        sessions.name_call(&placed, "originated-1@example.invalid");
+        let read = |token| {
+            sessions
+                .brief(token, &owner(&office, &assistant))
+                .expect("live")
+                .call_id
+        };
+        assert_eq!(read(&placed), "originated-1@example.invalid");
+        // The control: the session that was not named keeps the Call-ID it was opened with.
+        assert_eq!(read(&other), "b2b-1@example.invalid");
+        // A session already closed is left alone rather than brought back.
+        sessions.close(&placed);
+        sessions.name_call(&placed, "late@example.invalid");
+        assert_eq!(sessions.live(), 1);
     }
 
     #[tokio::test]

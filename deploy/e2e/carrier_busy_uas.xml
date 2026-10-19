@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier whose called party is busy: the INVITE is answered 486 Busy Here and nothing more.
+
+  The far end of a call the PBX places because an API token asked it to, for the outcome a program most
+  needs told apart from the others. A busy number is the called party's own answer, so the PBX must record
+  it as busy and must not call the number again through another trunk.
+-->
+<scenario name="Carrier answers a placed call busy">
+
+  <recv request="INVITE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 486 Busy Here
+[last_Via:]
+[last_From:]
+[last_To:];tag=busy[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" />
+
+</scenario>

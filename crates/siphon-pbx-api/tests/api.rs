@@ -111,6 +111,9 @@ impl App {
             log_ring: Arc::default(),
             // No S-CSCF: an IMS subscription is refused unless a test trusts one.
             isc_sources: Arc::from(Vec::new()),
+            // No control plane, so no call can be placed: the tests that place one build it with
+            // `placing_calls`.
+            originate: None,
         };
         Self {
             router: router(state.clone()),
@@ -12218,6 +12221,14 @@ fn member_route(method: &str, path: &str) -> bool {
     }
 }
 
+/// The routes a program holding an API token uses, which take no session at all.
+fn token_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("POST", "/api/v1/calls") | ("GET", "/api/v1/calls/00000000-0000-4000-8000-000000000000")
+    )
+}
+
 /// Send `method` to `path` with no body, as a probe: what matters is who is let past the extractor.
 async fn probe(app: &mut App, method: &str, path: &str) -> Reply {
     let request = app.builder(method, path).body(Body::empty()).unwrap();
@@ -12253,9 +12264,25 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
     }
 
     let mut refused = 0;
+    let mut token_only = 0;
     for (method, path) in &routes {
         let path = format!("/api/v1{path}");
         if about_signing_in(path.trim_start_matches("/api/v1")) || member_route(method, &path) {
+            continue;
+        }
+        // A program's routes, which take an API token and no session at all: an administrator's is refused
+        // exactly as a member's is, so neither is a way in.
+        if token_route(method, &path) {
+            for app in [&mut member, &mut office] {
+                let reply = probe(app, method, &path).await;
+                assert_eq!(
+                    (reply.status, error_code(&reply)),
+                    (StatusCode::UNAUTHORIZED, "unauthorized"),
+                    "a session reaching {method} {path}: {}",
+                    reply.body
+                );
+            }
+            token_only += 1;
             continue;
         }
         let as_member = probe(&mut member, method, &path).await;
@@ -12278,6 +12305,7 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
         refused += 1;
     }
     assert!(refused > 90, "only {refused} routes were swept");
+    assert_eq!(token_only, 2, "both of a program's routes were swept");
 
     // The routes a member is let into, and their own account's, never answer admin_only.
     for (method, path) in &routes {
@@ -18856,5 +18884,567 @@ async fn two_provisions_racing_with_one_reference_make_one_organisation() {
         assert_eq!(one.body["id"], two.body["id"], "round {round}");
     }
     assert_eq!(organisation_count(&mut operator).await, before + 5);
+    test.finish().await.expect("cleanup");
+}
+
+// ── calls placed through the API ─────────────────────────────────────────────────────────────────────
+
+/// A placer that takes every call it is asked for, or refuses them all the one way it is told to, and keeps
+/// what it was asked.
+#[derive(Default)]
+struct RecordingPlacer {
+    asked: std::sync::Mutex<Vec<siphon_pbx_core::originate::Request>>,
+    refusal: std::sync::Mutex<Option<siphon_pbx_core::originate::Refusal>>,
+}
+
+impl RecordingPlacer {
+    fn asked(&self) -> Vec<siphon_pbx_core::originate::Request> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl siphon_pbx_core::originate::Originate for RecordingPlacer {
+    fn place(
+        &self,
+        request: siphon_pbx_core::originate::Request,
+    ) -> Result<(), siphon_pbx_core::originate::Refusal> {
+        if let Some(refusal) = *self.refusal.lock().unwrap() {
+            return Err(refusal);
+        }
+        self.asked.lock().unwrap().push(request);
+        Ok(())
+    }
+
+    fn in_progress(&self, tenant: &siphon_pbx_core::TenantId, call_id: &str) -> bool {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| &request.tenant == tenant && request.call_id == call_id)
+    }
+}
+
+impl App {
+    /// This browser, at a server that places the calls API tokens ask for with `placer`.
+    fn placing_calls(&self, placer: Arc<RecordingPlacer>) -> Self {
+        let state = AppState {
+            originate: Some(placer),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server that takes no calls and so places none.
+    fn not_placing_calls(&self) -> Self {
+        let state = AppState {
+            originate: None,
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// A request from a program holding `token`: no cookie and no `X-Requested-With`, as an organisation's
+    /// own backend sends it.
+    async fn as_a_backend(
+        &mut self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Reply {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, &self.host);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(body) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        self.send(builder.body(body).unwrap()).await
+    }
+}
+
+/// A token of `app`'s organisation with `scopes`.
+async fn token_with(app: &mut App, name: &str, scopes: Value) -> String {
+    let issued = app
+        .json(
+            "POST",
+            "/api/v1/tokens",
+            json!({ "name": name, "scopes": scopes }),
+        )
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    issued.body["token"].as_str().expect("token").to_owned()
+}
+
+/// A voice bot of `app`'s organisation; its id.
+async fn a_voice_bot(app: &mut App, name: &str) -> String {
+    let bot = app
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": name, "endpoint": "wss://bot.example.com/calls",
+                "secret": "the-organisations-bot-secret",
+            }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    bot.body["id"].as_str().expect("id").to_owned()
+}
+
+#[tokio::test]
+async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_and_no_other() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let placer = Arc::new(RecordingPlacer::default());
+    let mut office = office.placing_calls(Arc::clone(&placer));
+
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let their_bot = a_voice_bot(&mut other, "Theirs").await;
+    assert_eq!(
+        other
+            .json(
+                "POST",
+                "/api/v1/extensions",
+                json!({ "number": "205", "name": "Their Desk", "voicemail": false }),
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
+    let their_token = token_with(&mut other, "Their backend", json!(["calls:originate"])).await;
+
+    // The organisation's own bot: accepted, and the request names the call by the id it is answered with.
+    let placed = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(json!({
+                "to": "+15550100",
+                "destination": { "voice_bot": bot, "instructions": "Confirm the delivery." }
+            })),
+        )
+        .await;
+    assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+    let call_id = placed.body["id"].as_str().expect("id").to_owned();
+    assert!(siphon_pbx_core::is_uuid(&call_id), "{call_id}");
+    assert_eq!(placed.body["state"], "in_progress");
+    let asked = placer.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].call_id, call_id);
+    assert_eq!(asked[0].to, "+15550100");
+    assert_ne!(asked[0].tenant.as_str(), other_id, "the office's own call");
+    assert_eq!(asked[0].token.name, "Backend");
+    assert_eq!(
+        asked[0].destination,
+        siphon_pbx_core::originate::Destination::VoiceBot {
+            bot: siphon_pbx_core::VoiceBotId::new(&bot),
+            instructions: "Confirm the delivery.".to_owned(),
+        }
+    );
+    // Audited with the token, under the administrator who issued it, the way an operator token's changes
+    // are recorded under the operator.
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.body[0]["action"], "call.originated", "{}", log.body);
+    assert_eq!(log.body[0]["token"], "Backend");
+    assert_eq!(log.body[0]["actor_kind"], "user");
+    assert_eq!(log.body[0]["actor"], "Alex Morgan");
+
+    // Its own extension: accepted too.
+    let from_desk = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(json!({ "to": "+15550100", "destination": { "extension": "201" } })),
+        )
+        .await;
+    assert_eq!(from_desk.status, StatusCode::ACCEPTED, "{}", from_desk.body);
+
+    // The other organisation's bot and extension are not this organisation's to name, and nothing more is
+    // placed.
+    for destination in [
+        json!({ "voice_bot": their_bot }),
+        json!({ "extension": "205" }),
+    ] {
+        let refused = office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&token),
+                Some(json!({ "to": "+15550100", "destination": destination })),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    }
+    // And the other organisation's token is not a token at all on this organisation's hostname.
+    let theirs_here = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&their_token),
+            Some(json!({ "to": "+15550100", "destination": { "voice_bot": bot } })),
+        )
+        .await;
+    assert_eq!(
+        theirs_here.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        theirs_here.body
+    );
+    // The office's token on the other organisation's hostname, naming the office's bot, is refused too.
+    let mut elsewhere = office.at("other.test");
+    let ours_there = elsewhere
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(json!({ "to": "+15550100", "destination": { "voice_bot": bot } })),
+        )
+        .await;
+    assert_eq!(
+        ours_there.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        ours_there.body
+    );
+    // The positive control on that hostname: their own token and their own bot are placed, for them.
+    let theirs_there = elsewhere
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&their_token),
+            Some(json!({ "to": "+15550100", "destination": { "voice_bot": their_bot } })),
+        )
+        .await;
+    assert_eq!(
+        theirs_there.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        theirs_there.body
+    );
+    let asked = placer.asked();
+    assert_eq!(asked.len(), 3, "only the three accepted calls were placed");
+    assert_eq!(asked[2].tenant.as_str(), other_id);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn placing_a_call_needs_a_token_with_the_scope_and_the_number_and_one_destination() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let placer = Arc::new(RecordingPlacer::default());
+    let mut office = office.placing_calls(Arc::clone(&placer));
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let reader = token_with(&mut office, "Reader", json!(["flows:read"])).await;
+    let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
+    let good = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
+
+    // No token at all is a changing request with nothing to vouch for it, refused before the route.
+    let missing = office
+        .as_a_backend("POST", "/api/v1/calls", None, Some(good.clone()))
+        .await;
+    assert_eq!(missing.status, StatusCode::FORBIDDEN, "{}", missing.body);
+    let unknown = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some("spbx_0000000000000000"),
+            Some(good.clone()),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED, "{}", unknown.body);
+    let read_only = office
+        .as_a_backend("POST", "/api/v1/calls", Some(&reader), Some(good.clone()))
+        .await;
+    assert_eq!(
+        read_only.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        read_only.body
+    );
+    assert_eq!(read_only.body["error"]["code"], "insufficient_scope");
+    // A session is not a way in either, however signed in: this is a program's endpoint.
+    let by_session = office.json("POST", "/api/v1/calls", good.clone()).await;
+    assert_eq!(
+        by_session.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        by_session.body
+    );
+
+    for (body, why) in [
+        (
+            json!({ "to": "+15550100", "from": "+15550199", "destination": { "voice_bot": bot } }),
+            "a from the outbound flow would not honour",
+        ),
+        (
+            json!({ "to": "sip:someone@example.com", "destination": { "voice_bot": bot } }),
+            "a to that is not a number",
+        ),
+        (
+            json!({ "to": "+15550100", "destination": {} }),
+            "no destination",
+        ),
+        (
+            json!({ "to": "+15550100", "destination": { "voice_bot": bot, "extension": "201" } }),
+            "two destinations",
+        ),
+        (
+            json!({ "to": "+15550100", "destination": { "extension": "201", "instructions": "hi" } }),
+            "instructions for a person",
+        ),
+    ] {
+        let refused = office
+            .as_a_backend("POST", "/api/v1/calls", Some(&token), Some(body))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            refused.body
+        );
+    }
+    assert!(placer.asked().is_empty(), "nothing refused was placed");
+
+    // A request a browser sent is refused, the same token and body notwithstanding.
+    let from_a_page = office
+        .builder("POST", "/api/v1/calls")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ORIGIN, "http://office.test")
+        .header(header::CONTENT_TYPE, "application/json");
+    let page = office
+        .send(from_a_page.body(Body::from(good.to_string())).unwrap())
+        .await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN, "{}", page.body);
+    // A cookie beside the token makes it a request a browser could have sent, so it needs the
+    // X-Requested-With header like any changing request a browser sends: the one rule for every token.
+    let with_a_cookie = Request::builder()
+        .method("POST")
+        .uri("/api/v1/calls")
+        .header(header::HOST, &office.host)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            header::COOKIE,
+            office.cookie.clone().expect("the administrator's cookie"),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(good.to_string()))
+        .unwrap();
+    let cookie = office.send(with_a_cookie).await;
+    assert_eq!(
+        (cookie.status, error_code(&cookie)),
+        (StatusCode::FORBIDDEN, "forbidden"),
+        "{}",
+        cookie.body
+    );
+
+    // The positive control for all of the above: the same token, the same body, from a program.
+    let placed = office
+        .as_a_backend("POST", "/api/v1/calls", Some(&token), Some(good))
+        .await;
+    assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+    assert_eq!(placer.asked().len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_call_the_placer_cannot_take_is_answered_with_why_and_when_to_try_again() {
+    use siphon_pbx_core::originate::Refusal;
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let placer = Arc::new(RecordingPlacer::default());
+    let mut office = office.placing_calls(Arc::clone(&placer));
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
+    let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
+
+    for (refusal, status, code, retry_after) in [
+        (
+            Refusal::AtCapacity { limit: 5 },
+            StatusCode::TOO_MANY_REQUESTS,
+            "at_capacity",
+            Some("1"),
+        ),
+        (
+            Refusal::TooManyRequests {
+                limit: 20,
+                retry_after: std::time::Duration::from_millis(41_500),
+            },
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            Some("42"),
+        ),
+        (
+            Refusal::NotConnected,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_connected",
+            None,
+        ),
+    ] {
+        *placer.refusal.lock().unwrap() = Some(refusal);
+        let refused = office
+            .as_a_backend("POST", "/api/v1/calls", Some(&token), Some(body.clone()))
+            .await;
+        assert_eq!(refused.status, status, "{refusal:?}: {}", refused.body);
+        assert_eq!(refused.body["error"]["code"], code);
+        assert_eq!(
+            refused
+                .headers
+                .get(header::RETRY_AFTER)
+                .map(|value| value.to_str().unwrap()),
+            retry_after
+        );
+    }
+    // A refused call is not audited as placed.
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_ne!(log.body[0]["action"], "call.originated", "{}", log.body);
+
+    // And a server that takes no calls at all says so.
+    let mut without = office.not_placing_calls();
+    let unavailable = without
+        .as_a_backend("POST", "/api/v1/calls", Some(&token), Some(body))
+        .await;
+    assert_eq!(
+        unavailable.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        unavailable.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_were() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let placer = Arc::new(RecordingPlacer::default());
+    let mut office = office.placing_calls(Arc::clone(&placer));
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
+    let other_token = token_with(&mut office, "Another backend", json!(["calls:originate"])).await;
+
+    let placed = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(json!({ "to": "+15550100", "destination": { "voice_bot": bot } })),
+        )
+        .await;
+    assert_eq!(placed.status, StatusCode::ACCEPTED, "{}", placed.body);
+    let call_id = placed.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/calls/{call_id}");
+    // While the placer says it is in progress, that is the answer.
+    let polled = office.as_a_backend("GET", &path, Some(&token), None).await;
+    assert_eq!(polled.status, StatusCode::OK, "{}", polled.body);
+    assert_eq!(polled.body["state"], "in_progress");
+
+    // The call ends: the live adapter writes its record, the way it does.
+    let request = placer.asked().remove(0);
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier", "direction": "outbound", "host": "192.0.2.40", "port": 5060,
+                "transport": "udp", "authentication": "ip", "source_networks": ["192.0.2.40"]
+            }),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    let trunk_id = trunk.body["id"].as_str().expect("id").to_owned();
+    let now = jiff::Timestamp::now();
+    siphon_pbx_core::calls::record_originated(
+        &test.database,
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: request.tenant.clone(),
+            sip_call_id: "placed-1@siphon".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: String::new(),
+            caller_name: String::new(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: now,
+            ended_at: now,
+            final_code: Some(486),
+            outcome: siphon_pbx_flow::executor::Outcome::Relayed {
+                number: "+15550100".to_owned(),
+                code: 486,
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+        &siphon_pbx_core::calls::Origination {
+            id: call_id.clone(),
+            token: request.token.id.clone(),
+            token_name: request.token.name.clone(),
+            trunk: Some(trunk_id.clone()),
+        },
+    )
+    .await
+    .expect("recorded");
+    // No longer in progress for the placer: what the token reads back now is the record.
+    placer.asked.lock().unwrap().clear();
+    let ended = office.as_a_backend("GET", &path, Some(&token), None).await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", ended.body);
+    assert_eq!(ended.body["state"], "ended");
+    assert_eq!(ended.body["id"], call_id);
+    assert_eq!(ended.body["final_code"], 486);
+    assert_eq!(ended.body["outcome"]["outcome"], "relayed");
+    assert_eq!(ended.body["origin"], "api");
+    assert_eq!(ended.body["api_token"]["name"], "Backend");
+    assert_eq!(ended.body["trunk_id"], trunk_id);
+    assert_eq!(ended.body["trunk_name"], "Carrier");
+
+    // Another token of the same organisation did not place it, so it is not found for that token.
+    let not_theirs = office
+        .as_a_backend("GET", &path, Some(&other_token), None)
+        .await;
+    assert_eq!(
+        not_theirs.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        not_theirs.body
+    );
+
+    // The administrator's call log shows it as placed through the API, by which token, and through which
+    // trunk; a call that arrived over SIP says so too.
+    let log = office.get("/api/v1/calls").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let listed = log
+        .body
+        .as_array()
+        .expect("calls")
+        .iter()
+        .find(|call| call["id"] == call_id)
+        .expect("the placed call is in the history")
+        .clone();
+    assert_eq!(listed["origin"], "api");
+    assert_eq!(listed["api_token"]["name"], "Backend");
+    assert_eq!(listed["trunk_name"], "Carrier");
     test.finish().await.expect("cleanup");
 }

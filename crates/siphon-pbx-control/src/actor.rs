@@ -1407,6 +1407,7 @@ impl Calling<'_> {
                 trunks,
                 number,
                 caller_id,
+                ..
             } => (trunks, number, caller_id),
             crate::transfer_route::Routed::NotPlaced { why } => {
                 tracing::info!(
@@ -4304,7 +4305,7 @@ fn hostname_of(next_hop: &str) -> &str {
 /// address has no account, and a flow can choose to present no number of ours. With neither, the
 /// branch names no identity at all — naming an empty one would be refused as a malformed URI before
 /// anything rang.
-fn outbound_leg(
+pub(crate) fn outbound_leg(
     number: &str,
     route: crate::resolve::TrunkRoute,
     caller_id: &CallerId,
@@ -6212,6 +6213,19 @@ mod tests {
                 .push(call.clone());
             // The row id a real write hands back. Fixed, so a test can name it.
             Box::pin(async { Ok(CALL_ROW_ID.to_owned()) })
+        }
+
+        fn record_originated<'a>(
+            &'a self,
+            _call: &'a CallRecord,
+            _origination: &'a siphon_pbx_core::calls::Origination,
+        ) -> RecordFuture<'a> {
+            // A call the flow's actor drives arrived over SIP, so nothing it does writes one of these.
+            Box::pin(async {
+                Err(siphon_pbx_core::Error::Invalid(
+                    "a call that arrived over SIP is not one this PBX placed".to_owned(),
+                ))
+            })
         }
 
         fn store_recording_part<'a>(

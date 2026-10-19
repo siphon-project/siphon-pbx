@@ -1,0 +1,1393 @@
+//! Calls this PBX places because an organisation's API token asked it to.
+//!
+//! **A call placed here is routed exactly as a call a phone places.** The number goes through the
+//! organisation's own published outbound flow, run by the one executor ([`crate::transfer_route`]), and each
+//! trunk's leg is built by the same `outbound_leg` a dialled call out uses, so it presents to the carrier
+//! identically: the trunk, the number form and the caller-ID policy are the flow's, and nothing the program
+//! asking says can change them. There is no second dial plan, and no `from` a program could set.
+//!
+//! **Two destinations, in two orders.**
+//!
+//!   * **A voice bot**: the number is called first, through the trunks the flow names, each a fresh
+//!     `originate` with the media anchored at the engine and the bot's WebSocket named on it. The engine
+//!     dials the bot when the far end answers, so the bot is the far end's media peer from the first packet
+//!     and speaks first. The bot's own report ends the call: `finished` and `failed` alike hang up.
+//!   * **An extension**: its phones ring first (`originate {aor}`, so a phone registered over TLS behind NAT
+//!     is reached on the connection it holds), and once one answers the number is dialled and bridged onto
+//!     it, the way click-to-dial works. Ringing the number first and the person second would have the
+//!     called party answer to silence and a ringing tone.
+//!
+//! **Every outcome is recorded.** The call's record is written whichever way it ended — refused by the
+//! outbound flow, a bot that could not be reached, a far end that refused it or never answered — under the id
+//! the request was answered with, naming the token and the trunk. Nothing is left up: every path that placed
+//! a leg hangs it up or watches it end.
+//!
+//! **A call placed here is owned by its channel id**, which this side chooses and prefixes with
+//! [`CHANNEL_PREFIX`]. That is how a channel siphon-sip hands back after a reconnect is told from a call that
+//! arrived over SIP: one of ours whose task is still running is given back to it ([`Reattachments`]), and one
+//! this process no longer knows — it restarted, and the task with the call's state went with it — is hung up
+//! rather than refused, since a call this side placed is owed a BYE or a CANCEL, never a response.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use siphon_control_client::proto::sip::SipEvent;
+use siphon_control_client::sip::{AorRing, OriginateMedia, OriginateOptions};
+use siphon_control_client::{Call, SipClient};
+use siphon_pbx_core::TenantId;
+use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
+use siphon_pbx_core::calls::{CallRecord, LegEnd, LegOutcome, LegRecord, Origination};
+use siphon_pbx_core::originate::{Destination, Limits, Originate, Permit, Refusal, Request};
+use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, VOICE_BOT_PROFILE};
+use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, VoiceReport};
+use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
+use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
+use siphon_pbx_flow::model::{CallerId, FlowDirection};
+use siphon_pbx_flow::numbers;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::actor::{CallInput, Services};
+use crate::clock::Clock;
+use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError, WhenAnswered};
+use crate::history::CallHistory;
+use crate::live::{LiveCall, input_for, verb_error};
+use crate::resolve::FlowResolver;
+
+/// What every channel this side places is named with, so a channel siphon-sip hands back after a reconnect
+/// can be told from a call that arrived over SIP.
+pub const CHANNEL_PREFIX: &str = "pbx-originate-";
+
+/// How long an extension's phones ring before the call is given up on, when the program did not say.
+const EXTENSION_RING_SECS: u64 = 30;
+
+/// How long a bot may hold a call placed here, at most. The longest a flow's voice block may wait for its
+/// bot, for the same reason: a bot that never reports is a call left up with nobody deciding anything, and
+/// on a call the organisation pays for that is a bill with no end.
+const CONVERSATION_SECS: u64 = siphon_pbx_flow::validate::MAX_VOICE_SECS as u64;
+
+/// How long a call whose control connection dropped waits to be handed back on the next one before it is
+/// written off. siphon-sip holds an application's channels for its reattach grace (rendered at 10 s), so a
+/// little more than that: past it siphon-sip has ended the call itself.
+const REATTACH_GRACE: Duration = Duration::from_secs(15);
+
+/// How many events may wait for a placed call's driver.
+const EVENT_DEPTH: usize = 64;
+
+/// Sixteen random bytes name a voice session, as they do for a flow's voice block.
+const SESSION_TOKEN_BYTES: usize = 16;
+
+/// Who `originate` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// One URI, sent to the trunk's next hop.
+    Uri(String),
+    /// Every phone registered at an address-of-record, over the flow each registered on.
+    Aor(String),
+}
+
+/// One `originate`, as this side asks for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub channel: String,
+    pub target: Target,
+    /// The media profile the anchored leg is answered with.
+    pub profile: &'static str,
+    /// The bot the engine dials when the leg answers.
+    pub ws_uri: Option<String>,
+    pub from: Option<String>,
+    pub from_display: Option<String>,
+    pub p_asserted_identity: Option<String>,
+    pub next_hop: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub timeout_secs: u64,
+}
+
+/// What a placed call says about itself, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// Something the flow's own actor would hear too, read by the same mapping (`live::input_for`).
+    Input(CallInput),
+    /// The call is over, with siphon-sip's reason and, for one that was never answered, the final response
+    /// that ended it.
+    Ended { reason: String, code: Option<u16> },
+    /// The control connection the call was placed on is gone, so nothing more will be heard on it. The call
+    /// itself may still be up, and is handed back on the next connection if it is.
+    Lost,
+}
+
+/// A call `originate` placed: what to do to it, and what it says.
+pub struct Placed {
+    pub control: Box<dyn CallControl>,
+    pub events: mpsc::Receiver<Heard>,
+    pub sip_call_id: String,
+}
+
+impl std::fmt::Debug for Placed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Placed")
+            .field("sip_call_id", &self.sip_call_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An `originate`'s outcome, once its reply has arrived.
+pub type PlaceFuture<'a> = Pin<Box<dyn Future<Output = Result<Placed, VerbError>> + Send + 'a>>;
+
+/// What places calls: the control plane, or a test's own fake.
+pub trait Placer: Send + Sync + 'static {
+    /// Whether a call could be placed now: whether the control plane is connected.
+    fn connected(&self) -> bool;
+    fn place(&self, placement: Placement) -> PlaceFuture<'_>;
+}
+
+/// The control-plane connection this process holds now, if it holds one. Set by the supervisor as it
+/// connects and cleared as the connection ends.
+#[derive(Default)]
+pub struct ControlSlot {
+    client: RwLock<Option<Arc<SipClient>>>,
+}
+
+impl ControlSlot {
+    pub fn set(&self, client: Option<Arc<SipClient>>) {
+        *self.client.write().unwrap_or_else(PoisonError::into_inner) = client;
+    }
+
+    fn get(&self) -> Option<Arc<SipClient>> {
+        self.client
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Places calls on the control plane this process is connected to.
+pub struct LivePlacer {
+    slot: Arc<ControlSlot>,
+}
+
+impl LivePlacer {
+    pub fn new(slot: Arc<ControlSlot>) -> Self {
+        Self { slot }
+    }
+}
+
+impl Placer for LivePlacer {
+    fn connected(&self) -> bool {
+        self.slot.get().is_some()
+    }
+
+    fn place(&self, placement: Placement) -> PlaceFuture<'_> {
+        Box::pin(async move {
+            let client = self
+                .slot
+                .get()
+                .ok_or_else(|| VerbError::Connection("not connected".to_owned()))?;
+            let media = OriginateMedia::Anchor {
+                profile: Some(placement.profile.to_owned()),
+                ws_uri: placement.ws_uri.clone(),
+            };
+            let options = OriginateOptions {
+                from: placement.from.clone(),
+                from_display: placement.from_display.clone(),
+                to_display: None,
+                next_hop: placement.next_hop.clone(),
+                p_asserted_identity: placement.p_asserted_identity.clone(),
+                privacy: None,
+                headers: placement.headers.clone(),
+                timeout: Some(placement.timeout_secs),
+                // A call this side placed is not one siphon-sip should keep without its owner: past the
+                // reattach grace nothing drives it, so it is ended rather than left up for nobody.
+                on_lost: Some("hangup".to_owned()),
+                vars: Vec::new(),
+                session_timer: None,
+            };
+            let call = match &placement.target {
+                Target::Uri(uri) => client
+                    .originate(&placement.channel, uri, media, options)
+                    .await
+                    .map_err(verb_error)?,
+                Target::Aor(aor) => {
+                    client
+                        .originate_aor(&placement.channel, aor, media, options, AorRing::default())
+                        .await
+                        .map_err(verb_error)?
+                        .call
+                }
+            };
+            Ok(adopt(call))
+        })
+    }
+}
+
+/// A placed call the SDK handed back, as this module drives it: its verbs, and its events read by the same
+/// mapping a handed-over call's are.
+pub fn adopt(call: Call) -> Placed {
+    let sip_call_id = call.sip_call_id().unwrap_or_default().to_owned();
+    let (sender, events) = mpsc::channel(EVENT_DEPTH);
+    let pumped = call.clone();
+    tokio::spawn(async move {
+        while let Some(event) = pumped.next_event().await {
+            let heard = heard_of(&event, pumped.channel_id());
+            let ended = matches!(heard, Some(Heard::Ended { .. }));
+            if let Some(heard) = heard
+                && sender.send(heard).await.is_err()
+            {
+                return;
+            }
+            if ended {
+                return;
+            }
+        }
+        // The stream closed without the call's end: the connection is gone, not the call.
+        let _ = sender.send(Heard::Lost).await;
+    });
+    Placed {
+        control: Box::new(LiveCall::new(call)),
+        events,
+        sip_call_id,
+    }
+}
+
+/// What one event of a placed call means to its driver, or `None` when it means nothing.
+///
+/// The call's end carries what a handed-over call's does not need: the final response a call that was never
+/// answered was refused with (`StasisEnd {reason, code, response}`), which is how a busy number is told
+/// from one that rang out. Everything else is read by the very mapping a handed-over call's events are, so
+/// a placed call cannot come to hear a different call from the one the flows hear.
+pub(crate) fn heard_of(event: &siphon_control_client::CallEvent, channel: &str) -> Option<Heard> {
+    if event.kind == SipEvent::StasisEnd {
+        return Some(Heard::Ended {
+            reason: event
+                .payload
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            code: event
+                .payload
+                .get("code")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok()),
+        });
+    }
+    input_for(event, channel).map(Heard::Input)
+}
+
+/// The channels this process placed and is still driving, so one siphon-sip hands back after a reconnect
+/// reaches the task that owns it.
+#[derive(Default)]
+pub struct Reattachments {
+    state: Mutex<ReattachState>,
+}
+
+#[derive(Default)]
+struct ReattachState {
+    /// Every channel a driver owns now.
+    live: HashSet<String>,
+    /// A channel handed back before its driver noticed it had lost the old one.
+    early: HashMap<String, Placed>,
+    /// A driver waiting for its channel to be handed back.
+    waiting: HashMap<String, oneshot::Sender<Placed>>,
+}
+
+impl Reattachments {
+    /// Whether `channel` is one this side would have placed.
+    pub fn is_ours(channel: &str) -> bool {
+        channel.starts_with(CHANNEL_PREFIX)
+    }
+
+    fn own(&self, channel: &str) {
+        self.lock().live.insert(channel.to_owned());
+    }
+
+    fn release(&self, channel: &str) {
+        let mut state = self.lock();
+        state.live.remove(channel);
+        state.early.remove(channel);
+        state.waiting.remove(channel);
+    }
+
+    /// Hand a channel siphon-sip gave back to the driver that owns it. `Err` with the call when no driver
+    /// does: this process placed it before it restarted, so nothing here knows what it was for.
+    pub fn deliver(&self, channel: &str, placed: Placed) -> Result<(), Placed> {
+        let mut state = self.lock();
+        if !state.live.contains(channel) {
+            return Err(placed);
+        }
+        match state.waiting.remove(channel) {
+            Some(waiting) => waiting.send(placed),
+            None => {
+                state.early.insert(channel.to_owned(), placed);
+                Ok(())
+            }
+        }
+    }
+
+    /// Wait for `channel` to be handed back, for at most `grace`.
+    async fn wait(&self, channel: &str, grace: Duration) -> Option<Placed> {
+        let receiver = {
+            let mut state = self.lock();
+            if let Some(placed) = state.early.remove(channel) {
+                return Some(placed);
+            }
+            let (sender, receiver) = oneshot::channel();
+            state.waiting.insert(channel.to_owned(), sender);
+            receiver
+        };
+        let handed_back = tokio::time::timeout(grace, receiver).await.ok()?.ok();
+        self.lock().waiting.remove(channel);
+        handed_back
+    }
+
+    /// How many channels are owned now. The leak test's measure.
+    pub fn live(&self) -> usize {
+        let state = self.lock();
+        state.live.len() + state.early.len() + state.waiting.len()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReattachState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Places the calls API tokens ask for, within each organisation's limits.
+#[derive(Clone)]
+pub struct Originator {
+    context: Arc<Context>,
+    limits: Arc<Limits>,
+    in_progress: Arc<Mutex<HashMap<String, TenantId>>>,
+}
+
+/// The parts of a call's [`Services`] a placed call uses: where its routing comes from, where its record
+/// goes, the clock, and the voice sessions a bot reads its brief from.
+#[derive(Clone)]
+pub struct Facilities {
+    pub resolver: Arc<dyn FlowResolver>,
+    pub history: Arc<dyn CallHistory>,
+    pub clock: Arc<dyn Clock>,
+    pub voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
+}
+
+impl From<&Services> for Facilities {
+    fn from(services: &Services) -> Self {
+        Self {
+            resolver: Arc::clone(&services.resolver),
+            history: Arc::clone(&services.history),
+            clock: Arc::clone(&services.clock),
+            voice_sessions: Arc::clone(&services.voice_sessions),
+        }
+    }
+}
+
+/// What a placed call's driver needs.
+pub struct Context {
+    pub services: Facilities,
+    pub placer: Arc<dyn Placer>,
+    pub reattachments: Arc<Reattachments>,
+    /// How long a call whose connection dropped waits to be handed back.
+    pub grace: Duration,
+}
+
+impl Originator {
+    pub fn new(
+        services: Facilities,
+        placer: Arc<dyn Placer>,
+        reattachments: Arc<Reattachments>,
+        limits: Arc<Limits>,
+    ) -> Self {
+        Self {
+            context: Arc::new(Context {
+                services,
+                placer,
+                reattachments,
+                grace: REATTACH_GRACE,
+            }),
+            limits,
+            in_progress: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Hand a channel siphon-sip gave back on a new connection to the call that owns it, or end it.
+    ///
+    /// A channel this side placed and no task here owns any more is one this process placed before it
+    /// restarted: everything it was for — the bot's session, the token that asked, what the call had done
+    /// so far — went with the process, so it is ended rather than driven blind. Ended with the verb a call
+    /// this side placed is owed, a hang-up (a BYE, or a CANCEL while it rings), never a response: siphon is
+    /// the caller on that dialog, and a caller answers nothing.
+    pub async fn reattached(&self, call: Call) {
+        let channel = call.channel_id().to_owned();
+        self.hand_back(&channel, adopt(call)).await;
+    }
+
+    /// [`Self::reattached`], past reading the SDK's call.
+    async fn hand_back(&self, channel: &str, placed: Placed) {
+        if let Err(orphan) = self.context.reattachments.deliver(channel, placed) {
+            tracing::error!(
+                channel,
+                sip_call_id = orphan.sip_call_id,
+                "siphon-sip handed back a call this PBX placed before it restarted, and nothing here knows \
+                 what it was for any more; hanging it up"
+            );
+            if let Err(error) = orphan.control.hangup().await {
+                tracing::warn!(channel, %error, "the orphaned call could not be hung up");
+            }
+        } else {
+            tracing::info!(
+                channel,
+                "a call this PBX placed was handed back on the new control connection and carries on"
+            );
+        }
+    }
+
+    /// How many calls are being driven now. The leak test's measure.
+    pub fn live(&self) -> usize {
+        self.in_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Originate for Originator {
+    fn place(&self, request: Request) -> Result<(), Refusal> {
+        if !self.context.placer.connected() {
+            return Err(Refusal::NotConnected);
+        }
+        let permit = self.limits.admit(&request.tenant, Instant::now())?;
+        self.in_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(request.call_id.clone(), request.tenant.clone());
+        let context = Arc::clone(&self.context);
+        let in_progress = Arc::clone(&self.in_progress);
+        tokio::spawn(async move {
+            let call_id = request.call_id.clone();
+            drive(request, &context, permit).await;
+            in_progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&call_id);
+        });
+        Ok(())
+    }
+
+    fn in_progress(&self, tenant: &TenantId, call_id: &str) -> bool {
+        self.in_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(call_id)
+            .is_some_and(|owner| owner == tenant)
+    }
+}
+
+/// How a placed call ended, as its record says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ending {
+    outcome: Outcome,
+    /// The far end's final response, where one was given.
+    final_code: Option<u16>,
+}
+
+impl Ending {
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            outcome: Outcome::FlowError {
+                node: None,
+                message: message.into(),
+            },
+            final_code: None,
+        }
+    }
+}
+
+/// Where the outbound flow sends the number.
+struct Routing {
+    /// Each trunk the flow names that still exists, in the flow's order, with the leg it is reached by.
+    legs: Vec<(TrunkId, OutboundLeg)>,
+    /// The number as the flow wrote it for the carrier.
+    number: String,
+    caller_id: CallerId,
+    ring_secs: u64,
+}
+
+/// The final responses that move a call on to the next trunk.
+///
+/// **The same set a phone's own call out moves on for**, so a call placed through the API and one a phone
+/// dials hunt down the outbound flow's trunks alike. A phone's call out is one sequential `dial` across those
+/// trunks, which siphon-sip runs as a failover sequence on its default reroute causes
+/// (`lcr::default_reroute_causes`, siphon-sip 1.14.0; this deployment renders no `lcr.reroute_causes`):
+/// a carrier down or out of circuits, or a request that timed out. A definitive answer — busy, declined,
+/// not found, temporarily unavailable, a 6xx — is the callee's, and is not retried through another carrier.
+const REROUTE_CODES: [u16; 5] = [408, 500, 502, 503, 504];
+
+/// Whether a call that ended with `code` on one trunk is worth trying the next for. `None` is a trunk the
+/// call could not be placed on at all, which siphon-sip's hunt skips too.
+fn worth_another_trunk(code: Option<u16>) -> bool {
+    code.is_none_or(|code| REROUTE_CODES.contains(&code))
+}
+
+/// siphon-sip's reason on the end of an originated call whose ring timeout ran out.
+const RING_TIMEOUT: &str = "ring timeout";
+
+/// siphon-sip's reason on the end of an originated call the far end answered and the media engine could not
+/// take: for a call to a bot, the engine could not reach the bot. The call is ACKed and released at once.
+const MEDIA_FAILED: &str = "media_failed";
+
+/// The code an unanswered call is recorded with: 408 Request Timeout, which is what a ring that runs out is
+/// rather than the 487 its CANCEL draws.
+const NO_ANSWER: u16 = 408;
+
+/// One placed call, from the request to its record.
+struct Run<'a> {
+    context: &'a Context,
+    request: &'a Request,
+    started_at: jiff::Timestamp,
+    trace: Vec<TraceEntry>,
+    legs: Vec<LegRecord>,
+    /// The trunk the call left through, or was last tried on.
+    trunk: Option<TrunkId>,
+    /// The Call-ID the record is filed under: the leg that reached the far end, or the channel when none did.
+    sip_call_id: String,
+    flow_id: Option<siphon_pbx_core::FlowId>,
+    version: i32,
+    caller_number: String,
+    caller_extension: Option<ExtensionId>,
+    attempt: u32,
+}
+
+/// Drive one call from its request to its record.
+async fn drive(request: Request, context: &Context, permit: Permit) {
+    let mut run = Run {
+        context,
+        request: &request,
+        started_at: context.services.clock.now(),
+        trace: Vec::new(),
+        legs: Vec::new(),
+        trunk: None,
+        sip_call_id: format!("{CHANNEL_PREFIX}{}", request.call_id),
+        flow_id: None,
+        version: 0,
+        caller_number: String::new(),
+        caller_extension: None,
+        attempt: 0,
+    };
+    run.note(format!(
+        "placed because the API token \u{201c}{}\u{201d} asked for a call to {}",
+        request.token.name, request.to
+    ));
+    let ending = match &request.destination {
+        Destination::VoiceBot { bot, instructions } => {
+            run.note(format!("the voice bot {bot} takes it once it is answered"));
+            run.hand_to_a_bot(bot, instructions).await
+        }
+        Destination::Extension { number } => {
+            run.note(format!(
+                "extension {number} is rung first, and the number once it answers"
+            ));
+            run.ring_the_extension_first(number).await
+        }
+    };
+    // The call's place under the organisation's cap is given back the moment it is over, before the record
+    // is written: a slow database must not hold the organisation's next call out.
+    drop(permit);
+    run.record(ending).await;
+}
+
+impl Run<'_> {
+    fn now(&self) -> jiff::Timestamp {
+        self.context.services.clock.now()
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        let at = self.now();
+        self.trace.push(TraceEntry {
+            at,
+            node: None,
+            step: Step::Note { text: text.into() },
+        });
+    }
+
+    fn tenant(&self) -> &TenantId {
+        &self.request.tenant
+    }
+
+    fn next_channel(&mut self) -> String {
+        self.attempt += 1;
+        format!("{CHANNEL_PREFIX}{}-{}", self.request.call_id, self.attempt)
+    }
+
+    /// Where the organisation's outbound flow sends the number, for a call whose caller is `caller_number`.
+    async fn route(&mut self, caller_number: &str) -> Result<Routing, Ending> {
+        let services = &self.context.services;
+        let now = self.now();
+        let flow = match services.resolver.outbound_flow(self.tenant(), now).await {
+            Ok(Some(flow)) => flow,
+            Ok(None) => {
+                return Err(Ending::failed(
+                    "the organisation has no published outbound flow, so it places no calls out",
+                ));
+            }
+            Err(error) => {
+                tracing::error!(organisation = %self.tenant(), %error, "the outbound flow could not be read to place a call");
+                return Err(Ending::failed(format!(
+                    "the organisation's outbound flow could not be read: {error}"
+                )));
+            }
+        };
+        self.flow_id = Some(flow.flow_id.clone());
+        self.version = flow.version;
+        // Refused before the flow is asked, whatever the flow would do: a program placing a call to the
+        // emergency services, on a line a person may then not be on, is not something any flow should be
+        // able to permit.
+        if let Some(plan) =
+            siphon_pbx_flow::directory::Directory::number_plan(flow.directory.as_ref())
+            && numbers::read(plan, &self.request.to).destination == numbers::Destination::Emergency
+        {
+            return Err(Ending::failed(
+                "a call placed through the API may not reach the emergency services",
+            ));
+        }
+        let (trunks, number, caller_id, ring_secs) =
+            match crate::transfer_route::route_a_transfer_out(
+                &flow.flow,
+                flow.directory.as_ref(),
+                &self.request.to,
+                caller_number,
+                now,
+            ) {
+                crate::transfer_route::Routed::OutThroughTrunks {
+                    trunks,
+                    number,
+                    caller_id,
+                    ring_secs,
+                } => (trunks, number, caller_id, ring_secs),
+                crate::transfer_route::Routed::NotPlaced { why } => {
+                    return Err(Ending::failed(why));
+                }
+            };
+        let local_domain = services
+            .resolver
+            .sip_domain(self.tenant())
+            .await
+            .ok()
+            .flatten();
+        let mut legs = Vec::new();
+        for trunk in &trunks {
+            match services
+                .resolver
+                .trunk_route(self.tenant(), trunk.as_str())
+                .await
+            {
+                Ok(Some(route)) => legs.push((
+                    trunk.clone(),
+                    crate::actor::outbound_leg(
+                        &number,
+                        route,
+                        &caller_id,
+                        caller_number,
+                        local_domain.as_deref(),
+                    ),
+                )),
+                Ok(None) => tracing::warn!(
+                    organisation = %self.tenant(),
+                    trunk = trunk.as_str(),
+                    "the outbound flow names a trunk that no longer exists; skipping it"
+                ),
+                Err(error) => tracing::error!(
+                    organisation = %self.tenant(),
+                    trunk = trunk.as_str(),
+                    %error,
+                    "a trunk could not be looked up to place a call"
+                ),
+            }
+        }
+        if legs.is_empty() {
+            return Err(Ending::failed(
+                "no trunk the organisation's outbound flow names can be reached",
+            ));
+        }
+        self.note(format!(
+            "the outbound flow sends it to {number} through {} trunk(s)",
+            legs.len()
+        ));
+        Ok(Routing {
+            legs,
+            number,
+            caller_id,
+            ring_secs: u64::from(ring_secs).max(1),
+        })
+    }
+
+    /// Call the number and hand it to the bot once it answers.
+    async fn hand_to_a_bot(
+        &mut self,
+        bot: &siphon_pbx_core::VoiceBotId,
+        instructions: &str,
+    ) -> Ending {
+        let routing = match self.route("").await {
+            Ok(routing) => routing,
+            Err(ending) => return ending,
+        };
+        let services = &self.context.services;
+        let reached = match services
+            .resolver
+            .voice_bot(self.tenant(), bot.as_str())
+            .await
+        {
+            Ok(Some(reached)) => reached,
+            Ok(None) => return Ending::failed("the voice bot is not one of the organisation's"),
+            Err(error) => {
+                return Ending::failed(format!(
+                    "the voice bot's address could not be read: {error}"
+                ));
+            }
+        };
+        let owner = SessionOwner {
+            tenant: self.tenant().clone(),
+            bot: bot.clone(),
+        };
+        let mut last = Ending::failed("no trunk could place the call");
+        for (trunk, leg) in &routing.legs {
+            self.trunk = Some(trunk.clone());
+            let context = match reached.context {
+                BotContext::None => None,
+                level => {
+                    let facts = CallFacts {
+                        request_uri: leg.uri.clone(),
+                        called_number: Some(routing.number.clone()),
+                        caller_number: presented_user(leg).unwrap_or_default(),
+                        caller_name: String::new(),
+                        caller_withheld: routing.caller_id == CallerId::Withheld,
+                        direction: Some(FlowDirection::Outbound),
+                    };
+                    match services
+                        .resolver
+                        .context_sources(self.tenant(), None, self.now())
+                        .await
+                    {
+                        Ok(sources) => call_context::build(level, &facts, sources),
+                        Err(error) => {
+                            return Ending::failed(format!(
+                                "what the voice bot is to be told about the call could not be read: {error}"
+                            ));
+                        }
+                    }
+                }
+            };
+            let token = match siphon_pbx_core::password::random_hex(SESSION_TOKEN_BYTES) {
+                Ok(token) => SessionToken::new(token),
+                Err(error) => {
+                    return Ending::failed(format!("a voice session could not be opened: {error}"));
+                }
+            };
+            let brief = SessionBrief {
+                // Named once siphon-sip has placed the call and said what its Call-ID is.
+                call_id: String::new(),
+                instructions: instructions.to_owned(),
+                options: Vec::new(),
+                deadline_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
+                context,
+            };
+            let mut reports = services.voice_sessions.open(token.clone(), &owner, brief);
+            let channel = self.next_channel();
+            let placement = Placement {
+                channel: channel.clone(),
+                target: Target::Uri(leg.uri.clone()),
+                profile: VOICE_BOT_PROFILE,
+                ws_uri: Some(reached.endpoint.for_call(token.as_str())),
+                from: leg.from.clone(),
+                from_display: None,
+                p_asserted_identity: leg.p_asserted_identity.clone(),
+                next_hop: Some(leg.next_hop.clone()),
+                headers: leg.headers.clone(),
+                timeout_secs: routing.ring_secs,
+            };
+            let attempt = self
+                .attempt_with_a_bot(placement, &token, &mut reports, &routing.number)
+                .await;
+            services.voice_sessions.close(&token);
+            match attempt {
+                Attempt::Over(ending) => return ending,
+                Attempt::NextTrunk(ending) => {
+                    self.note(format!(
+                        "trunk {} did not take the call ({}); a phone's call out would move on, and so does this",
+                        trunk,
+                        ending
+                            .final_code
+                            .map_or_else(|| "no response".to_owned(), |code| code.to_string())
+                    ));
+                    last = ending;
+                }
+            }
+        }
+        last
+    }
+
+    /// One `originate` through one trunk, with the bot named on it, followed to its end.
+    async fn attempt_with_a_bot(
+        &mut self,
+        placement: Placement,
+        token: &SessionToken,
+        reports: &mut mpsc::Receiver<VoiceReport>,
+        number: &str,
+    ) -> Attempt {
+        let channel = placement.channel.clone();
+        let target = match &placement.target {
+            Target::Uri(uri) | Target::Aor(uri) => uri.clone(),
+        };
+        self.context.reattachments.own(&channel);
+        let placed = self.context.placer.place(placement).await;
+        let mut placed = match placed {
+            Ok(placed) => placed,
+            Err(error) => {
+                self.context.reattachments.release(&channel);
+                tracing::warn!(channel, %error, "the call could not be placed through this trunk");
+                self.leg_tried(&channel, &target, LegOutcome::Unsent, None);
+                return Attempt::NextTrunk(Ending {
+                    outcome: Outcome::FlowError {
+                        node: None,
+                        message: format!("the call could not be placed: {error}"),
+                    },
+                    final_code: None,
+                });
+            }
+        };
+        self.sip_call_id.clone_from(&placed.sip_call_id);
+        self.context
+            .services
+            .voice_sessions
+            .name_call(token, &placed.sip_call_id);
+        let leg_started = self.now();
+        let mut answered = false;
+        let mut reports_open = true;
+        let deadline = tokio::time::sleep(Duration::from_secs(CONVERSATION_SECS));
+        tokio::pin!(deadline);
+        let ending = loop {
+            tokio::select! {
+                heard = placed.events.recv() => match heard {
+                    Some(Heard::Input(CallInput::RingAnswered)) => {
+                        if !answered {
+                            answered = true;
+                            self.note(format!("{number} answered, and the voice bot has the call"));
+                        }
+                    }
+                    Some(Heard::Input(CallInput::VoiceBotAttached { sample_rate, .. })) => {
+                        tracing::info!(channel, sample_rate, "the media engine opened the voice bot's socket on a call placed through the API");
+                    }
+                    Some(Heard::Input(CallInput::VoiceBotGone { reason })) => {
+                        self.note(format!("the voice bot went away: {reason}"));
+                        hang_up(placed.control.as_ref(), &channel).await;
+                        break Ending::failed(format!("the voice bot went away: {reason}"));
+                    }
+                    Some(Heard::Input(_)) => {}
+                    Some(Heard::Ended { reason, code }) => {
+                        self.context.reattachments.release(&channel);
+                        if answered {
+                            self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Answered, Some(200));
+                            self.note(format!("the call ended ({reason})"));
+                            break Ending { outcome: Outcome::DialledOut { number: number.to_owned() }, final_code: Some(200) };
+                        }
+                        if reason == MEDIA_FAILED {
+                            // The far end answered and the engine could not take the call into the bot, so
+                            // siphon-sip released it: the bot was unavailable, and the number did not refuse.
+                            self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Answered, code);
+                            self.note(format!("{number} answered and the voice bot could not be given the call"));
+                            break Ending { outcome: Outcome::FlowError { node: None, message: "the call was answered and the voice bot could not be reached".to_owned() }, final_code: code };
+                        }
+                        if reason == RING_TIMEOUT {
+                            self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Timeout, code);
+                            self.note(format!("{number} did not answer"));
+                            // A phone's call out moves on at its ring timeout too: siphon-sip's sequential hunt
+                            // maps it to 408, which is one of its reroute causes.
+                            return Attempt::NextTrunk(Ending { outcome: Outcome::Relayed { number: number.to_owned(), code: NO_ANSWER }, final_code: Some(NO_ANSWER) });
+                        }
+                        self.leg_ended(&placed.sip_call_id, &channel, &target, leg_started, LegOutcome::Rejected, code);
+                        let ending = Ending {
+                            outcome: code.map_or_else(
+                                || Outcome::FlowError { node: None, message: format!("the call ended before it was answered ({reason})") },
+                                |code| Outcome::Relayed { number: number.to_owned(), code },
+                            ),
+                            final_code: code,
+                        };
+                        if worth_another_trunk(code) {
+                            return Attempt::NextTrunk(ending);
+                        }
+                        self.note(format!("{number} refused the call ({})", code.map_or_else(|| reason.clone(), |code| code.to_string())));
+                        break ending;
+                    }
+                    Some(Heard::Lost) | None => match self.context.reattachments.wait(&channel, self.context.grace).await {
+                        Some(handed_back) => {
+                            self.note("the control connection dropped, and the call was handed back on the next one");
+                            placed = handed_back;
+                        }
+                        None => {
+                            self.context.reattachments.release(&channel);
+                            break Ending::failed("the control connection was lost and the call was not handed back");
+                        }
+                    },
+                },
+                report = reports.recv(), if reports_open => match report {
+                    Some(VoiceReport::Finished) => {
+                        self.note("the voice bot finished the conversation");
+                        hang_up(placed.control.as_ref(), &channel).await;
+                        break self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
+                    }
+                    Some(VoiceReport::Chose { option }) => {
+                        // A call placed through the API offers the bot no options, so nothing can be routed on
+                        // one. Taken as the conversation being over, which is what a bot that chose has said.
+                        self.note(format!("the voice bot reported \u{201c}{option}\u{201d}, which a call placed through the API has nowhere to route; the conversation is over"));
+                        hang_up(placed.control.as_ref(), &channel).await;
+                        break self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
+                    }
+                    Some(VoiceReport::Failed { reason }) => {
+                        self.note(format!("the voice bot could not serve the call: {reason}"));
+                        hang_up(placed.control.as_ref(), &channel).await;
+                        let _ = self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
+                        break Ending { outcome: Outcome::FlowError { node: None, message: format!("the voice bot could not serve the call: {reason}") }, final_code: answered.then_some(200) };
+                    }
+                    // The session is closed only by this driver, so this does not happen. If it does, the bot
+                    // can no longer report and the call's own end, or the conversation's limit, ends it.
+                    None => reports_open = false,
+                },
+                () = &mut deadline => {
+                    self.note("the conversation reached the longest a bot may hold a call placed through the API");
+                    hang_up(placed.control.as_ref(), &channel).await;
+                    break self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
+                }
+            }
+        };
+        self.context.reattachments.release(&channel);
+        Attempt::Over(ending)
+    }
+
+    /// After hanging a call up, wait for siphon-sip to say it is over, so the record holds its end.
+    async fn wait_for_the_end(
+        &mut self,
+        placed: &mut Placed,
+        channel: &str,
+        target: &str,
+        leg_started: jiff::Timestamp,
+        number: &str,
+    ) -> Ending {
+        let answered_ending = Ending {
+            outcome: Outcome::DialledOut {
+                number: number.to_owned(),
+            },
+            final_code: Some(200),
+        };
+        // Bounded: a hang-up is answered by the call's end within moments, and one that never comes must
+        // not hold the organisation's record back for ever.
+        let over = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(heard) = placed.events.recv().await {
+                if matches!(heard, Heard::Ended { .. } | Heard::Lost) {
+                    return;
+                }
+            }
+        })
+        .await;
+        if over.is_err() {
+            tracing::warn!(
+                channel,
+                "a call placed through the API was hung up and its end never arrived"
+            );
+        }
+        let sip_call_id = placed.sip_call_id.clone();
+        self.leg_ended(
+            &sip_call_id,
+            channel,
+            target,
+            leg_started,
+            LegOutcome::Answered,
+            Some(200),
+        );
+        answered_ending
+    }
+
+    /// Ring the extension, and dial the number onto it once it answers.
+    async fn ring_the_extension_first(&mut self, extension: &str) -> Ending {
+        let services = &self.context.services;
+        self.caller_extension = Some(ExtensionId::from(extension));
+        self.caller_number = extension.to_owned();
+        // Routed before anything rings, so a number the flow refuses rings nobody.
+        let routing = match self.route(extension).await {
+            Ok(routing) => routing,
+            Err(ending) => return ending,
+        };
+        let domain = match services.resolver.sip_domain(self.tenant()).await {
+            Ok(Some(domain)) => domain,
+            Ok(None) => {
+                return Ending::failed(
+                    "the organisation has no SIP domain, so its extensions cannot be rung",
+                );
+            }
+            Err(error) => {
+                return Ending::failed(format!(
+                    "the organisation's SIP domain could not be read: {error}"
+                ));
+            }
+        };
+        let aor = match services
+            .resolver
+            .registered_aor(self.tenant(), extension)
+            .await
+        {
+            Ok(Some(aor)) => aor,
+            Ok(None) => format!("sip:{extension}@{domain}"),
+            Err(error) => {
+                return Ending::failed(format!(
+                    "the extension's registration could not be read: {error}"
+                ));
+            }
+        };
+        let channel = self.next_channel();
+        // The phone is shown the number it is about to be put through to, at the organisation's own domain,
+        // so its display and its call log name the party rather than this PBX.
+        let shown = crate::control::PresentedCaller::at(&self.request.to, "", &domain);
+        let placement = Placement {
+            channel: channel.clone(),
+            target: Target::Aor(aor.clone()),
+            profile: PHONE_ANCHOR_PROFILE,
+            ws_uri: None,
+            from: shown.as_ref().map(|shown| shown.uri.clone()),
+            from_display: shown.map(|_| self.request.to.clone()),
+            p_asserted_identity: None,
+            next_hop: None,
+            headers: Vec::new(),
+            timeout_secs: EXTENSION_RING_SECS,
+        };
+        self.context.reattachments.own(&channel);
+        let mut placed = match self.context.placer.place(placement).await {
+            Ok(placed) => placed,
+            Err(VerbError::TargetNotFound(_)) => {
+                self.context.reattachments.release(&channel);
+                self.note(format!("extension {extension} has no phone registered"));
+                return Ending {
+                    outcome: Outcome::Relayed {
+                        number: extension.to_owned(),
+                        code: 480,
+                    },
+                    final_code: Some(480),
+                };
+            }
+            Err(error) => {
+                self.context.reattachments.release(&channel);
+                return Ending::failed(format!("the extension could not be rung: {error}"));
+            }
+        };
+        self.sip_call_id.clone_from(&placed.sip_call_id);
+        let ending = self
+            .extension_then_number(&mut placed, &channel, extension, &aor, &routing)
+            .await;
+        self.context.reattachments.release(&channel);
+        ending
+    }
+
+    async fn extension_then_number(
+        &mut self,
+        placed: &mut Placed,
+        channel: &str,
+        extension: &str,
+        aor: &str,
+        routing: &Routing,
+    ) -> Ending {
+        let number = routing.number.clone();
+        let mut extension_answered = false;
+        let mut number_answered = false;
+        let mut dialling = false;
+        // In the order the control plane named them, so the record reads in ring order.
+        let mut branches: Vec<LegRecord> = Vec::new();
+        let mut outside_failure: Option<Ending> = None;
+        loop {
+            let heard = match placed.events.recv().await {
+                Some(heard) => heard,
+                None => Heard::Lost,
+            };
+            match heard {
+                Heard::Input(CallInput::Branch(branch)) => {
+                    let outside = dialling;
+                    let started = self.now();
+                    let index = match branches.iter().position(|leg| leg.leg_id == branch.leg_id) {
+                        Some(index) => index,
+                        None => {
+                            branches.push(LegRecord {
+                                leg_id: branch.leg_id.clone(),
+                                sip_call_id: branch.sip_call_id.clone(),
+                                target: branch.target.clone(),
+                                aor: branch.aor.clone(),
+                                extension_number: (!outside).then(|| extension.to_owned()),
+                                started_at: started,
+                                ended: None,
+                            });
+                            branches.len() - 1
+                        }
+                    };
+                    let entry = &mut branches[index];
+                    if let Some(end) = &branch.ended
+                        && entry.ended.is_none()
+                    {
+                        entry.ended = Some(LegEnd {
+                            outcome: end.outcome,
+                            code: end.code,
+                            reason: end.reason.clone(),
+                            at: self.now(),
+                        });
+                        if end.outcome == LegOutcome::Answered {
+                            if outside {
+                                number_answered = true;
+                                self.trunk = routing
+                                    .legs
+                                    .iter()
+                                    .find(|(_, leg)| leg.uri == branch.target)
+                                    .or_else(|| routing.legs.first())
+                                    .map(|(trunk, _)| trunk.clone());
+                                self.note(format!(
+                                    "{number} answered and is connected to extension {extension}"
+                                ));
+                            } else if !extension_answered {
+                                extension_answered = true;
+                            }
+                        }
+                    }
+                }
+                Heard::Input(CallInput::RingAnswered) if !dialling => {
+                    extension_answered = true;
+                }
+                Heard::Input(
+                    failure @ (CallInput::RingBusy
+                    | CallInput::RingNoAnswer
+                    | CallInput::RingUnavailable { .. }),
+                ) if dialling => {
+                    let code = match failure {
+                        CallInput::RingBusy => 486,
+                        CallInput::RingNoAnswer => NO_ANSWER,
+                        CallInput::RingUnavailable { code } => code.unwrap_or(480),
+                        _ => 480,
+                    };
+                    self.note(format!(
+                        "{number} did not take the call ({code}); hanging up the extension"
+                    ));
+                    outside_failure = Some(Ending {
+                        outcome: Outcome::Relayed {
+                            number: number.clone(),
+                            code,
+                        },
+                        final_code: Some(code),
+                    });
+                    hang_up(placed.control.as_ref(), channel).await;
+                }
+                Heard::Input(_) => {}
+                Heard::Ended { reason, code } => {
+                    let at = self.now();
+                    for leg in &mut branches {
+                        if leg.ended.is_none() {
+                            leg.ended = Some(LegEnd {
+                                outcome: LegOutcome::Cancelled,
+                                code: None,
+                                reason: None,
+                                at,
+                            });
+                        }
+                    }
+                    self.legs.append(&mut branches);
+                    if number_answered {
+                        self.note(format!("the call ended ({reason})"));
+                        return Ending {
+                            outcome: Outcome::DialledOut { number },
+                            final_code: Some(200),
+                        };
+                    }
+                    if let Some(failure) = outside_failure {
+                        return failure;
+                    }
+                    if extension_answered {
+                        // The extension hung up while the number was still being dialled.
+                        self.note(format!(
+                            "extension {extension} hung up before {number} answered"
+                        ));
+                        return Ending {
+                            outcome: Outcome::CallerHungUp { node: None },
+                            final_code: None,
+                        };
+                    }
+                    let code = if reason == RING_TIMEOUT {
+                        NO_ANSWER
+                    } else {
+                        code.unwrap_or(480)
+                    };
+                    self.note(format!(
+                        "extension {extension} did not take the call ({code})"
+                    ));
+                    return Ending {
+                        outcome: Outcome::Relayed {
+                            number: extension.to_owned(),
+                            code,
+                        },
+                        final_code: Some(code),
+                    };
+                }
+                Heard::Lost => match self
+                    .context
+                    .reattachments
+                    .wait(channel, self.context.grace)
+                    .await
+                {
+                    Some(handed_back) => {
+                        self.note("the control connection dropped, and the call was handed back on the next one");
+                        *placed = handed_back;
+                        continue;
+                    }
+                    None => {
+                        return Ending::failed(
+                            "the control connection was lost and the call was not handed back",
+                        );
+                    }
+                },
+            }
+            if extension_answered && !dialling {
+                dialling = true;
+                self.note(format!(
+                    "extension {extension} answered ({aor}); dialling {number}"
+                ));
+                let legs: Vec<OutboundLeg> =
+                    routing.legs.iter().map(|(_, leg)| leg.clone()).collect();
+                self.trunk = routing.legs.first().map(|(trunk, _)| trunk.clone());
+                if let Err(error) = placed
+                    .control
+                    .dial_out(
+                        legs,
+                        CallerOrigin::RegisteredPhone,
+                        routing.ring_secs * 1000,
+                        WhenAnswered::BridgeOntoTheCallersAnchor,
+                    )
+                    .await
+                {
+                    self.note(format!("{number} could not be dialled: {error}"));
+                    outside_failure = Some(Ending::failed(format!(
+                        "the number could not be dialled: {error}"
+                    )));
+                    hang_up(placed.control.as_ref(), channel).await;
+                }
+            }
+        }
+    }
+
+    /// Keep a leg this driver placed through a trunk.
+    fn leg_ended(
+        &mut self,
+        sip_call_id: &str,
+        channel: &str,
+        target: &str,
+        started_at: jiff::Timestamp,
+        outcome: LegOutcome,
+        code: Option<u16>,
+    ) {
+        let at = self.now();
+        self.legs.push(LegRecord {
+            leg_id: channel.to_owned(),
+            sip_call_id: sip_call_id.to_owned(),
+            target: target.to_owned(),
+            aor: None,
+            extension_number: None,
+            started_at,
+            ended: Some(LegEnd {
+                outcome,
+                code,
+                reason: None,
+                at: at.max(started_at),
+            }),
+        });
+    }
+
+    /// A trunk `originate` refused before anything went on the wire.
+    fn leg_tried(&mut self, channel: &str, target: &str, outcome: LegOutcome, code: Option<u16>) {
+        let now = self.now();
+        self.leg_ended(channel, channel, target, now, outcome, code);
+    }
+
+    async fn record(mut self, ending: Ending) {
+        let services = &self.context.services;
+        let ended_at = self.now().max(self.started_at);
+        match &ending.outcome {
+            Outcome::FlowError { message, .. } => tracing::warn!(
+                call_id = self.request.call_id,
+                organisation = %self.request.tenant,
+                message,
+                "a call placed through the API did not go through"
+            ),
+            other => tracing::info!(
+                call_id = self.request.call_id,
+                organisation = %self.request.tenant,
+                outcome = ?other,
+                "a call placed through the API ended"
+            ),
+        }
+        self.trace.push(TraceEntry {
+            at: ended_at,
+            node: None,
+            step: Step::Finished {
+                outcome: ending.outcome.clone(),
+            },
+        });
+        let record = CallRecord {
+            tenant: self.request.tenant.clone(),
+            sip_call_id: self.sip_call_id.clone(),
+            dialled_number: self.request.to.clone(),
+            caller_number: self.caller_number.clone(),
+            caller_name: String::new(),
+            caller_extension: self.caller_extension.clone(),
+            flow_id: self.flow_id.clone(),
+            flow_version: self.version,
+            started_at: self.started_at,
+            ended_at,
+            final_code: ending.final_code,
+            outcome: ending.outcome,
+            trace: std::mem::take(&mut self.trace),
+            legs: std::mem::take(&mut self.legs),
+        };
+        let origination = Origination {
+            id: self.request.call_id.clone(),
+            token: self.request.token.id.clone(),
+            token_name: self.request.token.name.clone(),
+            trunk: self.trunk.as_ref().map(|trunk| trunk.as_str().to_owned()),
+        };
+        if let Err(error) = services
+            .history
+            .record_originated(&record, &origination)
+            .await
+        {
+            tracing::error!(call_id = self.request.call_id, %error, "a call placed through the API could not be recorded");
+        }
+    }
+}
+
+/// How one trunk's attempt ended.
+enum Attempt {
+    /// The call is over; this is how.
+    Over(Ending),
+    /// This trunk could not take it, and the next may.
+    NextTrunk(Ending),
+}
+
+/// The user part of the identity a leg presents, which is the caller a bot set to be told is told of.
+fn presented_user(leg: &OutboundLeg) -> Option<String> {
+    let uri = leg.p_asserted_identity.as_deref()?;
+    let user = uri.strip_prefix("sip:")?.split('@').next()?;
+    (!user.is_empty()).then(|| user.to_owned())
+}
+
+/// Hang a placed call up, saying so when it does not go through. A call already gone is not worth a word.
+async fn hang_up(control: &dyn CallControl, channel: &str) {
+    match control.hangup().await {
+        Ok(()) | Err(VerbError::Gone) => {}
+        Err(error) => {
+            tracing::warn!(channel, %error, "a call placed through the API could not be hung up")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

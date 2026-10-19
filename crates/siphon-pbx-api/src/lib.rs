@@ -173,6 +173,9 @@ pub struct AppState {
     /// subscription handed over on ISC is trusted by. Empty means no S-CSCF, and every such subscription
     /// is refused.
     pub isc_sources: Arc<[siphon_pbx_core::trunks::SourceNetwork]>,
+    /// What places a call an API token asks for: the live adapter, which holds the control plane. `None`
+    /// where this process takes no calls, and then asking for one is refused as unavailable.
+    pub originate: Option<Arc<dyn siphon_pbx_core::originate::Originate>>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -729,7 +732,11 @@ pub fn router(state: AppState) -> Router {
                 .put(routes::transcription::set)
                 .delete(routes::transcription::remove),
         )
-        .route("/calls", get(routes::calls::list))
+        .route(
+            "/calls",
+            get(routes::calls::list).post(routes::placed_calls::originate),
+        )
+        .route("/calls/{id}", get(routes::placed_calls::placed))
         .route("/calls/{id}/transcript", get(routes::calls::transcript))
         .route(
             "/calls/{id}/recording",
@@ -876,10 +883,10 @@ async fn api_not_found() -> ApiError {
 /// the value it takes: it is answered before the request is resolved to a site, so a host that is no site
 /// would otherwise read the product's name in it.
 ///
-/// A program presenting an operator token, with no cookie and no `Origin`, needs no such header: it carries
-/// no credential a browser would attach by itself, which is all the header guards against (see
-/// `operator_access::is_a_token_request`). Whether the token may make the change is still decided by
-/// the route, like any other request's.
+/// A program presenting an API token — an operator's or an organisation's — with no cookie and no `Origin`,
+/// needs no such header: it carries no credential a browser would attach by itself, which is all the header
+/// guards against (see `operator_access::is_a_token_request`). Whether the token may make the change is
+/// still decided by the route, like any other request's.
 async fn require_requested_with(request: Request, next: Next) -> Response {
     let safe = matches!(
         *request.method(),

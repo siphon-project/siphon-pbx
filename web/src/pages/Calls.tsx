@@ -170,6 +170,12 @@ function CallDetail({ call, member }: { call: CallRecord; member: boolean }) {
         </dd>
         <dt>Dialled</dt>
         <dd className="mono">{call.dialled_number}</dd>
+        {call.origin === "api" ? (
+          <>
+            <dt>Trunk</dt>
+            <dd>{call.trunk_name ?? <span className="faint">none reached</span>}</dd>
+          </>
+        ) : null}
         {member ? null : (
           <>
             <dt>Flow</dt>

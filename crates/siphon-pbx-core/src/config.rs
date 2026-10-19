@@ -146,6 +146,15 @@ pub struct Config {
     /// whoever runs the box has to size, and a per-organisation window would let one tenant fill it.
     #[serde(default = "default_recording_retention_days")]
     pub recording_retention_days: u16,
+    /// How many calls placed through the API one organisation may have up at once. A deployment setting
+    /// rather than an organisation's, because what it bounds is the deployment's trunks and its bill, and an
+    /// organisation that could raise its own cap would make it no cap. See
+    /// [`crate::originate::DEFAULT_CONCURRENT_CALLS`].
+    #[serde(default = "default_originate_concurrent_calls")]
+    pub originate_concurrent_calls: u32,
+    /// How many calls one organisation may ask for through the API in a minute.
+    #[serde(default = "default_originate_calls_per_minute")]
+    pub originate_calls_per_minute: u32,
     #[serde(default)]
     pub database: DatabaseConfig,
     /// siphon-sip's control plane, when this process takes live calls. Without it the API, the UI
@@ -366,6 +375,8 @@ impl Default for Config {
             hep_key: None,
             capture_retention_days: default_retention_days(),
             recording_retention_days: default_recording_retention_days(),
+            originate_concurrent_calls: default_originate_concurrent_calls(),
+            originate_calls_per_minute: default_originate_calls_per_minute(),
             database: DatabaseConfig::default(),
             control: None,
             master_key_file: None,
@@ -403,6 +414,14 @@ fn default_recording_retention_days() -> u16 {
     crate::call_recordings::DEFAULT_RETENTION_DAYS
 }
 
+fn default_originate_concurrent_calls() -> u32 {
+    crate::originate::DEFAULT_CONCURRENT_CALLS
+}
+
+fn default_originate_calls_per_minute() -> u32 {
+    crate::originate::DEFAULT_CALLS_PER_MINUTE
+}
+
 fn default_control_app() -> String {
     DEFAULT_CONTROL_APP.to_owned()
 }
@@ -416,6 +435,10 @@ pub mod environment {
     pub const HEP_KEY: &str = "SIPHON_PBX_HEP_KEY";
     pub const CAPTURE_RETENTION_DAYS: &str = "SIPHON_PBX_CAPTURE_RETENTION_DAYS";
     pub const RECORDING_RETENTION_DAYS: &str = "SIPHON_PBX_RECORDING_RETENTION_DAYS";
+    /// See `Config::originate_concurrent_calls`.
+    pub const ORIGINATE_CONCURRENT_CALLS: &str = "SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS";
+    /// See `Config::originate_calls_per_minute`.
+    pub const ORIGINATE_CALLS_PER_MINUTE: &str = "SIPHON_PBX_ORIGINATE_CALLS_PER_MINUTE";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
@@ -495,6 +518,20 @@ impl Config {
             config.recording_retention_days =
                 days.parse().map_err(|error| ConfigError::Environment {
                     variable: environment::RECORDING_RETENTION_DAYS,
+                    reason: format!("{error}"),
+                })?;
+        }
+        if let Some(calls) = lookup(environment::ORIGINATE_CONCURRENT_CALLS) {
+            config.originate_concurrent_calls =
+                calls.parse().map_err(|error| ConfigError::Environment {
+                    variable: environment::ORIGINATE_CONCURRENT_CALLS,
+                    reason: format!("{error}"),
+                })?;
+        }
+        if let Some(calls) = lookup(environment::ORIGINATE_CALLS_PER_MINUTE) {
+            config.originate_calls_per_minute =
+                calls.parse().map_err(|error| ConfigError::Environment {
+                    variable: environment::ORIGINATE_CALLS_PER_MINUTE,
                     reason: format!("{error}"),
                 })?;
         }
@@ -584,6 +621,13 @@ impl Config {
                 "recording_retention_days must be at most {}; recorded audio is roughly 960 KB a minute of call, and a longer window than that belongs in an archive rather than in the database the PBX answers calls out of",
                 crate::call_recordings::MAX_RETENTION_DAYS
             )));
+        }
+        // Zero would refuse every call while looking configured: no call placed through the API is turned
+        // off by issuing no token that may place one.
+        if self.originate_concurrent_calls == 0 || self.originate_calls_per_minute == 0 {
+            return Err(ConfigError::Invalid(
+                "originate_concurrent_calls and originate_calls_per_minute must be at least 1; calls placed through the API are turned off by issuing no token with the calls:originate scope".to_owned(),
+            ));
         }
         // A trusted source is the whole of the trust on ISC, so one that does not parse is refused rather
         // than dropped: dropping it would leave the S-CSCF untrusted and every IMS call routed as a
@@ -1173,6 +1217,44 @@ mod tests {
         ));
         assert!(matches!(
             retention("a fortnight"),
+            Err(ConfigError::Environment { .. })
+        ));
+    }
+
+    #[test]
+    fn the_caps_on_calls_placed_through_the_api_are_read_from_the_environment_and_never_zero() {
+        let caps = |concurrent: &str, per_minute: &str| {
+            Config::load(
+                None,
+                environment(&[
+                    (environment::ORIGINATE_CONCURRENT_CALLS, concurrent),
+                    (environment::ORIGINATE_CALLS_PER_MINUTE, per_minute),
+                ]),
+            )
+        };
+        let defaults = Config::load(None, environment(&[])).expect("load");
+        assert_eq!(
+            (
+                defaults.originate_concurrent_calls,
+                defaults.originate_calls_per_minute
+            ),
+            (
+                crate::originate::DEFAULT_CONCURRENT_CALLS,
+                crate::originate::DEFAULT_CALLS_PER_MINUTE
+            )
+        );
+        let raised = caps("50", "600").expect("load");
+        assert_eq!(
+            (
+                raised.originate_concurrent_calls,
+                raised.originate_calls_per_minute
+            ),
+            (50, 600)
+        );
+        assert!(matches!(caps("0", "20"), Err(ConfigError::Invalid(_))));
+        assert!(matches!(caps("5", "0"), Err(ConfigError::Invalid(_))));
+        assert!(matches!(
+            caps("five", "20"),
             Err(ConfigError::Environment { .. })
         ));
     }

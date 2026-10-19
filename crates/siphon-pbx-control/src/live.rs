@@ -585,7 +585,7 @@ fn bridge_ended(reason: &str) -> Option<CallInput> {
 }
 
 /// What a control-plane error means for the call.
-fn verb_error(error: ControlError) -> VerbError {
+pub(crate) fn verb_error(error: ControlError) -> VerbError {
     match error {
         ControlError::Command {
             code: ControlErrorCode::NotFound,
@@ -640,7 +640,7 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
 ///
 /// An event this release does not act on returns `None` and is logged — never an error and never an end,
 /// so a newer siphon-sip or SDK that sends something unknown cannot fail or drop a call.
-fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
+pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
     match &event.kind {
         // Handled by the caller, which has to end the pump rather than return an input.
         SipEvent::StasisEnd => None,

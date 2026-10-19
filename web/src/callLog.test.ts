@@ -82,6 +82,10 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     outcome: { outcome: "answered", by: "201" },
     trace: answered,
     legs: [],
+    origin: "sip",
+    api_token: null,
+    trunk_id: null,
+    trunk_name: null,
     ...overrides,
   };
 }
@@ -324,6 +328,14 @@ describe("the call log", () => {
   it("measures a call from start to end", () => {
     expect(callLength(record())).toBe(121_000);
     expect(callLength(record({ ended_at: "2026-09-16T15:27:00Z" }))).toBe(0);
+  });
+
+  it("names the API token that asked for a call it placed, and the extension it rang first", () => {
+    const api = { origin: "api" as const, api_token: { id: null, name: "Backend" } };
+    expect(placedBy(record(api))).toBe("API token Backend");
+    expect(placedBy(record({ ...api, caller_extension: "201" }))).toBe("API token Backend, from extension 201");
+    // The control: the same extension on a call its phone placed is the extension alone.
+    expect(placedBy(record({ caller_extension: "201" }))).toBe("extension 201");
   });
 });
 

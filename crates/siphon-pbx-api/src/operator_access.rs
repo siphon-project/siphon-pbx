@@ -206,8 +206,9 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
-/// Whether a request is a program presenting an operator token and nothing a browser would add: an
-/// operator token, no cookie and no `Origin`. Such a request needs no `X-Requested-With` (see `lib.rs`).
+/// Whether a request is a program presenting an API token and nothing a browser would add: an operator's
+/// token or an organisation's, no cookie and no `Origin`. Such a request needs no `X-Requested-With` (see
+/// `lib.rs`). One rule for both kinds of token, so there is one answer to "is this a browser".
 ///
 /// That header exists so a session cookie, which a browser attaches by itself, can never make a change from
 /// another site. A request with no cookie has no ambient credential to abuse, and a page on another site
@@ -216,7 +217,12 @@ pub fn bearer(headers: &HeaderMap) -> Option<&str> {
 pub fn is_a_token_request(headers: &HeaderMap) -> bool {
     !headers.contains_key(header::COOKIE)
         && !headers.contains_key(header::ORIGIN)
-        && bearer(headers).is_some_and(|token| token.starts_with(operator_tokens::PREFIX))
+        && bearer(headers).is_some_and(|token| {
+            // Every operator token also starts with the organisation prefix; both are named so the rule
+            // does not depend on that.
+            token.starts_with(operator_tokens::PREFIX)
+                || token.starts_with(siphon_pbx_core::api_tokens::PREFIX)
+        })
 }
 
 /// 401 for a token that is not one, has been revoked or has expired. One answer for all three, so a token
@@ -456,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_operator_token_with_no_cookie_and_no_origin_is_a_token_request() {
+    fn only_an_api_token_with_no_cookie_and_no_origin_is_a_token_request() {
         let token = "Bearer spbx_op_00ff";
         assert!(is_a_token_request(&headers(&[(
             header::AUTHORIZATION,
@@ -470,10 +476,23 @@ mod tests {
             (header::AUTHORIZATION, token),
             (header::ORIGIN, "https://pbx.example.com"),
         ])));
-        // An organisation's token, or something else entirely, is not an operator token.
-        assert!(!is_a_token_request(&headers(&[(
+        // An organisation's token is one too, on the same terms: no cookie and no Origin.
+        assert!(is_a_token_request(&headers(&[(
             header::AUTHORIZATION,
             "Bearer spbx_00ff"
+        )])));
+        assert!(!is_a_token_request(&headers(&[
+            (header::AUTHORIZATION, "Bearer spbx_00ff"),
+            (header::COOKIE, "siphon_pbx_session=00ff"),
+        ])));
+        assert!(!is_a_token_request(&headers(&[
+            (header::AUTHORIZATION, "Bearer spbx_00ff"),
+            (header::ORIGIN, "https://office.example.com"),
+        ])));
+        // Something that is not one of our tokens at all is not.
+        assert!(!is_a_token_request(&headers(&[(
+            header::AUTHORIZATION,
+            "Bearer 0123456789abcdef"
         )])));
         assert!(!is_a_token_request(&headers(&[(
             header::AUTHORIZATION,

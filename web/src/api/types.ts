@@ -808,7 +808,7 @@ export interface TrunkRegistration {
 }
 
 /** What an API token may do. */
-export type ApiTokenScope = "flows:read";
+export type ApiTokenScope = "flows:read" | "calls:originate";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
@@ -1667,6 +1667,14 @@ export interface CallRecord {
    * before legs were kept.
    */
   legs: CallLeg[];
+  /** `api` for a call this PBX placed because an API token asked it to, `sip` for one that arrived over SIP. */
+  origin: "api" | "sip";
+  /** The token that asked for a call placed through the API: its id while it still exists, and its name as it
+   *  was then. Null for every other call. */
+  api_token: { id: string | null; name: string } | null;
+  /** The trunk a call placed through the API left through, while it still exists, and its name now. */
+  trunk_id: string | null;
+  trunk_name: string | null;
 }
 
 /** What became of one leg a call placed. `ringing` is a leg the control plane never reported an end for. */

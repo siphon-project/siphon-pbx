@@ -582,6 +582,8 @@ mod tests {
     fn a_token_sees_only_the_tools_its_scopes_allow() {
         assert_eq!(allowed(&[]).count(), 0);
         assert_eq!(allowed(&[Scope::FlowsRead]).count(), TOOLS.len());
+        // A token that may place calls reads no flow through MCP: placing calls implies nothing else.
+        assert_eq!(allowed(&[Scope::CallsOriginate]).count(), 0);
     }
 
     #[test]

@@ -51,6 +51,8 @@ pub enum Routed {
         /// the block's own number form may have rewritten it.
         number: String,
         caller_id: CallerId,
+        /// How long the flow's own `Dial out` block lets the number ring.
+        ring_secs: u16,
     },
     /// The flow does not place this call out, so the transfer is not carried out. `why` names what it
     /// did instead, for the log; it is this side's own wording and carries nothing the asking party
@@ -88,12 +90,13 @@ pub fn route_a_transfer_out(
                 trunks,
                 number,
                 caller_id,
-                ..
+                timeout_ms,
             } => {
                 return Routed::OutThroughTrunks {
                     trunks,
                     number,
                     caller_id,
+                    ring_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
                 };
             }
             other => {
@@ -216,6 +219,7 @@ mod tests {
                 trunks: vec![TrunkId::from("main")],
                 number: "+15550199".to_owned(),
                 caller_id: CallerId::Trunk,
+                ring_secs: 30,
             }
         );
     }
@@ -237,6 +241,7 @@ mod tests {
                 trunks: vec![TrunkId::from("main")],
                 number: "+15550199".to_owned(),
                 caller_id: CallerId::Caller,
+                ring_secs: 30,
             }
         );
     }

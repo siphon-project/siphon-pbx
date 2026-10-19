@@ -19,7 +19,7 @@ use siphon_pbx_flow::ids::ExtensionId;
 use crate::access::{Viewer, missed_call, visible_call, visible_leg};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
-use crate::{FlowId, TenantId, time};
+use crate::{ApiTokenId, FlowId, TenantId, is_uuid, time};
 
 /// A finished call, as the live adapter writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +47,21 @@ pub struct CallRecord {
     /// nobody, and for one whose every target had no registered phone: a target that yields no branch
     /// put nothing on the wire, so it gets no leg.
     pub legs: Vec<LegRecord>,
+}
+
+/// What a call this PBX placed itself, because an organisation's API token asked it to, keeps besides an
+/// ordinary call's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origination {
+    /// The id the record is written under, chosen when the call was asked for: it is what the request was
+    /// answered with, so the program that asked can find the call in the history once it is over.
+    pub id: String,
+    /// The token that asked for it.
+    pub token: ApiTokenId,
+    /// Its name as it was then, so the record still says who asked once the token is revoked.
+    pub token_name: String,
+    /// The trunk the call left through, when it reached one.
+    pub trunk: Option<String>,
 }
 
 /// One leg a call placed, as the control plane's per-branch dial events name it.
@@ -178,7 +193,30 @@ pub struct Call {
     /// Every leg the call placed, in the order they were placed. The call's own `sip_call_id` names the
     /// leg it arrived on, which is not repeated here.
     pub legs: Vec<Leg>,
+    /// `api` for a call this PBX placed because an API token asked it to, `sip` for every call that
+    /// arrived over SIP: from a phone, a carrier or an S-CSCF.
+    pub origin: &'static str,
+    /// The token that asked for a call placed through the API: its id while it still exists, and its name
+    /// as it was then. Null for a call that arrived over SIP.
+    pub api_token: Option<CallToken>,
+    /// The trunk a call placed through the API left through, while that trunk still exists. Null for every
+    /// other call.
+    pub trunk_id: Option<String>,
+    /// That trunk's name as it is now.
+    pub trunk_name: Option<String>,
 }
+
+/// The API token a call was placed for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallToken {
+    /// Null once the token has been revoked.
+    pub id: Option<String>,
+    pub name: String,
+}
+
+/// Where a call came from, as [`Call::origin`] names it.
+const ORIGIN_API: &str = "api";
+const ORIGIN_SIP: &str = "sip";
 
 /// What [`from_row`] reads, for the viewer bound as parameter `$member`. A deleted flow has left
 /// `calls.flow_id` null, so the join finds no name for its calls.
@@ -187,9 +225,11 @@ fn select_calls(member: usize) -> String {
         "SELECT calls.id::text, calls.sip_call_id, calls.dialled_number, calls.caller_number,
                 calls.caller_name, calls.flow_id::text, calls.flow_version, calls.started_at,
                 calls.ended_at, calls.final_code, calls.outcome::text, calls.trace::text, flows.name,
-                calls.caller_extension, {}
+                calls.caller_extension, {}, calls.api_token_id::text, calls.api_token_name,
+                calls.trunk_id::text, trunks.name
          FROM calls
-         LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id",
+         LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
+         LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
         missed_call(member)
     )
 }
@@ -206,6 +246,30 @@ fn select_calls(member: usize) -> String {
 /// is created — a claim made at the end of a long call would leave the leg's early packets outside the
 /// window the claim opens.
 pub async fn record(database: &Database, call: &CallRecord) -> Result<String> {
+    insert(database, call, None).await
+}
+
+/// Write a finished call this PBX placed because an API token asked it to, under the id the request was
+/// answered with: [`record`], with what [`Origination`] keeps beside it.
+pub async fn record_originated(
+    database: &Database,
+    call: &CallRecord,
+    origination: &Origination,
+) -> Result<String> {
+    if !is_uuid(&origination.id) {
+        return Err(Error::Invalid(format!(
+            "call {} names no call id it can be written under",
+            call.sip_call_id
+        )));
+    }
+    insert(database, call, Some(origination)).await
+}
+
+async fn insert(
+    database: &Database,
+    call: &CallRecord,
+    origination: Option<&Origination>,
+) -> Result<String> {
     if call.ended_at < call.started_at {
         return Err(Error::Invalid(format!(
             "call {} cannot end before it started",
@@ -243,15 +307,26 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<String> {
     let final_code = call.final_code.map(i32::from);
     let flow_id = call.flow_id.as_ref().map(FlowId::as_str);
     let caller_extension = call.caller_extension.as_ref().map(ExtensionId::as_str);
+    let id = origination.map(|origination| origination.id.as_str());
+    let token = origination.map(|origination| origination.token.as_str());
+    let token_name = origination.map(|origination| origination.token_name.as_str());
+    // A flow names a trunk by whatever id it was drawn with, and one that is not a trunk's id names no trunk
+    // rather than failing the whole record.
+    let trunk = origination
+        .and_then(|origination| origination.trunk.as_deref())
+        .filter(|trunk| is_uuid(trunk));
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let id: String = transaction
         .query_one(
-            "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
+            "INSERT INTO calls (id, tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
                                 flow_id, flow_version, started_at, ended_at, final_code, outcome, trace,
-                                caller_extension)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text::uuid, $7, $8, $9, $10,
-                     $11::text::jsonb, $12::text::jsonb, $13)
+                                caller_extension, api_token_id, api_token_name, trunk_id)
+             VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
+                     $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
+                     (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
+                     $16,
+                     (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid))
              RETURNING id::text",
             &[
                 &call.tenant.as_str(),
@@ -267,6 +342,10 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<String> {
                 &outcome,
                 &trace,
                 &caller_extension,
+                &id,
+                &token,
+                &token_name,
+                &trunk,
             ],
         )
         .await?
@@ -369,6 +448,42 @@ pub async fn by_sip_call_id(
     with_legs(&connection, viewer, calls).await
 }
 
+/// The call `id` of `tenant` that the API token `token` placed, once it is over.
+///
+/// **Only a call that token placed**: a token able to place calls reads back what became of its own and of
+/// nothing else, so it is no way into the organisation's call history. Not found is the answer for a call it
+/// did not place, one of another organisation, and one still in progress alike.
+pub async fn placed_by(
+    database: &Database,
+    tenant: &TenantId,
+    token: &ApiTokenId,
+    id: &str,
+) -> Result<Call> {
+    if !is_uuid(id) {
+        return Err(Error::NotFound("call"));
+    }
+    let sql = format!(
+        "{}
+         WHERE calls.tenant_id = $1::text::uuid AND calls.id = $3::text::uuid
+           AND calls.api_token_id = $4::text::uuid",
+        select_calls(2)
+    );
+    let connection = database.get().await?;
+    let member: Option<&str> = None;
+    let rows = connection
+        .query(
+            sql.as_str(),
+            &[&tenant.as_str(), &member, &id, &token.as_str()],
+        )
+        .await?;
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    with_legs(&connection, &Viewer::Everything(tenant.clone()), calls)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Error::NotFound("call"))
+}
+
 /// Fill in each call's legs, in one query for the whole page of calls.
 ///
 /// One query rather than one per call: the call log lists up to five hundred at a time and most of them
@@ -451,7 +566,20 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
             })
         })
         .transpose()?;
+    let token_name: Option<String> = row.get(16);
+    let api_token = token_name.map(|name| CallToken {
+        id: row.get(15),
+        name,
+    });
     Ok(Call {
+        origin: if api_token.is_some() {
+            ORIGIN_API
+        } else {
+            ORIGIN_SIP
+        },
+        api_token,
+        trunk_id: row.get(17),
+        trunk_name: row.get(18),
         id: row.get(0),
         sip_call_id: row.get(1),
         dialled_number: row.get(2),

@@ -141,8 +141,9 @@ pub struct Entry {
     pub actor_kind: ActorKind,
     /// The name of whoever made the change, as it was then.
     pub actor: String,
-    /// The name of the operator token the change was made with, as it was then; none for a change made in
-    /// a session. The actor is still the operator the token acts as.
+    /// The name of the API token the change was made with, as it was then — an operator's, or an
+    /// organisation's placing a call; none for a change made in a session. The actor is still the account the
+    /// token acts as.
     pub token: Option<String>,
     /// What happened, such as `hostname.added`.
     pub action: String,
@@ -232,6 +233,49 @@ pub async fn record_stack_change(
         subject,
     )
     .await
+}
+
+/// Record something an organisation's API token did: in the token columns an operator token's change is
+/// recorded in, under the organisation's account that issued the token.
+///
+/// **One way of recording a token**, the operator's: the entry's actor is an account and its kind one the
+/// log has always known, and the token rides beside it in `token_id` / `token_name`. A third kind of actor
+/// would be read by an older release as a corrupt entry, and its whole audit page would fail on one row.
+///
+/// The actor is the user who issued the token, as an operator token's actor is the operator who issued it.
+/// A token no account of the organisation issued now — an operator issued it while acting as the
+/// organisation, or its issuer has since been removed — is recorded with the token itself as the actor, by
+/// its own id and name, so the entry still names who asked.
+pub async fn record_token_action(
+    database: &Database,
+    tenant: &TenantId,
+    token: &crate::api_tokens::TokenGrant,
+    action: &str,
+    subject: &str,
+) -> Result<()> {
+    let connection = database.get().await?;
+    let written = connection
+        .execute(
+            "INSERT INTO audit_log
+                 (tenant_id, actor_kind, actor_id, actor_name, action, subject, token_id, token_name)
+             SELECT api_tokens.tenant_id, $3, coalesce(users.id, api_tokens.id),
+                    coalesce(users.name, api_tokens.name), $4, $5, api_tokens.id, api_tokens.name
+             FROM api_tokens
+             LEFT JOIN users ON users.tenant_id = api_tokens.tenant_id AND users.id = api_tokens.created_by
+             WHERE api_tokens.tenant_id = $1::text::uuid AND api_tokens.id = $2::text::uuid",
+            &[
+                &tenant.as_str(),
+                &token.id.as_str(),
+                &ActorKind::User.as_str(),
+                &action,
+                &subject,
+            ],
+        )
+        .await?;
+    if written == 0 {
+        return Err(Error::NotFound("API token"));
+    }
+    Ok(())
 }
 
 /// The changes a scope may see, newest first; with `before`, only those written before that entry.

@@ -643,6 +643,9 @@ async fn serve(
     // siphon-sip reports that state changing.
     let dialog_presence = Arc::new(siphon_pbx_core::dialog_presence::DialogPresence::default());
     let (stop_live_calls, live_calls_stopping) = watch::channel(false);
+    // What places a call an API token asks for, when this process takes calls at all: it needs the
+    // control-plane connection the supervisor holds, so the two are built together.
+    let mut originate: Option<Arc<dyn siphon_pbx_core::originate::Originate>> = None;
     let supervising = match control {
         Some(settings) => {
             tracing::info!(url = %settings.url, app = %settings.app, "taking calls from siphon-sip's control plane");
@@ -710,10 +713,25 @@ async fn serve(
                     Arc::new(SystemClock),
                 )),
             };
+            let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
+            let originator = siphon_pbx_control::originate::Originator::new(
+                siphon_pbx_control::originate::Facilities::from(&services),
+                Arc::new(siphon_pbx_control::originate::LivePlacer::new(Arc::clone(
+                    &slot,
+                ))),
+                Arc::new(siphon_pbx_control::originate::Reattachments::default()),
+                siphon_pbx_core::originate::Limits::new(
+                    config.originate_concurrent_calls,
+                    config.originate_calls_per_minute,
+                    siphon_pbx_core::originate::RATE_WINDOW,
+                ),
+            );
+            originate = Some(Arc::new(originator.clone()));
             Some(tokio::spawn(supervisor::supervise(
                 settings,
                 services,
                 Arc::clone(&live_calls),
+                supervisor::Placing { slot, originator },
                 live_calls_stopping,
             )))
         }
@@ -808,6 +826,7 @@ async fn serve(
         prometheus,
         log_ring,
         isc_sources: config.isc.trusted_networks().into(),
+        originate,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

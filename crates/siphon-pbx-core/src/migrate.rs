@@ -552,6 +552,17 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0060_invite_locale.sql"),
     },
+    Migration {
+        version: 61,
+        name: "originated calls",
+        // **Contracting.** It widens the CHECK on a token's scopes, and the release before it reads a
+        // token's scopes into a closed enum that refuses one it does not know. Once a token carries
+        // `calls:originate`, an older instance cannot list any of that organisation's tokens: the whole list
+        // fails, not only that token's row. Proven by
+        // `a_scope_a_release_does_not_know_fails_its_organisations_whole_token_list`.
+        compatible_from: 61,
+        sql: include_str!("../migrations/0061_originated_calls.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -31,18 +31,25 @@ pub enum Scope {
     /// Read flows, their versions, and what a flow can name.
     #[serde(rename = "flows:read")]
     FlowsRead,
+    /// Place a call: ask the PBX to call a number and hand it, once answered, to one of the
+    /// organisation's voice bots or extensions. The one scope that costs the organisation money, so no
+    /// other scope implies it.
+    #[serde(rename = "calls:originate")]
+    CallsOriginate,
 }
 
 impl Scope {
     fn as_str(self) -> &'static str {
         match self {
             Self::FlowsRead => "flows:read",
+            Self::CallsOriginate => "calls:originate",
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
         match text {
             "flows:read" => Some(Self::FlowsRead),
+            "calls:originate" => Some(Self::CallsOriginate),
             _ => None,
         }
     }
@@ -384,5 +391,26 @@ mod tests {
             Some(Scope::FlowsRead)
         );
         assert_eq!(Scope::parse("flows:write"), None);
+        assert_eq!(
+            serde_json::from_str::<Scope>("\"calls:originate\"").expect("scope"),
+            Scope::CallsOriginate
+        );
+        assert_eq!(
+            Scope::parse(Scope::CallsOriginate.as_str()),
+            Some(Scope::CallsOriginate)
+        );
+    }
+
+    #[test]
+    fn every_scope_this_release_issues_is_one_the_database_allows() {
+        // The column's CHECK lists them; a scope added here and not there is a token that fails to be
+        // issued, with a constraint violation in place of the reason.
+        let allowed = include_str!("../migrations/0061_originated_calls.sql");
+        for scope in [Scope::FlowsRead, Scope::CallsOriginate] {
+            assert!(
+                allowed.contains(&format!("'{}'", scope.as_str())),
+                "the api_tokens scopes check does not allow {scope:?}"
+            );
+        }
     }
 }

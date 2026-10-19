@@ -1363,13 +1363,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
     // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
     // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
-    // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, and
-    // the language an invite was issued in. No mailbox reads any of them.
+    // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, the
+    // language an invite was issued in, and the token and trunk of a call placed through the API. No mailbox
+    // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
         ]
     );
     drop(connection);
@@ -3421,12 +3422,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
         // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
         // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
-        // and the language an invite was issued in, none of which a capture reads.
+        // the language an invite was issued in, and the token and trunk of a call placed through the API, none
+        // of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
             ]
         );
     }
@@ -24236,5 +24238,400 @@ async fn an_ims_lines_devices_register_expire_and_deregister_as_the_s_cscf_repor
         .expect("count")
         .get(0);
     assert_eq!(left, 0);
+    test.finish().await.expect("cleanup");
+}
+
+// ── calls placed through the API ─────────────────────────────────────────────────────────────────────
+
+/// A finished call placed through the API, for `tenant`.
+fn placed_call(tenant: &TenantId, sip_call_id: &str) -> CallRecord {
+    let now = now();
+    CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: String::new(),
+        caller_name: String::new(),
+        caller_extension: None,
+        flow_id: None,
+        flow_version: 0,
+        started_at: now,
+        ended_at: now,
+        final_code: Some(200),
+        outcome: Outcome::DialledOut {
+            number: "+15550100".to_owned(),
+        },
+        trace: Vec::new(),
+        legs: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read_back_only_by_that_token()
+ {
+    use siphon_pbx_core::calls::Origination;
+    use siphon_pbx_core::originate;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("organisation");
+
+    // The scope is one the store accepts and the token reads back with.
+    let issued = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("Backend", vec![Scope::CallsOriginate], None),
+    )
+    .await
+    .expect("a token that may place calls");
+    let grant = api_tokens::authenticate(database, &tenant, &issued.token)
+        .await
+        .expect("authenticate")
+        .expect("a token of the organisation");
+    assert_eq!(grant.scopes, vec![Scope::CallsOriginate]);
+    let second = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("Another", vec![Scope::CallsOriginate], None),
+    )
+    .await
+    .expect("token");
+    let theirs = api_tokens::issue(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &new_token("Theirs", vec![Scope::CallsOriginate], None),
+    )
+    .await
+    .expect("their token");
+    let trunk = trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[]))
+        .await
+        .expect("trunk");
+    let their_trunk = trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        None,
+        &ip_trunk("Their carrier", &["203.0.113.0/24"]),
+    )
+    .await
+    .expect("their trunk");
+
+    let id = originate::new_call_id().expect("id");
+    let written = calls::record_originated(
+        database,
+        &placed_call(&tenant, "placed-1@siphon"),
+        &Origination {
+            id: id.clone(),
+            token: grant.id.clone(),
+            token_name: grant.name.clone(),
+            trunk: Some(trunk.id.as_str().to_owned()),
+        },
+    )
+    .await
+    .expect("recorded");
+    assert_eq!(
+        written, id,
+        "written under the id the request was answered with"
+    );
+
+    let read = calls::placed_by(database, &tenant, &grant.id, &id)
+        .await
+        .expect("the token reads its own call");
+    assert_eq!(read.origin, "api");
+    assert_eq!(
+        read.api_token
+            .as_ref()
+            .map(|token| (token.id.clone(), token.name.clone())),
+        Some((Some(grant.id.as_str().to_owned()), "Backend".to_owned()))
+    );
+    assert_eq!(read.trunk_id.as_deref(), Some(trunk.id.as_str()));
+    assert_eq!(read.trunk_name.as_deref(), Some("Carrier"));
+    // Another token of the same organisation, and the right token asked on another organisation's behalf,
+    // find nothing: a token reads back what it placed and nothing else.
+    for (asking_for, token) in [(&tenant, &second.details.id), (&other, &grant.id)] {
+        assert!(matches!(
+            calls::placed_by(database, asking_for, token, &id).await,
+            Err(Error::NotFound(_))
+        ));
+    }
+    // And an ordinary call says it arrived over SIP.
+    calls::record(database, &placed_call(&tenant, "inbound-1@siphon"))
+        .await
+        .expect("an ordinary call");
+    let listed = calls::by_sip_call_id(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        "inbound-1@siphon",
+    )
+    .await
+    .expect("read");
+    assert_eq!(listed[0].origin, "sip");
+    assert!(listed[0].api_token.is_none() && listed[0].trunk_id.is_none());
+
+    // A record naming another organisation's token and trunk keeps neither reference: the name is kept as
+    // written, but nothing of this organisation's points at another's.
+    let crossed = originate::new_call_id().expect("id");
+    calls::record_originated(
+        database,
+        &placed_call(&tenant, "placed-2@siphon"),
+        &Origination {
+            id: crossed.clone(),
+            token: theirs.details.id.clone(),
+            token_name: "Theirs".to_owned(),
+            trunk: Some(their_trunk.id.as_str().to_owned()),
+        },
+    )
+    .await
+    .expect("recorded");
+    let crossed = calls::by_sip_call_id(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        "placed-2@siphon",
+    )
+    .await
+    .expect("read");
+    assert_eq!(crossed[0].origin, "api");
+    assert_eq!(
+        crossed[0]
+            .api_token
+            .as_ref()
+            .and_then(|token| token.id.clone()),
+        None
+    );
+    assert_eq!(crossed[0].trunk_id, None);
+
+    // Revoking the token leaves the record saying who asked.
+    api_tokens::revoke(database, by, &tenant, &grant.id)
+        .await
+        .expect("revoke");
+    let kept = calls::by_sip_call_id(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        "placed-1@siphon",
+    )
+    .await
+    .expect("read");
+    assert_eq!(
+        kept[0]
+            .api_token
+            .as_ref()
+            .map(|token| (token.id.clone(), token.name.clone())),
+        Some((None, "Backend".to_owned()))
+    );
+
+    // An id that is not one cannot be written under.
+    assert!(matches!(
+        calls::record_originated(
+            database,
+            &placed_call(&tenant, "placed-3@siphon"),
+            &Origination {
+                id: "not-a-uuid".to_owned(),
+                token: second.details.id.clone(),
+                token_name: "Another".to_owned(),
+                trunk: None,
+            },
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_call_placed_through_the_api_is_audited_with_its_token_under_an_actor_any_release_reads()
+{
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let issued = api_tokens::issue(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        &new_token("Backend", vec![Scope::CallsOriginate], None),
+    )
+    .await
+    .expect("token");
+    // A token an operator issued while acting as the organisation names no account of the organisation.
+    let by_the_operator = api_tokens::issue(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &new_token("Set up by the operator", vec![Scope::CallsOriginate], None),
+    )
+    .await
+    .expect("token");
+    for (issued, subject) in [(&issued, "first"), (&by_the_operator, "second")] {
+        let grant = api_tokens::authenticate(database, &tenant, &issued.token)
+            .await
+            .expect("authenticate")
+            .expect("grant");
+        audit::record_token_action(database, &tenant, &grant, "call.originated", subject)
+            .await
+            .expect("audited");
+    }
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 2)
+        .await
+        .expect("the audit log reads back");
+    // Newest first. The operator's token has no issuer in the organisation, so it is the actor itself.
+    assert_eq!(
+        (
+            log[0].action.as_str(),
+            log[0].subject.as_str(),
+            log[0].actor.as_str()
+        ),
+        ("call.originated", "second", "Set up by the operator")
+    );
+    assert_eq!(log[0].token.as_deref(), Some("Set up by the operator"));
+    // The administrator's token is recorded under the administrator, with the token beside them.
+    assert_eq!(
+        (log[1].subject.as_str(), log[1].actor.as_str()),
+        ("first", "Alex Morgan")
+    );
+    assert_eq!(log[1].token.as_deref(), Some("Backend"));
+    // **Both under a kind of actor the release before this one reads**, which is what keeps the audit page of
+    // an older instance working: its reader refuses any other kind as a corrupt entry.
+    let connection = database.get().await.expect("connection");
+    let kinds: Vec<String> = connection
+        .query(
+            "SELECT actor_kind FROM audit_log WHERE action = 'call.originated' ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("kinds")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(kinds, vec!["user", "user"]);
+    // And the database refuses a kind nobody reads, so none can be written by mistake.
+    assert!(
+        connection
+            .execute(
+                "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+                 VALUES ($1::text::uuid, 'api_token', gen_random_uuid(), 'x', 'call.originated', 'x')",
+                &[&tenant.as_str()],
+            )
+            .await
+            .is_err()
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// What a release does with a token whose scope it does not know, which is what the release before 0059
+/// meets in a `calls:originate` token.
+///
+/// **Read with this release's own code, not a model of the older one.** The two read a token identically —
+/// the same SQL, and the same closed enum that refuses a value it does not know — and differ only in which
+/// values that enum holds. So a scope *this* release does not know, written past the CHECK, puts this code
+/// exactly where the older release stands with `calls:originate`.
+///
+/// What it shows: **the organisation's whole token list fails**, not only that token's row, and that token
+/// is refused as corrupt rather than as unknown; while the organisation's other tokens still authenticate
+/// and another organisation's list is untouched. The list failing is what makes 0059 contracting.
+#[tokio::test]
+async fn a_scope_a_release_does_not_know_fails_its_organisations_whole_token_list() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("organisation");
+    let kept = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("Kept", vec![Scope::FlowsRead], None),
+    )
+    .await
+    .expect("token");
+    let later = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("From a later release", vec![Scope::FlowsRead], None),
+    )
+    .await
+    .expect("token");
+    api_tokens::issue(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &new_token("Theirs", vec![Scope::FlowsRead], None),
+    )
+    .await
+    .expect("their token");
+
+    // The control: before any token carries an unknown scope, the list reads and both tokens authenticate.
+    assert_eq!(
+        api_tokens::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        2
+    );
+    for token in [&kept.token, &later.token] {
+        assert!(
+            api_tokens::authenticate(database, &tenant, token)
+                .await
+                .expect("authenticate")
+                .is_some()
+        );
+    }
+
+    {
+        let connection = database.get().await.expect("connection");
+        connection
+            .batch_execute("ALTER TABLE api_tokens DROP CONSTRAINT api_tokens_scopes_check")
+            .await
+            .expect("the check lifted, as a later release widens it");
+        connection
+            .execute(
+                "UPDATE api_tokens SET scopes = ARRAY['a-scope-of-a-later-release']
+                 WHERE id = $1::text::uuid",
+                &[&later.details.id.as_str()],
+            )
+            .await
+            .expect("a scope this release does not know");
+    }
+
+    // The whole list fails, the token this release can read included.
+    assert!(
+        matches!(
+            api_tokens::list(database, &tenant).await,
+            Err(Error::Corrupt { .. })
+        ),
+        "one unknown scope fails the organisation's whole token list"
+    );
+    // That token is refused as corrupt, which the API answers 500, rather than as an unknown token.
+    assert!(matches!(
+        api_tokens::authenticate(database, &tenant, &later.token).await,
+        Err(Error::Corrupt { .. })
+    ));
+    // The organisation's other tokens still authenticate: authentication reads only the token presented.
+    assert!(
+        api_tokens::authenticate(database, &tenant, &kept.token)
+            .await
+            .expect("authenticate")
+            .is_some()
+    );
+    // And another organisation's list never reads the row at all.
+    assert_eq!(
+        api_tokens::list(database, &other)
+            .await
+            .expect("their list")
+            .len(),
+        1
+    );
     test.finish().await.expect("cleanup");
 }

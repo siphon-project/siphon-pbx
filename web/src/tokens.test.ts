@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { expired, LIFETIMES, mcpEndpoint } from "./tokens";
+import { expired, LIFETIMES, mcpEndpoint, scopeSummary, TOKEN_SCOPES } from "./tokens";
+
+describe("TOKEN_SCOPES", () => {
+  it("offers each scope the server issues, once, and says what each lets a token do", () => {
+    expect(TOKEN_SCOPES.map((each) => each.scope)).toEqual(["flows:read", "calls:originate"]);
+    expect(TOKEN_SCOPES.map((each) => scopeSummary(each.scope))).toEqual(["reads flows", "places calls"]);
+  });
+});
 
 describe("expired", () => {
   const token = { expires_at: "2026-12-13T12:00:00Z" };

@@ -1075,7 +1075,8 @@ fn check_inbound(node: &NodeId, inbound: &Inbound, validation: &mut Validation) 
     }
 }
 
-fn is_dialable(number: &str) -> bool {
+/// Whether `number` is something a call can be placed to: an optional `+` and one to 32 digits.
+pub fn is_dialable(number: &str) -> bool {
     let digits = number.strip_prefix('+').unwrap_or(number);
     !digits.is_empty() && digits.len() <= 32 && digits.bytes().all(|byte| byte.is_ascii_digit())
 }

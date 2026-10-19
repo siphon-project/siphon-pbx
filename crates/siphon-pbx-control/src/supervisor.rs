@@ -17,6 +17,7 @@ use crate::actor::{self, CallSummary, Ending, FlowEnding, Handover, MAILBOX_DEPT
 use crate::control::CallControl;
 use crate::incoming;
 use crate::live::{LiveCall, pump_events};
+use crate::originate::{ControlSlot, Originator, Reattachments};
 use crate::presence::Presence;
 
 /// How long the first retry waits.
@@ -48,11 +49,20 @@ impl std::fmt::Debug for Settings {
     }
 }
 
+/// What lets calls be placed through the API: the slot the connection is published in, and what a channel
+/// this side placed is handed back to after a reconnect.
+#[derive(Clone)]
+pub struct Placing {
+    pub slot: Arc<ControlSlot>,
+    pub originator: Originator,
+}
+
 /// Keep the control plane connected and run every handed-over call, until `shutdown` turns true.
 pub async fn supervise(
     settings: Settings,
     services: Services,
     live: Arc<LiveCalls>,
+    placing: Placing,
     mut shutdown: watch::Receiver<bool>,
 ) {
     live.set_configured();
@@ -85,6 +95,9 @@ pub async fn supervise(
         let mut handed_over = client.calls();
         retry.reset();
         live.set_connected(true);
+        // Published once the call stream is attached, so a call placed through the API from here on is
+        // placed on this connection, and its events reach it.
+        placing.slot.set(Some(Arc::clone(&client)));
         tracing::info!(url = %settings.url, app = %settings.app, "connected to siphon-sip's control plane");
         let probe = tokio::spawn(probe(Arc::clone(&client), Arc::clone(&live)));
         // The application-level events this app subscribed to, which concern the deployment rather than
@@ -106,6 +119,12 @@ pub async fn supervise(
                 tokio::select! {
                     result = &mut running => break result,
                     call = handed_over.next() => match call {
+                        // A channel this side placed, handed back on a new connection: it is the call's own
+                        // driver's, not a handed-over call's, and not one to count twice.
+                        Some(call) if call.is_reattached() && Reattachments::is_ours(call.channel_id()) => {
+                            let originator = placing.originator.clone();
+                            calls.spawn(async move { originator.reattached(call).await });
+                        }
                         Some(call) => {
                             live.call_started();
                             calls.spawn(handle(call, services.clone(), Arc::clone(&live)));
@@ -124,6 +143,7 @@ pub async fn supervise(
                 }
             }
         };
+        placing.slot.set(None);
         probe.abort();
         lamps.abort();
         live.set_connected(false);

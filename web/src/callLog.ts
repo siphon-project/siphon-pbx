@@ -247,9 +247,14 @@ export function missedByThem(call: CallRecord): boolean {
   return call.missed === true;
 }
 
-/** Who placed the call: one of the organisation's own extensions when its phone did, otherwise the number it
- *  came from. */
+/** Who placed the call: the API token that asked for it, one of the organisation's own extensions when its
+ *  phone did, otherwise the number it came from. A call placed through the API from an extension names both,
+ *  since the person did not dial it. */
 export function placedBy(call: CallRecord): string {
+  if (call.origin === "api") {
+    const token = `API token ${call.api_token?.name ?? "(unknown)"}`;
+    return call.caller_extension ? `${token}, from extension ${call.caller_extension}` : token;
+  }
   if (call.caller_extension) return `extension ${call.caller_extension}`;
   return call.caller_number || "unknown";
 }
