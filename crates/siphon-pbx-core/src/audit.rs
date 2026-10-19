@@ -74,6 +74,24 @@ impl Actor<'_> {
             (Self::User(_) | Self::Operator(_), _) => Ok(()),
         }
     }
+
+    /// Refuse an operator's change to what a voice bot of the organisation is told about its calls.
+    ///
+    /// `changes` is whether the write would leave the bot's `context` different from what it is (from
+    /// [`crate::call_context::BotContext::None`] for a bot being created). Widening it hands a third party
+    /// the numbers of the organisation's callers, and narrowing it takes away something the organisation's
+    /// own bot was built to rely on; either is the organisation's decision about its callers' data, made by
+    /// its own administrator. An operator may still change everything else about a bot it may change at all,
+    /// and may write a bot whose `context` it leaves as it found it.
+    ///
+    /// Decided in the core write against the row it has locked, for the reason
+    /// [`Self::may_change_what_holds_a_secret`] is.
+    pub(crate) fn may_change_a_disclosure(self, changes: bool) -> Result<()> {
+        match (self, changes) {
+            (Self::Operator(_), true) => Err(Error::DisclosureInAView),
+            (Self::User(_) | Self::Operator(_), _) => Ok(()),
+        }
+    }
 }
 
 impl<'a> Actor<'a> {

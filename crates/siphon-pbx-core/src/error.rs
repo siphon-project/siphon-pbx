@@ -35,6 +35,13 @@ pub enum Error {
         "{0} holds a stored secret, so only the organisation can change it: it decides where the secret is sent"
     )]
     HoldsASecret(&'static str),
+    /// An operator acting as an organisation tried to change what one of its voice bots is told about the
+    /// organisation's callers. Who called and on which number is the organisation's to disclose, so only its
+    /// own administrator may widen or narrow it.
+    #[error(
+        "what a voice bot is told about the organisation's calls is the organisation's to decide, so only its own administrator can change it"
+    )]
+    DisclosureInAView,
 }
 
 /// A core result.

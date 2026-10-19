@@ -519,6 +519,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0056_default_flow_for_new_organisations.sql"),
     },
+    // Expanding: a nullable, unique external reference on an organisation and a defaulted `context` on both
+    // kinds of voice bot. An older release reads none of them, and a bot it writes keeps `none`.
+    Migration {
+        version: 57,
+        name: "voice bot context",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0057_voice_bot_context.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

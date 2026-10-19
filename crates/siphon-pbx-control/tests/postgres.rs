@@ -637,14 +637,17 @@ async fn a_bot_this_deployment_runs_is_reached_at_its_runtime_and_one_somebody_e
         .await
         .expect("looked up")
         .expect("an address");
-    assert_eq!(at_an_endpoint.as_str(), "wss://bot.example.com/stream");
+    assert_eq!(
+        at_an_endpoint.endpoint.as_str(),
+        "wss://bot.example.com/stream"
+    );
     // A bot this deployment runs is reached at the runtime, with no address of its own anywhere.
     let hosted = resolver
         .voice_bot(&tenant, ours.id.as_str())
         .await
         .expect("looked up")
         .expect("an address");
-    assert_eq!(hosted.as_str(), runtime);
+    assert_eq!(hosted.endpoint.as_str(), runtime);
     // A bot nobody has is `None`, which is the narrow race the adapter reads as "deleted mid-call" and
     // answers with the block's unavailable port.
     assert!(
@@ -676,6 +679,7 @@ async fn a_bot_this_deployment_runs_is_reached_at_its_runtime_and_one_somebody_e
             .await
             .expect("looked up")
             .expect("an address")
+            .endpoint
             .as_str(),
         "wss://bot.example.com/stream"
     );
@@ -699,6 +703,7 @@ fn endpoint_bot(
         local_speech_to_text: None,
         voice: None,
         local_voice: None,
+        context: None,
     }
 }
 
@@ -719,6 +724,7 @@ fn hosted_bot(
         local_speech_to_text: None,
         voice: Some(siphon_pbx_core::AiVoiceId::new(voice)),
         local_voice: None,
+        context: None,
     }
 }
 
@@ -2955,5 +2961,109 @@ async fn an_originating_call_short_dials_a_colleague_and_goes_out_through_the_ou
         Some("202")
     );
     assert_eq!(ims.served_impu, "sip:+15550102@ims.example.test");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_organisations_context()
+ {
+    // The deployment's bot serves every organisation, so what it is told comes from the call's organisation:
+    // the resolver is asked for the context of the organisation the call resolved to, and answers with that
+    // organisation's settings and its own trunk at the call's source, never another's.
+    use siphon_pbx_core::call_context::BotContext;
+    use siphon_pbx_core::deployment_voice_bot::{self, DeploymentVoiceBotSettings};
+
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let key = MasterKey::new([0x5a; 32]);
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/London").expect("zone"),
+        },
+    )
+    .await
+    .expect("another organisation");
+    tenants::set_external_ref(database, &operator, &tenant, Some("CUST-0042"))
+        .await
+        .expect("ours");
+    tenants::set_external_ref(database, &operator, &other, Some("CUST-0099"))
+        .await
+        .expect("theirs");
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Our carrier",
+        "203.0.113.9",
+        &[],
+    )
+    .await;
+    carrier_on(
+        database,
+        &operator,
+        &other,
+        "Their carrier",
+        "203.0.113.9",
+        &[],
+    )
+    .await;
+    let provided = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &DeploymentVoiceBotSettings {
+            name: "Receptionist".to_owned(),
+            endpoint: "ws://127.0.0.1:9001/stream".to_owned(),
+            secret: Some(siphon_pbx_core::voice_bots::BotSecret::new(
+                "the-operators-bot-secret",
+            )),
+            default_flow_for_new_organisations: None,
+            context: Some(BotContext::Full),
+        },
+    )
+    .await
+    .expect("the operator's bot");
+
+    let resolver = resolver_for(database);
+    for (organisation, name, reference, trunk) in [
+        (&tenant, "Example Office", "CUST-0042", "Our carrier"),
+        (&other, "Other Office", "CUST-0099", "Their carrier"),
+    ] {
+        let reached = resolver
+            .voice_bot(organisation, provided.id.as_str())
+            .await
+            .expect("looked up")
+            .expect("reached");
+        assert_eq!(reached.context, BotContext::Full);
+        assert_eq!(reached.endpoint.as_str(), "ws://127.0.0.1:9001/stream");
+        let sources = resolver
+            .context_sources(
+                organisation,
+                Some("203.0.113.9".parse().expect("address")),
+                now(),
+            )
+            .await
+            .expect("the organisation's half");
+        assert_eq!(&sources.organisation.id, organisation);
+        assert_eq!(sources.organisation.name, name);
+        assert_eq!(
+            sources.organisation.external_ref.as_deref(),
+            Some(reference)
+        );
+        assert_eq!(
+            sources.trunk.map(|trunk| trunk.name).as_deref(),
+            Some(trunk),
+            "{name}"
+        );
+    }
+    // No source given, no trunk looked for.
+    let sources = resolver
+        .context_sources(&tenant, None, now())
+        .await
+        .expect("the organisation's half");
+    assert_eq!(sources.trunk, None);
     test.finish().await.expect("cleanup");
 }

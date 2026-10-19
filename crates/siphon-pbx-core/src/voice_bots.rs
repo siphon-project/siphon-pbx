@@ -46,6 +46,7 @@ use siphon_pbx_flow::model::Reference;
 
 use crate::ai::providers::{BaseUrl, ProviderKind, opened_api_key};
 use crate::audit::{self, Actor};
+use crate::call_context::BotContext;
 use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
@@ -605,6 +606,10 @@ pub struct VoiceBot {
     /// What does the three jobs of a conversation, for a hosted bot, and what each one sends off the
     /// machine. Empty for an endpoint bot, which runs its own and is told nothing about ours.
     pub roles: Vec<BotRole>,
+    /// How much of each call its brief carries: see [`crate::call_context`].
+    pub context: BotContext,
+    /// What that setting sends, [`BotContext::sends`], so the console cannot show the setting without it.
+    pub context_sends: &'static str,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -642,6 +647,10 @@ pub struct VoiceBotSettings {
     pub voice: Option<AiVoiceId>,
     #[serde(default)]
     pub local_voice: Option<String>,
+    /// How much of each call the bot's brief carries. Absent means `none` for a new bot, and the stored
+    /// setting for a change, so a client written before this existed changes nothing by leaving it out.
+    #[serde(default)]
+    pub context: Option<BotContext>,
 }
 
 /// The columns [`from_row`] reads, in its order.
@@ -654,7 +663,8 @@ const COLUMNS: &str = "voice_bots.id::text, voice_bots.name, voice_bots.endpoint
      language_model.name, language_model_provider.name, language_model_provider.base_url,
      speech_to_text.name, speech_to_text_provider.name, speech_to_text_provider.base_url,
      voice_bots.local_speech_to_text,
-     voice.name, voice_provider.name, voice_provider.base_url, voice_bots.local_voice";
+     voice.name, voice_provider.name, voice_provider.base_url, voice_bots.local_voice,
+     voice_bots.context";
 
 /// The joins [`COLUMNS`] reads. Each role reaches its provider through the composite key, so a join can
 /// never wander into another organisation's row even if an id were somehow wrong.
@@ -717,6 +727,7 @@ fn role_from_row(
 
 fn from_row(row: &Row) -> Result<VoiceBot> {
     let kind = BotKind::from_stored(row.get(6))?;
+    let context = BotContext::from_stored(row.get(18))?;
     let endpoint: Option<String> = row.get(2);
     let parsed = endpoint.as_deref().map(Endpoint::parse);
     Ok(VoiceBot {
@@ -745,6 +756,8 @@ fn from_row(row: &Row) -> Result<VoiceBot> {
         .into_iter()
         .flatten()
         .collect(),
+        context,
+        context_sends: context.sends(),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
     })
@@ -1157,6 +1170,8 @@ pub async fn create(
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
     let checked = checked(settings, runs_bots)?;
+    let context = settings.context.unwrap_or_default();
+    by.may_change_a_disclosure(context != BotContext::None)?;
     let sealing = match &checked {
         Checked::Endpoint {
             secret: Some(secret),
@@ -1212,9 +1227,10 @@ pub async fn create(
     transaction
         .execute(
             "INSERT INTO voice_bots (id, tenant_id, name, kind, endpoint, secret,
-                 language_model_id, speech_to_text_id, local_speech_to_text, voice_id, local_voice)
+                 language_model_id, speech_to_text_id, local_speech_to_text, voice_id, local_voice,
+                 context)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6::bytea,
-                 $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11)",
+                 $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11, $12)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1227,6 +1243,7 @@ pub async fn create(
                 &local_speech_to_text,
                 &voice,
                 &local_voice,
+                &context.as_str(),
             ],
         )
         .await
@@ -1309,20 +1326,23 @@ pub async fn update(
     let checked = checked(settings, runs_bots)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let has_secret: bool = transaction
+    let stored = transaction
         .query_opt(
-            "SELECT secret IS NOT NULL FROM voice_bots
+            "SELECT secret IS NOT NULL, context FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
-        .ok_or(Error::NotFound("voice bot"))?
-        .get(0);
+        .ok_or(Error::NotFound("voice bot"))?;
+    let has_secret: bool = stored.get(0);
+    let stored_context = BotContext::from_stored(stored.get(1))?;
+    let context = settings.context.unwrap_or(stored_context);
     // The secret travels the other way, from the bot to us, so moving the endpoint hands it to nobody.
     // But the endpoint is where the audio of every call the bot serves is streamed, and one rule for every
     // record holding a secret is one rule nobody has to reason about per record: a bot holding one is the
     // organisation's alone to change.
     by.may_change_what_holds_a_secret("the voice bot", has_secret)?;
+    by.may_change_a_disclosure(context != stored_context)?;
     let (endpoint, roles) = match &checked {
         Checked::Endpoint { endpoint, .. } => (Some(endpoint.as_str()), None),
         Checked::Hosted { roles, .. } => (None, Some(roles)),
@@ -1360,7 +1380,7 @@ pub async fn update(
                  secret = CASE WHEN $6::boolean THEN secret ELSE $7::bytea END,
                  language_model_id = $8::text::uuid, speech_to_text_id = $9::text::uuid,
                  local_speech_to_text = $10, voice_id = $11::text::uuid, local_voice = $12,
-                 updated_at = now()
+                 context = $13, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1375,6 +1395,7 @@ pub async fn update(
                 &local_speech_to_text,
                 &voice,
                 &local_voice,
+                &context.as_str(),
             ],
         )
         .await
@@ -1455,31 +1476,39 @@ pub async fn reach(
     database: &Database,
     tenant: &TenantId,
     id: &VoiceBotId,
-) -> Result<Option<Reach>> {
+) -> Result<Option<Reached>> {
     let connection = database.get().await?;
     let Some(row) = connection
         .query_opt(
-            "SELECT kind, endpoint FROM voice_bots
+            "SELECT kind, endpoint, context FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
     else {
-        return Ok(crate::deployment_voice_bot::reach(&*connection, id)
-            .await?
-            .map(Reach::At));
+        return crate::deployment_voice_bot::reach(&*connection, id).await;
     };
-    match BotKind::from_stored(row.get(0))? {
-        BotKind::Hosted => Ok(Some(Reach::HostedRuntime)),
+    let context = BotContext::from_stored(row.get(2))?;
+    let reach = match BotKind::from_stored(row.get(0))? {
+        BotKind::Hosted => Reach::HostedRuntime,
         BotKind::Endpoint => {
             let endpoint: Option<String> = row.get(1);
             let endpoint = endpoint.ok_or(Error::Corrupt {
                 what: "voice bot",
                 reason: "it is reached at an endpoint and has none".to_owned(),
             })?;
-            Endpoint::parse(&endpoint).map(|endpoint| Some(Reach::At(endpoint)))
+            Reach::At(Endpoint::parse(&endpoint)?)
         }
-    }
+    };
+    Ok(Some(Reached { reach, context }))
+}
+
+/// How one bot is reached, and how much of a call it is to be told: read together, in the one query the
+/// call's path pays for a voice block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reached {
+    pub reach: Reach,
+    pub context: BotContext,
 }
 
 /// Which credential authorises reading and reporting on one of this bot's sessions.
@@ -1696,6 +1725,7 @@ mod tests {
             local_speech_to_text: None,
             voice: None,
             local_voice: None,
+            context: None,
         }
     }
 

@@ -7,7 +7,13 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { DeploymentVoiceBot, DeploymentVoiceBotSettings } from "../api/types";
+import type {
+  DeploymentVoiceBot,
+  DeploymentVoiceBotSettings,
+  VoiceBotContext,
+  VoiceBotContextDescription,
+} from "../api/types";
+import { ContextPicker } from "../components/ContextPicker";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -102,6 +108,20 @@ function VoiceBotForm({
   const [startsNewOrganisations, setStartsNewOrganisations] = useState(
     stored?.default_flow_for_new_organisations ?? false,
   );
+  const [context, setContext] = useState<VoiceBotContext>(stored?.context ?? "none");
+  const [contexts, setContexts] = useState<VoiceBotContextDescription[] | null>(null);
+  useEffect(() => {
+    let active = true;
+    api.operator.voiceBot.contexts().then(
+      (served) => {
+        if (active) setContexts(served);
+      },
+      (failure) => toastError(failure),
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const host = endpointHost(endpoint);
@@ -117,6 +137,7 @@ function VoiceBotForm({
         endpoint: endpoint.trim(),
         secret: secret.trim() === "" ? null : secret.trim(),
         default_flow_for_new_organisations: startsNewOrganisations,
+        context,
       };
       const bot = await api.operator.voiceBot.set(settings);
       setSecret("");
@@ -172,6 +193,12 @@ function VoiceBotForm({
         />
       </Field>
       <NewOrganisationsSetting checked={startsNewOrganisations} onChange={setStartsNewOrganisations} />
+      <ContextPicker
+        served={contexts}
+        value={context}
+        onChange={setContext}
+        note="On every organisation's calls, each told its own."
+      />
       {error ? (
         <div className="notice crit">
           <Icon name="warning" />

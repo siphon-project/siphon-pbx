@@ -153,6 +153,10 @@ pub enum Refused {
     /// speech is a different category from configuration, and the metadata beside it is not carved out:
     /// an operator sees that a mailbox has messages, and who left them when, but not what is in them.
     CallContent,
+    /// It changes what a voice bot of the organisation is told about the organisation's calls: who called,
+    /// on which number. That is a disclosure of the organisation's callers to a third party, and whether to
+    /// make it is the organisation's own decision, in either direction.
+    Disclosure,
     /// It is about the signed-in account's own way in, and an operator acting as an organisation has no
     /// account in it. Not a carve-out but a category error, answered distinguishably so the console does
     /// not read it as a stale session and sign the operator out.
@@ -166,6 +170,7 @@ impl Refused {
             Self::Destroying => "destructive_in_a_view",
             Self::ASecret => "secret_in_a_view",
             Self::CallContent => "call_content_in_a_view",
+            Self::Disclosure => "disclosure_in_a_view",
             Self::OwnAccount => "no_account_in_a_view",
         }
     }
@@ -181,6 +186,9 @@ impl Refused {
             }
             Self::CallContent => {
                 "recorded audio, transcripts and summaries cannot be opened while acting as the organisation from the operator console. Which messages and calls there are is here; what was said in them is not."
+            }
+            Self::Disclosure => {
+                "what a voice bot is told about the organisation's calls cannot be changed while acting as the organisation from the operator console: who called and on which number is the organisation's to disclose. Ask the organisation to change it."
             }
             Self::OwnAccount => {
                 "this changes the signed-in account's own way in, and an operator acting as the organisation has no account in it."

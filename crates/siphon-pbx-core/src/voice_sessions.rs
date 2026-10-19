@@ -36,6 +36,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
+use crate::call_context::CallContext;
 use crate::{TenantId, VoiceBotId};
 
 /// How many reports may wait for one call's actor. One is the honest number — a block waits for one
@@ -79,7 +80,10 @@ pub struct BriefOption {
 ///
 /// This is the whole of what leaves the machine about a call besides the caller's audio: the block's
 /// instructions, the options it declares, and the call's own identifiers. No caller number, no name, no
-/// organisation detail — a bot that needs none of it is not given it.
+/// organisation detail — a bot that needs none of it is not given it — **unless the bot's own `context`
+/// setting asks for them**, and then they are in [`Self::context`], in the versioned shape
+/// [`crate::call_context`] defines. A bot set to `none` is sent exactly what every bot was sent before that
+/// setting existed, byte for byte.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionBrief {
     /// The SIP Call-ID, so a bot's own logs can be lined up with the PBX's.
@@ -94,6 +98,10 @@ pub struct SessionBrief {
     pub options: Vec<BriefOption>,
     /// How long the flow will wait for a report before giving up on the bot.
     pub deadline_secs: u16,
+    /// Whose call it is, for a bot whose setting asks for it. Left out entirely, never sent as `null`, for a
+    /// bot set to `none`: a bot written before this existed must not find a field it was never told about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<CallContext>,
 }
 
 /// What a bot reported for one call.
@@ -284,6 +292,28 @@ mod tests {
                 means: "buying something".to_owned(),
             }],
             deadline_secs: 60,
+            context: None,
+        }
+    }
+
+    /// A brief for the same call carrying `organisation`'s context, as a bot set to `organisation` is told.
+    fn brief_for(organisation: &TenantId, name: &str) -> SessionBrief {
+        SessionBrief {
+            context: Some(CallContext {
+                version: crate::call_context::CONTEXT_VERSION,
+                organisation: crate::call_context::OrganisationContext {
+                    id: organisation.clone(),
+                    external_ref: None,
+                    name: name.to_owned(),
+                    time_zone: "Europe/Amsterdam".to_owned(),
+                    locale: None,
+                },
+                called: None,
+                caller: None,
+                direction: None,
+                trunk: None,
+            }),
+            ..brief()
         }
     }
 
@@ -568,6 +598,7 @@ mod tests {
                 },
             ],
             deadline_secs: 30,
+            context: None,
         };
         let json = serde_json::to_value(&brief).expect("serialize");
         assert!(
@@ -592,5 +623,55 @@ mod tests {
         );
         assert_eq!(json["options"][0]["option"], "sales");
         assert_eq!(json["options"][0]["means"], "buying something");
+    }
+
+    #[test]
+    fn a_brief_with_no_context_is_byte_for_byte_what_a_brief_was_before_context_existed() {
+        // Pinned as text rather than compared as a value: an endpoint bot parses this document, and the
+        // promise to a bot set to `none` is that nothing about it changed, not even a `null` it could trip on.
+        assert_eq!(
+            serde_json::to_string(&brief()).expect("serialize"),
+            concat!(
+                r#"{"call_id":"b2b-1@example.invalid","instructions":"Ask what they want.","#,
+                r#""options":[{"option":"sales","means":"buying something"}],"deadline_secs":60}"#
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn one_bot_reads_only_the_context_of_the_call_it_was_minted_for() {
+        // Two live calls of two organisations, each served by its own organisation's bot, each brief carrying
+        // its own organisation. Neither bot can read the other's, and what each reads names only its own.
+        let sessions = VoiceSessions::default();
+        let (office, elsewhere) = tenants();
+        let (assistant, _, theirs) = bots();
+        let ours = SessionToken::new("ours");
+        let other = SessionToken::new("theirs");
+        let _ours = sessions.open(
+            ours.clone(),
+            &owner(&office, &assistant),
+            brief_for(&office, "Example Office"),
+        );
+        let _theirs = sessions.open(
+            other.clone(),
+            &owner(&elsewhere, &theirs),
+            brief_for(&elsewhere, "Somebody Else"),
+        );
+        assert!(sessions.brief(&other, &owner(&office, &assistant)).is_err());
+        assert!(sessions.brief(&ours, &owner(&elsewhere, &theirs)).is_err());
+        // The controls: each bot reads its own call, and its context is its own organisation's.
+        let read = sessions
+            .brief(&ours, &owner(&office, &assistant))
+            .expect("our brief");
+        let text = serde_json::to_string(&read).expect("serialize");
+        assert!(text.contains(office.as_str()), "{text}");
+        assert!(!text.contains(elsewhere.as_str()), "{text}");
+        assert!(!text.contains("Somebody Else"), "{text}");
+        let read = sessions
+            .brief(&other, &owner(&elsewhere, &theirs))
+            .expect("their brief");
+        let text = serde_json::to_string(&read).expect("serialize");
+        assert!(text.contains(elsewhere.as_str()), "{text}");
+        assert!(!text.contains(office.as_str()), "{text}");
     }
 }

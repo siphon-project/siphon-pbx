@@ -9,6 +9,7 @@ import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { readExternalRef } from "../externalRef";
 import { day } from "../format";
 import { inviteNotice } from "../invites";
 import { toHostname } from "../hostname";
@@ -30,12 +31,14 @@ export function OrganisationPage({ id }: { id: string }) {
   const [wayIn, setWayIn] = useState<ViewLink | null>(null);
   const [sipDomain, setSipDomain] = useState("");
   const [changingDomain, setChangingDomain] = useState(false);
-  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | "sip" | "enter" | null>(null);
+  const [externalRef, setExternalRef] = useState("");
+  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | "sip" | "ref" | "enter" | null>(null);
 
   const show = (updated: OrganisationRecord) => {
     setRecord(updated);
     setSettings({ name: updated.name, time_zone: updated.time_zone });
     setSipDomain(updated.sip_domain ?? "");
+    setExternalRef(updated.external_ref ?? "");
   };
 
   useEffect(() => {
@@ -46,6 +49,7 @@ export function OrganisationPage({ id }: { id: string }) {
         setRecord(loaded);
         setSettings({ name: loaded.name, time_zone: loaded.time_zone });
         setSipDomain(loaded.sip_domain ?? "");
+        setExternalRef(loaded.external_ref ?? "");
       },
       (error) => {
         if (!active) return;
@@ -87,6 +91,20 @@ export function OrganisationPage({ id }: { id: string }) {
   const domainValue = sipDomain.trim() ? toHostname(sipDomain) : null;
   const invalidDomain = sipDomain.trim() !== "" && domainValue === null;
   const domainChanged = !invalidDomain && domainValue !== record.sip_domain;
+  const typedRef = readExternalRef(externalRef);
+  const refChanged = typedRef.problem === null && typedRef.value !== record.external_ref;
+
+  const saveExternalRef = async () => {
+    setBusy("ref");
+    try {
+      show(await api.operator.organisations.setExternalRef(id, typedRef.value));
+      toast(typedRef.value ? `External reference set to ${typedRef.value}` : "External reference removed");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const saveDomain = async () => {
     setBusy("sip");
@@ -405,6 +423,30 @@ export function OrganisationPage({ id }: { id: string }) {
                   onClick={() => (record.sip_domain ? setChangingDomain(true) : void saveDomain())}
                 >
                   {busy === "sip" ? "Saving…" : !domainChanged ? "Saved" : domainValue ? "Save domain" : "Remove domain"}
+                </button>
+              </div>
+            </div>
+
+            <div className="card panel stack">
+              <div className="panel-head">
+                <h2>External reference</h2>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                Your own identifier for this organisation, from your own systems. No two organisations can share one. A
+                voice bot set to be told whose call it is receives it with every call.
+              </p>
+              <Field label="Reference" hint={typedRef.problem ?? undefined}>
+                <input
+                  className={typedRef.problem ? "input mono invalid" : "input mono"}
+                  placeholder="CUST-0042"
+                  value={externalRef}
+                  onChange={(event) => setExternalRef(event.target.value)}
+                  spellCheck={false}
+                />
+              </Field>
+              <div className="panel-foot">
+                <button className="btn" type="button" disabled={!refChanged || busy === "ref"} onClick={() => void saveExternalRef()}>
+                  {busy === "ref" ? "Saving…" : !refChanged ? "Saved" : typedRef.value ? "Save reference" : "Remove reference"}
                 </button>
               </div>
             </div>

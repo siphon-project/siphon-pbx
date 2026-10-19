@@ -1,0 +1,14 @@
+[
+  {
+    "context": "none",
+    "sends": "The bot is told the block's instructions and the call's identifier, and nothing about whose call it is."
+  },
+  {
+    "context": "organisation",
+    "sends": "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference. Nothing about the caller."
+  },
+  {
+    "context": "full",
+    "sends": "The bot is also told the organisation, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
+  }
+]

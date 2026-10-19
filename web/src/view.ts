@@ -17,6 +17,8 @@ export type CarveOut =
   | "secret"
   /** Open a recording, a transcript or a summary. */
   | "call-content"
+  /** Change what a voice bot is told about the organisation's calls. */
+  | "disclosure"
   /** Reach the signed-in account's own way in, which they have none of here. */
   | "own-account";
 
@@ -25,6 +27,7 @@ export const CARVE_OUT_CODES: Record<string, CarveOut> = {
   destructive_in_a_view: "destructive",
   secret_in_a_view: "secret",
   call_content_in_a_view: "call-content",
+  disclosure_in_a_view: "disclosure",
   no_account_in_a_view: "own-account",
 };
 
@@ -43,6 +46,8 @@ export function whyUnavailable(carveOut: CarveOut): string {
       return "Not while acting as this organisation: a credential set here would still work afterwards.";
     case "call-content":
       return "Not while acting as this organisation: what a caller said stays with the organisation.";
+    case "disclosure":
+      return "Not while acting as this organisation: who called and on which number is theirs to disclose.";
     case "own-account":
       return "There is no account of yours in this organisation.";
   }

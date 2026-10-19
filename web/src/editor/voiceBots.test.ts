@@ -21,6 +21,8 @@ function bot(id: string, name: string): VoiceBot {
     is_protected: true,
     has_secret: true,
     roles: [],
+    context: "none",
+    context_sends: "what the server says it sends",
     created_at: "2026-09-29T00:00:00Z",
     updated_at: "2026-09-29T00:00:00Z",
   };

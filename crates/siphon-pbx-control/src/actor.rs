@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
+use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
 use siphon_pbx_core::calls::CallRecord;
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_sessions::{
@@ -548,6 +549,16 @@ pub async fn run(
         caller_name: handover.call.caller_name.clone(),
         dialled_number: number.clone(),
     };
+    // What a voice bot set to be told whose call this is may be told about it, read from the INVITE now and
+    // kept for a voice block that may never come. Nothing is looked up for it until one does.
+    let call_facts = CallFacts {
+        request_uri: handover.call.request_uri.clone(),
+        called_number: handover.call.dialled_number.clone(),
+        caller_number: handover.call.caller_number.clone(),
+        caller_name: handover.call.caller_name.clone(),
+        caller_withheld: handover.call.caller_withheld,
+        direction: flow.direction(),
+    };
     let (mut executor, first) =
         CallExecutor::start(flow, info, services.clock.now(), directory.as_ref());
     let mut calling = Calling {
@@ -572,6 +583,8 @@ pub async fn run(
         diverted: handover.call.diverted.clone(),
         caller_origin,
         ims,
+        call_facts,
+        source_address: handover.call.source_address,
         final_code: None,
         unsupported: Vec::new(),
     };
@@ -982,6 +995,10 @@ struct Calling<'a> {
     /// The IMS session this call belongs to, when an S-CSCF handed it over on ISC: every leg the flow
     /// places for it goes back through the S-CSCF. See [`crate::ims`].
     ims: Option<ImsSession>,
+    /// What the INVITE and the flow say about this call, for a voice bot whose setting asks to be told.
+    call_facts: CallFacts,
+    /// Where the INVITE came from, for telling such a bot which of the organisation's trunks delivered it.
+    source_address: Option<std::net::IpAddr>,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
 }
@@ -3305,8 +3322,8 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
-        let endpoint = match services.resolver.voice_bot(tenant, bot.as_str()).await {
-            Ok(Some(endpoint)) => endpoint,
+        let reached = match services.resolver.voice_bot(tenant, bot.as_str()).await {
+            Ok(Some(reached)) => reached,
             // The executor resolved this bot against the same snapshot the call started on, so an
             // organisation with no bot, a block naming none of several, and a block naming one that is
             // gone were all answered there and never reach this. What is left is the narrow race: the bot
@@ -3343,6 +3360,47 @@ impl Calling<'_> {
                 );
             }
         };
+        let endpoint = reached.endpoint;
+        let context = match reached.context {
+            BotContext::None => None,
+            level => {
+                // The trunk is asked for only where a carrier could have delivered the call: a call from one
+                // of the organisation's own phones, or one an S-CSCF handed over, came over no trunk, and its
+                // source is a phone or the S-CSCF.
+                let trunk_source = (level == BotContext::Full
+                    && self.caller_origin == CallerOrigin::Elsewhere
+                    && self.ims.is_none())
+                .then_some(self.source_address)
+                .flatten();
+                match services
+                    .resolver
+                    .context_sources(tenant, trunk_source, services.clock.now())
+                    .await
+                {
+                    Ok(sources) => call_context::build(level, &self.call_facts, sources),
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            %bot,
+                            context = level.as_str(),
+                            %error,
+                            "what the voice bot is to be told about the call could not be read"
+                        );
+                        // Not a brief without it: a bot set to be told whose call it is was built to rely
+                        // on that, and handing it a call it cannot place is worse than the unavailable
+                        // port a flow is drawn to cope with.
+                        return self.bot_unavailable(
+                            &format!(
+                                "what the voice bot is to be told about the call could not be read: {error}"
+                            ),
+                            executor,
+                            services,
+                            directory,
+                        );
+                    }
+                }
+            }
+        };
         let token = match siphon_pbx_core::password::random_hex(SESSION_TOKEN_BYTES) {
             Ok(token) => SessionToken::new(token),
             Err(error) => {
@@ -3373,6 +3431,7 @@ impl Calling<'_> {
                 })
                 .collect(),
             deadline_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
+            context,
         };
         let ws_uri = endpoint.for_call(token.as_str());
         // A bot already on the line loses its session before the new one opens, so a late report from the
@@ -3424,6 +3483,7 @@ impl Calling<'_> {
                     %bot,
                     endpoint = endpoint.host(),
                     options = brief.options.len(),
+                    told_whose_call = brief.context.is_some(),
                     repointed = repointing,
                     attached_to_the_anchor = attaching_to_the_engines_own_leg,
                     "the caller's audio is on its way to the voice bot"
@@ -4781,6 +4841,11 @@ mod tests {
         preload: Vec<CallInput>,
         /// Where each of the organisation's bots is, by id. Empty is an organisation with none.
         voice_bots: Vec<(&'static str, &'static str)>,
+        /// What every one of those bots is set to be told about a call. `none` unless a test says.
+        bot_context: BotContext,
+        /// The organisation's settings cannot be read when a bot set to be told whose call it is needs
+        /// them (the database is away).
+        context_sources_fail: bool,
         answer_with_bot: Option<VerbError>,
         attach_bot: Option<VerbError>,
         detach_bot: Option<VerbError>,
@@ -4872,9 +4937,41 @@ mod tests {
         after_tee: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
         cancel_dial: Result<(), VerbError>,
         cancelled_dial_reports: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
+        /// The live session store, so the brief each bot was handed can be read the moment it is dialled:
+        /// the session is closed when the call leaves the block, and the test asserts after that.
+        sessions: Option<Arc<VoiceSessions>>,
+        /// The brief behind each address the engine was told to dial for a bot, in order.
+        briefs: Mutex<Vec<SessionBrief>>,
     }
 
     impl FakeControl {
+        /// What the bot dialled at `ws_uri` is told: read from the session store by the token the address
+        /// carries, exactly as the bot itself would read it.
+        fn keep_the_brief(&self, ws_uri: &str) {
+            let Some(sessions) = &self.sessions else {
+                return;
+            };
+            let Some((_, token)) = ws_uri.rsplit_once("session=") else {
+                return;
+            };
+            let token = SessionToken::new(token);
+            if let Some(owner) = sessions.owner(&token)
+                && let Ok(brief) = sessions.brief(&token, &owner)
+            {
+                self.briefs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(brief);
+            }
+        }
+
+        fn briefs(&self) -> Vec<SessionBrief> {
+            self.briefs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
         fn new(events: mpsc::Sender<CallInput>, plan: &Plan) -> Self {
             Self {
                 record_start: plan.record_start.clone().map_or(Ok(()), Err),
@@ -4906,6 +5003,8 @@ mod tests {
                 after_tee: Mutex::new(plan.after_tee.clone().into()),
                 cancel_dial: plan.cancel_dial.clone().map_or(Ok(()), Err),
                 cancelled_dial_reports: Mutex::new(plan.after_cancel.clone().into()),
+                sessions: None,
+                briefs: Mutex::new(Vec::new()),
             }
         }
 
@@ -5235,6 +5334,7 @@ mod tests {
         }
 
         fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
+            self.keep_the_brief(&ws_uri);
             self.record(Verb::AnswerWithBot(caller, ws_uri));
             let result = self.answer_with_bot.clone();
             let follow = if result.is_ok() {
@@ -5262,6 +5362,7 @@ mod tests {
         }
 
         fn attach_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
+            self.keep_the_brief(&ws_uri);
             self.record(Verb::AttachBot(caller, ws_uri));
             let result = self.attach_bot.clone();
             // **The rate is the answering path's, because the attach now carries the same profile.** It was
@@ -5740,6 +5841,12 @@ mod tests {
         ims: Option<ImsSession>,
         /// Which extensions have an IMS line, and its public identity.
         ims_lines: Vec<(&'static str, &'static str)>,
+        /// What the organisation's bots are set to be told about a call.
+        bot_context: BotContext,
+        context_sources_fail: bool,
+        /// The source each request for a context's organisation half asked a trunk to be found at, in
+        /// order: one entry per voice block that needed one.
+        context_asks: Arc<Mutex<Vec<Option<std::net::IpAddr>>>>,
     }
 
     impl FakeResolver {
@@ -5760,6 +5867,9 @@ mod tests {
                 outbound_flow: None,
                 ims: None,
                 ims_lines: Vec::new(),
+                bot_context: BotContext::None,
+                context_sources_fail: false,
+                context_asks: Arc::default(),
             }
         }
 
@@ -5883,14 +5993,50 @@ mod tests {
             bot: &'a str,
         ) -> crate::resolve::VoiceBotFuture<'a> {
             Box::pin(async move {
-                self.voice_bots
+                Ok(self
+                    .voice_bots
                     .iter()
                     .find(|(id, _)| *id == bot)
-                    .map(|(_, endpoint)| {
-                        siphon_pbx_core::voice_bots::Endpoint::parse(endpoint)
-                            .expect("the fixture's endpoint is one the store would accept")
-                    })
-                    .map_or(Ok(None), |endpoint| Ok(Some(endpoint)))
+                    .map(|(_, endpoint)| crate::resolve::ReachedBot {
+                        endpoint: siphon_pbx_core::voice_bots::Endpoint::parse(endpoint)
+                            .expect("the fixture's endpoint is one the store would accept"),
+                        context: self.bot_context,
+                    }))
+            })
+        }
+
+        fn context_sources<'a>(
+            &'a self,
+            tenant: &'a TenantId,
+            trunk_source: Option<std::net::IpAddr>,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::ContextSourcesFuture<'a> {
+            self.context_asks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(trunk_source);
+            Box::pin(async move {
+                if self.context_sources_fail {
+                    return Err(siphon_pbx_core::Error::Invalid(
+                        "no database to read the organisation from".to_owned(),
+                    ));
+                }
+                // Keyed on the organisation asked for, so a context naming any other could only come from
+                // asking for the wrong one.
+                Ok(siphon_pbx_core::call_context::ContextSources {
+                    organisation: siphon_pbx_core::call_context::OrganisationContext {
+                        id: tenant.clone(),
+                        external_ref: Some(format!("ref-{tenant}")),
+                        name: format!("Organisation {tenant}"),
+                        time_zone: "Europe/Amsterdam".to_owned(),
+                        locale: None,
+                    },
+                    dialling_plan: None,
+                    trunk: trunk_source.map(|_| siphon_pbx_core::call_context::TrunkContext {
+                        id: siphon_pbx_core::TrunkId::new(TRUNK_ID),
+                        name: "Carrier".to_owned(),
+                    }),
+                })
             })
         }
 
@@ -8192,6 +8338,11 @@ mod tests {
         Handover {
             sip_call_id: "e2e-1@example.invalid".to_owned(),
             call: IncomingCall {
+                request_uri: format!(
+                    "sip:{}@office.test;user=phone",
+                    dialled_number.unwrap_or_default()
+                ),
+                caller_withheld: false,
                 dialled_number: dialled_number.map(str::to_owned),
                 dialled_domain: Some("office.test".to_owned()),
                 caller_number: "+15550142".to_owned(),
@@ -8228,6 +8379,10 @@ mod tests {
         overrides_written: Vec<(String, bool)>,
         /// The addresses the media engine was told to dial for a bot, in order.
         bot_addresses: Vec<String>,
+        /// What the bot at each of those addresses was told, read from the live session as it would read it.
+        briefs: Vec<SessionBrief>,
+        /// Where each read of the organisation's half of a bot's context asked for a trunk to be found.
+        context_asks: Vec<Option<std::net::IpAddr>>,
         verbs: Vec<Verb>,
         rejects: Vec<(u16, &'static str)>,
         dials: Vec<Vec<String>>,
@@ -8276,6 +8431,9 @@ mod tests {
         if !plan.voice_bots.is_empty() {
             resolver.voice_bots = plan.voice_bots.clone();
         }
+        resolver.bot_context = plan.bot_context;
+        resolver.context_sources_fail = plan.context_sources_fail;
+        let context_asks = Arc::clone(&resolver.context_asks);
         let history = Arc::new(history);
         let prompts = Arc::new(FakePrompts::default());
         // Held open for the whole call: a closed mailbox means siphon-sip went away.
@@ -8286,8 +8444,11 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("mailbox closed: {error}"));
         }
-        let control = FakeControl::new(sender.clone(), &plan);
         let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
+        let control = FakeControl {
+            sessions: Some(Arc::clone(&voice_sessions)),
+            ..FakeControl::new(sender.clone(), &plan)
+        };
         let overrides = Arc::new(FakeOverrides {
             state: std::sync::Mutex::default(),
             refuse: plan.override_write_fails.clone(),
@@ -8334,6 +8495,11 @@ mod tests {
             live_voice_sessions: voice_sessions.live(),
             overrides_written: overrides.written(),
             bot_addresses: control.bot_addresses(),
+            briefs: control.briefs(),
+            context_asks: context_asks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             verbs: control.verbs(),
             rejects: control.rejects(),
             dials: control.dials(),
@@ -11012,6 +11178,7 @@ mod tests {
                         means: String::new(),
                     }],
                     deadline_secs: 60,
+                    context: None,
                 },
             );
             sessions.brief(&token, &owner).expect("the brief")
@@ -11019,6 +11186,163 @@ mod tests {
         assert_eq!(brief.call_id, "e2e-1@example.invalid");
         assert_eq!(brief.options.len(), 1);
         assert_eq!(brief.deadline_secs, 60);
+    }
+
+    // ── what a bot is told about whose call it is ───────────────────────────────────────────────────────
+
+    /// The trunk the fake resolver names for a call that came over one.
+    const TRUNK_ID: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// A call from outside, from a carrier's address, to the spoken menu, with the bot set to `context`.
+    async fn a_carrier_call_to_a_bot_told(context: BotContext, handover: Handover) -> Finished {
+        let mut handover = handover;
+        handover.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        run_call_with(
+            FakeResolver::new(Lookup::Live(spoken_menu_flow())).called_in_from_elsewhere(),
+            handover,
+            Plan {
+                bot_context: context,
+                ..bot_reporting("sales")
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    /// The context the one bot of a call was handed, as JSON.
+    fn the_context(finished: &Finished) -> serde_json::Value {
+        let [brief] = finished.briefs.as_slice() else {
+            panic!("expected one bot dialled, got {:?}", finished.briefs);
+        };
+        serde_json::to_value(&brief.context).expect("serialize")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_set_to_none_is_handed_no_context_and_nothing_is_read_for_it() {
+        let finished = a_carrier_call_to_a_bot_told(BotContext::None, handover(Some(NUMBER))).await;
+        let [brief] = finished.briefs.as_slice() else {
+            panic!("expected one bot dialled, got {:?}", finished.briefs);
+        };
+        assert_eq!(brief.context, None);
+        // Byte for byte what a brief was before a bot could be told anything: no `context` key at all.
+        let text = serde_json::to_string(brief).expect("serialize");
+        assert!(!text.contains("context"), "{text}");
+        assert!(!text.contains("+15550142"), "{text}");
+        // Nothing about the organisation was even read: a bot told nothing costs the call nothing.
+        assert!(
+            finished.context_asks.is_empty(),
+            "{:?}",
+            finished.context_asks
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_set_to_full_is_told_the_organisation_the_number_called_and_who_called_it() {
+        let finished = a_carrier_call_to_a_bot_told(BotContext::Full, handover(Some(NUMBER))).await;
+        assert_eq!(
+            the_context(&finished),
+            serde_json::json!({
+                "version": 1,
+                "organisation": {
+                    "id": TENANT,
+                    "external_ref": format!("ref-{TENANT}"),
+                    "name": format!("Organisation {TENANT}"),
+                    "time_zone": "Europe/Amsterdam",
+                    "locale": null,
+                },
+                "called": { "number": NUMBER, "uri": format!("sip:{NUMBER}@office.test;user=phone") },
+                "caller": { "number": "+15550142", "display_name": "Test Caller", "privacy": "none" },
+                "direction": "inbound",
+                "trunk": { "id": TRUNK_ID, "name": "Carrier" },
+            })
+        );
+        // The organisation asked for is the call's own, and the trunk is looked for at the call's source.
+        assert_eq!(
+            finished.context_asks,
+            vec![Some("192.0.2.10".parse().expect("address"))]
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_withheld_their_identity_is_told_to_a_bot_set_to_full_as_withheld() {
+        let mut withheld = handover(Some(NUMBER));
+        withheld.call.caller_withheld = true;
+        let finished = a_carrier_call_to_a_bot_told(BotContext::Full, withheld).await;
+        let context = the_context(&finished);
+        assert_eq!(context["caller"], serde_json::json!({ "privacy": "id" }));
+        let [brief] = finished.briefs.as_slice() else {
+            panic!("expected one bot dialled");
+        };
+        let text = serde_json::to_string(brief).expect("serialize");
+        assert!(!text.contains("+15550142"), "{text}");
+        assert!(!text.contains("Test Caller"), "{text}");
+        // Everything that is not the caller is still there: withholding hides who, not where.
+        assert_eq!(context["called"]["number"], NUMBER);
+        assert_eq!(context["organisation"]["id"], TENANT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_set_to_organisation_is_told_whose_call_it_is_and_nothing_about_the_call() {
+        let finished =
+            a_carrier_call_to_a_bot_told(BotContext::Organisation, handover(Some(NUMBER))).await;
+        let context = the_context(&finished);
+        let fields: Vec<&String> = context.as_object().expect("an object").keys().collect();
+        assert_eq!(fields, vec!["organisation", "version"]);
+        assert_eq!(context["organisation"]["id"], TENANT);
+        // No trunk is looked for at all, since nothing would carry it.
+        assert_eq!(finished.context_asks, vec![None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_from_one_of_the_organisations_own_phones_looks_for_no_trunk() {
+        // The control is `a_bot_set_to_full_is_told_...`: the same call from a carrier's address asks for the
+        // trunk there.
+        let mut placed = handover(Some(NUMBER));
+        placed.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(spoken_menu_flow())).placed_by("201"),
+            placed,
+            Plan {
+                bot_context: BotContext::Full,
+                ..bot_reporting("sales")
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.context_asks, vec![None]);
+        let context = the_context(&finished);
+        assert!(context.get("trunk").is_none(), "{context}");
+        assert_eq!(context["caller"]["number"], "+15550142");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_whose_context_cannot_be_read_takes_the_unavailable_port_and_is_never_dialled() {
+        let mut handover = handover(Some(NUMBER));
+        handover.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(spoken_menu_flow())).called_in_from_elsewhere(),
+            handover,
+            Plan {
+                bot_context: BotContext::Full,
+                context_sources_fail: true,
+                ..bot_reporting("sales")
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished.bot_addresses.is_empty(),
+            "{:?}",
+            finished.bot_addresses
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "ask", "end-unavailable"]);
+        assert_eq!(finished.live_voice_sessions, 0);
     }
 
     #[tokio::test(start_paused = true)]

@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use siphon_pbx_core::call_context::{self, BotContext, ContextSources, TrunkContext};
 use siphon_pbx_core::config::UnknownServedUser;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::Hostname;
@@ -138,13 +139,19 @@ pub type RegisteredAorFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// Where one of an organisation's voice bots is, once it has been looked up.
-pub type VoiceBotFuture<'a> = Pin<
-    Box<
-        dyn Future<Output = Result<Option<voice_bots::Endpoint>, siphon_pbx_core::Error>>
-            + Send
-            + 'a,
-    >,
->;
+pub type VoiceBotFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<ReachedBot>, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// Where a voice bot is, and how much of the call its brief is to carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachedBot {
+    pub endpoint: voice_bots::Endpoint,
+    pub context: BotContext,
+}
+
+/// What the organisation's own settings, and the trunk a call came over, add to a voice bot's context.
+pub type ContextSourcesFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ContextSources, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// An extension's IMS line, once it has been looked up.
 pub type ImsLineFuture<'a> =
@@ -273,6 +280,19 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// A bot this deployment runs answers the deployment's own runtime address here, so the caller cannot
     /// tell the two kinds apart and there is no second way to attach a bot to a call.
     fn voice_bot<'a>(&'a self, tenant: &'a TenantId, bot: &'a str) -> VoiceBotFuture<'a>;
+    /// The organisation's half of what a voice bot set to tell it whose call it is will be told: its own
+    /// settings, the dialling plan a delivered number is read against, and, where `trunk_source` is given,
+    /// the one trunk of **this** organisation a call from there came over.
+    ///
+    /// Asked only once a voice block has settled on a bot whose setting is not `none`, so a bot told nothing
+    /// costs the call nothing. Keyed on the call's own organisation, which the resolution settled, and never
+    /// on the bot: the operator's bot serves every organisation and is told the calling one's.
+    fn context_sources<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        trunk_source: Option<std::net::IpAddr>,
+        now: Timestamp,
+    ) -> ContextSourcesFuture<'a>;
 }
 
 /// Resolves against the database.
@@ -765,19 +785,60 @@ impl FlowResolver for DatabaseResolver {
 
     fn voice_bot<'a>(&'a self, tenant: &'a TenantId, bot: &'a str) -> VoiceBotFuture<'a> {
         Box::pin(async move {
-            match voice_bots::reach(&self.database, tenant, &VoiceBotId::new(bot)).await? {
-                None => Ok(None),
-                Some(voice_bots::Reach::At(endpoint)) => Ok(Some(endpoint)),
+            let Some(reached) =
+                voice_bots::reach(&self.database, tenant, &VoiceBotId::new(bot)).await?
+            else {
+                return Ok(None);
+            };
+            let endpoint = match reached.reach {
+                voice_bots::Reach::At(endpoint) => endpoint,
                 // An error rather than `None`, because the two mean different things to whoever reads the
                 // log: `None` is a bot somebody deleted mid-call, this is a bot that cannot run here at
                 // all. Both take the block's unavailable port; only one of them names what to fix.
-                Some(voice_bots::Reach::HostedRuntime) => match &self.voice_runtime {
-                    Some(runtime) => Ok(Some(runtime.endpoint().clone())),
-                    None => Err(siphon_pbx_core::Error::Conflict(
+                voice_bots::Reach::HostedRuntime => match &self.voice_runtime {
+                    Some(runtime) => runtime.endpoint().clone(),
+                    None => return Err(siphon_pbx_core::Error::Conflict(
                         "that voice bot is one this PBX runs, and this deployment runs none: the voice runtime is not configured".to_owned(),
                     )),
                 },
+            };
+            Ok(Some(ReachedBot {
+                endpoint,
+                context: reached.context,
+            }))
+        })
+    }
+
+    fn context_sources<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        trunk_source: Option<std::net::IpAddr>,
+        now: Timestamp,
+    ) -> ContextSourcesFuture<'a> {
+        Box::pin(async move {
+            let (organisation, dialling_plan) = {
+                let connection = self.database.get().await?;
+                call_context::organisation(&*connection, tenant).await?
+            };
+            let trunk = match trunk_source {
+                Some(address) => {
+                    trunks::of_organisation_at(
+                        &self.database,
+                        &self.trunk_hosts,
+                        tenant,
+                        address,
+                        now,
+                    )
+                    .await?
+                }
+                None => None,
             }
+            .map(|(id, name)| TrunkContext { id, name });
+            Ok(ContextSources {
+                organisation,
+                dialling_plan,
+                trunk,
+            })
         })
     }
 

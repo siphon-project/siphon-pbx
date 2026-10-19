@@ -19,6 +19,20 @@ All notable changes to siphon-pbx are documented here. The format follows
   removing the bot removes it; the flow then takes its unavailable port and hangs up. The catch-all's limits
   apply: it answers only for a call from an address exactly one organisation has a trunk at. Migration 0056
   is expanding.
+- **A voice bot can be told whose call it is serving.** Each bot has a `context` setting, `none` (the default,
+  and byte for byte the brief from before), `organisation` or `full`, and its brief then carries a versioned
+  `context` object: the organisation's id, name, time zone, language and external reference, and with `full`
+  the number called, the caller's number and name, the call's direction and the trunk it came over. A
+  caller who withheld their identity (`Privacy: id`/`user`/`header`, or an anonymous From) is sent only as
+  withheld, whatever the setting. An organisation's administrator sets it on its own bots, the operator on
+  the deployment's bot (the console, the API, or `context:` in `voice-bot.yaml`); an operator acting as an
+  organisation cannot change it (`disclosure_in_a_view`). What each setting sends is served by the server
+  (`/api/v1/voice-bot-contexts`, and `context_sends` on every bot) and printed as it stands by both consoles.
+  The shape is documented in `docs/architecture.md` and pinned by `deploy/e2e/voice-brief.fixture.json`.
+- **An operator's own identifier for an organisation**: `external_ref`, set on the console's
+  organisation page or at `PUT /api/v1/operator/organisations/{id}/external-ref`, printable ASCII up to 128
+  characters, unique across the deployment and audited. Migration 0057 is expanding: a nullable column on
+  organisations and a `context` defaulting to `none` on both kinds of bot.
 - **A voice bot the operator provides for every organisation.** One bot for the whole deployment, set at the
   operator address (`/api/v1/operator/voice-bot`, the console's Voice bot page) or with
   `siphon-pbx voice-bot apply <dir> --as <operator email> [--check]` and the compose stack's

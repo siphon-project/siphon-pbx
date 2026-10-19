@@ -30,6 +30,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::VoiceBotId;
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::call_context::{self, ContextDescription};
 use siphon_pbx_core::deployment_voice_bot::{
     self, DeploymentVoiceBot, DeploymentVoiceBotSettings, ProvidedVoiceBot,
 };
@@ -198,6 +199,18 @@ pub async fn provided(
 ) -> ApiResult<impl IntoResponse> {
     let provided = deployment_voice_bot::provided(&state.database).await?;
     Ok((no_store(), Json::<Option<ProvidedVoiceBot>>(provided)))
+}
+
+/// What each setting of a bot's `context` sends, in the order a picker lists them.
+pub async fn contexts(_acting: Acting) -> ApiResult<Json<Vec<ContextDescription>>> {
+    Ok(Json(call_context::descriptions()))
+}
+
+/// The same catalogue, at the operator address, for the bot the deployment provides.
+pub async fn operator_contexts(
+    _operator: CurrentOperator,
+) -> ApiResult<Json<Vec<ContextDescription>>> {
+    Ok(Json(call_context::descriptions()))
 }
 
 // ── the operator's bot ───────────────────────────────────────────────────────────────────────────────

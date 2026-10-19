@@ -79,6 +79,7 @@ describe("a voice bot this PBX runs", () => {
       local_speech_to_text: null,
       voice: hosted.voice,
       local_voice: null,
+      context: "none",
     });
     const asEndpoint = voiceBotSettings({
       ...hosted,
@@ -96,6 +97,7 @@ describe("a voice bot this PBX runs", () => {
       local_speech_to_text: null,
       voice: null,
       local_voice: null,
+      context: "none",
     });
   });
 
@@ -137,6 +139,8 @@ describe("a voice bot this PBX runs", () => {
           sends: "nothing. This model runs inside the PBX's own voice runtime",
         },
       ],
+      context: "none",
+      context_sends: "what the server says it sends",
       created_at: "2026-09-30T00:00:00Z",
       updated_at: "2026-09-30T00:00:00Z",
     };

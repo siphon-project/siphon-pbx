@@ -352,6 +352,8 @@ export interface OrganisationRecord extends Organisation {
   ims_domain: string | null;
   /** The internet-facing P-CSCF its IMS desk phones register through over TLS. */
   ims_pcscf: string | null;
+  /** The operator's own identifier for it, from their own systems; unique across the deployment. */
+  external_ref: string | null;
   has_administrator: boolean;
   open_invite: OpenInvite | null;
 }
@@ -996,8 +998,23 @@ export interface VoiceBot {
   /** What does the three jobs of a conversation, for a bot this PBX runs. Empty for one somebody else
    *  runs, which runs its own and is told nothing about this organisation's. */
   roles: VoiceBotRole[];
+  /** How much of each call its brief carries. */
+  context: VoiceBotContext;
+  /** What that setting sends, in the server's own words. */
+  context_sends: string;
   created_at: string;
   updated_at: string;
+}
+
+/** How much of each call a voice bot's brief carries: nothing about whose call it is, which organisation's,
+ *  or also who called which number over which trunk. A caller who withheld their identity stays withheld. */
+export type VoiceBotContext = "none" | "organisation" | "full";
+
+/** One setting and what a bot set to it is told, as the server says it. The console prints `sends` as it
+ *  stands and writes no such sentence of its own. */
+export interface VoiceBotContextDescription {
+  context: VoiceBotContext;
+  sends: string;
 }
 
 /** How a voice bot is reached: at an endpoint somebody else serves, or by this deployment itself. */
@@ -1056,6 +1073,8 @@ export interface VoiceBotSettings {
   local_speech_to_text: string | null;
   voice: string | null;
   local_voice: string | null;
+  /** Left out keeps the stored setting; `none` for a new bot. */
+  context?: VoiceBotContext;
 }
 
 /**
@@ -1081,6 +1100,10 @@ export interface DeploymentVoiceBot {
   /** Whether an organisation created from now on starts with an inbound flow handing every call to this
    *  bot. Organisations that already exist are never touched by it. */
   default_flow_for_new_organisations: boolean;
+  /** How much of each call its brief carries: the calling organisation's details on each call. */
+  context: VoiceBotContext;
+  /** What that setting sends, in the server's own words. */
+  context_sends: string;
   created_at: string;
   updated_at: string;
 }
@@ -1093,6 +1116,8 @@ export interface DeploymentVoiceBotSettings {
   endpoint: string;
   secret: string | null;
   default_flow_for_new_organisations?: boolean;
+  /** Left out keeps the stored setting; `none` the first time. */
+  context?: VoiceBotContext;
 }
 
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.

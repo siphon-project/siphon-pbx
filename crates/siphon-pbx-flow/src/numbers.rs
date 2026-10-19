@@ -274,6 +274,55 @@ pub fn send_as(plan: &NumberPlan, number: &DialledNumber, form: &NumberForm) -> 
     }
 }
 
+/// A number **as a call delivered it** (a Request-URI's user part), in E.164 where that can be said
+/// without guessing, or `None` where it cannot.
+///
+/// Not [`read`], which is about what a person in the organisation dialled: a plan with no national prefix
+/// reads every long run of digits as a number at home, which is right for a desk phone and wrong for a
+/// carrier that delivers the full international number with its `+` left off. So a prefix is believed
+/// only where one is written:
+///
+///   * `+` and digits is E.164 already;
+///   * the plan's international prefix, then digits, is the number after it;
+///   * the plan's national prefix (where it has one), then digits, is a number in its own country;
+///   * any other run of digits longer than an extension, not starting with `0`, is a full international
+///     number with the `+` left off, which is how carriers commonly deliver one and the form the router
+///     already matches a number's flow under;
+///   * anything else (an extension, a short code, something that is not digits) has no E.164 form.
+///
+/// Separators are not stripped: a delivered number is digits or it is not a number.
+pub fn delivered_e164(plan: Option<&NumberPlan>, delivered: &str) -> Option<String> {
+    let e164 = |digits: &str| {
+        (E164_DIGITS.contains(&digits.len()) && is_digits(digits)).then(|| format!("+{digits}"))
+    };
+    if let Some(digits) = delivered.strip_prefix('+') {
+        return e164(digits);
+    }
+    if delivered.is_empty() || !is_digits(delivered) {
+        return None;
+    }
+    if let Some(plan) = plan {
+        if !plan.international_prefix.is_empty()
+            && let Some(rest) = delivered.strip_prefix(plan.international_prefix.as_str())
+        {
+            return e164(rest);
+        }
+        if !plan.national_prefix.is_empty()
+            && let Some(rest) = delivered.strip_prefix(plan.national_prefix.as_str())
+        {
+            return (!rest.is_empty())
+                .then(|| format!("{}{rest}", plan.country_code))
+                .and_then(|number| e164(&number));
+        }
+    }
+    // No country calling code starts with 0, so a number that does is a national one whose prefix the plan
+    // does not know, or none is set: nothing here says which country it is in.
+    if delivered.len() > *INTERNAL_DIGITS.end() && !delivered.starts_with('0') {
+        return e164(delivered);
+    }
+    None
+}
+
 /// The dialled digits as an international number without its `+`, when a prefix says which country
 /// they belong to. Nothing is returned for digits that carry no such claim.
 fn international_form(plan: &NumberPlan, digits: &str) -> Option<String> {
@@ -591,6 +640,63 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), Destination::ALL.len());
         assert_eq!(Destination::Premium.to_string(), "premium");
+    }
+
+    #[test]
+    fn a_delivered_number_reads_to_e164_only_where_a_prefix_or_its_length_says_so() {
+        let plan = continental();
+        for (delivered, expected) in [
+            // Already E.164.
+            ("+995550100", Some("+995550100")),
+            // The international prefix, then the number after it.
+            ("0015550100123", Some("+15550100123")),
+            // The national prefix, then a number in the plan's own country.
+            ("05550100", Some("+995550100")),
+            // A full international number delivered with its `+` left off, which no prefix claims.
+            ("15550100123", Some("+15550100123")),
+            // An extension and a short code have no E.164 form, and neither does something that is not a
+            // number at all.
+            ("202", None),
+            ("1234", None),
+            ("*72", None),
+            ("+", None),
+            ("", None),
+            ("+1 555 0100", None),
+        ] {
+            assert_eq!(
+                delivered_e164(Some(&plan), delivered).as_deref(),
+                expected,
+                "{delivered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_with_no_national_prefix_does_not_claim_a_delivered_international_number() {
+        // The case `read` is right to handle the other way: a person dialling a long number at home in such a
+        // plan means a national number, while a carrier delivering one has given the full international
+        // number without its `+`.
+        let plan = NumberPlan {
+            national_prefix: String::new(),
+            ..continental()
+        };
+        assert_eq!(
+            delivered_e164(Some(&plan), "15550100123").as_deref(),
+            Some("+15550100123")
+        );
+        // The control: `read` takes the same digits as a number at home, which is why this is a separate
+        // function rather than a call to it.
+        assert_eq!(
+            read(&plan, "15550100123").e164.as_deref(),
+            Some("+9915550100123")
+        );
+        // And without a plan the length rule alone still applies.
+        assert_eq!(
+            delivered_e164(None, "15550100123").as_deref(),
+            Some("+15550100123")
+        );
+        // A national number whose prefix no plan names says nothing about its country.
+        assert_eq!(delivered_e164(None, "05550100"), None);
     }
 
     #[test]

@@ -36,17 +36,19 @@ import type {
   AiVoice,
   ProvidedVoiceBot,
   VoiceBot,
+  VoiceBotContextDescription,
   VoiceBotKind,
   VoiceBotRoleName,
   VoiceRuntimeHosting,
 } from "../api/types";
+import { ContextPicker } from "../components/ContextPicker";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh } from "../directory";
-import { useViewing, whyReadOnly } from "../view";
+import { useViewing, whyReadOnly, whyUnavailable } from "../view";
 import {
   blankVoiceBotForm,
   endpointHost,
@@ -387,9 +389,23 @@ function BotEditor({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [contexts, setContexts] = useState<VoiceBotContextDescription[] | null>(null);
+  useEffect(() => {
+    let active = true;
+    api.voiceBots.contexts().then(
+      (served) => {
+        if (active) setContexts(served);
+      },
+      (failure) => toastError(failure),
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
   const update = (changes: Partial<VoiceBotForm>) => setForm((current) => ({ ...current, ...changes }));
   const problems = voiceBotProblems(form, stored?.has_secret ?? false);
-  const readOnly = whyReadOnly(useViewing(), stored?.has_secret ?? false);
+  const viewing = useViewing();
+  const readOnly = whyReadOnly(viewing, stored?.has_secret ?? false);
   const host = endpointHost(form.endpoint);
   const languageModels = models.filter((model) => model.capability === "language-model");
   const recognisers = models.filter((model) => model.capability === "speech-to-text");
@@ -463,6 +479,14 @@ function BotEditor({
         ) : (
           <EndpointFields form={form} update={update} host={host} storedHasSecret={stored?.has_secret ?? false} />
         )}
+        {/* Closed to an operator acting as the organisation, as the server closes it: who called and on which
+            number is the organisation's to disclose. Shown either way, so the setting is visible to them. */}
+        <ContextPicker
+          served={contexts}
+          value={form.context}
+          onChange={(context) => update({ context })}
+          closed={viewing ? whyUnavailable("disclosure") : undefined}
+        />
         {error ? (
           <div className="notice crit">
             <Icon name="warning" />

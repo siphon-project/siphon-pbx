@@ -1,0 +1,30 @@
+{
+  "call_id": "b2b-00000000000000a1@example.invalid",
+  "context": {
+    "called": {
+      "number": "+15550100",
+      "uri": "sip:+15550100@pbx.example.com;user=phone"
+    },
+    "caller": {
+      "display_name": "Test Caller",
+      "number": "+15550142",
+      "privacy": "none"
+    },
+    "direction": "inbound",
+    "organisation": {
+      "external_ref": "CUST-0042",
+      "id": "00000000-0000-4000-8000-00000000000a",
+      "locale": "nl",
+      "name": "Example Office",
+      "time_zone": "Europe/Amsterdam"
+    },
+    "trunk": {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "Carrier"
+    },
+    "version": 1
+  },
+  "deadline_secs": 30,
+  "instructions": "Ask what the caller wants.",
+  "options": []
+}

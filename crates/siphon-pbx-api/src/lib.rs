@@ -321,6 +321,12 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/sip-domain",
             put(routes::operator::set_sip_domain),
         )
+        // The operator's own identifier for an organisation, from their own systems. The operator's alone:
+        // it is how their systems name the organisation, and a voice bot told whose call it is reads it.
+        .route(
+            "/operator/organisations/{id}/external-ref",
+            put(routes::operator::set_external_ref),
+        )
         // An organisation served through an IMS core: its IMS domain, and which extensions are reached at
         // which IMS public identity. The operator's alone, because a binding decides whose flow a call for
         // that identity runs.
@@ -358,6 +364,12 @@ pub fn router(state: AppState) -> Router {
         .route("/operator/mail/test", post(routes::mail::operator_test))
         // The voice bot the deployment provides for every organisation. Its secret goes in and never comes
         // back out.
+        // What each setting of a bot's `context` sends, for the console to draw the choice from: the same
+        // catalogue an organisation reads, at the operator address.
+        .route(
+            "/operator/voice-bot-contexts",
+            get(routes::voice::operator_contexts),
+        )
         .route(
             "/operator/voice-bot",
             get(routes::voice::operator_get)
@@ -678,6 +690,9 @@ pub fn router(state: AppState) -> Router {
         // `/voice-bots`, which lists what the organisation owns, edits, deletes and names in a flow; this one it
         // can do none of that to, and a client walking that list for ids would trip over it.
         .route("/provided-voice-bot", get(routes::voice::provided))
+        // What each setting of a bot's `context` sends. A catalogue of this build, not of the organisation,
+        // so the console says nothing about a setting the server did not.
+        .route("/voice-bot-contexts", get(routes::voice::contexts))
         // The organisation's transcriber: one per organisation, because a Transcribe step names none.
         // Its secret goes in and never comes back out, and the answer carries the sentences that say
         // what a transcribed call sends to it — so a console cannot show the address without them.

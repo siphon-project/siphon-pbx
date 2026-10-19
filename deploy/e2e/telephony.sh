@@ -102,7 +102,11 @@
 #                                      says unchanged; the same unnamed block in the same organisation,
 #                                      which has no bot of its own, now reaches it, and the bot reads its
 #                                      brief with the operator's bot's secret. The organisation sees the
-#                                      bot's name and nothing else
+#                                      bot's name and nothing else. Set to `context: full`, the brief names
+#                                      the calling organisation's external reference, the number called and
+#                                      the caller's number, in the shape the published fixture pins; a
+#                                      second call whose caller withheld their number (`Privacy: id`, an
+#                                      anonymous From) is sent as withheld, the number nowhere in the brief
 #   a new organisation starts with    200: `voice-bot apply` turns the setting on and says only that
 #     a flow to that bot               changed; the organisation that existed keeps its flows unchanged; a
 #                                      new one starts with one published flow on its catch-all, and a call
@@ -2018,12 +2022,23 @@ step "an organisation with no bot of its own reaches the voice bot the operator 
 #
 # The secret is a file the YAML names, never a value in it and never an argument, and the stub serves the call
 # presenting that secret: a session minted for the operator's bot opens with the operator's bot's secret.
+#
+# Set to tell the bot whose call it is (`context: full`), so the brief a real call hands it is checked too:
+# the organisation's external reference, set by the operator first, the number called, and the caller.
 operator_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+external_ref="E2E-$run"
+operator_call PUT "/operator/organisations/$organisation/external-ref" \
+  "$(jq -cn --arg ref "$external_ref" '{external_ref: $ref}')" |
+  jq -e --arg ref "$external_ref" '.external_ref == $ref' >/dev/null ||
+  fail "the operator could not give the organisation an external reference"
+# And a language of its own, so every field of the organisation half carries a value to check.
+api_call PUT /organisation/default-locale '{"locale": "nl"}' >/dev/null ||
+  fail "the organisation's language could not be set"
 voice_bot_dir="$work/voice-bot"
 mkdir -p "$voice_bot_dir"
 printf '%s\n' "$operator_bot_secret" >"$voice_bot_dir/secret"
 chmod 0600 "$voice_bot_dir/secret"
-printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\n' \
+printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\ncontext: full\n' \
   "$stack_address" "$BOT_PORT" >"$voice_bot_dir/voice-bot.yaml"
 # Exported rather than prefixed: compose reads them to interpolate the one-shot's mount and its `--as`.
 export SIPHON_PBX_VOICE_BOT_DIR="$voice_bot_dir" SIPHON_PBX_VOICE_BOT_OPERATOR="operator@example.com"
@@ -2031,7 +2046,7 @@ applied="$(compose --profile voice-bot run --rm --no-deps -T voice-bot-apply 2>"
   cat "$work/voice-bot-apply.log" >&2
   fail "voice-bot apply refused the directory: $applied"
 }
-[ "$(tail -n 1 <<<"$applied")" = "voice-bot: changed (name, endpoint, secret)" ] ||
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: changed (name, endpoint, secret, context)" ] ||
   fail "voice-bot apply did not say it set the bot: $applied"
 # Idempotent: the same directory again is no change, and the same line a playbook reads says so.
 applied="$(compose --profile voice-bot run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" ||
@@ -2049,7 +2064,7 @@ operator_bot_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
   python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
   --pbx "http://$stack_address:8080" --secret "$operator_bot_secret" --other-secret "$bot_secret" \
-  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-operator.json)"
+  --finish --listen-secs 4 --linger-secs 1 --calls 2 --result /out/bot-operator.json)"
 listening=""
 for _ in $(seq 40); do
   if docker logs "$operator_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
@@ -2072,6 +2087,19 @@ docker run --rm $(sipp_network) \
   docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
   fail "the call to the unnamed voice block did not complete with the operator's bot set"
 }
+# The same call again from a caller who withheld their number. The INVITE still carries it, in the
+# P-Asserted-Identity a carrier sends, so its absence from the brief is the PBX withholding it.
+cp "$here/invite_voice_bot_withheld_uac.xml" "$work/scenarios/invite_voice_bot_withheld_uac.xml"
+withheld_call_id="e2e-voice-operator-withheld-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_withheld_uac.xml -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6083 \
+  -s +15550110 -cid_str "$withheld_call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$withheld_call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$withheld_call_id.log" >&2
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the withheld caller's call to the operator's bot did not complete"
+}
 timeout 30 docker wait "$operator_bot_container" >/dev/null 2>&1 || true
 docker logs "$operator_bot_container" >"$work/bot-operator.log" 2>&1 || true
 docker rm --force "$operator_bot_container" >/dev/null 2>&1 || true
@@ -2087,11 +2115,45 @@ jq -e --arg flow "$unnamed_voice_flow" '.final_code == 200 and .flow_id == $flow
 # The bot read its brief and reported with the operator's bot's secret, on a token only a served call knows,
 # and carried audio. A secret that is not the operator's bot's is refused on that same live session; its own
 # 200 beside it is the positive control.
-jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
+jq -e 'length == 2 and .[0].brief_status == 200 and .[0].report_status == 204
   and .[0].other_secret_status == 404
-  and .[0].audio_frames_in > 25 and (.[0].brief | has("runtime") | not)' \
+  and .[0].audio_frames_in > 25 and (.[0].brief | has("runtime") | not)
+  and .[1].brief_status == 200 and .[1].report_status == 204' \
   <"$work/bot-operator.json" >/dev/null ||
-  fail "the operator's bot did not serve the call on its own secret: $(cat "$work/bot-operator.json")"
+  fail "the operator's bot did not serve the calls on its own secret: $(cat "$work/bot-operator.json")"
+# What it was told about the first call: the organisation the call belongs to, by the operator's own reference,
+# the number dialled, and the caller, from the INVITE as it arrived.
+jq -e --arg org "$organisation" --arg ref "$external_ref" --arg call "$call_id" '.[0].brief
+  | .call_id == $call and .context.version == 1
+  and .context.organisation.id == $org and .context.organisation.external_ref == $ref
+  and .context.organisation.name == "Example Office" and .context.organisation.locale == "nl"
+  and .context.called.number == "+15550110" and (.context.called.uri | startswith("sip:+15550110@"))
+  and .context.caller == {number: "+15550142", display_name: "Test Caller", privacy: "none"}
+  and .context.direction == "inbound"' \
+  <"$work/bot-operator.json" >/dev/null ||
+  fail "the operator's bot was not told whose call it was: $(jq -c '.[0].brief' <"$work/bot-operator.json")"
+# In the shape the server's own test pins in the fixture: the same keys, each holding the same kind of value.
+# The trunk is the one part a call from the harness has none of (it came from no trunk of the organisation),
+# so it is left out of both sides rather than letting its absence pass for a match.
+brief_shape='def shape: if type == "object" then with_entries(.value |= shape) elif type == "array" then "array" else type end;
+  del(.context.trunk) | shape'
+[ "$(jq -c '.[0].brief' <"$work/bot-operator.json" | jq -cS "$brief_shape")" = \
+  "$(jq -cS "$brief_shape" <"$here/voice-brief.fixture.json")" ] ||
+  fail "the brief a real call handed the bot is not the published shape: $(jq -c '.[0].brief' <"$work/bot-operator.json")"
+# The withheld caller: sent as withheld, and the real number nowhere in the brief although the INVITE carried
+# it. The first call above is the positive control: the same bot, the same number, told the caller.
+jq -e --arg call "$withheld_call_id" '.[1].brief | .call_id == $call
+  and .context.caller == {privacy: "id"}
+  and .context.called.number == "+15550110"
+  and (tostring | contains("15550142") | not) and (tostring | contains("Test Caller") | not)' \
+  <"$work/bot-operator.json" >/dev/null ||
+  fail "a withheld caller's number reached the bot: $(jq -c '.[1].brief' <"$work/bot-operator.json")"
+[ "$(call_record "$withheld_call_id" | jq -r '.final_code')" = "200" ] ||
+  fail "the withheld caller's call was not answered by the operator's bot"
+operator_call PUT "/operator/organisations/$organisation/external-ref" '{"external_ref": null}' >/dev/null ||
+  fail "the organisation's external reference could not be cleared"
+api_call PUT /organisation/default-locale '{"locale": null}' >/dev/null ||
+  fail "the organisation's language could not be cleared"
 printf '   (no bot of its own: the unnamed block reached the operator'"'"'s bot, which heard %s frames)\n' \
   "$(jq -r '.[0].audio_frames_in' <"$work/bot-operator.json")"
 

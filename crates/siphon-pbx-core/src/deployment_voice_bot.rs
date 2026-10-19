@@ -26,12 +26,13 @@ use serde::{Deserialize, Serialize};
 use tokio_postgres::{GenericClient, Row};
 
 use crate::audit::{self, Actor};
+use crate::call_context::BotContext;
 use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::SessionOperator;
 use crate::seal::{self, Context, MasterKey, SealError};
-use crate::voice_bots::{BotSecret, Endpoint, checked_secret};
+use crate::voice_bots::{BotSecret, Endpoint, Reach, Reached, checked_secret};
 use crate::{VoiceBotId, clean_name};
 
 /// Where the secret is sealed: the table and the column, with the row's id as the row.
@@ -53,6 +54,11 @@ pub struct DeploymentVoiceBot {
     /// Whether an organisation created from now on starts with an inbound flow handing every call to this
     /// bot (`crate::new_organisation_flow`). Organisations that already exist are never touched by it.
     pub default_flow_for_new_organisations: bool,
+    /// How much of each call its brief carries: see [`crate::call_context`]. It serves every organisation,
+    /// so `organisation` and `full` tell it the calling organisation's own details on each call.
+    pub context: BotContext,
+    /// What that setting sends, [`BotContext::sends`], so the console cannot show the setting without it.
+    pub context_sends: &'static str,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -80,6 +86,10 @@ pub struct DeploymentVoiceBotSettings {
     /// value is kept; the first time, left out is off.
     #[serde(default)]
     pub default_flow_for_new_organisations: Option<bool>,
+    /// How much of each call its brief carries. Absent keeps the stored setting, and is `none` the first
+    /// time.
+    #[serde(default)]
+    pub context: Option<BotContext>,
 }
 
 /// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
@@ -90,6 +100,8 @@ pub(crate) struct Checked {
     pub(crate) secret: Option<BotSecret>,
     /// `None` keeps what is stored.
     pub(crate) default_flow_for_new_organisations: Option<bool>,
+    /// `None` keeps the stored setting.
+    pub(crate) context: Option<BotContext>,
 }
 
 /// One setting that was refused, by the field it is about.
@@ -143,6 +155,7 @@ pub(crate) fn check_each(
             endpoint,
             secret,
             default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
+            context: settings.context,
         }),
         _ => Err(refused),
     }
@@ -159,9 +172,10 @@ pub(crate) fn check(settings: &DeploymentVoiceBotSettings) -> Result<Checked> {
 }
 
 const COLUMNS: &str =
-    "id::text, name, endpoint, created_at, updated_at, default_flow_for_new_organisations";
+    "id::text, name, endpoint, created_at, updated_at, default_flow_for_new_organisations, context";
 
 fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
+    let context = BotContext::from_stored(row.get(6))?;
     let endpoint: String = row.get(2);
     Ok(DeploymentVoiceBot {
         id: VoiceBotId::new(row.get::<_, String>(0)),
@@ -172,6 +186,8 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
         endpoint,
         has_secret: true,
         default_flow_for_new_organisations: row.get(5),
+        context,
+        context_sends: context.sends(),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
     })
@@ -309,12 +325,14 @@ pub(crate) async fn store(
                          secret = COALESCE($3::bytea, secret),
                          default_flow_for_new_organisations =
                              COALESCE($4::boolean, default_flow_for_new_organisations),
+                         context = COALESCE($5, context),
                          updated_at = now()",
                     &[
                         &checked.name,
                         &checked.endpoint.as_str(),
                         &sealed,
                         &checked.default_flow_for_new_organisations,
+                        &checked.context.map(BotContext::as_str),
                     ],
                 )
                 .await?;
@@ -334,14 +352,15 @@ pub(crate) async fn store(
             client
                 .execute(
                     "INSERT INTO deployment_voice_bot
-                         (id, name, endpoint, secret, default_flow_for_new_organisations)
-                     VALUES ($1::text::uuid, $2, $3, $4, $5)",
+                         (id, name, endpoint, secret, default_flow_for_new_organisations, context)
+                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6)",
                     &[
                         &id,
                         &checked.name,
                         &checked.endpoint.as_str(),
                         &sealed,
                         &checked.default_flow_for_new_organisations.unwrap_or(false),
+                        &checked.context.unwrap_or_default().as_str(),
                     ],
                 )
                 .await?;
@@ -441,23 +460,24 @@ pub async fn delete(database: &Database, by: &SessionOperator) -> Result<()> {
     Ok(())
 }
 
-/// Where the bot with this id is, for the handover that dials it, or `None` when the deployment's bot is not
-/// this one. Asked by [`crate::voice_bots::reach`] once the organisation turned out to have no bot of that
-/// id, so a session minted for the operator's bot is reached the same way an organisation's is.
-pub(crate) async fn reach(
-    client: &impl GenericClient,
-    id: &VoiceBotId,
-) -> Result<Option<Endpoint>> {
+/// Where the bot with this id is and how much of a call it is told, for the handover that dials it, or
+/// `None` when the deployment's bot is not this one. Asked by [`crate::voice_bots::reach`] once the
+/// organisation turned out to have no bot of that id, so a session minted for the operator's bot is reached
+/// the same way an organisation's is.
+pub(crate) async fn reach(client: &impl GenericClient, id: &VoiceBotId) -> Result<Option<Reached>> {
     let Some(row) = client
         .query_opt(
-            "SELECT endpoint FROM deployment_voice_bot WHERE id = $1::text::uuid",
+            "SELECT endpoint, context FROM deployment_voice_bot WHERE id = $1::text::uuid",
             &[&id.as_str()],
         )
         .await?
     else {
         return Ok(None);
     };
-    Endpoint::parse(row.get(0)).map(Some)
+    Ok(Some(Reached {
+        reach: Reach::At(Endpoint::parse(row.get(0))?),
+        context: BotContext::from_stored(row.get(1))?,
+    }))
 }
 
 /// This bot's secret, opened, when the deployment's bot has this id; `None` when it has not.
@@ -493,6 +513,7 @@ mod tests {
             endpoint: endpoint.to_owned(),
             secret: secret.map(BotSecret::new),
             default_flow_for_new_organisations: None,
+            context: None,
         }
     }
 

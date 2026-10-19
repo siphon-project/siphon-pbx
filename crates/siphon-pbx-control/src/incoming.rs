@@ -24,6 +24,8 @@ pub struct CallSource<'a> {
 /// The parts of a handed-over call a flow needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingCall {
+    /// The Request-URI exactly as it arrived.
+    pub request_uri: String,
     /// The user part of the Request-URI; none when the URI has no user part.
     pub dialled_number: Option<String>,
     /// The host part of the Request-URI (the domain the call was placed to), lower-cased; none when
@@ -33,6 +35,10 @@ pub struct IncomingCall {
     pub caller_number: String,
     /// The From display name, empty when none was sent.
     pub caller_name: String,
+    /// Whether the caller withheld their identity: a `Privacy` header asking for it, or an anonymous From.
+    /// See `siphon_pbx_core::call_context::withheld` for exactly what counts. Read so that a voice bot told
+    /// who called is told only that the caller withheld it; nothing else in a flow reads it yet.
+    pub caller_withheld: bool,
     /// Where the INVITE came from, written the way the registrar records a binding's source
     /// (`sip:<ip>:<port>;transport=<proto>`), so a call can be matched to the connection a phone
     /// registered on. `None` when the handover did not say.
@@ -183,13 +189,21 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         })
         .ok_or(IncomingError::NoFrom)?;
     let (caller_name, from_uri) = name_addr(from);
+    let caller_number = uri_user(from_uri).flatten().unwrap_or_default();
+    let caller_withheld = siphon_pbx_core::call_context::withheld(
+        header_values(invite, &["Privacy"]),
+        &caller_number,
+        &uri_host(from_uri).unwrap_or_default(),
+    );
     Ok(IncomingCall {
+        request_uri: ruri.to_owned(),
         isc: isc_request(invite, ruri),
         diverted: Diverted::from_headers(header_pairs(invite)),
         dialled_number,
         dialled_domain: uri_host(ruri),
-        caller_number: uri_user(from_uri).flatten().unwrap_or_default(),
+        caller_number,
         caller_name,
+        caller_withheld,
         source: source_of(payload),
         source_address: source_address_of(payload),
     })
@@ -566,6 +580,52 @@ mod tests {
             let call = parse(&payload("sip:+15550100@pbx.example.com", from)).expect("parse");
             assert_eq!(call.caller_number, number, "{from}");
             assert_eq!(call.caller_name, name, "{from}");
+        }
+    }
+
+    #[test]
+    fn the_request_uri_is_kept_exactly_as_it_arrived() {
+        let ruri = "sip:+15550100@pbx.example.com:5060;transport=udp;user=phone";
+        let call = parse(&payload(ruri, FROM)).expect("parse");
+        assert_eq!(call.request_uri, ruri);
+    }
+
+    #[test]
+    fn a_caller_who_withheld_their_identity_is_read_as_withheld() {
+        for (from, privacy) in [
+            ("<sip:+15550142@example.com>;tag=1", Some("id")),
+            ("<sip:+15550142@example.com>;tag=1", Some("user;critical")),
+            (
+                "\"Anonymous\" <sip:anonymous@anonymous.invalid>;tag=1",
+                None,
+            ),
+            ("<sip:anonymous@example.com>;tag=1", None),
+        ] {
+            let mut headers = vec![json!(["From", from])];
+            if let Some(privacy) = privacy {
+                headers.push(json!(["Privacy", privacy]));
+            }
+            let call = parse(&payload_with_headers(
+                "sip:+15550100@pbx.example.com",
+                headers,
+            ))
+            .expect("parse");
+            assert!(call.caller_withheld, "{from} {privacy:?}");
+        }
+        // The controls: the same From with no privacy asked for, and a Privacy that says nothing about the
+        // caller's identity.
+        for privacy in [None, Some("none"), Some("session")] {
+            let mut headers = vec![json!(["From", FROM])];
+            if let Some(privacy) = privacy {
+                headers.push(json!(["Privacy", privacy]));
+            }
+            let call = parse(&payload_with_headers(
+                "sip:+15550100@pbx.example.com",
+                headers,
+            ))
+            .expect("parse");
+            assert!(!call.caller_withheld, "{privacy:?}");
+            assert_eq!(call.caller_number, "+15550142");
         }
     }
 

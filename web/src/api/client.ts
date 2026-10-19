@@ -106,6 +106,7 @@ import type {
   Validation,
   ViewLink,
   VoiceBot,
+  VoiceBotContextDescription,
   VoiceBotSettings,
   DeploymentVoiceBot,
   DeploymentVoiceBotSettings,
@@ -375,6 +376,9 @@ export const api = {
         remove(`/operator/organisations/${segment(id)}/hostnames/${segment(hostname)}`),
       setSipDomain: (id: string, sipDomain: string | null) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/sip-domain`, { sip_domain: sipDomain }),
+      /** The operator's own identifier for the organisation; null takes it away. Unique across the deployment. */
+      setExternalRef: (id: string, externalRef: string | null) =>
+        put<OrganisationRecord>(`/operator/organisations/${segment(id)}/external-ref`, { external_ref: externalRef }),
       /** The IMS home domain, which several organisations may share; null takes it away. */
       setImsDomain: (id: string, imsDomain: string | null) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/ims-domain`, { ims_domain: imsDomain }),
@@ -413,6 +417,8 @@ export const api = {
      *  back out; the first save needs one. */
     voiceBot: {
       get: () => get<DeploymentVoiceBot | null>("/operator/voice-bot"),
+      /** What each `context` setting sends, in the server's words, for the picker. */
+      contexts: () => get<VoiceBotContextDescription[]>("/operator/voice-bot-contexts"),
       set: (settings: DeploymentVoiceBotSettings) => put<DeploymentVoiceBot>("/operator/voice-bot", settings),
       remove: () => remove("/operator/voice-bot"),
     },
@@ -527,6 +533,8 @@ export const api = {
    *  `create` answers 200 with the bot rather than 201. */
   voiceBots: {
     list: () => get<VoiceBot[]>("/voice-bots"),
+    /** What each `context` setting sends, in the server's words, for the picker. */
+    contexts: () => get<VoiceBotContextDescription[]>("/voice-bot-contexts"),
     get: (id: string) => get<VoiceBot>(`/voice-bots/${segment(id)}`),
     create: (settings: VoiceBotSettings) => post<VoiceBot>("/voice-bots", settings),
     update: (id: string, settings: VoiceBotSettings) => put<VoiceBot>(`/voice-bots/${segment(id)}`, settings),

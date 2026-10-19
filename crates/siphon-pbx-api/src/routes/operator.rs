@@ -311,6 +311,33 @@ pub async fn set_sip_domain(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ExternalRefBody {
+    external_ref: Option<String>,
+}
+
+/// Give an organisation the operator's own identifier for it, or take it away with `null`. Printable ASCII,
+/// 1 to 128 characters once trimmed, and unique across the deployment: one another organisation has is
+/// answered 409.
+pub async fn set_external_ref(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ExternalRefBody>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    tenants::set_external_ref(
+        &state.database,
+        &operator,
+        &tenant,
+        body.external_ref.as_deref(),
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, "external reference set");
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImsDomainBody {
     ims_domain: Option<String>,
 }

@@ -1,0 +1,553 @@
+//! What a voice bot may be told about whose call it is serving.
+//!
+//! A brief carries the block's instructions and the call's own identifier, and nothing about the caller,
+//! unless the bot's own `context` setting says otherwise. That setting is the whole of the decision and it
+//! is made per bot, by whoever owns the bot: an organisation's administrator for its own, the operator for
+//! the one the deployment provides. It defaults to [`BotContext::None`], so a bot nobody touched is told
+//! exactly what every bot was told before this existed.
+//!
+//! **The shape is versioned** ([`CONTEXT_VERSION`]) because a bot author writes code against it. A field
+//! may be added within a version; a field is never renamed, retyped or given a new meaning without the
+//! version moving.
+//!
+//! **Only what the PBX genuinely has is sent.** Every field is read from the INVITE as siphon-sip handed it
+//! over, from the organisation's own settings, or from the trunk the call's source was recognised as. A
+//! field this release has no real source for is not in the shape at all rather than sent as a constant
+//! (`docs/architecture.md` lists what was left out and why).
+//!
+//! **A caller who withheld their identity stays withheld**, whatever the bot's setting: see
+//! [`withheld`] for exactly what the PBX takes as a withheld identity.
+
+use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::model::FlowDirection;
+use siphon_pbx_flow::numbers::{self, NumberPlan};
+use tokio_postgres::GenericClient;
+
+use crate::error::{Error, Result, parse_stored};
+use crate::locale::Locale;
+use crate::{TenantId, TrunkId, is_uuid};
+
+/// The version of [`CallContext`]'s shape that this release emits.
+pub const CONTEXT_VERSION: u8 = 1;
+
+/// How much of a call a bot's brief carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotContext {
+    /// The block's instructions and the call's identifier, and nothing about whose call it is.
+    #[default]
+    None,
+    /// Also which organisation the call belongs to.
+    Organisation,
+    /// Also which number was called, who called it, which way the call is going and over which trunk.
+    Full,
+}
+
+impl BotContext {
+    /// Every setting, in the order a picker lists them.
+    pub const ALL: [Self; 3] = [Self::None, Self::Organisation, Self::Full];
+
+    /// The name stored and sent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Organisation => "organisation",
+            Self::Full => "full",
+        }
+    }
+
+    /// What a bot set to this is told on every call, in a sentence a console prints as it stands.
+    ///
+    /// Here rather than in the browser, as an AI provider's `sends` is: it describes what [`build`] puts in
+    /// a brief, and a copy written anywhere else is a copy that drifts from it.
+    pub fn sends(self) -> &'static str {
+        match self {
+            Self::None => {
+                "The bot is told the block's instructions and the call's identifier, and nothing about whose call it is."
+            }
+            Self::Organisation => {
+                "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference. Nothing about the caller."
+            }
+            Self::Full => {
+                "The bot is also told the organisation, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
+            }
+        }
+    }
+
+    /// The setting a stored value names. The table's CHECK keeps anything else out, so a value this does
+    /// not know is a row written past the release.
+    pub fn from_stored(stored: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|context| context.as_str() == stored)
+            .ok_or_else(|| Error::Corrupt {
+                what: "voice bot context",
+                reason: format!("{stored:?} is not a context this release knows"),
+            })
+    }
+}
+
+/// One setting as a console offers it: the setting and what a bot set to it is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ContextDescription {
+    pub context: BotContext,
+    /// [`BotContext::sends`], printed as it stands.
+    pub sends: &'static str,
+}
+
+/// Every setting, in the order a picker lists them, with what each sends: the catalogue a console draws
+/// the choice from, so it says nothing about a setting the server did not.
+pub fn descriptions() -> Vec<ContextDescription> {
+    BotContext::ALL
+        .into_iter()
+        .map(|context| ContextDescription {
+            context,
+            sends: context.sends(),
+        })
+        .collect()
+}
+
+/// The context object of a brief, present only for a bot whose setting is not [`BotContext::None`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallContext {
+    /// Always [`CONTEXT_VERSION`].
+    pub version: u8,
+    pub organisation: OrganisationContext,
+    /// The number and URI the call was placed to. `full` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub called: Option<CalledContext>,
+    /// Who placed the call, or only that they withheld it. `full` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerContext>,
+    /// Which way the call is going, as the flow it entered says. `full` only, and absent for a flow whose
+    /// entry block says neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<FlowDirection>,
+    /// The organisation's trunk the call arrived over. `full` only, and only where the call's source is
+    /// exactly one of this organisation's trunks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trunk: Option<TrunkContext>,
+}
+
+/// Whose call it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrganisationContext {
+    pub id: TenantId,
+    /// The operator's own identifier for the organisation, `null` until one is set.
+    pub external_ref: Option<String>,
+    pub name: String,
+    /// An IANA time-zone name.
+    pub time_zone: String,
+    /// The language the organisation's people see until they choose one, `null` until an administrator
+    /// chooses it.
+    pub locale: Option<Locale>,
+}
+
+/// What the call was placed to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CalledContext {
+    /// The Request-URI's user part, in E.164 where it can be read as such without guessing, otherwise as
+    /// delivered. Absent when the Request-URI has no user part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    /// The Request-URI exactly as it arrived.
+    pub uri: String,
+}
+
+/// Who placed the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallerContext {
+    /// The user part of the From URI. Absent when the caller withheld their identity, and when there is
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    /// The From display name. Absent when the caller withheld their identity, and when none was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub privacy: CallerPrivacy,
+}
+
+/// Whether the caller withheld their identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerPrivacy {
+    /// Nothing asked for it to be withheld.
+    None,
+    /// The caller withheld their identity, so no number and no name are sent.
+    Id,
+}
+
+/// One of the organisation's trunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrunkContext {
+    pub id: TrunkId,
+    pub name: String,
+}
+
+/// What the call's own INVITE and flow say, gathered by whoever handles the call.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallFacts {
+    /// The Request-URI as it arrived.
+    pub request_uri: String,
+    /// Its user part, as delivered.
+    pub called_number: Option<String>,
+    /// The From URI's user part, empty when it has none.
+    pub caller_number: String,
+    /// The From display name, empty when none was sent.
+    pub caller_name: String,
+    /// Whether the caller withheld their identity; see [`withheld`].
+    pub caller_withheld: bool,
+    /// The direction of the flow the call entered.
+    pub direction: Option<FlowDirection>,
+}
+
+/// What the organisation's own settings, and the trunk the call came over, add to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextSources {
+    pub organisation: OrganisationContext,
+    /// How the organisation's people dial, which is what reads a delivered national number into E.164.
+    pub dialling_plan: Option<NumberPlan>,
+    pub trunk: Option<TrunkContext>,
+}
+
+/// Whether a caller withheld their identity, from what their INVITE says.
+///
+/// Withheld when either is true:
+///
+///   * a `Privacy` header names `id` (RFC 3325 §9.3), `user` or `header` (RFC 3323 §4.2), whatever their
+///     case. `session` and `none` say nothing about the caller's identity, and `critical` only qualifies
+///     the others;
+///   * the From URI is anonymous in the shape RFC 3323 §4.1.1.3 recommends: its user part is `anonymous` or
+///     its host is `anonymous.invalid`, whatever their case.
+///
+/// Either alone is enough: a caller whose network anonymised the From and sent no `Privacy`, and a caller
+/// whose From still carries a number beside a `Privacy: id`, have both asked not to be named.
+pub fn withheld<'a>(
+    privacy: impl IntoIterator<Item = &'a str>,
+    from_user: &str,
+    from_host: &str,
+) -> bool {
+    let asked = privacy.into_iter().any(|header| {
+        header.split(';').map(str::trim).any(|value| {
+            ["id", "user", "header"]
+                .iter()
+                .any(|withholding| value.eq_ignore_ascii_case(withholding))
+        })
+    });
+    asked
+        || from_user.eq_ignore_ascii_case("anonymous")
+        || from_host.eq_ignore_ascii_case("anonymous.invalid")
+}
+
+/// The context a bot set to `level` is told, or `None` for a bot set to tell it nothing.
+///
+/// The one place the level is read, so what each level carries cannot come to differ between the
+/// organisation's bots and the operator's.
+pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> Option<CallContext> {
+    match level {
+        BotContext::None => None,
+        BotContext::Organisation => Some(CallContext {
+            version: CONTEXT_VERSION,
+            organisation: sources.organisation,
+            called: None,
+            caller: None,
+            direction: None,
+            trunk: None,
+        }),
+        BotContext::Full => {
+            let caller = if facts.caller_withheld {
+                CallerContext {
+                    number: None,
+                    display_name: None,
+                    privacy: CallerPrivacy::Id,
+                }
+            } else {
+                CallerContext {
+                    number: non_empty(&facts.caller_number),
+                    display_name: non_empty(&facts.caller_name),
+                    privacy: CallerPrivacy::None,
+                }
+            };
+            let called_number = facts.called_number.as_deref().map(|delivered| {
+                numbers::delivered_e164(sources.dialling_plan.as_ref(), delivered)
+                    .unwrap_or_else(|| delivered.to_owned())
+            });
+            Some(CallContext {
+                version: CONTEXT_VERSION,
+                organisation: sources.organisation,
+                called: Some(CalledContext {
+                    number: called_number,
+                    uri: facts.request_uri.clone(),
+                }),
+                caller: Some(caller),
+                direction: facts.direction,
+                trunk: sources.trunk,
+            })
+        }
+    }
+}
+
+fn non_empty(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The organisation's own half of a context, and the dialling plan a delivered number is read against.
+/// One query, read on the call's path only for a bot whose setting asks for a context.
+pub async fn organisation(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<(OrganisationContext, Option<NumberPlan>)> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let row = client
+        .query_opt(
+            "SELECT name, time_zone, external_ref, default_locale, dialling_plan::text
+             FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    let locale = row
+        .get::<_, Option<String>>(3)
+        .map(|code| {
+            Locale::parse(&code).ok_or_else(|| Error::Corrupt {
+                what: "language",
+                reason: format!("{code:?} is not a language this release knows"),
+            })
+        })
+        .transpose()?;
+    let plan = row
+        .get::<_, Option<String>>(4)
+        .map(|json| parse_stored("dialling plan", &json))
+        .transpose()?;
+    Ok((
+        OrganisationContext {
+            id: tenant.clone(),
+            external_ref: row.get(2),
+            name: row.get(0),
+            time_zone: row.get(1),
+            locale,
+        },
+        plan,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn organisation() -> OrganisationContext {
+        OrganisationContext {
+            id: TenantId::new("11111111-1111-4111-8111-111111111111"),
+            external_ref: Some("CUST-0042".to_owned()),
+            name: "Example Office".to_owned(),
+            time_zone: "Europe/Amsterdam".to_owned(),
+            locale: Some(Locale::Nl),
+        }
+    }
+
+    fn sources() -> ContextSources {
+        ContextSources {
+            organisation: organisation(),
+            dialling_plan: Some(NumberPlan {
+                country_code: "99".to_owned(),
+                national_prefix: "0".to_owned(),
+                international_prefix: "00".to_owned(),
+                emergency_numbers: Vec::new(),
+                premium_prefixes: Vec::new(),
+            }),
+            trunk: Some(TrunkContext {
+                id: TrunkId::new("22222222-2222-4222-8222-222222222222"),
+                name: "Carrier".to_owned(),
+            }),
+        }
+    }
+
+    fn facts() -> CallFacts {
+        CallFacts {
+            request_uri: "sip:05550100@pbx.example.com;user=phone".to_owned(),
+            called_number: Some("05550100".to_owned()),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_withheld: false,
+            direction: Some(FlowDirection::Inbound),
+        }
+    }
+
+    fn json(level: BotContext, facts: &CallFacts) -> serde_json::Value {
+        serde_json::to_value(build(level, facts, sources())).expect("serialize")
+    }
+
+    #[test]
+    fn a_bot_set_to_none_is_told_nothing() {
+        assert_eq!(build(BotContext::None, &facts(), sources()), None);
+    }
+
+    #[test]
+    fn organisation_carries_whose_call_it_is_and_nothing_about_the_call() {
+        let context = json(BotContext::Organisation, &facts());
+        let fields: Vec<&String> = context.as_object().expect("an object").keys().collect();
+        assert_eq!(fields, vec!["organisation", "version"]);
+        assert_eq!(context["version"], 1);
+        assert_eq!(
+            context["organisation"],
+            serde_json::json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "external_ref": "CUST-0042",
+                "name": "Example Office",
+                "time_zone": "Europe/Amsterdam",
+                "locale": "nl",
+            })
+        );
+    }
+
+    #[test]
+    fn full_carries_the_number_called_who_called_it_the_direction_and_the_trunk() {
+        let context = json(BotContext::Full, &facts());
+        assert_eq!(
+            context,
+            serde_json::json!({
+                "version": 1,
+                "organisation": {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "external_ref": "CUST-0042",
+                    "name": "Example Office",
+                    "time_zone": "Europe/Amsterdam",
+                    "locale": "nl",
+                },
+                // Read into E.164 through the organisation's own dialling plan.
+                "called": { "number": "+995550100", "uri": "sip:05550100@pbx.example.com;user=phone" },
+                "caller": { "number": "+15550142", "display_name": "Test Caller", "privacy": "none" },
+                "direction": "inbound",
+                "trunk": { "id": "22222222-2222-4222-8222-222222222222", "name": "Carrier" },
+            })
+        );
+    }
+
+    #[test]
+    fn a_withheld_caller_is_sent_as_withheld_with_no_number_and_no_name_even_at_full() {
+        let withheld = CallFacts {
+            caller_withheld: true,
+            ..facts()
+        };
+        let context = json(BotContext::Full, &withheld);
+        assert_eq!(context["caller"], serde_json::json!({ "privacy": "id" }));
+        let text = context.to_string();
+        assert!(!text.contains("+15550142"), "{text}");
+        assert!(!text.contains("Test Caller"), "{text}");
+        // The control, from the same facts with nothing withheld: the number and the name are sent.
+        let open = json(BotContext::Full, &facts());
+        assert_eq!(open["caller"]["number"], "+15550142");
+        assert_eq!(open["caller"]["display_name"], "Test Caller");
+    }
+
+    #[test]
+    fn what_the_call_did_not_carry_is_left_out_rather_than_sent_empty() {
+        let sparse = CallFacts {
+            request_uri: "sip:pbx.example.com".to_owned(),
+            called_number: None,
+            caller_number: String::new(),
+            caller_name: String::new(),
+            caller_withheld: false,
+            direction: None,
+        };
+        let context = serde_json::to_value(build(
+            BotContext::Full,
+            &sparse,
+            ContextSources {
+                trunk: None,
+                ..sources()
+            },
+        ))
+        .expect("serialize");
+        assert_eq!(
+            context["called"],
+            serde_json::json!({ "uri": "sip:pbx.example.com" })
+        );
+        assert_eq!(context["caller"], serde_json::json!({ "privacy": "none" }));
+        assert!(context.get("direction").is_none(), "{context}");
+        assert!(context.get("trunk").is_none(), "{context}");
+    }
+
+    #[test]
+    fn a_called_number_that_has_no_e164_form_is_sent_as_delivered() {
+        let internal = CallFacts {
+            called_number: Some("202".to_owned()),
+            ..facts()
+        };
+        assert_eq!(json(BotContext::Full, &internal)["called"]["number"], "202");
+    }
+
+    #[test]
+    fn a_privacy_header_or_an_anonymous_from_withholds_the_caller() {
+        for (privacy, user, host) in [
+            (vec!["id"], "+15550142", "example.com"),
+            (vec!["ID"], "+15550142", "example.com"),
+            (vec!["user"], "+15550142", "example.com"),
+            (vec!["header; critical"], "+15550142", "example.com"),
+            (vec!["none", "id;critical"], "+15550142", "example.com"),
+            (vec![], "anonymous", "example.com"),
+            (vec![], "Anonymous", "example.com"),
+            (vec![], "+15550142", "anonymous.invalid"),
+        ] {
+            assert!(
+                withheld(privacy.clone(), user, host),
+                "{privacy:?} {user}@{host}"
+            );
+        }
+        // The controls: nothing asking for it, and the privacy values that say nothing about identity.
+        for (privacy, user, host) in [
+            (vec![], "+15550142", "example.com"),
+            (vec!["none"], "+15550142", "example.com"),
+            (vec!["session"], "+15550142", "example.com"),
+            (vec!["critical"], "+15550142", "example.com"),
+            (vec!["identity"], "+15550142", "example.com"),
+        ] {
+            assert!(
+                !withheld(privacy.clone(), user, host),
+                "{privacy:?} {user}@{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_catalogue_says_what_each_setting_sends_in_the_order_a_picker_lists_them() {
+        let listed = descriptions();
+        assert_eq!(
+            listed.iter().map(|each| each.context).collect::<Vec<_>>(),
+            BotContext::ALL.to_vec()
+        );
+        let sentences: std::collections::BTreeSet<&str> =
+            listed.iter().map(|each| each.sends).collect();
+        assert_eq!(sentences.len(), 3, "two settings say the same thing");
+        // The two disclosures that matter, said where they are true and only there.
+        assert!(BotContext::Full.sends().contains("withheld"));
+        assert!(
+            BotContext::Organisation
+                .sends()
+                .contains("Nothing about the caller")
+        );
+        assert!(!BotContext::None.sends().contains("caller's number"));
+        assert_eq!(
+            serde_json::to_value(listed[2]).expect("serialize"),
+            serde_json::json!({ "context": "full", "sends": BotContext::Full.sends() })
+        );
+    }
+
+    #[test]
+    fn a_context_setting_reads_back_what_it_stores_and_nothing_else() {
+        for context in BotContext::ALL {
+            assert_eq!(
+                BotContext::from_stored(context.as_str()).expect("known"),
+                context
+            );
+            assert_eq!(
+                serde_json::to_value(context).expect("serialize"),
+                context.as_str()
+            );
+        }
+        assert!(BotContext::from_stored("everything").is_err());
+        assert_eq!(BotContext::default(), BotContext::None);
+    }
+}

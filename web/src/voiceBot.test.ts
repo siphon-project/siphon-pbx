@@ -92,6 +92,8 @@ describe("a voice-bot endpoint", () => {
       is_protected: true,
       has_secret: true,
       roles: [],
+      context: "none",
+      context_sends: "what the server says it sends",
       created_at: "2026-09-28T00:00:00Z",
       updated_at: "2026-09-28T00:00:00Z",
     });
@@ -110,7 +112,29 @@ describe("a voice-bot endpoint", () => {
       localSpeechToText: "",
       voice: "",
       localVoice: "",
+      // A new bot is told nothing about a call until someone chooses otherwise.
+      context: "none",
     });
+  });
+
+  it("carries what the bot is told from the stored bot through to what is sent", () => {
+    const stored = voiceBotForm({
+      id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+      name: "Assistant",
+      kind: "endpoint",
+      endpoint: "wss://bot.example.com/stream",
+      endpoint_host: "bot.example.com",
+      is_protected: true,
+      has_secret: true,
+      roles: [],
+      context: "full",
+      context_sends: "what the server says it sends",
+      created_at: "2026-09-28T00:00:00Z",
+      updated_at: "2026-09-28T00:00:00Z",
+    });
+    expect(stored.context).toBe("full");
+    expect(voiceBotSettings(stored).context).toBe("full");
+    expect(voiceBotSettings({ ...stored, kind: "hosted" }).context).toBe("full");
   });
 });
 

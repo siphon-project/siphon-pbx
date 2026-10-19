@@ -726,9 +726,73 @@ answer "what happens if" questions exactly.
   own runtime over loopback, and then to whichever recogniser was named — which may be across the internet
   or may be a model in the runtime's own process. The console is shown both halves before anything is
   chosen, and no two kinds, roles or capabilities may share a wording.
+- **What a bot is told about whose call it is is its own setting**, and nothing at all until somebody sets
+  it. See "What a voice bot is told about a call" below.
 - **Transcripts.** Voicemail transcription and summaries, locally or through a configured provider.
 - **Keys.** Provider keys are entered in the UI and sealed at rest with AES-256-GCM under a master key
   generated on first start.
+
+### What a voice bot is told about a call
+
+A bot reads its brief at `GET /voice/sessions/{token}` with its own secret in `Authorization: Bearer`. The
+brief carries `call_id`, `instructions`, `options` and `deadline_secs`, and, depending on the bot's
+`context` setting, a `context` object saying whose call it is.
+
+- **The setting is per bot**, `none`, `organisation` or `full`, and `none` by default. An organisation's
+  administrator sets it on each of its own bots (`context` on `/api/v1/voice-bots`); the operator sets it on
+  the bot the deployment provides (`/api/v1/operator/voice-bot`, or `context:` in `voice-bot.yaml`). Left out
+  of a change it keeps what it was, so a client written before it existed changes nothing.
+- **What each setting sends is said by the server**, as an AI provider's `sends` is:
+  `GET /api/v1/voice-bot-contexts` (and `/api/v1/operator/voice-bot-contexts` at the operator address) lists
+  each setting with its sentence, and every stored bot carries the one for its own setting as
+  `context_sends`. The consoles print those sentences as they stand and write none of their own;
+  `web/src/api/voice-bot-contexts.fixture.json` is the catalogue as this server emits it.
+- **`none` is byte for byte the brief from before the setting existed**: no `context` key at all, not even a
+  `null`, so a bot written against the old shape reads the same document.
+- **An operator acting as an organisation cannot change it**, either way, on an existing bot or by creating
+  one told anything (`disclosure_in_a_view`). Who called and on which number is the organisation's to
+  disclose to a third party, so it is its administrator's decision; the operator still sees the setting and
+  can change everything else about a bot they may change at all.
+- **The shape is versioned** (`version: 1`). Within a version a field may be added; none is renamed, retyped
+  or given a new meaning without the version moving. `deploy/e2e/voice-brief.fixture.json` is a `full` brief as
+  this server emits it, held to the server by a test and checked against a real call's brief by the e2e.
+
+```json
+"context": {
+  "version": 1,
+  "organisation": { "id": "<uuid>", "external_ref": "CUST-0042", "name": "Example Office",
+                    "time_zone": "Europe/Amsterdam", "locale": "nl" },
+  "called": { "number": "+15550100", "uri": "sip:+15550100@pbx.example.com;user=phone" },
+  "caller": { "number": "+15550142", "display_name": "Test Caller", "privacy": "none" },
+  "direction": "inbound",
+  "trunk": { "id": "<uuid>", "name": "Carrier" }
+}
+```
+
+- **`organisation`** carries only `version` and `organisation`. `external_ref` and `locale` are `null` until
+  set. The operator's bot is told the organisation of the call it is serving, never its own or another's.
+- **`full`** adds the rest, each field only where the call really carried it:
+  - `called.uri` is the Request-URI exactly as it arrived; `called.number` its user part, in E.164 where it
+    reads as one without guessing (already `+`; the organisation's international or national prefix, read
+    through its dialling plan; or a run of digits longer than an extension and not starting with `0`, which
+    is a carrier's E.164 number with the `+` left off), otherwise as delivered. Absent when the Request-URI
+    has no user part.
+  - `caller.number` and `caller.display_name` are the From header's user part and display name, each absent
+    when empty.
+  - `direction` is the direction of the flow the call entered, from its entry block.
+  - `trunk` is the one trunk of this organisation the call's source address belongs to, for a call that did
+    not come from one of its own phones or through an S-CSCF. Absent when no trunk of its own is there, when
+    two of them are, and while a trunk of its own known by a name could be there and is not yet resolved.
+- **A withheld caller stays withheld at every setting.** The caller is taken as having withheld their
+  identity when a `Privacy` header names `id`, `user` or `header` (RFC 3325, RFC 3323), or the From is
+  anonymous (`anonymous` user or `anonymous.invalid` host, RFC 3323). Then `caller` is `{ "privacy": "id" }`
+  and holds no number and no name.
+- **Left out of version 1 on purpose, because nothing real fills them:** a label for the number called (a
+  flow claims numbers but names none of them), and whether the caller's identity is verified (no trunk is
+  configured as part of a trust domain, so a P-Asserted-Identity from one is the carrier's word and nothing
+  more). Each can be added within the version when there is something true to send.
+- **A context that cannot be read takes the block's unavailable port** rather than handing the bot a brief
+  without one, since a bot set to be told whose call it is was built to rely on it.
 
 ## Data
 
@@ -767,6 +831,11 @@ and its own hostnames.
   themselves; that refusal and a check that the remover still exists are taken under the same advisory
   lock as creating the first operator, so two operators removing each other at once leave one, never
   none. Removing an operator ends their sessions, and their second factor and passkeys go with them.
+- **External reference.** An operator may give an organisation an identifier of their own systems'
+  (`PUT /api/v1/operator/organisations/{id}/external-ref`, body `{ "external_ref": "CUST-0042" }`, `null` to
+  clear it; the console's organisation page). Printable ASCII, 1 to 128 characters once trimmed, unique
+  across the deployment (another organisation's is a 409), and recorded in the organisation's audit log
+  against the operator. A voice bot set to be told whose call it is receives it.
 - **Onboarding.** An operator creates an organisation, gives it a hostname and issues an invite for its
   first administrator. The invite works once, for seven days, on the organisation's own hostname; only
   a hash of it is stored, and issuing another voids it.
@@ -828,9 +897,11 @@ and its own hostnames.
 - **An operator acting as an organisation.** The console makes a one-time link into an organisation; it is
   opened on that organisation's own hostname and exchanged there for a 30-minute session in a cookie of its
   own. The session reads and changes the organisation as its own user would, and every change it makes is
-  recorded in that organisation's audit log against the operator, never against one of its users. Three
+  recorded in that organisation's audit log against the operator, never against one of its users. Four
   things are refused even so, each with its own error code: deleting anything, touching a credential or a
-  secret (which would outlive the session), and opening a voicemail recording, a transcript or a summary.
+  secret (which would outlive the session), opening a voicemail recording, a transcript or a summary, and
+  changing what a voice bot is told about the organisation's calls (`disclosure_in_a_view`, decided in the
+  core write against the bot's stored setting).
   Which handlers such a session can reach is decided by the extractor each one takes: `Acting` resolves
   either one of the organisation's administrators or an operator acting as it and says which, while
   `Destroying`, `HandlingASecret` and `ReachingCallContent` resolve the organisation's own administrator
@@ -1004,14 +1075,16 @@ holding the secret, which the YAML names by a path relative to the directory:
 name: Receptionist
 endpoint: wss://bot.example.com/stream
 secret_file: secret
+context: organisation    # optional: none, organisation or full
 ```
 
 - **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed
   by the tools that write it, and an argument is visible to every process on the host. A `secret` key is
   refused; the file must lie inside the directory, as a brand file must.
-- **Every key is required but one**, every refusal is named at once, and the checks are the console's own.
+- **Every key is required but two**, every refusal is named at once, and the checks are the console's own.
   One transaction, under an operator who already exists, recorded as the console records it. The optional
-  key is `default_flow_for_new_organisations: true|false` (below); left out, the stored value is kept.
+  keys are `default_flow_for_new_organisations: true|false` (below) and `context: none|organisation|full`
+  (see What a voice bot is told about a call); either left out keeps the stored value.
 - **Idempotent.** The name and address are compared by their checked values and the secret by opening the
   stored one, so it reads the master key. When nothing differs nothing is written and nothing is recorded.
   The last line is `voice-bot: unchanged`, `voice-bot: changed (<keys>)`, or with `--check`

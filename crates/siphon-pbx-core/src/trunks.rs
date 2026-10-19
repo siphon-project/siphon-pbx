@@ -1203,6 +1203,86 @@ pub async fn owner_at(
     })
 }
 
+/// The one trunk of `tenant` a call from `address` came over, with its name, for telling a voice bot which
+/// trunk delivered the call.
+///
+/// The same three sources [`peer_at`] reads, narrowed to this organisation's own trunks, and answered only
+/// when they name exactly one: two of its trunks at one address say nothing about which carried this call.
+/// While the DNS-named hosts are not all resolved, one of this organisation's trunks known by a name could be
+/// a second at the address, so then the answer stands only for an organisation that has no trunk known by a
+/// name. A trunk of another organisation is never the answer, so a bot cannot learn that another
+/// organisation buys from the same carrier.
+pub async fn of_organisation_at(
+    database: &Database,
+    hosts: &trunk_hosts::TrunkHosts,
+    tenant: &TenantId,
+    address: IpAddr,
+    now: Timestamp,
+) -> Result<Option<(TrunkId, String)>> {
+    if !is_uuid(tenant.as_str()) {
+        return Ok(None);
+    }
+    let mut trunks: BTreeSet<String> = BTreeSet::new();
+    let names_unsettled = match hosts.peer_at(address, now) {
+        trunk_hosts::HostPeer::Trunk {
+            tenant: owner,
+            trunk,
+        } if &owner == tenant => {
+            trunks.insert(trunk.as_str().to_owned());
+            false
+        }
+        trunk_hosts::HostPeer::Trunk { .. } | trunk_hosts::HostPeer::NoTrunk => false,
+        trunk_hosts::HostPeer::Unsettled(_) => true,
+    };
+    let host = match address {
+        IpAddr::V4(address) => address.to_string(),
+        IpAddr::V6(address) => format!("[{address}]"),
+    };
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT trunks.id::text
+             FROM trunks
+             WHERE trunks.tenant_id = $3::text::uuid
+               AND (trunks.host = $1
+                    OR EXISTS (SELECT 1 FROM trunk_source_networks
+                               WHERE trunk_source_networks.tenant_id = trunks.tenant_id
+                                 AND trunk_source_networks.trunk_id = trunks.id
+                                 AND trunk_source_networks.network >>= $2))
+             LIMIT 2",
+            &[&host, &address, &tenant.as_str()],
+        )
+        .await?;
+    for row in &rows {
+        trunks.insert(row.get::<_, String>(0));
+    }
+    if names_unsettled {
+        let hosts: Vec<String> = connection
+            .query(
+                "SELECT host FROM trunks WHERE tenant_id = $1::text::uuid",
+                &[&tenant.as_str()],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if hosts.iter().any(|host| host_address(host).is_none()) {
+            return Ok(None);
+        }
+    }
+    let mut trunks = trunks.into_iter();
+    let (Some(only), None) = (trunks.next(), trunks.next()) else {
+        return Ok(None);
+    };
+    Ok(connection
+        .query_opt(
+            "SELECT name FROM trunks WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &only],
+        )
+        .await?
+        .map(|row| (TrunkId::new(only), row.get(0))))
+}
+
 /// A trunk's host as an address, or `None` when it is a DNS name and so names no address here. IPv6 is
 /// stored in brackets, which a parser does not take.
 pub fn host_address(host: &str) -> Option<IpAddr> {

@@ -313,6 +313,7 @@ fn endpoint_bot(
         local_speech_to_text: None,
         voice: None,
         local_voice: None,
+        context: None,
     }
 }
 
@@ -1360,13 +1361,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
     // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
-    // voice bot the operator provides, and whether a new organisation starts with a flow to it. No mailbox
-    // reads any of them.
+    // voice bot the operator provides, whether a new organisation starts with a flow to it, and what a bot
+    // is told about a call. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
         ]
     );
     drop(connection);
@@ -3416,13 +3417,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
-        // the voice bot the operator provides, and whether a new organisation starts with a flow to it,
-        // none of which a capture reads.
+        // the voice bot the operator provides, whether a new organisation starts with a flow to it, and what a
+        // bot is told about a call, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
             ]
         );
     }
@@ -17684,6 +17685,7 @@ fn hosted_bot(
         local_speech_to_text: None,
         voice: Some(siphon_pbx_core::AiVoiceId::new(voice)),
         local_voice: None,
+        context: None,
     }
 }
 
@@ -22189,6 +22191,7 @@ fn deployment_bot(
         endpoint: endpoint.to_owned(),
         secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
         default_flow_for_new_organisations: None,
+        context: None,
     }
 }
 
@@ -22502,9 +22505,12 @@ async fn a_block_naming_no_bot_reaches_the_operators_bot_only_while_the_organisa
         voice_bots::reach(database, &tenant, &provided.id)
             .await
             .expect("reach"),
-        Some(voice_bots::Reach::At(
-            voice_bots::Endpoint::parse("ws://127.0.0.1:9001/stream").expect("endpoint")
-        ))
+        Some(voice_bots::Reached {
+            reach: voice_bots::Reach::At(
+                voice_bots::Endpoint::parse("ws://127.0.0.1:9001/stream").expect("endpoint")
+            ),
+            context: siphon_pbx_core::call_context::BotContext::None,
+        })
     );
 
     // The organisation adds a bot of its own: that one wins, as it did before the operator could set one.
@@ -23133,5 +23139,548 @@ async fn voice_bot_apply_sets_the_new_organisation_setting_and_a_file_without_it
         ]
     );
     let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+// ── what a voice bot is told about whose call it is ───────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_organisations_external_reference_is_set_unique_cleared_and_audited() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("another organisation");
+
+    tenants::set_external_ref(database, &operator, &tenant, Some(" CUST-0042 "))
+        .await
+        .expect("set");
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("read")
+            .external_ref
+            .as_deref(),
+        Some("CUST-0042")
+    );
+    // Another organisation cannot take it: the unique constraint, answered as a conflict naming it.
+    match tenants::set_external_ref(database, &operator, &other, Some("CUST-0042")).await {
+        Err(Error::Conflict(message)) => assert!(message.contains("CUST-0042"), "{message}"),
+        result => panic!("a second organisation took the same reference: {result:?}"),
+    }
+    // The positive control: the same organisation setting another one of its own is fine.
+    tenants::set_external_ref(database, &operator, &other, Some("CUST-0043"))
+        .await
+        .expect("its own");
+    // Refused by the release, and by the table's CHECK behind it.
+    assert!(matches!(
+        tenants::set_external_ref(database, &operator, &tenant, Some("CUST\u{202e}42")).await,
+        Err(Error::Invalid(_))
+    ));
+    let connection = database.get().await.expect("connection");
+    assert!(
+        connection
+            .execute(
+                "UPDATE tenants SET external_ref = 'CUST\t42' WHERE id = $1::text::uuid",
+                &[&tenant.as_str()],
+            )
+            .await
+            .is_err(),
+        "the table took a control character"
+    );
+    assert!(
+        connection
+            .execute(
+                "UPDATE tenants SET external_ref = ' padded' WHERE id = $1::text::uuid",
+                &[&tenant.as_str()],
+            )
+            .await
+            .is_err(),
+        "the table took an untrimmed reference"
+    );
+    drop(connection);
+
+    // Setting the same one again writes nothing; clearing it is recorded with the one it had.
+    tenants::set_external_ref(database, &operator, &tenant, Some("CUST-0042"))
+        .await
+        .expect("unchanged");
+    tenants::set_external_ref(database, &operator, &tenant, None)
+        .await
+        .expect("cleared");
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("read")
+            .external_ref,
+        None
+    );
+    let ours: Vec<(String, String)> = audit_entries(database)
+        .await
+        .into_iter()
+        .filter(|entry| entry.organisation_id.as_ref() == Some(&tenant))
+        .filter(|entry| entry.action.starts_with("external_ref."))
+        .map(|entry| (entry.action, entry.subject))
+        .collect();
+    assert_eq!(
+        ours.len(),
+        2,
+        "one entry each for the set and the clear, none for the unchanged write: {ours:?}"
+    );
+    assert!(ours.contains(&("external_ref.set".to_owned(), "CUST-0042".to_owned())));
+    assert!(ours.contains(&("external_ref.cleared".to_owned(), "CUST-0042".to_owned())));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_in_a_view() {
+    use siphon_pbx_core::call_context::BotContext;
+    use siphon_pbx_core::voice_bots;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let user = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let in_a_view = Actor::Operator(&operator);
+    let settings = |context: Option<BotContext>| voice_bots::VoiceBotSettings {
+        context,
+        ..endpoint_bot("Assistant", "ws://127.0.0.1:9001/stream", None)
+    };
+
+    // A new bot is told nothing unless it is created otherwise.
+    let bot = voice_bots::create(database, user, &tenant, None, false, &settings(None))
+        .await
+        .expect("created");
+    assert_eq!(bot.context, BotContext::None);
+    let bot = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &bot.id,
+        &settings(Some(BotContext::Full)),
+    )
+    .await
+    .expect("widened");
+    assert_eq!(bot.context, BotContext::Full);
+    let kept = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &bot.id,
+        &settings(None),
+    )
+    .await
+    .expect("left out");
+    assert_eq!(kept.context, BotContext::Full);
+
+    // The operator acting as the organisation: refused a change either way, and refused a new bot told
+    // anything, against the row the write locked.
+    for context in [BotContext::None, BotContext::Organisation] {
+        assert!(matches!(
+            voice_bots::update(
+                database,
+                in_a_view,
+                &tenant,
+                None,
+                false,
+                &bot.id,
+                &settings(Some(context))
+            )
+            .await,
+            Err(Error::DisclosureInAView)
+        ));
+    }
+    assert!(matches!(
+        voice_bots::create(
+            database,
+            in_a_view,
+            &tenant,
+            None,
+            false,
+            &voice_bots::VoiceBotSettings {
+                name: "Night line".to_owned(),
+                ..settings(Some(BotContext::Organisation))
+            }
+        )
+        .await,
+        Err(Error::DisclosureInAView)
+    ));
+    // THE POSITIVE CONTROLS on the same bot: the operator may write it with the setting it has, or leave the
+    // setting out, and may create a bot told nothing.
+    voice_bots::update(
+        database,
+        in_a_view,
+        &tenant,
+        None,
+        false,
+        &bot.id,
+        &settings(Some(BotContext::Full)),
+    )
+    .await
+    .expect("the same setting");
+    voice_bots::update(
+        database,
+        in_a_view,
+        &tenant,
+        None,
+        false,
+        &bot.id,
+        &settings(None),
+    )
+    .await
+    .expect("left out");
+    voice_bots::create(
+        database,
+        in_a_view,
+        &tenant,
+        None,
+        false,
+        &voice_bots::VoiceBotSettings {
+            name: "Night line".to_owned(),
+            ..settings(Some(BotContext::None))
+        },
+    )
+    .await
+    .expect("a bot told nothing");
+    assert_eq!(
+        voice_bots::get(database, &tenant, &bot.id)
+            .await
+            .expect("read")
+            .context,
+        BotContext::Full
+    );
+    // What the call's path reads: the bot's setting, beside where it is.
+    let reached = voice_bots::reach(database, &tenant, &bot.id)
+        .await
+        .expect("reach")
+        .expect("found");
+    assert_eq!(reached.context, BotContext::Full);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_bot_is_told_what_the_operator_sets_from_the_console_or_from_a_directory() {
+    use siphon_pbx_core::call_context::BotContext;
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    let set = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot(
+            "ws://127.0.0.1:9001/stream",
+            Some("the-operators-bot-secret"),
+        ),
+    )
+    .await
+    .expect("set");
+    assert_eq!(set.context, BotContext::None);
+    let widened = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
+            context: Some(BotContext::Organisation),
+            ..deployment_bot("ws://127.0.0.1:9001/stream", None)
+        },
+    )
+    .await
+    .expect("widened");
+    assert_eq!(widened.context, BotContext::Organisation);
+    let kept = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &deployment_bot("ws://127.0.0.1:9001/stream", None),
+    )
+    .await
+    .expect("left out");
+    assert_eq!(kept.context, BotContext::Organisation);
+    // The organisation's call reaches it with the operator's setting.
+    assert_eq!(
+        voice_bots::reach(database, &tenant, &set.id)
+            .await
+            .expect("reach")
+            .expect("found")
+            .context,
+        BotContext::Organisation
+    );
+
+    // From a directory: a file that leaves `context` out changes nothing about it.
+    let directory = voice_bot_directory(
+        "context",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(applied.changed.is_empty(), "{:?}", applied.changed);
+    // One that names it is one change, named as such, and then no change.
+    std::fs::write(
+        directory.join(voice_bot_apply::VOICE_BOT_FILE),
+        "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\ncontext: full\n",
+    )
+    .expect("voice-bot.yaml");
+    let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+    let checked = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Check)
+        .await
+        .expect("checked");
+    assert_eq!(checked.changed, ["context"]);
+    assert_eq!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .context,
+        BotContext::Organisation,
+        "--check wrote"
+    );
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(applied.changed, ["context"]);
+    assert_eq!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .context,
+        BotContext::Full
+    );
+    let again = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(again.changed.is_empty(), "{:?}", again.changed);
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_context_reads_the_calling_organisations_own_settings_and_never_another_organisations() {
+    use siphon_pbx_core::call_context;
+    use siphon_pbx_core::locale::{self, Locale};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("another organisation");
+    tenants::set_external_ref(database, &operator, &tenant, Some("CUST-0042"))
+        .await
+        .expect("ours");
+    tenants::set_external_ref(database, &operator, &other, Some("CUST-0099"))
+        .await
+        .expect("theirs");
+    locale::set_organisation_default(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(Locale::Nl),
+    )
+    .await
+    .expect("language");
+    let plan = siphon_pbx_flow::numbers::NumberPlan {
+        country_code: "99".to_owned(),
+        national_prefix: "0".to_owned(),
+        international_prefix: "00".to_owned(),
+        emergency_numbers: Vec::new(),
+        premium_prefixes: Vec::new(),
+    };
+    siphon_pbx_core::organisation::set_dialling_plan(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&plan),
+    )
+    .await
+    .expect("plan");
+
+    let connection = database.get().await.expect("connection");
+    let (ours, our_plan) = call_context::organisation(&*connection, &tenant)
+        .await
+        .expect("ours");
+    assert_eq!(ours.id, tenant);
+    assert_eq!(ours.name, "Example Office");
+    assert_eq!(ours.external_ref.as_deref(), Some("CUST-0042"));
+    assert_eq!(ours.time_zone, "Europe/Amsterdam");
+    assert_eq!(ours.locale, Some(Locale::Nl));
+    assert_eq!(our_plan, Some(plan));
+    // The other organisation's, asked for by its own id, is its own: nothing of the first leaks into it.
+    let (theirs, their_plan) = call_context::organisation(&*connection, &other)
+        .await
+        .expect("theirs");
+    assert_eq!(theirs.id, other);
+    assert_eq!(theirs.name, "Other Office");
+    assert_eq!(theirs.external_ref.as_deref(), Some("CUST-0099"));
+    assert_eq!(theirs.locale, None);
+    assert_eq!(their_plan, None);
+    assert!(matches!(
+        call_context::organisation(&*connection, &TenantId::new("not-a-uuid")).await,
+        Err(Error::NotFound(_))
+    ));
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_trunk_a_call_came_over_is_exactly_one_of_the_calling_organisations_own() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("another organisation");
+    let carrier: std::net::IpAddr = "203.0.113.9".parse().expect("address");
+    let hosts = siphon_pbx_core::trunk_hosts::TrunkHosts::default();
+    // Every name resolved and none of them here, so the database is the whole answer.
+    hosts.install(siphon_pbx_core::trunk_hosts::Resolved::new(now(), [], 0));
+
+    let ours = trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "203.0.113.9".to_owned(),
+            ..ip_trunk("Carrier", &[])
+        },
+    )
+    .await
+    .expect("our trunk");
+    // Another organisation buying from the same carrier, at the same address.
+    let other_admin_trunk = trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        None,
+        &TrunkSettings {
+            host: "203.0.113.9".to_owned(),
+            ..ip_trunk("Their carrier", &[])
+        },
+    )
+    .await
+    .expect("their trunk")
+    .id
+    .as_str()
+    .to_owned();
+
+    let found = trunks::of_organisation_at(database, &hosts, &tenant, carrier, now())
+        .await
+        .expect("looked up");
+    assert_eq!(found, Some((ours.id.clone(), "Carrier".to_owned())));
+    // Each organisation is told its own trunk, never the other's.
+    let found = trunks::of_organisation_at(database, &hosts, &other, carrier, now())
+        .await
+        .expect("looked up");
+    assert_eq!(
+        found.map(|(id, _)| id.as_str().to_owned()),
+        Some(other_admin_trunk)
+    );
+    // Nobody's trunk at another address.
+    assert_eq!(
+        trunks::of_organisation_at(
+            database,
+            &hosts,
+            &tenant,
+            "198.51.100.1".parse().expect("address"),
+            now()
+        )
+        .await
+        .expect("looked up"),
+        None
+    );
+    // A second trunk of ours at the same address says nothing about which carried the call.
+    trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "203.0.113.9".to_owned(),
+            ..ip_trunk("Second carrier", &[])
+        },
+    )
+    .await
+    .expect("a second trunk");
+    assert_eq!(
+        trunks::of_organisation_at(database, &hosts, &tenant, carrier, now())
+            .await
+            .expect("looked up"),
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_unresolved_name_withholds_the_trunk_only_from_an_organisation_with_a_trunk_known_by_name()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let carrier: std::net::IpAddr = "203.0.113.9".parse().expect("address");
+    // No sweep has finished: nothing is known about any name.
+    let hosts = siphon_pbx_core::trunk_hosts::TrunkHosts::default();
+    let ours = trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "203.0.113.9".to_owned(),
+            ..ip_trunk("Carrier", &[])
+        },
+    )
+    .await
+    .expect("our trunk");
+    // Only trunks at addresses: the database is the whole answer even before a sweep.
+    assert_eq!(
+        trunks::of_organisation_at(database, &hosts, &tenant, carrier, now())
+            .await
+            .expect("looked up"),
+        Some((ours.id.clone(), "Carrier".to_owned()))
+    );
+    // A trunk known by a name could be a second one here, so nothing is said until it is resolved.
+    trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "carrier.example.com".to_owned(),
+            ..ip_trunk("By name", &[])
+        },
+    )
+    .await
+    .expect("a trunk known by name");
+    assert_eq!(
+        trunks::of_organisation_at(database, &hosts, &tenant, carrier, now())
+            .await
+            .expect("looked up"),
+        None
+    );
+    // Once every name is resolved and none is here, the answer comes back.
+    hosts.install(siphon_pbx_core::trunk_hosts::Resolved::new(now(), [], 0));
+    assert_eq!(
+        trunks::of_organisation_at(database, &hosts, &tenant, carrier, now())
+            .await
+            .expect("looked up"),
+        Some((ours.id, "Carrier".to_owned()))
+    );
     test.finish().await.expect("cleanup");
 }

@@ -12,6 +12,8 @@ const STORED: DeploymentVoiceBot = {
   endpoint_host: "bot.example.com",
   has_secret: true,
   default_flow_for_new_organisations: false,
+  context: "none",
+  context_sends: "what the server says it sends",
   created_at: "2026-10-18T00:00:00Z",
   updated_at: "2026-10-18T00:00:00Z",
 };

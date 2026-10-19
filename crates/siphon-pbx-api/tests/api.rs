@@ -11366,8 +11366,381 @@ fn open_a_session(
             instructions: "Ask what the caller wants.".to_owned(),
             options: Vec::new(),
             deadline_secs: 30,
+            context: None,
         },
     )
+}
+
+/// A live session of `bot` for one call of `organisation`, whose brief carries `context`.
+fn open_a_session_with_context(
+    app: &App,
+    token: &str,
+    organisation: &str,
+    bot: &str,
+    context: siphon_pbx_core::call_context::CallContext,
+) -> tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport> {
+    app.state.voice_sessions.open(
+        siphon_pbx_core::voice_sessions::SessionToken::new(token),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(organisation),
+            bot: siphon_pbx_core::VoiceBotId::new(bot),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            call_id: format!("b2b-{token}@example.invalid"),
+            instructions: "Ask what the caller wants.".to_owned(),
+            options: Vec::new(),
+            deadline_secs: 30,
+            context: Some(context),
+        },
+    )
+}
+
+/// A `full` context for one inbound call of `organisation`, as the live adapter assembles it.
+fn a_full_context(
+    organisation: &str,
+    external_ref: Option<&str>,
+) -> siphon_pbx_core::call_context::CallContext {
+    use siphon_pbx_core::call_context::{
+        CONTEXT_VERSION, CallContext, CalledContext, CallerContext, CallerPrivacy,
+        OrganisationContext, TrunkContext,
+    };
+    CallContext {
+        version: CONTEXT_VERSION,
+        organisation: OrganisationContext {
+            id: siphon_pbx_core::TenantId::new(organisation),
+            external_ref: external_ref.map(str::to_owned),
+            name: "Example Office".to_owned(),
+            time_zone: "Europe/Amsterdam".to_owned(),
+            locale: Some(siphon_pbx_core::locale::Locale::Nl),
+        },
+        called: Some(CalledContext {
+            number: Some("+15550100".to_owned()),
+            uri: "sip:+15550100@pbx.example.com;user=phone".to_owned(),
+        }),
+        caller: Some(CallerContext {
+            number: Some("+15550142".to_owned()),
+            display_name: Some("Test Caller".to_owned()),
+            privacy: CallerPrivacy::None,
+        }),
+        direction: Some(siphon_pbx_flow::model::FlowDirection::Inbound),
+        trunk: Some(TrunkContext {
+            id: siphon_pbx_core::TrunkId::new("22222222-2222-4222-8222-222222222222"),
+            name: "Carrier".to_owned(),
+        }),
+    }
+}
+
+/// A brief carrying a `full` context, as a bot reads it over the route, pinned to
+/// `deploy/e2e/voice-brief.fixture.json`: the live end-to-end run checks the brief a stub bot really fetched on
+/// a real call against that same file, so the shape a bot author writes against is the one this server
+/// emits. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-assistants-own-secret", "context": "full",
+            }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    assert_eq!(bot.body["context"], "full");
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    let _session = open_a_session_with_context(
+        &office,
+        "00000000000000a1",
+        &office_id,
+        &bot_id,
+        a_full_context(&office_id, Some("CUST-0042")),
+    );
+    let read = office
+        .as_a_bot(
+            "/voice/sessions/00000000000000a1",
+            Some("the-assistants-own-secret"),
+            false,
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let mut brief = read.body.clone();
+    assert_eq!(brief["context"]["version"], 1);
+    assert_eq!(brief["context"]["organisation"]["id"], json!(office_id));
+    // The only values that differ from run to run.
+    brief["context"]["organisation"]["id"] = json!("00000000-0000-4000-8000-00000000000a");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&brief).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/e2e/voice-brief.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "deploy/e2e/voice-brief.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_gives_an_organisation_an_external_reference_unique_across_the_deployment() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (_other, other_id) = onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let path = format!("/api/v1/operator/organisations/{office_id}/external-ref");
+
+    // None until one is given.
+    let read = operator
+        .get(&format!("/api/v1/operator/organisations/{office_id}"))
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["external_ref"], Value::Null);
+
+    // Set, trimmed, and read back on the organisation as the operator sees it.
+    let set = operator
+        .json("PUT", &path, json!({ "external_ref": "  CUST-0042 " }))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["external_ref"], "CUST-0042");
+    let listed = operator.get("/api/v1/operator/organisations").await;
+    assert!(
+        listed
+            .body
+            .as_array()
+            .expect("organisations")
+            .iter()
+            .any(|organisation| organisation["id"] == json!(office_id)
+                && organisation["external_ref"] == "CUST-0042"),
+        "{}",
+        listed.body
+    );
+
+    // Another organisation cannot take the same one; its own is fine.
+    let taken = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{other_id}/external-ref"),
+            json!({ "external_ref": "CUST-0042" }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+    let theirs = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{other_id}/external-ref"),
+            json!({ "external_ref": "CUST-0043" }),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+
+    // Refused when it is not printable ASCII, or empty, and the stored one is left alone.
+    for refused in [
+        json!("CUST\n42"),
+        json!("Kund\u{e9}"),
+        json!("   "),
+        json!("x".repeat(129)),
+    ] {
+        let answer = operator
+            .json("PUT", &path, json!({ "external_ref": refused }))
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}: {}",
+            answer.body
+        );
+    }
+    assert_eq!(
+        operator
+            .get(&format!("/api/v1/operator/organisations/{office_id}"))
+            .await
+            .body["external_ref"],
+        "CUST-0042"
+    );
+
+    // The organisation's own administrator cannot set it: the operator address is not its site. The operator
+    // succeeding on the same path just above is what makes this 404 a refusal and not a missing route.
+    let theirs_to_set = office
+        .json("PUT", &path, json!({ "external_ref": "MINE" }))
+        .await;
+    assert_eq!(theirs_to_set.status, StatusCode::NOT_FOUND);
+
+    // Cleared with null, and both changes are in the organisation's own audit log against the operator.
+    let cleared = operator
+        .json("PUT", &path, json!({ "external_ref": null }))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["external_ref"], Value::Null);
+    let log = office.get("/api/v1/audit").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let entries = log.body.as_array().expect("entries");
+    for (action, subject) in [
+        ("external_ref.set", "CUST-0042"),
+        ("external_ref.cleared", "CUST-0042"),
+    ] {
+        assert!(
+            entries.iter().any(|entry| entry["action"] == action
+                && entry["subject"] == subject
+                && entry["actor_kind"] == "operator"),
+            "{action}: {}",
+            log.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn what_a_bot_is_told_is_the_organisations_own_decision_and_not_an_operators_in_a_view() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+
+    // The organisation's administrator sets it on a new bot and changes it on an existing one.
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "context": "organisation" }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.body["context"], "organisation");
+    let bot_id = created.body["id"].as_str().expect("id").to_owned();
+    let bot_path = format!("/api/v1/voice-bots/{bot_id}");
+    let changed = office
+        .json(
+            "PUT",
+            &bot_path,
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "context": "full" }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["context"], "full");
+    // Left out of a change, it keeps what it was rather than going back to `none`.
+    let kept = office
+        .json(
+            "PUT",
+            &bot_path,
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream" }),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body["context"], "full");
+    // A setting that is not one of the three is refused rather than read as `none`.
+    let unknown = office
+        .json(
+            "PUT",
+            &bot_path,
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "context": "everything" }),
+        )
+        .await;
+    assert!(unknown.status.is_client_error(), "{}", unknown.body);
+
+    let mut inside = enter_as_the_operator(&mut operator, &office_id, "office.test").await;
+    // THE POSITIVE CONTROL: an operator acting as the organisation may still change this bot (it holds no
+    // secret), and may write the setting it already has.
+    let renamed = inside
+        .json(
+            "PUT",
+            &bot_path,
+            json!({ "name": "Front desk", "endpoint": "ws://127.0.0.1:9001/stream" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    let same = inside
+        .json(
+            "PUT",
+            &bot_path,
+            json!({ "name": "Front desk", "endpoint": "ws://127.0.0.1:9001/stream", "context": "full" }),
+        )
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{}", same.body);
+    // But not change it, either way.
+    for context in ["none", "organisation"] {
+        let refused = inside
+            .json(
+                "PUT",
+                &bot_path,
+                json!({ "name": "Front desk", "endpoint": "ws://127.0.0.1:9001/stream", "context": context }),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{context}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "disclosure_in_a_view", "{context}");
+    }
+    // Nor create a bot that is told anything; one told nothing is fine.
+    let told = inside
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Night line", "endpoint": "ws://127.0.0.1:9002/stream", "context": "organisation" }),
+        )
+        .await;
+    assert_eq!(told.status, StatusCode::FORBIDDEN, "{}", told.body);
+    assert_eq!(error_code(&told), "disclosure_in_a_view");
+    let untold = inside
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Night line", "endpoint": "ws://127.0.0.1:9002/stream" }),
+        )
+        .await;
+    assert_eq!(untold.status, StatusCode::OK, "{}", untold.body);
+    assert_eq!(untold.body["context"], "none");
+    // The refused changes left the bot as the organisation set it.
+    assert_eq!(office.get(&bot_path).await.body["context"], "full");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operator_sets_what_the_deployments_bot_is_told_and_a_change_without_it_keeps_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let set = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({
+                "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-operators-own-secret",
+            }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    // Told nothing until the operator says otherwise.
+    assert_eq!(set.body["context"], "none");
+    let widened = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream", "context": "full" }),
+        )
+        .await;
+    assert_eq!(widened.status, StatusCode::OK, "{}", widened.body);
+    assert_eq!(widened.body["context"], "full");
+    let kept = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream" }),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body["context"], "full");
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body["context"],
+        "full"
+    );
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -17196,6 +17569,69 @@ async fn an_organisation_created_with_the_setting_on_starts_with_an_editable_flo
     assert!(
         audit.contains("deployment_voice_bot.default_flow_for_new_organisations"),
         "{audit}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What each `context` setting sends, as both consoles read it, pinned to
+/// `web/src/api/voice-bot-contexts.fixture.json`: the app's tests read that same file, so the sentences the
+/// console prints are the ones this server emits and are written nowhere else. Regenerate with
+/// SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn what_each_context_setting_sends_is_served_and_is_the_text_the_console_prints() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let served = office.get("/api/v1/voice-bot-contexts").await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    // The operator address serves the same catalogue for the deployment's bot.
+    let at_the_operator = operator.get("/api/v1/operator/voice-bot-contexts").await;
+    assert_eq!(
+        at_the_operator.status,
+        StatusCode::OK,
+        "{}",
+        at_the_operator.body
+    );
+    assert_eq!(served.body, at_the_operator.body);
+    assert_eq!(
+        served.body,
+        serde_json::to_value(siphon_pbx_core::call_context::descriptions()).expect("json")
+    );
+    // A stored bot carries the sentence for its own setting, so a console cannot show the setting alone.
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "context": "full" }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    assert_eq!(bot.body["context_sends"], served.body[2]["sends"]);
+    let provided = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({
+                "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-operators-own-secret", "context": "organisation",
+            }),
+        )
+        .await;
+    assert_eq!(provided.status, StatusCode::OK, "{}", provided.body);
+    assert_eq!(provided.body["context_sends"], served.body[1]["sends"]);
+
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&served.body).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/voice-bot-contexts.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/voice-bot-contexts.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }

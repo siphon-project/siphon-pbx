@@ -8,6 +8,7 @@
 //! name: Receptionist
 //! endpoint: wss://bot.example.com/stream
 //! secret_file: secret
+//! context: organisation    # optional: none, organisation or full
 //! ```
 //!
 //! **The secret is never a value in the YAML and never an argument.** A YAML file is templated, diffed and
@@ -15,9 +16,11 @@
 //! own can be written by a secret store with a mode only root reads, and is read here and sealed under the
 //! master key without ever being printed.
 //!
-//! Every key is required but one: the file describes the whole bot. The exception is
+//! Every key is required but two: the file describes the whole bot. The exceptions are
 //! `default_flow_for_new_organisations: true|false`, whether an organisation created from then on starts with
-//! an inbound flow handing every call to the bot; left out, the stored value is kept. Everything is checked
+//! an inbound flow handing every call to the bot, and `context: none|organisation|full`, how much of each call
+//! the bot's brief carries. Either left out keeps the stored value (off, and `none`, for a bot set for the
+//! first time), so a file written before them changes nothing about them. Everything is checked
 //! before anything is
 //! written, by the checks the console's own save goes through (`deployment_voice_bot::check_each`), and
 //! every refusal is named at once; then the change is written in one transaction, exactly as the console
@@ -33,6 +36,7 @@ use serde::Deserialize;
 
 pub use crate::apply_directory::{Mode, Refusal};
 use crate::apply_directory::{read_inside, refusals_text};
+use crate::call_context::BotContext;
 use crate::db::Database;
 use crate::deployment_voice_bot::{self, Checked, DeploymentVoiceBotSettings, Field};
 use crate::error::Error;
@@ -64,6 +68,9 @@ pub struct VoiceBotFile {
     /// written before the setting existed applies exactly as it did.
     #[serde(default)]
     pub default_flow_for_new_organisations: Option<bool>,
+    /// How much of each call the bot's brief carries. Left out keeps the stored setting.
+    #[serde(default)]
+    pub context: Option<BotContext>,
 }
 
 /// Why the bot was not applied. Whatever the reason, nothing was written.
@@ -201,6 +208,7 @@ pub fn prepare(directory: &Path) -> Result<Prepared, ApplyError> {
         endpoint: file.endpoint,
         secret,
         default_flow_for_new_organisations: file.default_flow_for_new_organisations,
+        context: file.context,
     };
     match deployment_voice_bot::check_each(&settings) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
@@ -221,9 +229,10 @@ pub fn prepare(directory: &Path) -> Result<Prepared, ApplyError> {
 /// What applying did, or with [`Mode::Check`] would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations` — in that
-    /// order; the first three always when no bot was set, none when the bot already was what the directory
-    /// describes. The last only when the file names it and it moves the stored value.
+    /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations`,
+    /// `context` — in that order; the first three always when no bot was set, none when the bot already was
+    /// what the directory describes. The last two only when the file names them and they move the stored
+    /// value (off, and `none`, for a bot not yet set).
     pub changed: Vec<&'static str>,
     /// Whether anything was written: false when nothing differed, and always false with [`Mode::Check`].
     pub written: bool,
@@ -263,12 +272,20 @@ pub async fn apply(
     let flow_differs = wanted
         .default_flow_for_new_organisations
         .is_some_and(|wanted| wanted != flow_before);
+    // The same for the context, which for a bot not yet set is `none`.
+    let stored_context = current
+        .as_ref()
+        .map_or(BotContext::default(), |current| current.context);
+    let context_differs = wanted
+        .context
+        .is_some_and(|wanted| wanted != stored_context);
     let changed: Vec<&'static str> = match &current {
         None => [
             ("name", true),
             ("endpoint", true),
             ("secret", true),
             (DEFAULT_FLOW_KEY, flow_differs),
+            ("context", context_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -279,6 +296,7 @@ pub async fn apply(
             ("endpoint", current.endpoint != wanted.endpoint.as_str()),
             ("secret", secret_differs),
             (DEFAULT_FLOW_KEY, flow_differs),
+            ("context", context_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -352,6 +370,28 @@ mod tests {
         assert_eq!(file.name, "Receptionist");
         assert_eq!(file.endpoint, "wss://bot.example.com/stream");
         assert_eq!(file.secret_file, "secret");
+        assert_eq!(file.context, Some(BotContext::Organisation));
+    }
+
+    #[test]
+    fn context_is_optional_and_takes_only_the_three_settings() {
+        let base =
+            "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\n";
+        // Left out keeps whatever is stored, which is not the same as asking for `none`.
+        assert_eq!(parse(base).expect("without context").context, None);
+        for (written, expected) in [
+            ("none", BotContext::None),
+            ("organisation", BotContext::Organisation),
+            ("full", BotContext::Full),
+        ] {
+            let file = parse(&format!("{base}context: {written}\n")).expect(written);
+            assert_eq!(file.context, Some(expected), "{written}");
+        }
+        // A setting that is not one of the three is refused, naming the key, rather than read as `none`.
+        match parse(&format!("{base}context: everything\n")) {
+            Err(ApplyError::Unusable(message)) => assert!(message.contains("context"), "{message}"),
+            other => panic!("an unknown context was taken: {other:?}"),
+        }
     }
 
     #[test]

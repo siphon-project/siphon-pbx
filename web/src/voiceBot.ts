@@ -9,7 +9,7 @@
 // and again in a database constraint, so this is the third copy — and it is here so an administrator is
 // told while they are typing rather than after they submit.
 
-import type { VoiceBot, VoiceBotKind, VoiceBotSettings } from "./api/types";
+import type { VoiceBot, VoiceBotContext, VoiceBotKind, VoiceBotSettings } from "./api/types";
 
 /**
  * The form for either kind of bot.
@@ -33,6 +33,8 @@ export interface VoiceBotForm {
   /** Either one of the organisation's voices, or a voice the runtime loads itself. */
   voice: string;
   localVoice: string;
+  /** How much of each call the bot's brief carries. Sent either way: the same value is no change. */
+  context: VoiceBotContext;
 }
 
 /** Whether each of the two swappable roles uses one of the organisation's providers or a local model. */
@@ -66,6 +68,7 @@ export function blankVoiceBotForm(kind: VoiceBotKind = "endpoint"): VoiceBotForm
     localSpeechToText: "",
     voice: "",
     localVoice: "",
+    context: "none",
   };
 }
 
@@ -85,6 +88,7 @@ export function voiceBotForm(bot: VoiceBot | null, roles: Partial<VoiceBotForm> 
     endpoint: bot?.endpoint ?? "",
     localSpeechToText: local("speech_to_text"),
     localVoice: local("text_to_speech"),
+    context: bot?.context ?? "none",
     ...roles,
   };
 }
@@ -262,6 +266,7 @@ export function voiceBotSettings(form: VoiceBotForm): VoiceBotSettings {
       local_speech_to_text: local ? form.localSpeechToText.trim() : null,
       voice: localSpeaking ? null : form.voice.trim() || null,
       local_voice: localSpeaking ? form.localVoice.trim() : null,
+      context: form.context,
     };
   }
   const secret = form.secret.trim();
@@ -275,5 +280,6 @@ export function voiceBotSettings(form: VoiceBotForm): VoiceBotSettings {
     local_speech_to_text: null,
     voice: null,
     local_voice: null,
+    context: form.context,
   };
 }
