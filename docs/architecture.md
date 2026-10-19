@@ -250,8 +250,7 @@ IMS lines. It needs siphon-sip with a route set on a `dial` and a `route` target
 ### With Microsoft Teams
 
 siphon-pbx can be a Microsoft Teams Direct Routing SBC for several organisations at once, so an extension
-can belong to a Teams user. **This release configures the SBC and stores who is who; it does not handle a
-call through Teams yet.** Calls in both directions are the next change.
+can belong to a Teams user, and calls go both ways. Transfers through Teams do not yet.
 
 - **One SBC, a derived trunk per organisation.** The deployment has one SBC FQDN, the base
   (`SIPHON_PBX_TEAMS_SBC_FQDN`), which is the carrier trunk Microsoft probes with OPTIONS. An operator gives
@@ -283,9 +282,41 @@ call through Teams yet.** Calls in both directions are the next change.
 - **Microsoft's proxies.** `sip`, `sip2` and `sip3.pstnhub.microsoft.com:5061` are served to siphon-sip
   over the internal gateway route as the `teams` group, in that order, over TLS, and probed with OPTIONS
   once a minute from `<base>`.
-- **Media.** Rendered profiles for the next change: toward Teams, SDES-SRTP with the caller answered in its
-  own transport; from Teams out through a plain trunk, the carrier offered plain RTP and Teams answered in
-  SRTP. No ICE, no DTLS, no media bypass.
+- **Media.** Toward Teams, SDES-SRTP with the caller answered in its own transport (`teams`, or
+  `phone_to_teams` for one of our phones behind NAT, whose half takes the source hint); from Teams out
+  through a plain trunk, the carrier offered plain RTP and Teams answered in SRTP (`teams_to_trunk`); from
+  Teams out through an SRTP trunk, `teams`. A Teams user ringing a desk phone gets the ordinary `phone`
+  profile, as a carrier's call does: that hints the Teams half too, with the proxy's address, where Teams'
+  media really leaves its media processors, but its gate is `symmetric`, so the hint only moves where the
+  relay aims until Teams' first packet arrives. No ICE, no DTLS, no media bypass.
+- **A call from Teams.** One of Microsoft's sources and a Request-URI host of `<label>.<base>` for a label
+  an organisation holds; both are required, because the host alone is the sender's to write. The Teams
+  user's number (`P-Asserted-Identity`, else `From`) has to be bound in that organisation, and then the call
+  is that extension's, read in the order a desk phone's is: a feature code, a number a flow claims, an
+  extension, the outbound flow. An unknown label or an unbound number is refused `404` and never reaches the
+  outbound flow, which is the toll gate. The caller's origin is `Elsewhere`. Every Contact it is shown names
+  the derived trunk: `contact_host` on `answer`, `caller_contact_host` on every `dial` (siphon-sip 1.15.0).
+- **A call to Teams.** An extension bound to a Teams user rings Teams and only Teams:
+  `sip:+E164@<proxy>;user=phone`, sent to the proxy over TLS with the SBC certificate as the client
+  certificate, the derived trunk in the Contact, the caller in `From` and `P-Asserted-Identity` at that
+  host. One Teams user is hunted down Microsoft's proxies in order; several in one ring take the first
+  proxy each. A hunt moves on whenever a proxy's attempt ends unanswered, a Teams user who simply did not
+  pick up included, because a `dial` target has no "stop after a provisional" (`route` has); that is
+  upstream's to add.
+- **A ring cannot reach Teams and a phone at once.** One `dial` names one media profile for every leg, and
+  the two need different ones, so the validator refuses such a ring group (`mixed_teams_ring`) and tells the
+  administrator to split it into two ring blocks. A per-target profile on `dial` has been asked of
+  siphon-sip. A flow published before one of its extensions was bound reaches such a ring on a live call;
+  it is refused there too, taking the ring's unavailable port with an error, rather than ringing only some
+  of the people it names.
+- **What Teams is trusted by.** The source networks, and nothing else: siphon-sip's `verify_client` is one
+  setting for every TLS listener, so Microsoft's client certificate cannot be required on the Teams
+  listener alone without requiring one of every phone behind the TLS proxy. Asked of siphon-sip as a
+  per-listener setting. siphon-sip does not verify a server certificate on its own outbound TLS either, so
+  the proxies' certificates are not checked.
+- **Not yet.** Transfers: a REFER from a Teams leg is declined `603` at once. A queue still offers a caller
+  to an agent's phone even when the agent is bound to Teams, an Extension status block reads a Teams-bound
+  extension as unavailable, and a call an S-CSCF handed over does not ring Teams.
 
 To confirm on a Microsoft 365 trial tenant before release: that Microsoft's INVITE names the derived-trunk
 FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted, and

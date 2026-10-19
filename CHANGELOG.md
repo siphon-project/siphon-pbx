@@ -146,8 +146,27 @@ All notable changes to siphon-pbx are documented here. The format follows
   (a new `token` field on each entry), and every refusal of a known token is recorded as
   `operator_token.refused`. A token request with no cookie and no `Origin` needs no `X-Requested-With`; with
   either, it is treated as a browser's. Migration 0059 is expanding.
+- **Calls through Microsoft Teams, both ways.** A call from Microsoft's signalling networks to an
+  organisation's derived trunk (`<label>.<base>` as the Request-URI host) is that organisation's, placed by
+  the extension bound to the Teams user it asserts (`P-Asserted-Identity`, else `From`), and is read the way
+  a desk phone's call is: a feature code, a number a flow claims, an extension, then the outbound flow. An
+  unknown label or an unbound number is refused `404` and never sent out; the same INVITE from anywhere else
+  is routed as any stranger's. Every Contact the Teams caller is shown names the derived trunk
+  (`contact_host` / `caller_contact_host`, siphon-sip 1.15.0), and a call out from Teams is answered back in
+  SRTP (`teams_to_trunk`). Ringing an extension bound to a Teams user rings Teams and nothing else:
+  `sip:+E164@<proxy>;user=phone` through Microsoft's proxies over TLS, hunted in order for one user and the
+  first proxy each for several, with the derived trunk in the Contact and the `teams` or `phone_to_teams`
+  profile; a divert to such an extension does the same. **A ring that reaches a Teams user and a phone at
+  once is refused at publish** (`mixed_teams_ring`): a dial names one media profile for every leg, and
+  siphon-sip has no per-target profile yet. A flow published before an extension of it was bound refuses
+  that ring on the call instead, taking its unavailable port with an error naming why. A transfer asked for
+  on a Teams leg is declined `603` at once; transfers through Teams come later. Known limits: a queue offer
+  still rings an agent's phone even if the agent is bound to Teams, an Extension status block reads a
+  Teams-bound extension as unavailable, an IMS call does not ring Teams, and a hunt down Microsoft's proxies
+  moves on whenever one ends unanswered, a Teams user who did not pick up included. The new
+  `deploy/e2e/teams.sh` proves it against a fake Microsoft with real SRTP.
 - **A deployment can be configured as a Microsoft Teams Direct Routing SBC, and an extension bound to a
-  Teams user. Calls through Teams are not handled yet; they are the next change.** With the new
+  Teams user.** With the new
   `docker-compose.teams.yml` layer and `SIPHON_PBX_TEAMS_SBC_FQDN` and `SIPHON_PBX_TEAMS_CERTIFICATE_DIR`
   set, siphon-sip gets a second TLS listener on `SIPHON_PBX_TEAMS_PORT` (default 5068) advertising the SBC
   FQDN and taking no PROXY header, the SBC certificate for the FQDN and every subdomain of it (also as its

@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::actor::CallInput;
 use crate::control::{
     CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture, RingTarget,
-    VerbError, VerbFuture, WhenAnswered,
+    TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -23,11 +23,23 @@ use tracing::warn;
 /// A handed-over call on the control plane.
 pub struct LiveCall {
     call: Call,
+    /// Set when the call came in through Microsoft Teams: what every answer and dial presents back to the
+    /// caller. Set once, before anything answers or rings (see [`CallControl::caller_through_teams`]), so a
+    /// cell that is only ever written once is all it needs.
+    teams: std::sync::OnceLock<TeamsCaller>,
 }
 
 impl LiveCall {
     pub fn new(call: Call) -> Self {
-        Self { call }
+        Self {
+            call,
+            teams: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The Contact host the caller is shown, when it came in through Teams.
+    fn caller_contact_host(&self) -> Option<&str> {
+        self.teams.get().map(|caller| caller.contact_host.as_str())
     }
 }
 
@@ -48,6 +60,20 @@ impl CallControl for LiveCall {
                 .map(|_reply| ())
                 .map_err(verb_error)
         })
+    }
+
+    fn caller_through_teams(&self, caller: TeamsCaller) {
+        if let Err(refused) = self.teams.set(caller)
+            && self.teams.get() != Some(&refused)
+        {
+            // Never reached by the actor, which says it once; and siphon-sip would refuse a second, different
+            // host once a response has gone out, so the first one is the one that stands.
+            tracing::error!(
+                kept = ?self.teams.get(),
+                refused = refused.contact_host,
+                "a call was said to come through Teams twice with two different hosts; the first stands"
+            );
+        }
     }
 
     fn record_start(&self, path: String, max_secs: u32) -> RecordingFuture<'_> {
@@ -90,8 +116,12 @@ impl CallControl for LiveCall {
     fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .answer_anchored(Some(anchor_profile(caller)), None)
+                .command(
+                    "answer",
+                    answer_arguments(anchor_profile(caller), None, self.caller_contact_host()),
+                )
                 .await
+                .map(|_reply| ())
                 .map_err(verb_error)
         })
     }
@@ -168,19 +198,20 @@ impl CallControl for LiveCall {
         headers: Vec<(String, String)>,
         presented: Option<PresentedCaller>,
         when_answered: WhenAnswered,
+        caller: CallerOrigin,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
+            let mut arguments = ring_arguments(
+                &targets,
+                timeout_ms,
+                &headers,
+                presented.as_ref(),
+                when_answered,
+                caller,
+            );
+            present_to_the_caller(&mut arguments, self.caller_contact_host());
             self.call
-                .command(
-                    "dial",
-                    ring_arguments(
-                        &targets,
-                        timeout_ms,
-                        &headers,
-                        presented.as_ref(),
-                        when_answered,
-                    ),
-                )
+                .command("dial", arguments)
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -218,11 +249,16 @@ impl CallControl for LiveCall {
         when_answered: WhenAnswered,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
+            let mut arguments = outbound_arguments(
+                &legs,
+                caller,
+                self.teams.get().is_some(),
+                timeout_ms,
+                when_answered,
+            );
+            present_to_the_caller(&mut arguments, self.caller_contact_host());
             self.call
-                .command(
-                    "dial",
-                    outbound_arguments(&legs, caller, timeout_ms, when_answered),
-                )
+                .command("dial", arguments)
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -232,8 +268,16 @@ impl CallControl for LiveCall {
     fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .answer_anchored(Some(bot_profile(caller)), Some(&ws_uri))
+                .command(
+                    "answer",
+                    answer_arguments(
+                        bot_profile(caller),
+                        Some(&ws_uri),
+                        self.caller_contact_host(),
+                    ),
+                )
                 .await
+                .map(|_reply| ())
                 .map_err(verb_error)
         })
     }
@@ -277,7 +321,7 @@ impl CallControl for LiveCall {
 
     fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
         Box::pin(async move {
-            let profile = outbound_profile(survivor, leg.carrier_media);
+            let profile = outbound_profile(survivor, leg.carrier_media, self.teams.get().is_some());
             self.call
                 .accept_refer_dialling(
                     Some(&TransferTarget::Uri(leg.uri.clone())),
@@ -987,25 +1031,45 @@ fn looping_play_arguments(path: &str) -> serde_json::Value {
 /// call by siphon-sip, as the host later legs of that call present, and nothing clears it: a ring that
 /// went unanswered would leave the organisation's domain behind for a call out placed afterwards. A
 /// target's own identity is that branch's alone.
+///
+/// **A Teams user alone is hunted down Microsoft's proxies in order**, one target per proxy and
+/// `sequential`, which is how Direct Routing asks an SBC to fail over. Several Teams users at once are
+/// rung in parallel through the first proxy each: a fork of every user through every proxy would ring each
+/// of them several times over. A hunt advances whenever a target ends unanswered, including on a Teams
+/// user who did not pick up, because siphon-sip's `dial` has no "stop once a proxy has answered with a
+/// provisional" for a target (its `route` has, as `reroute_after_progress`); that is a known limit of the
+/// hunt, said where it is decided.
 fn ring_arguments(
     targets: &[RingTarget],
     timeout_ms: u64,
     headers: &[(String, String)],
     presented: Option<&PresentedCaller>,
     when_answered: WhenAnswered,
+    caller: CallerOrigin,
 ) -> serde_json::Value {
+    let hunt = matches!(targets, [RingTarget::Teams(leg)] if leg.hops().len() > 1);
     let branches: Vec<serde_json::Value> = targets
         .iter()
-        .map(|target| match (target, presented) {
-            (RingTarget::Aor(aor), Some(caller)) => serde_json::json!({
+        .flat_map(|target| match (target, presented) {
+            (RingTarget::Aor(aor), Some(caller)) => vec![serde_json::json!({
                 "aor": aor,
                 "from": caller.uri,
                 "from_display": caller.display,
-            }),
-            (RingTarget::Aor(aor), None) => serde_json::json!({ "aor": aor }),
+            })],
+            (RingTarget::Aor(aor), None) => vec![serde_json::json!({ "aor": aor })],
             // An IMS line is shown the caller the S-CSCF asserted, which the leg carries; the
             // organisation's SIP domain means nothing inside the IMS, so `presented` is not applied.
-            (RingTarget::Ims(leg), _) => ims_target(leg),
+            (RingTarget::Ims(leg), _) => vec![ims_target(leg)],
+            // A Teams user is shown the caller the leg carries, named at the organisation's derived
+            // trunk; the organisation's SIP domain means nothing to Microsoft either.
+            (RingTarget::Teams(leg), _) => {
+                let hops = if hunt {
+                    leg.hops()
+                } else {
+                    std::slice::from_ref(leg.first_hop())
+                };
+                hops.iter().map(|hop| teams_target(leg, hop)).collect()
+            }
         })
         .collect();
     // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring is not
@@ -1013,10 +1077,10 @@ fn ring_arguments(
     let timeout_secs = timeout_ms.div_ceil(1000).max(1);
     let mut arguments = serde_json::json!({
         "targets": branches,
-        "strategy": "parallel",
+        "strategy": if hunt { "sequential" } else { "parallel" },
         "timeout": timeout_secs,
     });
-    if let Some(profile) = ring_profile(targets, when_answered) {
+    if let Some(profile) = ring_profile(targets, when_answered, caller) {
         arguments["profile"] = serde_json::json!(profile);
     }
     if !headers.is_empty() {
@@ -1037,15 +1101,85 @@ fn ring_arguments(
 /// has answered and anchored the caller — a prompt, a menu — a phone cannot be bridged onto that anchor
 /// without a profile of its own, and an IMS leg signals an address its media really comes from with plain
 /// RTP, which is the trunk profile's shape.
-fn ring_profile(targets: &[RingTarget], when_answered: WhenAnswered) -> Option<&'static str> {
-    let only_ims = !targets.is_empty()
-        && targets
-            .iter()
-            .all(|target| matches!(target, RingTarget::Ims(_)));
+///
+/// A ring that reaches **only Teams users** is dialled with the Teams profile: SDES-SRTP toward Teams with
+/// no source hint on Teams' half, the caller answered in its own transport, and the caller's half hinted
+/// only when the caller is one of our phones behind NAT
+/// ([`siphon_pbx_core::siphon_sip::PHONE_TO_TEAMS_PROFILE`]). A Teams user called by another Teams user
+/// takes [`siphon_pbx_core::siphon_sip::TEAMS_PROFILE`] too: both parties offer SRTP and signal the
+/// address their media leaves. A ring mixing Teams users with anything else is refused before it gets
+/// here (the validator, and the call's actor for a flow published before the binding).
+fn ring_profile(
+    targets: &[RingTarget],
+    when_answered: WhenAnswered,
+    caller: CallerOrigin,
+) -> Option<&'static str> {
+    use siphon_pbx_core::siphon_sip::{PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE};
+    let all = |kind: fn(&RingTarget) -> bool| !targets.is_empty() && targets.iter().all(kind);
+    if all(|target| matches!(target, RingTarget::Teams(_))) {
+        return Some(match caller {
+            CallerOrigin::RegisteredPhone => PHONE_TO_TEAMS_PROFILE,
+            CallerOrigin::Elsewhere => TEAMS_PROFILE,
+        });
+    }
+    let only_ims = all(|target| matches!(target, RingTarget::Ims(_)));
     match (only_ims, when_answered) {
         (false, _) => Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
         (true, WhenAnswered::ConnectTheWaitingCaller) => None,
         (true, _) => Some(siphon_pbx_core::siphon_sip::TRUNK_PROFILE),
+    }
+}
+
+/// One way to a Teams user as a `dial` target.
+///
+/// `to` names the Teams user's number as the called party, as a call out names its number: left out,
+/// siphon-sip keeps the caller's own `To` user, which inside Teams would be an extension number of ours.
+/// `contact_host` is the organisation's derived-trunk FQDN, which is how Microsoft finds the customer
+/// tenant the INVITE is for. The caller is presented in `From` and asserted in `P-Asserted-Identity` with
+/// the same URI: the carrier trunk is created with `-ForwardPAI $true`.
+fn teams_target(leg: &TeamsLeg, hop: &TeamsHop) -> serde_json::Value {
+    let mut target = serde_json::json!({
+        "uri": hop.uri,
+        "to": hop.uri,
+        "next_hop": hop.next_hop,
+        "contact_host": leg.contact_host(),
+    });
+    if let Some(caller) = leg.presented() {
+        target["from"] = serde_json::json!(caller.uri);
+        target["from_display"] = serde_json::json!(caller.display);
+        target["p_asserted_identity"] = serde_json::json!(caller.uri);
+    }
+    target
+}
+
+/// The `answer` arguments that answer the caller with its media anchored at the engine, under `profile`,
+/// with a bot as the far side when `ws_uri` names one.
+///
+/// Built by hand rather than through the SDK's `answer_anchored` for the one field it does not take:
+/// `contact_host`, the host of the Contact the caller is shown, which a call from Microsoft Teams needs to
+/// be its organisation's derived trunk (siphon-sip 1.15.0). `anchor` is named for the reason the SDK names
+/// it: an argument object with no profile must still mean "through the media engine".
+fn answer_arguments(
+    profile: &str,
+    ws_uri: Option<&str>,
+    contact_host: Option<&str>,
+) -> serde_json::Value {
+    let mut arguments = serde_json::json!({ "anchor": true, "profile": profile });
+    if let Some(ws_uri) = ws_uri {
+        arguments["ws_uri"] = serde_json::json!(ws_uri);
+    }
+    if let Some(host) = contact_host {
+        arguments["contact_host"] = serde_json::json!(host);
+    }
+    arguments
+}
+
+/// Name the Contact host the caller is shown on a dial placed for it, when it came through Teams: the
+/// 18x and 2xx a connecting dial relays to it, and the re-INVITE a bridging one sends it.
+/// `caller_contact_host` rather than `contact_host`, which on a dial's target means the leg it places.
+fn present_to_the_caller(arguments: &mut serde_json::Value, contact_host: Option<&str>) {
+    if let Some(host) = contact_host {
+        arguments["caller_contact_host"] = serde_json::json!(host);
     }
 }
 
@@ -1158,15 +1292,32 @@ fn header_object(headers: &[(String, String)]) -> serde_json::Value {
 /// address its signalling came from or the relay refuses everything it sends. A caller that is not one of
 /// our phones signals an address its media really leaves, and gating that on its signalling address would
 /// substitute a guess for a fact.
-fn outbound_profile(caller: CallerOrigin, carrier: trunks::CarrierMedia) -> &'static str {
+///
+/// **A caller that came through Microsoft Teams is a third axis value**, although its origin is
+/// `Elsewhere`: every carrier profile answers its caller plain RTP, which Teams refuses, so Teams is
+/// answered in the transport it offered (SDES-SRTP) instead. Through a plain carrier that is
+/// [`siphon_pbx_core::siphon_sip::TEAMS_TO_TRUNK_PROFILE`]; through one that takes SRTP it is
+/// [`siphon_pbx_core::siphon_sip::TEAMS_PROFILE`], which is that shape field for field.
+fn outbound_profile(
+    caller: CallerOrigin,
+    carrier: trunks::CarrierMedia,
+    teams_caller: bool,
+) -> &'static str {
     use siphon_pbx_core::siphon_sip::{
-        PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE, TRUNK_PROFILE, TRUNK_SRTP_PROFILE,
+        PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE, TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE,
+        TRUNK_PROFILE, TRUNK_SRTP_PROFILE,
     };
-    match (caller, carrier) {
-        (CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Plain) => PHONE_TO_TRUNK_PROFILE,
-        (CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Srtp) => PHONE_TO_TRUNK_SRTP_PROFILE,
-        (CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
-        (CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
+    match (teams_caller, caller, carrier) {
+        (true, _, trunks::CarrierMedia::Plain) => TEAMS_TO_TRUNK_PROFILE,
+        (true, _, trunks::CarrierMedia::Srtp) => TEAMS_PROFILE,
+        (false, CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Plain) => {
+            PHONE_TO_TRUNK_PROFILE
+        }
+        (false, CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Srtp) => {
+            PHONE_TO_TRUNK_SRTP_PROFILE
+        }
+        (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
+        (false, CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
     }
 }
 
@@ -1206,6 +1357,7 @@ fn carrier_media_of(legs: &[OutboundLeg]) -> trunks::CarrierMedia {
 fn outbound_arguments(
     legs: &[OutboundLeg],
     caller: CallerOrigin,
+    teams_caller: bool,
     timeout_ms: u64,
     when_answered: WhenAnswered,
 ) -> serde_json::Value {
@@ -1239,7 +1391,7 @@ fn outbound_arguments(
         "timeout": timeout_ms.div_ceil(1000).max(1),
         // Without a profile the phone's own SDP goes out untouched: its crypto lines and its private
         // connection address, neither of which a carrier can use.
-        "profile": outbound_profile(caller, carrier_media_of(legs)),
+        "profile": outbound_profile(caller, carrier_media_of(legs), teams_caller),
     });
     apply_when_answered(&mut arguments, when_answered);
     arguments
@@ -1267,6 +1419,7 @@ mod tests {
                 headers: Vec::new(),
             }],
             CallerOrigin::RegisteredPhone,
+            false,
             30_000,
             WhenAnswered::ConnectTheWaitingCaller,
         );
@@ -1291,6 +1444,7 @@ mod tests {
         let arguments = outbound_arguments(
             &[leg("carrier.test"), leg("backup.test")],
             CallerOrigin::RegisteredPhone,
+            false,
             30_000,
             WhenAnswered::ConnectTheWaitingCaller,
         );
@@ -1354,6 +1508,7 @@ mod tests {
             outbound_arguments(
                 &legs,
                 CallerOrigin::RegisteredPhone,
+                false,
                 30_000,
                 WhenAnswered::ConnectTheWaitingCaller,
             )["profile"],
@@ -1366,6 +1521,7 @@ mod tests {
             outbound_arguments(
                 &legs,
                 CallerOrigin::Elsewhere,
+                false,
                 30_000,
                 WhenAnswered::ConnectTheWaitingCaller,
             )["profile"],
@@ -1419,6 +1575,7 @@ mod tests {
                 outbound_arguments(
                     &[carrier_leg(carrier)],
                     caller,
+                    false,
                     30_000,
                     WhenAnswered::ConnectTheWaitingCaller,
                 )["profile"],
@@ -1433,6 +1590,7 @@ mod tests {
             outbound_arguments(
                 &[carrier_leg(carrier)],
                 caller,
+                false,
                 30_000,
                 WhenAnswered::ConnectTheWaitingCaller,
             )["profile"]
@@ -1469,6 +1627,7 @@ mod tests {
             outbound_arguments(
                 &legs,
                 CallerOrigin::Elsewhere,
+                false,
                 30_000,
                 WhenAnswered::ConnectTheWaitingCaller,
             )["profile"],
@@ -1484,6 +1643,7 @@ mod tests {
             outbound_arguments(
                 &reversed,
                 CallerOrigin::Elsewhere,
+                false,
                 30_000,
                 WhenAnswered::ConnectTheWaitingCaller,
             )["profile"],
@@ -1504,6 +1664,7 @@ mod tests {
         let arguments = outbound_arguments(
             &[leg("first.test", "one"), leg("second.test", "two")],
             CallerOrigin::RegisteredPhone,
+            false,
             30_000,
             WhenAnswered::ConnectTheWaitingCaller,
         );
@@ -1525,6 +1686,7 @@ mod tests {
                 headers: Vec::new(),
             }],
             CallerOrigin::RegisteredPhone,
+            false,
             30_000,
             WhenAnswered::ConnectTheWaitingCaller,
         );
@@ -1594,6 +1756,7 @@ mod tests {
                 display: "Test Caller".to_owned(),
             }),
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(
             arguments["targets"],
@@ -1616,6 +1779,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert!(
             waiting.get("profile").is_none(),
@@ -1627,6 +1791,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(
             anchored["profile"],
@@ -1642,6 +1807,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(
             mixed["profile"],
@@ -1679,6 +1845,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(
             arguments["profile"],
@@ -1699,6 +1866,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(
             arguments["profile"],
@@ -1718,6 +1886,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(
             arguments["on_answer"], "bridge",
@@ -1753,6 +1922,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::BridgeWithoutARingback,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(offered["on_answer"], serde_json::json!("bridge"));
         assert_eq!(
@@ -1767,6 +1937,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(rung["ringback"], serde_json::json!(true));
     }
@@ -1781,6 +1952,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert!(arguments.get("on_answer").is_none(), "{arguments}");
         assert!(arguments.get("ringback").is_none(), "{arguments}");
@@ -1801,6 +1973,7 @@ mod tests {
         let bridged = outbound_arguments(
             &legs,
             CallerOrigin::Elsewhere,
+            false,
             30_000,
             WhenAnswered::BridgeOntoTheCallersAnchor,
         );
@@ -1809,6 +1982,7 @@ mod tests {
         let connecting = outbound_arguments(
             &legs,
             CallerOrigin::Elsewhere,
+            false,
             30_000,
             WhenAnswered::ConnectTheWaitingCaller,
         );
@@ -1836,6 +2010,7 @@ mod tests {
             &[],
             None,
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(arguments["timeout"], 1);
     }
@@ -1852,6 +2027,7 @@ mod tests {
             &[],
             Some(&caller),
             WhenAnswered::BridgeOntoTheCallersAnchor,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(
             arguments["targets"],
@@ -1878,6 +2054,7 @@ mod tests {
             &[],
             Some(&caller),
             WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
         );
         assert_eq!(arguments["targets"][0]["from_display"], "");
     }
@@ -2793,5 +2970,176 @@ mod tests {
             verb_error(ControlError::Timeout(std::time::Duration::from_secs(10))),
             VerbError::Connection(_)
         ));
+    }
+
+    // ── Microsoft Teams ─────────────────────────────────────────────────────────────────────────
+
+    const TRUNK: &str = "office.sbc.example.test";
+
+    fn teams_user(number: &str) -> RingTarget {
+        let proxies = [
+            ("sip.pstnhub.microsoft.com".to_owned(), 5061),
+            ("sip2.pstnhub.microsoft.com".to_owned(), 5061),
+            ("sip3.pstnhub.microsoft.com".to_owned(), 5061),
+        ];
+        RingTarget::Teams(
+            TeamsLeg::new(
+                number,
+                &proxies,
+                TRUNK,
+                PresentedCaller::at("+15550142", "Test Caller", TRUNK),
+            )
+            .expect("a proxy"),
+        )
+    }
+
+    /// **One Teams user is hunted down Microsoft's proxies in order**: one target per proxy, sequential,
+    /// each a telephone number at that proxy, sent to it over TLS, presenting the organisation's derived
+    /// trunk as its Contact host and the caller in From and P-Asserted-Identity.
+    #[test]
+    fn a_teams_user_is_rung_through_each_of_microsofts_proxies_in_order() {
+        let arguments = ring_arguments(
+            &[teams_user("+15550101")],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
+        );
+        assert_eq!(arguments["strategy"], "sequential");
+        let targets = arguments["targets"].as_array().expect("targets");
+        assert_eq!(targets.len(), 3);
+        for (target, host) in targets.iter().zip(["sip", "sip2", "sip3"]) {
+            assert_eq!(
+                *target,
+                serde_json::json!({
+                    "uri": format!("sip:+15550101@{host}.pstnhub.microsoft.com;user=phone"),
+                    "to": format!("sip:+15550101@{host}.pstnhub.microsoft.com;user=phone"),
+                    "next_hop": format!("sip:{host}.pstnhub.microsoft.com:5061;transport=tls"),
+                    "contact_host": TRUNK,
+                    "from": "sip:+15550142@office.sbc.example.test",
+                    "from_display": "Test Caller",
+                    "p_asserted_identity": "sip:+15550142@office.sbc.example.test",
+                })
+            );
+        }
+        assert_eq!(
+            arguments["profile"],
+            siphon_pbx_core::siphon_sip::TEAMS_PROFILE
+        );
+    }
+
+    /// Several Teams users at once are rung in parallel through the first proxy each, rather than every
+    /// user through every proxy.
+    #[test]
+    fn several_teams_users_are_rung_at_once_through_the_first_proxy() {
+        let arguments = ring_arguments(
+            &[teams_user("+15550101"), teams_user("+15550102")],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
+        );
+        assert_eq!(arguments["strategy"], "parallel");
+        let uris: Vec<&str> = arguments["targets"]
+            .as_array()
+            .expect("targets")
+            .iter()
+            .filter_map(|target| target["uri"].as_str())
+            .collect();
+        assert_eq!(
+            uris,
+            [
+                "sip:+15550101@sip.pstnhub.microsoft.com;user=phone",
+                "sip:+15550102@sip.pstnhub.microsoft.com;user=phone"
+            ]
+        );
+    }
+
+    /// The Teams ring's profile follows the caller: our phone behind NAT takes the hinted one, anybody
+    /// else — a carrier, or another Teams user — the plain Teams profile. A ring of phones is unchanged.
+    #[test]
+    fn a_teams_rings_profile_follows_the_caller_and_a_phones_ring_is_unchanged() {
+        use siphon_pbx_core::siphon_sip::{PHONE_PROFILE, PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE};
+        let teams = [teams_user("+15550101")];
+        for when in [
+            WhenAnswered::ConnectTheWaitingCaller,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        ] {
+            assert_eq!(
+                ring_profile(&teams, when, CallerOrigin::RegisteredPhone),
+                Some(PHONE_TO_TEAMS_PROFILE)
+            );
+            assert_eq!(
+                ring_profile(&teams, when, CallerOrigin::Elsewhere),
+                Some(TEAMS_PROFILE)
+            );
+            for caller in [CallerOrigin::RegisteredPhone, CallerOrigin::Elsewhere] {
+                assert_eq!(
+                    ring_profile(&[aor("sip:201@office.test")], when, caller),
+                    Some(PHONE_PROFILE)
+                );
+            }
+        }
+    }
+
+    /// **A call from Teams is shown its organisation's derived trunk on every answer and every dial**, and
+    /// any other call is shown nothing of the kind.
+    #[test]
+    fn a_teams_caller_is_presented_the_derived_trunk_on_its_answer_and_its_dials() {
+        assert_eq!(
+            answer_arguments(ANCHOR_PROFILE, None, Some(TRUNK)),
+            serde_json::json!({"anchor": true, "profile": ANCHOR_PROFILE, "contact_host": TRUNK})
+        );
+        assert_eq!(
+            answer_arguments(
+                VOICE_BOT_PROFILE,
+                Some("wss://bot.example.test/a"),
+                Some(TRUNK)
+            ),
+            serde_json::json!({"anchor": true, "profile": VOICE_BOT_PROFILE,
+                "ws_uri": "wss://bot.example.test/a", "contact_host": TRUNK})
+        );
+        // The control: the same answer for any other caller names no host, which is what the SDK's own
+        // `answer_anchored` always sent.
+        assert_eq!(
+            answer_arguments(ANCHOR_PROFILE, None, None),
+            serde_json::json!({"anchor": true, "profile": ANCHOR_PROFILE})
+        );
+        let mut dial = serde_json::json!({"targets": []});
+        present_to_the_caller(&mut dial, Some(TRUNK));
+        assert_eq!(dial["caller_contact_host"], TRUNK);
+        let mut ordinary = serde_json::json!({"targets": []});
+        present_to_the_caller(&mut ordinary, None);
+        assert!(ordinary.get("caller_contact_host").is_none());
+    }
+
+    /// **A Teams caller going out through a trunk is answered in SRTP**, because every carrier profile
+    /// answers its caller plain RTP, which Teams refuses. The carrier half still follows the trunk.
+    #[test]
+    fn a_teams_caller_dialling_out_is_answered_in_srtp_whatever_the_carrier_takes() {
+        use siphon_pbx_core::siphon_sip::{TEAMS_PROFILE, TEAMS_TO_TRUNK_PROFILE, TRUNK_PROFILE};
+        assert_eq!(
+            outbound_profile(CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain, true),
+            TEAMS_TO_TRUNK_PROFILE
+        );
+        assert_eq!(
+            outbound_profile(CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp, true),
+            TEAMS_PROFILE
+        );
+        // The control: the same call from a carrier is the plain trunk profile.
+        assert_eq!(
+            outbound_profile(CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain, false),
+            TRUNK_PROFILE
+        );
+        let arguments = outbound_arguments(
+            &[carrier_leg(trunks::CarrierMedia::Plain)],
+            CallerOrigin::Elsewhere,
+            true,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert_eq!(arguments["profile"], TEAMS_TO_TRUNK_PROFILE);
     }
 }

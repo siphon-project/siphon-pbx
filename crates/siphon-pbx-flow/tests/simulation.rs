@@ -1130,6 +1130,54 @@ fn greeting_then_group_flow() -> Arc<Flow> {
         .finish()
 }
 
+// ── ringing Microsoft Teams users ──────────────────────────────────────────────────────────────────
+
+/// **A ring of Teams users publishes and runs as any ring group does, and one that mixes a Teams user
+/// with a phone is refused.** The simulator does not care how a ring is placed — it asks the scenario who
+/// answers — so what is proven here is that a Teams-only group is the ordinary ring it looks like, every
+/// port included, and that the validator the simulate route reports beside it refuses the mixed one.
+#[test]
+fn a_ring_of_teams_users_publishes_and_rings_while_a_mixed_one_is_refused() {
+    let teams = directory().with_teams_line("203").with_teams_line("204");
+    // The Teams-only group, against a directory where both members ring Teams.
+    let flow = greeting_then_group_flow();
+    assert_eq!(validate(&flow, &teams).issues, vec![]);
+    for answers in [Some(6_000), None] {
+        let scenario = with_phones(
+            scenario(WEDNESDAY_1728),
+            &[
+                ("203", phone(PhoneState::Available, answers)),
+                ("204", phone(PhoneState::Available, None)),
+            ],
+        );
+        let simulation = run_with(Arc::clone(&flow), &teams, &scenario);
+        match answers {
+            Some(_) => assert_eq!(
+                simulation.outcome,
+                Outcome::Answered {
+                    by: ExtensionId::from("203")
+                }
+            ),
+            None => assert!(
+                matches!(simulation.outcome, Outcome::VoicemailLeft { .. }),
+                "{:?}",
+                simulation.outcome
+            ),
+        }
+    }
+    // The same group with only 203 bound: a Teams user and a phone in one ring.
+    let mixed = validate(&flow, &directory().with_teams_line("203"));
+    assert_eq!(
+        mixed
+            .with_code(IssueCode::MixedTeamsRing)
+            .map(|issue| (issue.severity, issue.node.clone()))
+            .collect::<Vec<_>>(),
+        vec![(Severity::Error, Some(NodeId::from("sales")))]
+    );
+    // And a phones-only group, the directory with no Teams user at all, is untouched.
+    assert_eq!(validate(&flow, &directory()).issues, vec![]);
+}
+
 #[test]
 fn a_greeting_before_a_ring_group_still_rings_it_and_connects_the_phone_that_answers() {
     let scenario = with_phones(

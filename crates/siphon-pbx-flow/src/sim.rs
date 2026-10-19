@@ -1075,6 +1075,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.deployment_voice_bot()
     }
 
+    fn rings_teams(&self, extension: &ExtensionId) -> bool {
+        self.inner.rings_teams(extension)
+    }
+
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         match self.queue_logins {
             Some(logins) => logins

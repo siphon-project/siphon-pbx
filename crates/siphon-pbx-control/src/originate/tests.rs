@@ -145,6 +145,7 @@ impl FlowResolver for FakeResolver {
         _domain: Option<&'a str>,
         _source: crate::incoming::CallSource<'a>,
         _isc: Option<&'a crate::incoming::IscRequest>,
+        _asserted_caller: Option<&'a str>,
         _now: jiff::Timestamp,
     ) -> ResolveFuture<'a> {
         Box::pin(async {
@@ -156,6 +157,15 @@ impl FlowResolver for FakeResolver {
 
     fn ims_line<'a>(&'a self, _tenant: &'a TenantId, _extension: &'a str) -> ImsLineFuture<'a> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn teams_reach<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        _extension: &'a str,
+    ) -> crate::resolve::TeamsReachFuture<'a> {
+        // A placed call rings an extension's registered phones; it never asks how Teams reaches one.
+        Box::pin(async { Ok(crate::resolve::TeamsReach::NotBound) })
     }
 
     fn peer<'a>(
@@ -445,8 +455,12 @@ impl CallControl for FakeControl {
         _headers: Vec<(String, String)>,
         _presented: Option<PresentedCaller>,
         _when_answered: WhenAnswered,
+        _caller: crate::control::CallerOrigin,
     ) -> VerbFuture<'_> {
         self.other("dial")
+    }
+    fn caller_through_teams(&self, _caller: crate::control::TeamsCaller) {
+        // A placed call is never one that came in through Teams.
     }
     fn cancel_dial(&self, _reason: &'static str) -> VerbFuture<'_> {
         self.other("cancel_dial")

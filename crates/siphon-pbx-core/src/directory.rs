@@ -35,7 +35,7 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::{
-    TenantId, deployment_voice_bot, organisation, queues, registrations, schedules, trunks,
+    TenantId, deployment_voice_bot, organisation, queues, registrations, schedules, teams, trunks,
     voice_bots,
 };
 
@@ -145,6 +145,12 @@ pub async fn load(
     // call giving the same answer.
     if let Some(bot) = deployment_voice_bot::id(database).await? {
         directory = directory.with_deployment_voice_bot(bot.as_str());
+    }
+    // Which extensions ring a Microsoft Teams user. Read whether or not this deployment is a Teams SBC: a
+    // binding says where the extension rings, and a deployment that stopped being an SBC leaves those
+    // extensions unreachable rather than quietly ringing a phone nobody set up for them.
+    for line in teams::list(database, tenant).await? {
+        directory = directory.with_teams_line(line.extension);
     }
     Ok(directory)
 }

@@ -16,7 +16,7 @@ use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_sessions::{
     BriefOption, SessionBrief, SessionOwner, SessionToken, VoiceReport, VoiceSessions,
 };
-use siphon_pbx_flow::directory::StaticDirectory;
+use siphon_pbx_flow::directory::{Directory as _, StaticDirectory};
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, VoiceOption,
 };
@@ -28,7 +28,8 @@ use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
 use crate::control::{
-    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RingTarget, VerbError, WhenAnswered,
+    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RingTarget, TeamsLeg, VerbError,
+    WhenAnswered,
 };
 use crate::diversion;
 use crate::history::CallHistory;
@@ -39,7 +40,7 @@ use crate::mapping::{Action, translate};
 use crate::media_intent::{self, MediaIntents, Workspace};
 use crate::prompts::PromptSource;
 use crate::recordings::{self, Recordings};
-use crate::resolve::{FlowResolver, Peer, Resolution};
+use crate::resolve::{FlowResolver, Peer, Resolution, TeamsReach};
 use crate::unroutable::{self, UnroutableCalls};
 
 /// What siphon-sip is told a dropped call was dropped for. It reaches its log and its CDR, which
@@ -485,12 +486,13 @@ pub async fn run(
             handover.call.dialled_domain.as_deref(),
             source,
             handover.call.isc.as_ref(),
+            handover.call.asserted_caller.as_deref(),
             started_at,
         ) => resolution,
     };
     // Every field named, no `..`: what a resolution carries is what the call is set up from, so a field
     // added there has to be answered here rather than quietly dropped. One was, and nothing read it.
-    let (tenant, flow_id, version, flow, directory, caller_origin, caller_extension, ims) =
+    let (tenant, flow_id, version, flow, directory, caller_origin, caller_extension, ims, teams) =
         match resolution {
             Ok(Resolution::Live {
                 tenant,
@@ -501,6 +503,7 @@ pub async fn run(
                 caller,
                 caller_extension,
                 ims,
+                teams,
             }) => (
                 tenant,
                 flow_id,
@@ -510,6 +513,7 @@ pub async fn run(
                 caller,
                 caller_extension,
                 ims,
+                teams,
             ),
             // Nothing for this PBX to do: the session goes back to the S-CSCF as it came. siphon-sip
             // takes the call over with the `route`, so this actor is done with it either way. A refusal
@@ -646,6 +650,18 @@ pub async fn run(
         caller_withheld: handover.call.caller_withheld,
         direction: flow.direction(),
     };
+    // A call from Teams presents the organisation's derived trunk in every Contact the caller is shown, and
+    // the first 18x or 2xx fixes that host for the dialog, so it is said before the flow does anything.
+    if let Some(teams) = &teams {
+        tracing::info!(
+            sip_call_id,
+            %number,
+            contact_host = teams.contact_host,
+            caller_extension = caller_extension.as_ref().map(ExtensionId::as_str),
+            "a call from Microsoft Teams"
+        );
+        control.caller_through_teams(teams.clone());
+    }
     let (mut executor, first) =
         CallExecutor::start(flow, info, services.clock.now(), directory.as_ref());
     let mut calling = Calling {
@@ -670,6 +686,7 @@ pub async fn run(
         caller_name: handover.call.caller_name.clone(),
         diverted: handover.call.diverted.clone(),
         caller_origin,
+        through_teams: teams.is_some(),
         ims,
         call_facts,
         source_address: handover.call.source_address,
@@ -1124,6 +1141,9 @@ struct Calling<'a> {
     /// and anchors the call (one leg under one media profile) and when it places a call out or forwards
     /// it (two legs under one). See [`CallerOrigin`].
     caller_origin: CallerOrigin,
+    /// Whether the caller came in through Microsoft Teams, which is what refuses a transfer it asks for
+    /// (see [`crate::transfer::Unserved::ThroughTeams`]).
+    through_teams: bool,
     /// The IMS session this call belongs to, when an S-CSCF handed it over on ISC: every leg the flow
     /// places for it goes back through the S-CSCF. See [`crate::ims`].
     ims: Option<ImsSession>,
@@ -1268,9 +1288,15 @@ impl Calling<'_> {
 
         // Who is asking, as this call already knows them — never as anything the asking party wrote.
         // The same question a transfer asks, asked with the same type. See `crate::pickup`.
-        let asker = crate::transfer::Referrer::Caller {
-            origin: self.caller_origin,
-            extension: caller_extension,
+        // A Teams user may dial a feature code, so a call from Teams reaches here; it is named for what
+        // it is rather than left to fall to the registered-phone gate by accident of its origin.
+        let asker = if self.through_teams {
+            crate::transfer::Referrer::ThroughTeams
+        } else {
+            crate::transfer::Referrer::Caller {
+                origin: self.caller_origin,
+                extension: caller_extension,
+            }
         };
         let by = match crate::pickup::verdict(&asker) {
             crate::pickup::Verdict::PickUp(extension) => extension.clone(),
@@ -1659,7 +1685,16 @@ impl Calling<'_> {
                 .and_then(|dialog| self.legs.extension_of(dialog))
                 .map(ExtensionId::from),
         };
+        // A Teams leg asking is refused whatever it asked for: the caller of a call that came in from
+        // Teams, or a Teams user this call rang. Neither is a transfer this release carries out.
+        let teams_leg = match requested.leg {
+            crate::transfer::ReferrerLeg::Caller => self.through_teams,
+            crate::transfer::ReferrerLeg::Dialled => dialled_extension
+                .as_ref()
+                .is_some_and(|extension| directory.rings_teams(extension)),
+        };
         let referrer = match requested.leg {
+            _ if teams_leg => crate::transfer::Referrer::ThroughTeams,
             crate::transfer::ReferrerLeg::Caller => crate::transfer::Referrer::Caller {
                 origin: self.caller_origin,
                 extension: caller_extension,
@@ -2276,6 +2311,7 @@ impl Calling<'_> {
                 Vec::new(),
                 presented,
                 WhenAnswered::BridgeWithoutARingback,
+                self.caller_origin,
             )
             .await
         {
@@ -2627,6 +2663,70 @@ impl Calling<'_> {
                     sip_call_id = self.sip_call_id,
                     extension = extension.as_str(),
                     "an extension with no IMS line in an organisation with no SIP domain cannot be rung"
+                ),
+            }
+        }
+        rung
+    }
+
+    /// The Teams user to ring for each of these extensions, every one of which the directory says is bound
+    /// to one. An extension that cannot be rung in Teams after all — the binding went mid-call, the
+    /// deployment is not an SBC, the organisation has no Teams subdomain — is left out and said so, and is
+    /// never rung at a phone instead: nobody set one up for it, and a ring that half-reached Teams would
+    /// mix the two.
+    ///
+    /// Each is shown the caller at the organisation's derived trunk, which is the host Microsoft knows.
+    async fn teams_ring_targets(
+        &self,
+        extensions: &[ExtensionId],
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Vec<(RingTarget, ExtensionId)> {
+        let mut rung = Vec::with_capacity(extensions.len());
+        for extension in extensions {
+            match services
+                .resolver
+                .teams_reach(tenant, extension.as_str())
+                .await
+            {
+                Ok(TeamsReach::Reach(destination)) => {
+                    let presented = PresentedCaller::at(
+                        &self.caller_number,
+                        &self.caller_name,
+                        &destination.contact_host,
+                    );
+                    match TeamsLeg::new(
+                        &destination.number,
+                        &destination.proxies,
+                        &destination.contact_host,
+                        presented,
+                    ) {
+                        Some(leg) => rung.push((RingTarget::Teams(leg), extension.clone())),
+                        None => tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            extension = extension.as_str(),
+                            "no Microsoft Teams proxy is configured, so the extension's Teams user \
+                             cannot be rung"
+                        ),
+                    }
+                }
+                Ok(TeamsReach::Unreachable(why)) => tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    why,
+                    "an extension bound to a Microsoft Teams user cannot be rung"
+                ),
+                Ok(TeamsReach::NotBound) => tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    "the extension's Teams user was unbound while this call was under way; it is not \
+                     rung"
+                ),
+                Err(error) => tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    %error,
+                    "an extension's Teams user could not be read; it is not rung"
                 ),
             }
         }
@@ -3208,7 +3308,44 @@ impl Calling<'_> {
                 // On a call an S-CSCF handed over, an extension with an IMS line is rung through the
                 // S-CSCF and needs no SIP domain; only a phone registered here does. So the domain is
                 // only demanded of a call with no IMS session, exactly as before.
+                // An extension bound to a Microsoft Teams user rings Teams only, and a ring cannot reach
+                // Teams and a phone at once: one dial names one media profile for every leg it places.
+                // The validator refuses such a ring at publish; a flow published before one of its
+                // extensions was bound reaches it here, and it is refused here the same way rather than
+                // placed with a profile that is wrong for half its legs. The unavailable port, because
+                // nobody could be rung, and an error, because the fix is the administrator's: republishing
+                // the flow shows them the refusal and where. Ringing only the Teams half, or only the
+                // phones, was considered and rejected — it would quietly ring a subset of the people the
+                // flow names, which reads as working while some of them never hear a call.
+                let teams_bound = targets
+                    .iter()
+                    .filter(|extension| directory.rings_teams(extension))
+                    .count();
+                if self.ims.is_none() && teams_bound > 0 && teams_bound < targets.len() {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        extensions = targets
+                            .iter()
+                            .map(ExtensionId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        teams_bound,
+                        "this ring reaches Microsoft Teams users and phones at once, which one ring cannot \
+                         place (one media profile for every leg); it was published before an extension of \
+                         it was bound to Teams. Taking the ring's unavailable port: put the Teams users \
+                         and the phones in separate ring blocks and publish the flow again"
+                    );
+                    return Step::Restart(executor.handle(
+                        services.clock.now(),
+                        Event::RingUnavailable,
+                        directory,
+                    ));
+                }
                 let (rung, domain) = match &self.ims {
+                    None if teams_bound > 0 => (
+                        self.teams_ring_targets(&targets, services, tenant).await,
+                        None,
+                    ),
                     None => {
                         let domain =
                             match self.sip_domain(tenant, executor, services, directory).await {
@@ -3252,7 +3389,12 @@ impl Calling<'_> {
                 // phone that took it rather than by the first extension of the group.
                 self.dialled_at = rung
                     .iter()
-                    .map(|(target, extension)| (target.key().to_owned(), extension.clone()))
+                    .flat_map(|(target, extension)| {
+                        target
+                            .keys()
+                            .into_iter()
+                            .map(|key| (key.to_owned(), extension.clone()))
+                    })
                     .collect();
                 let dialled = rung
                     .iter()
@@ -3269,8 +3411,8 @@ impl Calling<'_> {
                 if rung.is_empty() {
                     tracing::info!(
                         sip_call_id = self.sip_call_id,
-                        "none of the rung extensions has an IMS line or a SIP domain to be reached \
-                         at; taking the ring's unreachable port"
+                        "none of the rung extensions has a Teams user, an IMS line or a SIP domain to \
+                         be reached at; taking the ring's unreachable port"
                     );
                     return Step::Restart(executor.handle(
                         services.clock.now(),
@@ -3284,7 +3426,14 @@ impl Calling<'_> {
                 self.now_ringing(targets, services, tenant).await;
                 match self
                     .control
-                    .dial(rung, timeout_ms, Vec::new(), presented, when_answered)
+                    .dial(
+                        rung,
+                        timeout_ms,
+                        Vec::new(),
+                        presented,
+                        when_answered,
+                        self.caller_origin,
+                    )
                     .await
                 {
                     Ok(()) => Step::Next,
@@ -3352,6 +3501,7 @@ impl Calling<'_> {
                             Vec::new(),
                             None,
                             when_answered,
+                            self.caller_origin,
                         )
                         .await
                     {
@@ -3523,11 +3673,40 @@ impl Calling<'_> {
                                 }
                             }
                         }
+                        // An extension bound to a Teams user is diverted to in Teams, and only there.
+                        None if directory.rings_teams(&extension) => {
+                            match self
+                                .teams_ring_targets(
+                                    std::slice::from_ref(&extension),
+                                    services,
+                                    tenant,
+                                )
+                                .await
+                                .pop()
+                            {
+                                Some((target, _)) => target,
+                                None => {
+                                    return Step::Restart(executor.handle(
+                                        services.clock.now(),
+                                        Event::DivertUnavailable,
+                                        directory,
+                                    ));
+                                }
+                            }
+                        }
                         None => RingTarget::Aor(aor),
                     };
-                    self.dialled_at = vec![(target.key().to_owned(), extension.clone())];
+                    self.dialled_at = target
+                        .keys()
+                        .into_iter()
+                        .map(|key| (key.to_owned(), extension.clone()))
+                        .collect();
+                    // The diversion headers ride a leg to one of our own phones. An IMS leg goes through a
+                    // core with headers of its own, and a Teams leg is left without them in this release:
+                    // which of the two Microsoft reads from an SBC is one of the things to settle on a
+                    // trial tenant, and sending a header nobody has seen accepted is not a guess to ship.
                     let headers = match target {
-                        RingTarget::Ims(_) => Vec::new(),
+                        RingTarget::Ims(_) | RingTarget::Teams(_) => Vec::new(),
                         RingTarget::Aor(_) => headers,
                     };
                     self.ringing = vec![extension.clone()];
@@ -3541,7 +3720,14 @@ impl Calling<'_> {
                         PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
                     match self
                         .control
-                        .dial(vec![target], timeout_ms, headers, presented, when_answered)
+                        .dial(
+                            vec![target],
+                            timeout_ms,
+                            headers,
+                            presented,
+                            when_answered,
+                            self.caller_origin,
+                        )
                         .await
                     {
                         Ok(()) => Step::Next,
@@ -5289,6 +5475,14 @@ mod tests {
     const NUMBER: &str = "+15550100";
     const TENANT: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
     const FLOW: &str = "5d0c1b2a-3e4f-4a5b-8c6d-7e8f9a0b1c2d";
+    /// The fixture organisation's Microsoft Teams derived trunk, `<label>.<base>`.
+    const TEAMS_TRUNK: &str = "office.sbc.example.test";
+    /// Microsoft's proxies, as the deployment names them by default.
+    const TEAMS_PROXIES: [&str; 3] = [
+        "sip.pstnhub.microsoft.com",
+        "sip2.pstnhub.microsoft.com",
+        "sip3.pstnhub.microsoft.com",
+    ];
 
     /// One verb the adapter asked the connected siphon-sip to carry out.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5323,6 +5517,8 @@ mod tests {
             Option<PresentedCaller>,
             WhenAnswered,
         ),
+        /// The call was said to come through Microsoft Teams, presenting this Contact host.
+        ThroughTeams(String),
         /// A call handed back to the S-CSCF unchanged, and the one leg that does it: where it goes, the
         /// route it goes through, and what it still asserts.
         ContinueSession(crate::control::ImsLeg),
@@ -5564,6 +5760,9 @@ mod tests {
         ringing: Option<Arc<crate::ringing::RingingCalls>>,
         /// For each probe, whether the pickup found a call to take.
         pickups_found: Mutex<Vec<bool>>,
+        /// Where each dial said its caller was, in order: kept beside the log rather than in it, so the
+        /// tests that read the log whole are not all made to name it.
+        dial_callers: Mutex<Vec<CallerOrigin>>,
     }
 
     impl FakeControl {
@@ -5631,6 +5830,7 @@ mod tests {
                 bridge_collisions: Mutex::new(plan.bridge_collides_first),
                 ringing: None,
                 pickups_found: Mutex::new(Vec::new()),
+                dial_callers: Mutex::new(Vec::new()),
             }
         }
 
@@ -6120,9 +6320,18 @@ mod tests {
             headers: Vec<(String, String)>,
             presented: Option<PresentedCaller>,
             when_answered: WhenAnswered,
+            caller: CallerOrigin,
         ) -> VerbFuture<'_> {
+            self.dial_callers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(caller);
             self.record(Verb::Dial(targets, headers, presented, when_answered));
             self.dial_result()
+        }
+
+        fn caller_through_teams(&self, caller: crate::control::TeamsCaller) {
+            self.record(Verb::ThroughTeams(caller.contact_host));
         }
 
         /// The call is siphon-sip's from here; nothing about it reaches this actor again, so nothing
@@ -6514,6 +6723,12 @@ mod tests {
         ims: Option<ImsSession>,
         /// Which extensions have an IMS line, and its public identity.
         ims_lines: Vec<(&'static str, &'static str)>,
+        /// What the call came through Microsoft Teams as, when the resolution says it did.
+        teams: Option<crate::control::TeamsCaller>,
+        /// Which extensions ring a Teams user, and that user's number. Both the directory snapshot the
+        /// call runs against and the reach lookup answer from this one list, as the live directory and
+        /// resolver answer from one table.
+        teams_lines: Vec<(&'static str, &'static str)>,
         /// What the organisation's bots are set to be told about a call.
         bot_context: BotContext,
         context_sources_fail: bool,
@@ -6540,6 +6755,8 @@ mod tests {
                 outbound_flow: None,
                 ims: None,
                 ims_lines: Vec::new(),
+                teams: None,
+                teams_lines: Vec::new(),
                 bot_context: BotContext::None,
                 context_sources_fail: false,
                 context_asks: Arc::default(),
@@ -6557,6 +6774,36 @@ mod tests {
         fn with_ims_lines(mut self, lines: &[(&'static str, &'static str)]) -> Self {
             self.ims_lines = lines.to_vec();
             self
+        }
+
+        /// The call came in from Microsoft Teams, for the organisation whose derived trunk this is.
+        fn calling_from_teams(mut self) -> Self {
+            self.caller = CallerOrigin::Elsewhere;
+            self.teams = Some(crate::control::TeamsCaller {
+                contact_host: TEAMS_TRUNK.to_owned(),
+            });
+            self
+        }
+
+        /// The Teams user bound to `extension` placed the call: the extension the resolution records.
+        fn placed_by_teams_user(mut self, extension: &str) -> Self {
+            self.caller_extension = Some(ExtensionId::from(extension));
+            self
+        }
+
+        /// These extensions ring a Teams user, at these numbers.
+        fn with_teams_lines(mut self, lines: &[(&'static str, &'static str)]) -> Self {
+            self.teams_lines = lines.to_vec();
+            self
+        }
+
+        /// The directory the call runs against: the fixture's, with this organisation's Teams lines.
+        fn directory(&self) -> StaticDirectory {
+            self.teams_lines
+                .iter()
+                .fold(directory(), |directory, (extension, _)| {
+                    directory.with_teams_line(*extension)
+                })
         }
 
         /// The organisation publishes this flow for the calls its own phones place, which is also what
@@ -6733,12 +6980,38 @@ mod tests {
             Box::pin(async move { Ok(line) })
         }
 
+        /// Microsoft's three proxies, as the deployment's defaults name them, at the fixture's derived
+        /// trunk.
+        fn teams_reach<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            extension: &'a str,
+        ) -> crate::resolve::TeamsReachFuture<'a> {
+            let reach = match self
+                .teams_lines
+                .iter()
+                .find(|(bound, _)| *bound == extension)
+            {
+                Some((_, number)) => TeamsReach::Reach(crate::resolve::TeamsDestination {
+                    number: (*number).to_owned(),
+                    contact_host: TEAMS_TRUNK.to_owned(),
+                    proxies: TEAMS_PROXIES
+                        .iter()
+                        .map(|host| ((*host).to_owned(), 5061))
+                        .collect(),
+                }),
+                None => TeamsReach::NotBound,
+            };
+            Box::pin(async move { Ok(reach) })
+        }
+
         fn resolve<'a>(
             &'a self,
             number: &'a str,
             _domain: Option<&'a str>,
             _source: crate::incoming::CallSource<'a>,
             _isc: Option<&'a crate::incoming::IscRequest>,
+            _asserted_caller: Option<&'a str>,
             _now: jiff::Timestamp,
         ) -> ResolveFuture<'a> {
             Box::pin(async move {
@@ -6748,10 +7021,11 @@ mod tests {
                         flow_id: Some(FlowId::new(FLOW)),
                         version: 3,
                         flow: Arc::new(flow.clone()),
-                        directory: Arc::new(directory()),
+                        directory: Arc::new(self.directory()),
                         caller: self.caller,
                         caller_extension: self.caller_extension.clone(),
                         ims: self.ims.clone(),
+                        teams: self.teams.clone(),
                     }),
                     // A synthesised internal-ring flow: no stored flow, so no id and version 0.
                     Lookup::Synthesised(flow) => Ok(Resolution::Live {
@@ -6759,10 +7033,11 @@ mod tests {
                         flow_id: None,
                         version: 0,
                         flow: Arc::new(flow.clone()),
-                        directory: Arc::new(directory()),
+                        directory: Arc::new(self.directory()),
                         caller: self.caller,
                         caller_extension: self.caller_extension.clone(),
                         ims: self.ims.clone(),
+                        teams: self.teams.clone(),
                     }),
                     Lookup::Unknown => Ok(Resolution::Unknown { peer: Peer::Known }),
                     Lookup::UnknownFromAStranger => Ok(Resolution::Unknown {
@@ -9036,6 +9311,7 @@ mod tests {
                 dialled_domain: Some("office.test".to_owned()),
                 caller_number: "+15550142".to_owned(),
                 caller_name: "Test Caller".to_owned(),
+                asserted_caller: Some("+15550142".to_owned()),
                 source: None,
                 source_address: None,
                 diverted: diversion::Received::default(),
@@ -9080,6 +9356,8 @@ mod tests {
         dial_headers: Vec<Vec<(String, String)>>,
         dials_out: Vec<Vec<OutboundLeg>>,
         dial_out_callers: Vec<CallerOrigin>,
+        /// Where each ring said its caller was.
+        dial_callers: Vec<CallerOrigin>,
         /// How each dial asked for its answer to reach the caller. The whole of the ring-after-a-prompt
         /// fix is this one argument, so it is asserted rather than inferred from the call working.
         dial_answer_handling: Vec<WhenAnswered>,
@@ -9259,6 +9537,11 @@ mod tests {
             dial_headers: control.dial_headers(),
             dials_out: control.dials_out(),
             dial_out_callers: control.dial_out_callers(),
+            dial_callers: control
+                .dial_callers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             dial_answer_handling: control.dial_answer_handling(),
             prompts_played: prompts.requested(),
             tee_addresses: control.tee_addresses(),
@@ -9797,6 +10080,65 @@ mod tests {
                 .any(|verb| matches!(verb, Verb::Bridge(_))),
             "{:?}",
             finished.verbs
+        );
+    }
+
+    /// **A Teams user dialling the pickup code asks nobody**, while the same flow, extension and ringing
+    /// call picked up from one of our own phones does.
+    ///
+    /// The Teams call is resolved here as a registered phone on purpose: a call from Teams is otherwise
+    /// `Elsewhere`, which the registered-phone gate already refuses, and that would let this pass with the
+    /// Teams gate deleted. Isolating it is what makes the pair say the Teams gate is wired.
+    #[tokio::test]
+    async fn a_teams_user_dialling_the_pickup_code_asks_nobody_where_a_phone_of_ours_picks_up() {
+        let plan = || Plan {
+            ringing_elsewhere: vec!["201"],
+            ..Plan::default()
+        };
+        let from_teams = run_call_with(
+            FakeResolver {
+                caller: CallerOrigin::RegisteredPhone,
+                ..FakeResolver::new(Lookup::Live(pick_up_flow(
+                    siphon_pbx_flow::model::PickUpFrom::AnyExtension,
+                )))
+                .calling_from_teams()
+                .placed_by_teams_user("202")
+            },
+            handover(Some("*8")),
+            plan(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            from_teams.pickups_asked.is_empty(),
+            "a Teams leg must not be joined to one of the organisation's ringing calls"
+        );
+        assert!(
+            !from_teams
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_))),
+            "{:?}",
+            from_teams.verbs
+        );
+
+        let from_a_phone = run_call_with(
+            FakeResolver {
+                caller: CallerOrigin::RegisteredPhone,
+                ..FakeResolver::new(Lookup::Live(pick_up_flow(
+                    siphon_pbx_flow::model::PickUpFrom::AnyExtension,
+                )))
+                .placed_by_teams_user("202")
+            },
+            handover(Some("*8")),
+            plan(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            from_a_phone.pickups_asked,
+            vec![(ExtensionId::from("202"), "ch-this-call".to_owned())],
+            "the same call from one of our own phones must pick up, or the refusal above proves nothing"
         );
     }
 
@@ -13193,5 +13535,299 @@ mod tests {
     /// An internal-ring flow for `number`, as the resolver synthesises it, against the test directory.
     fn auto_ring_flow_for(number: &str) -> Flow {
         crate::resolve::auto_ring_flow(number, &directory())
+    }
+
+    // ── Microsoft Teams ─────────────────────────────────────────────────────────────────────────
+
+    /// The Teams user 201 is bound to.
+    const TEAMS_USER_201: &str = "+15550101";
+    /// The Teams user 202 is bound to.
+    const TEAMS_USER_202: &str = "+15550102";
+
+    /// The Teams user `number` as a ring reaches them: through each of Microsoft's proxies in order, at
+    /// the fixture's derived trunk, shown the fixture's caller there.
+    fn teams_target(number: &str) -> RingTarget {
+        let proxies: Vec<(String, u16)> = TEAMS_PROXIES
+            .iter()
+            .map(|host| ((*host).to_owned(), 5061))
+            .collect();
+        RingTarget::Teams(
+            crate::control::TeamsLeg::new(
+                number,
+                &proxies,
+                TEAMS_TRUNK,
+                PresentedCaller::at("+15550142", "Test Caller", TEAMS_TRUNK),
+            )
+            .expect("a proxy"),
+        )
+    }
+
+    fn rings(finished: &Finished) -> Vec<Vec<RingTarget>> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::Dial(targets, ..) => Some(targets.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **A call from Teams names its organisation's derived trunk before anything is answered**, so the
+    /// first response the caller gets already carries it — siphon-sip fixes the host on the first 18x or
+    /// 2xx. The control: the same call resolved as an ordinary one says nothing of the kind.
+    #[tokio::test]
+    async fn a_call_from_teams_presents_the_derived_trunk_before_it_is_answered_or_rung() {
+        let teams = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("202"))).calling_from_teams(),
+            handover(Some("202")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let first = teams.verbs.first();
+        assert_eq!(
+            first,
+            Some(&Verb::ThroughTeams(TEAMS_TRUNK.to_owned())),
+            "{:?}",
+            teams.verbs
+        );
+        assert_eq!(
+            teams
+                .verbs
+                .iter()
+                .filter(|verb| matches!(verb, Verb::ThroughTeams(_)))
+                .count(),
+            1,
+            "said once: {:?}",
+            teams.verbs
+        );
+        // It still rang the colleague's phone, as a desk phone's call would.
+        assert_eq!(teams.dials, vec![vec!["sip:202@office.test".to_owned()]]);
+
+        let ordinary = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("202"))).placed_by("201"),
+            handover(Some("202")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            !ordinary
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::ThroughTeams(_))),
+            "{:?}",
+            ordinary.verbs
+        );
+        assert_eq!(ordinary.dials, teams.dials);
+    }
+
+    /// **An extension bound to Teams rings Teams, and only Teams**: Microsoft's proxies in order, with
+    /// no phone of its own rung beside them. The control is the same ring with the extension unbound,
+    /// which rings its phone.
+    #[tokio::test]
+    async fn ringing_an_extension_bound_to_teams_rings_the_teams_user_and_no_phone() {
+        let bound = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .called_in_from_elsewhere()
+                .with_registered_aor("sip:201@office.test:5061")
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(rings(&bound), vec![vec![teams_target(TEAMS_USER_201)]]);
+        assert_eq!(bound.dial_callers, vec![CallerOrigin::Elsewhere]);
+
+        let unbound = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .called_in_from_elsewhere()
+                .with_registered_aor("sip:201@office.test:5061"),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            rings(&unbound),
+            vec![vec![RingTarget::Aor("sip:201@office.test:5061".to_owned())]]
+        );
+    }
+
+    /// The branch that answers through a Teams proxy is named by the extension it rang, so the call's
+    /// record says which colleague took it — whichever proxy it came through.
+    #[tokio::test]
+    async fn a_teams_user_who_answers_through_the_second_proxy_is_recorded_as_their_extension() {
+        let second_hop = format!("sip:{TEAMS_USER_201}@{};user=phone", TEAMS_PROXIES[1]);
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![CallInput::Branch(crate::legs::Branch {
+                    leg_id: "leg-2".to_owned(),
+                    sip_call_id: "b2b-leg-2@example.invalid".to_owned(),
+                    target: second_hop,
+                    aor: None,
+                    ended: None,
+                })],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = finished.records.first().expect("a record");
+        assert_eq!(
+            record
+                .legs
+                .iter()
+                .map(|leg| leg.extension_number.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("201")],
+            "{record:?}"
+        );
+    }
+
+    /// **A ring that would reach Teams and a phone at once is refused on the call**, for a flow published
+    /// before one of its extensions was bound: nothing is dialled and the ring takes its unavailable port.
+    /// The control: the same group with both extensions bound rings both Teams users.
+    #[tokio::test]
+    async fn a_ring_of_a_teams_user_and_a_phone_together_rings_nobody_and_takes_the_unavailable_port()
+     {
+        let mixed = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_group_flow()))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            // A ring that was placed regardless ends unanswered, so a regression fails here rather than
+            // leaving the test waiting on a ring nothing would ever settle.
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(rings(&mixed).is_empty(), "{:?}", mixed.verbs);
+        let unavailable = mixed
+            .records
+            .first()
+            .expect("a record")
+            .trace
+            .iter()
+            .any(|entry| {
+                entry.node.as_ref().map(NodeId::as_str) == Some("team")
+                    && matches!(&entry.step, siphon_pbx_flow::executor::Step::Left { port, .. } if port.as_str() == port::UNAVAILABLE)
+            });
+        assert!(unavailable, "{:?}", mixed.records);
+
+        let teams_only = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_group_flow()))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201), ("202", TEAMS_USER_202)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            rings(&teams_only),
+            vec![vec![
+                teams_target(TEAMS_USER_201),
+                teams_target(TEAMS_USER_202)
+            ]]
+        );
+    }
+
+    /// One of our own phones ringing a Teams user says so, which is what gives the dial the profile that
+    /// hints the phone's half.
+    #[tokio::test]
+    async fn a_phone_of_ours_ringing_a_teams_user_says_it_is_a_registered_phone() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("202")
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dial_callers, vec![CallerOrigin::RegisteredPhone]);
+        assert_eq!(rings(&finished), vec![vec![teams_target(TEAMS_USER_201)]]);
+    }
+
+    /// **A transfer asked for on a Teams leg is refused at once, from either side**: the caller of a
+    /// call from Teams, and a Teams user this call rang. The controls are the identical requests from a
+    /// desk phone, which are carried out.
+    #[tokio::test]
+    async fn a_transfer_from_a_teams_leg_is_declined_at_once_where_a_desk_phones_is_carried_out() {
+        let from_teams = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .calling_from_teams()
+                .placed_by_teams_user("202"),
+            "sip:202@office.test",
+        )
+        .await;
+        assert_eq!(declines(&from_teams), vec![(603, "Transfer Not Available")]);
+        assert!(transfers_to_a_phone(&from_teams).is_empty());
+        let from_a_phone = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("202"),
+            "sip:202@office.test",
+        )
+        .await;
+        assert!(declines(&from_a_phone).is_empty());
+        assert_eq!(transfers_to_a_phone(&from_a_phone).len(), 1);
+
+        // The Teams user the call rang asks: the leg is 201's, and 201 rings Teams.
+        let teams_branch = CallInput::Branch(crate::legs::Branch {
+            leg_id: "leg-1".to_owned(),
+            sip_call_id: "b2b-leg-1@example.invalid".to_owned(),
+            target: format!("sip:{TEAMS_USER_201}@{};user=phone", TEAMS_PROXIES[0]),
+            aor: None,
+            ended: None,
+        });
+        let teams_leg = transferred_by(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("202")
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+            Plan {
+                branches: vec![teams_branch],
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(declines(&teams_leg), vec![(603, "Transfer Not Available")]);
+        assert!(transfers_to_a_phone(&teams_leg).is_empty());
+        let phone_leg = transferred_by(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("202"),
+            pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+            Plan::default(),
+        )
+        .await;
+        assert!(declines(&phone_leg).is_empty());
+        assert_eq!(transfers_to_a_phone(&phone_leg).len(), 1);
     }
 }

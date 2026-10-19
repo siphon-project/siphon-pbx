@@ -50,6 +50,10 @@ pub enum NotEntitled {
     /// this is a Pick up block reached on a leg that was rung, which nothing in the tree does and which
     /// is refused rather than reasoned about.
     NotTheCallsOwnCaller,
+    /// The call came in from Microsoft Teams. A Teams user bound to an extension may dial the
+    /// organisation's feature codes, but a pickup would join a Teams leg to a call of ours, which this
+    /// release does not carry out — the same refusal a transfer gives a Teams leg.
+    ThroughTeams,
 }
 
 impl NotEntitled {
@@ -67,6 +71,10 @@ impl NotEntitled {
             Self::NotTheCallsOwnCaller => {
                 "a party this call dialled cannot have dialled a pickup code, so there is nothing \
                  about it that says it may join a call of ours"
+            }
+            Self::ThroughTeams => {
+                "the call came in from Microsoft Teams, and picking up a call from a Teams leg is not \
+                 served yet"
             }
         }
     }
@@ -109,6 +117,7 @@ pub fn verdict<'a>(asker: &Referrer<'a>) -> Verdict<'a> {
             ..
         } => Verdict::Refuse(NotEntitled::NotARegisteredPhone),
         Referrer::Dialled { .. } => Verdict::Refuse(NotEntitled::NotTheCallsOwnCaller),
+        Referrer::ThroughTeams => Verdict::Refuse(NotEntitled::ThroughTeams),
     }
 }
 
@@ -174,14 +183,27 @@ mod tests {
         );
     }
 
-    /// Every refusal says something, and the three say different things: the log is where which gate
+    /// A Teams leg is refused for being one, beside the positive control that the same organisation's
+    /// own phone is not.
+    #[test]
+    fn a_teams_caller_may_not_pick_up_where_one_of_our_own_phones_may() {
+        let own = ExtensionId::from("202");
+        assert_eq!(
+            verdict(&Referrer::ThroughTeams),
+            Verdict::Refuse(NotEntitled::ThroughTeams)
+        );
+        assert_eq!(verdict(&our_phone(&own)), Verdict::PickUp(&own));
+    }
+
+    /// Every refusal says something, and each says something different: the log is where which gate
     /// stopped a call is answered, so two causes with one sentence would make the pair untellable.
     #[test]
-    fn the_three_ways_of_not_being_entitled_are_told_apart_in_the_log() {
+    fn the_ways_of_not_being_entitled_are_told_apart_in_the_log() {
         let causes = [
             NotEntitled::NotARegisteredPhone,
             NotEntitled::PhoneOfAnotherOrganisation,
             NotEntitled::NotTheCallsOwnCaller,
+            NotEntitled::ThroughTeams,
         ];
         for cause in causes {
             assert!(!cause.why().is_empty(), "{cause:?}");

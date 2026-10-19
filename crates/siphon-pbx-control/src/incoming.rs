@@ -35,6 +35,11 @@ pub struct IncomingCall {
     pub caller_number: String,
     /// The From display name, empty when none was sent.
     pub caller_name: String,
+    /// The caller's number as the INVITE asserts it: the user part of the first `P-Asserted-Identity`,
+    /// or of the From when there is none. **Read, not believed:** what a call from Microsoft Teams names its
+    /// Teams user by, and counted only for a call from Microsoft's own sources (see
+    /// [`crate::resolve::FlowResolver::resolve`]). `None` when neither header names a user.
+    pub asserted_caller: Option<String>,
     /// Whether the caller withheld their identity: a `Privacy` header asking for it, or an anonymous From.
     /// See `siphon_pbx_core::call_context::withheld` for exactly what counts. Read so that a voice bot told
     /// who called is told only that the caller withheld it; nothing else in a flow reads it yet.
@@ -195,8 +200,16 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         &caller_number,
         &uri_host(from_uri).unwrap_or_default(),
     );
+    // RFC 3325 §9.1: the first entry of the first P-Asserted-Identity is the one that names the party; a
+    // second entry is the same party as a tel URI.
+    let asserted_caller = header_values(invite, &["P-Asserted-Identity"])
+        .flat_map(split_list)
+        .next()
+        .and_then(|identity| uri_user(uri_and_parameters(&identity).0).flatten())
+        .or_else(|| (!caller_number.is_empty()).then(|| caller_number.clone()));
     Ok(IncomingCall {
         request_uri: ruri.to_owned(),
+        asserted_caller,
         isc: isc_request(invite, ruri),
         diverted: Diverted::from_headers(header_pairs(invite)),
         dialled_number,
@@ -581,6 +594,48 @@ mod tests {
             assert_eq!(call.caller_number, number, "{from}");
             assert_eq!(call.caller_name, name, "{from}");
         }
+    }
+
+    #[test]
+    fn the_asserted_caller_is_the_first_asserted_identity_and_otherwise_the_from() {
+        // The shape Microsoft Teams sends: a sip URI with user=phone, and the same party as a tel URI.
+        let call = parse(&payload_with_headers(
+            "sip:+15550100@office.sbc.example.test;user=phone",
+            vec![
+                json!([
+                    "From",
+                    "<sip:+15550111@sip.pstnhub.microsoft.com;user=phone>;tag=1"
+                ]),
+                json!([
+                    "P-Asserted-Identity",
+                    "<sip:+15550102@sip.pstnhub.microsoft.com;user=phone>, <tel:+15550199>"
+                ]),
+            ],
+        ))
+        .expect("parse");
+        assert_eq!(call.asserted_caller.as_deref(), Some("+15550102"));
+        // The From's own user is not what was asserted.
+        assert_eq!(call.caller_number, "+15550111");
+        // A tel URI is read as one too.
+        let call = parse(&payload_with_headers(
+            "sip:+15550100@office.sbc.example.test",
+            vec![
+                json!(["From", FROM]),
+                json!(["p-asserted-identity", "<tel:+15550103>"]),
+            ],
+        ))
+        .expect("parse");
+        assert_eq!(call.asserted_caller.as_deref(), Some("+15550103"));
+        // With no asserted identity, the From is all there is.
+        let call = parse(&payload("sip:+15550100@pbx.example.com", FROM)).expect("parse");
+        assert_eq!(call.asserted_caller.as_deref(), Some("+15550142"));
+        // And with neither naming a user, nobody.
+        let call = parse(&payload(
+            "sip:+15550100@pbx.example.com",
+            "<sip:example.com>;tag=1",
+        ))
+        .expect("parse");
+        assert_eq!(call.asserted_caller, None);
     }
 
     #[test]

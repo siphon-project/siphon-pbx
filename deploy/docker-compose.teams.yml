@@ -13,8 +13,8 @@
 # siphon-sip is rendered with a second TLS listener on SIPHON_PBX_TEAMS_PORT advertising the SBC FQDN, the
 # SBC certificate for that FQDN and every subdomain of it, Microsoft's signalling networks exempt from the
 # abuse controls, and Microsoft's three proxies served as a probed gateway group. It publishes that port
-# and mounts the certificate. **Calls through Teams are not handled by this release**: that is the next
-# change. Without this layer the stack is exactly what it was.
+# and mounts the certificate; siphon-pbx then takes calls from Teams and rings Teams users
+# (docs/architecture.md, "With Microsoft Teams"). Without this layer the stack is exactly what it was.
 #
 #   SIPHON_PBX_TEAMS_SBC_FQDN        the SBC's base FQDN, the carrier trunk in New-CSOnlinePSTNGateway. Every
 #                                    organisation is <label>.<base> under it. Required here.

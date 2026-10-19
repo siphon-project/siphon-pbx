@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""A fake Microsoft Teams Direct Routing peer for deploy/e2e/teams.sh. Standard library only.
+
+Two roles, one per run:
+
+  serve   Microsoft's SIP proxy: a TLS listener that REQUIRES a client certificate signed by the test
+          authority (which is what proves siphon-sip presented the SBC certificate on its own connections),
+          answers OPTIONS, and answers each INVITE for a Teams user 100, 180, 200 with SDES-SRTP. It writes
+          one JSON line per request it receives to --log, so the script asserts on what arrived on the wire.
+
+  call    A Teams user placing a call through Microsoft: a TLS connection to the SBC's Teams port with the
+          organisation's derived-trunk FQDN as SNI, the server certificate verified against the test
+          authority for that name, an OPTIONS, then an INVITE carrying the user's number asserted, an offer
+          of RTP/SAVP with a=crypto, and the result written to --result as JSON: every status and the
+          Contact of every 18x and 2xx.
+
+Both roles carry real SRTP once a call is answered (srtp.py): they send AES_CM_128_HMAC_SHA1_80 packets at
+the address the other side's SDP names, keyed with their own inline key, and count what arrives, keeping
+only packets that authenticate under the key the other side's SDP gave. A packet the media engine sent that
+this decrypts is the engine's own SRTP, and a packet this sent that the engine forwarded was decrypted by it.
+"""
+
+import argparse
+import base64
+import json
+import re
+import secrets
+import socket
+import ssl
+import sys
+import threading
+import time
+
+import srtp
+
+PACKET_MS = 20
+PCMU_SILENCE = b"\xff" * 160
+
+
+# ── parsing ─────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def header(message, name):
+    """The first value of a header, by its full name, whatever its case."""
+    match = re.search(r"^%s\s*:\s*(.*)$" % re.escape(name), message, re.IGNORECASE | re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
+def status_code(message):
+    match = re.match(r"SIP/2\.0\s+(\d{3})", message)
+    return int(match.group(1)) if match else None
+
+
+def request_line(message):
+    """`(method, request URI)` of a request, or None for a response."""
+    match = re.match(r"([A-Z]+)\s+(\S+)\s+SIP/2\.0", message)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def uri_of(value):
+    """The URI inside a name-addr or addr-spec header value."""
+    if value is None:
+        return None
+    match = re.search(r"<([^>]+)>", value)
+    return (match.group(1) if match else value.split(";")[0]).strip()
+
+
+def host_of(uri):
+    """The host of a sip or sips URI, without user, port or parameters."""
+    if uri is None:
+        return None
+    rest = uri.split(":", 1)[1] if ":" in uri else uri
+    rest = rest.split("@", 1)[1] if "@" in rest else rest
+    rest = rest.split(";", 1)[0]
+    if rest.startswith("["):
+        return rest[1:].split("]", 1)[0]
+    return rest.split(":", 1)[0]
+
+
+def body_of(message):
+    split = message.find("\r\n\r\n")
+    return message[split + 4:] if split != -1 else ""
+
+
+def media_of(sdp):
+    """What an SDP says about its audio: address, port, transport, first payload type, and the inline key
+    of its first crypto line (None without one)."""
+    connection = re.search(r"^c=IN IP[46] (\S+)", sdp, re.MULTILINE)
+    audio = re.search(r"^m=audio (\d+) (\S+) ([\d ]+)", sdp, re.MULTILINE)
+    crypto = re.search(r"^a=crypto:(\d+) (\S+) inline:(\S+)", sdp, re.MULTILINE)
+    if not (connection and audio):
+        return None
+    return {
+        "address": connection.group(1),
+        "port": int(audio.group(1)),
+        "transport": audio.group(2),
+        "payload_type": int(audio.group(3).split()[0]),
+        "crypto_tag": crypto.group(1) if crypto else None,
+        "suite": crypto.group(2) if crypto else None,
+        "inline": crypto.group(3).split("|")[0] if crypto else None,
+    }
+
+
+def sdp(address, port, inline, tag="1"):
+    """An offer or an answer of SDES-SRTP audio, G.711 and telephone events, as Teams' media processors
+    make one: no ICE, since media bypass is not used."""
+    return "\r\n".join([
+        "v=0",
+        "o=- %d 1 IN IP4 %s" % (secrets.randbelow(1 << 31), address),
+        "s=-",
+        "c=IN IP4 %s" % address,
+        "t=0 0",
+        "m=audio %d RTP/SAVP 0 8 101" % port,
+        "a=rtpmap:0 PCMU/8000",
+        "a=rtpmap:8 PCMA/8000",
+        "a=rtpmap:101 telephone-event/8000",
+        "a=crypto:%s AES_CM_128_HMAC_SHA1_80 inline:%s" % (tag, inline),
+        "a=sendrecv",
+        "a=ptime:20",
+        "",
+    ])
+
+
+def new_inline():
+    return base64.b64encode(secrets.token_bytes(30)).decode()
+
+
+# ── transport ───────────────────────────────────────────────────────────────────────────────────────────
+
+
+class Connection:
+    """Whole SIP messages off one TLS stream, sent and read under one lock each."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buffer = b""
+        self.lock = threading.Lock()
+
+    def send(self, message):
+        with self.lock:
+            self.sock.sendall(message.encode())
+
+    def read(self):
+        while True:
+            split = self.buffer.find(b"\r\n\r\n")
+            if split != -1:
+                head = self.buffer[:split].decode(errors="replace")
+                length = header(head, "Content-Length")
+                total = split + 4 + (int(length) if length and length.isdigit() else 0)
+                if len(self.buffer) >= total:
+                    message = self.buffer[:total].decode(errors="replace")
+                    self.buffer = self.buffer[total:]
+                    if message.strip():
+                        return message
+                    continue
+            chunk = self.sock.recv(65535)
+            if not chunk:
+                raise ConnectionError("the peer closed the connection")
+            self.buffer += chunk
+
+
+def response(request, status, extra=(), body="", to=None):
+    """A response to `request`, its dialog headers copied and a To-tag added where it has none. `to` names
+    the To outright, so every response of one dialog carries the same tag."""
+    to = to or header(request, "To")
+    if ";tag=" not in to:
+        to += ";tag=ms%s" % secrets.token_hex(4)
+    lines = [
+        "SIP/2.0 %s" % status,
+        "Via: %s" % header(request, "Via"),
+        "From: %s" % header(request, "From"),
+        "To: %s" % to,
+        "Call-ID: %s" % header(request, "Call-ID"),
+        "CSeq: %s" % header(request, "CSeq"),
+    ]
+    lines += list(extra)
+    if body:
+        lines.append("Content-Type: application/sdp")
+    lines += ["Content-Length: %d" % len(body.encode()), "", body]
+    return "\r\n".join(lines)
+
+
+# ── media ───────────────────────────────────────────────────────────────────────────────────────────────
+
+
+class Media:
+    """One call's SRTP both ways: sent to `remote` under our key, received and authenticated under theirs."""
+
+    def __init__(self, local_address):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((local_address, 0))
+        self.port = self.sock.getsockname()[1]
+        self.inline = new_inline()
+        self.sent = 0
+        self.received = 0
+        self.authenticated = 0
+        self.sources = set()
+
+    def run(self, remote, seconds):
+        """Send for `seconds` to `remote` (media_of of the other side's SDP), counting what comes back."""
+        ours = srtp.Context(self.inline)
+        theirs = srtp.Context(remote["inline"]) if remote.get("inline") else None
+        ssrc = secrets.randbits(32)
+        self.sock.settimeout(0.005)
+        deadline = time.monotonic() + seconds
+        next_send = time.monotonic()
+        sequence = secrets.randbelow(1000)
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_send:
+                packet = srtp.rtp_packet(sequence, sequence * 160, ssrc, PCMU_SILENCE,
+                                         remote["payload_type"])
+                self.sock.sendto(ours.protect(packet), (remote["address"], remote["port"]))
+                self.sent += 1
+                sequence += 1
+                next_send += PACKET_MS / 1000
+            try:
+                data, source = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            self.received += 1
+            self.sources.add("%s:%d" % source)
+            if theirs is not None and theirs.unprotect(data) is not None:
+                self.authenticated += 1
+        self.sock.close()
+
+    def summary(self):
+        return {
+            "sent": self.sent,
+            "received": self.received,
+            "authenticated": self.authenticated,
+            "sources": sorted(self.sources),
+        }
+
+
+# ── serve: Microsoft's proxy ────────────────────────────────────────────────────────────────────────────
+
+
+def serve(arguments):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(arguments.cert, arguments.key)
+    context.load_verify_locations(arguments.ca)
+    # Microsoft's proxies require the SBC's certificate on the SBC's own connections; so does this one, so
+    # a connection that reaches the log presented one the test authority signed.
+    context.verify_mode = ssl.CERT_REQUIRED
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    host, port = arguments.listen.rsplit(":", 1)
+    listener.bind((host, int(port)))
+    listener.listen(16)
+    log_lock = threading.Lock()
+
+    def log(entry):
+        with log_lock, open(arguments.log, "a") as handle:
+            handle.write(json.dumps(entry) + "\n")
+
+    def handle(raw, peer):
+        try:
+            sock = context.wrap_socket(raw, server_side=True)
+        except (ssl.SSLError, OSError) as error:
+            log({"event": "handshake_refused", "peer": "%s:%d" % peer, "error": str(error)})
+            return
+        subject = dict(item[0] for item in sock.getpeercert().get("subject", ()))
+        connection = Connection(sock)
+        calls = {}
+        try:
+            while True:
+                message = connection.read()
+                line = request_line(message)
+                if line is None:
+                    continue
+                method, uri = line
+                log({
+                    "event": "request",
+                    "method": method,
+                    "uri": uri,
+                    "from": header(message, "From"),
+                    "to": header(message, "To"),
+                    "contact": header(message, "Contact"),
+                    "p_asserted_identity": header(message, "P-Asserted-Identity"),
+                    "client_certificate": subject.get("commonName"),
+                    "sdp": media_of(body_of(message)) if method == "INVITE" else None,
+                })
+                if method == "OPTIONS":
+                    connection.send(response(message, "200 OK"))
+                elif method == "INVITE":
+                    offer = media_of(body_of(message))
+                    media = Media(host)
+                    contact = "Contact: <sip:%s:%s;transport=tls>" % (host, port)
+                    to = "%s;tag=ms%s" % (header(message, "To"), secrets.token_hex(4))
+                    connection.send(response(message, "100 Trying"))
+                    connection.send(response(message, "180 Ringing", [contact], to=to))
+                    # The answer names the crypto tag of the offer it accepts (RFC 4568 section 5.1.2).
+                    answer = sdp(host, media.port, media.inline,
+                                 offer["crypto_tag"] if offer and offer["crypto_tag"] else "1")
+                    connection.send(response(message, "200 OK", [contact], body=answer, to=to))
+                    if offer:
+                        thread = threading.Thread(target=media.run, args=(offer, arguments.talk), daemon=True)
+                        thread.start()
+                        calls[header(message, "Call-ID")] = (media, thread)
+                elif method == "ACK":
+                    pass
+                elif method == "BYE":
+                    connection.send(response(message, "200 OK"))
+                    entry = calls.pop(header(message, "Call-ID"), None)
+                    if isinstance(entry, tuple):
+                        entry[1].join(timeout=arguments.talk + 2)
+                        log({"event": "media", "call_id": header(message, "Call-ID"), **entry[0].summary()})
+                else:
+                    connection.send(response(message, "200 OK"))
+        except (ConnectionError, OSError, ssl.SSLError):
+            pass
+        finally:
+            for call_id, entry in calls.items():
+                if isinstance(entry, tuple):
+                    entry[1].join(timeout=arguments.talk + 2)
+                    log({"event": "media", "call_id": call_id, **entry[0].summary()})
+
+    while True:
+        raw, peer = listener.accept()
+        threading.Thread(target=handle, args=(raw, peer), daemon=True).start()
+
+
+# ── call: a Teams user placing a call ───────────────────────────────────────────────────────────────────
+
+
+def place_call(arguments):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(arguments.ca)
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_cert_chain(arguments.cert, arguments.key)
+    host, port = arguments.target.rsplit(":", 1)
+    raw = socket.create_connection((host, int(port)), timeout=10, source_address=(arguments.source, 0))
+    result = {"sni": arguments.sni, "statuses": [], "contacts": []}
+    try:
+        sock = context.wrap_socket(raw, server_hostname=arguments.sni)
+    except ssl.SSLError as error:
+        result["handshake"] = "refused: %s" % error
+        write(arguments.result, result)
+        return 2
+    certificate = sock.getpeercert()
+    result["handshake"] = "verified"
+    result["server_names"] = [value for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"]
+    local_host, local_port = sock.getsockname()[:2]
+    connection = Connection(sock)
+    sock.settimeout(arguments.wait)
+    via = lambda branch: "Via: SIP/2.0/TLS %s:%d;branch=z9hG4bK%s" % (local_host, local_port, branch)
+
+    # OPTIONS first, as Microsoft's proxies send them to an SBC.
+    connection.send("\r\n".join([
+        "OPTIONS sip:%s:%s;transport=tls SIP/2.0" % (arguments.sni, port),
+        via(secrets.token_hex(6)),
+        "Max-Forwards: 70",
+        "From: <sip:sip.pstnhub.microsoft.com>;tag=o%s" % secrets.token_hex(4),
+        "To: <sip:%s>" % arguments.sni,
+        "Call-ID: options-%s@fake.invalid" % secrets.token_hex(6),
+        "CSeq: 1 OPTIONS",
+        "Content-Length: 0",
+        "",
+        "",
+    ]))
+    result["options"] = status_code(connection.read())
+    if arguments.options_only:
+        write(arguments.result, result)
+        return 0
+
+    media = Media(arguments.source)
+    offer = sdp(arguments.source, media.port, media.inline)
+    call_id = arguments.call_id
+    from_tag = "t%s" % secrets.token_hex(4)
+    from_header = "From: <sip:%s@sip.pstnhub.microsoft.com;user=phone>;tag=%s" % (arguments.caller, from_tag)
+    to_header = "To: <%s>" % arguments.request_uri
+    branch = secrets.token_hex(6)
+    lines = [
+        "INVITE %s SIP/2.0" % arguments.request_uri,
+        via(branch),
+        "Max-Forwards: 70",
+        from_header,
+        to_header,
+        "Call-ID: %s" % call_id,
+        "CSeq: 1 INVITE",
+        "Contact: <sip:%s@%s:%d;transport=tls>" % (arguments.caller, local_host, local_port),
+        "P-Asserted-Identity: <sip:%s@sip.pstnhub.microsoft.com;user=phone>" % arguments.asserted,
+        "Content-Type: application/sdp",
+        "Content-Length: %d" % len(offer.encode()),
+        "",
+        offer,
+    ]
+    connection.send("\r\n".join(lines))
+    final = None
+    while final is None:
+        try:
+            message = connection.read()
+        except (socket.timeout, ConnectionError) as error:
+            # Nothing final arrived: what an INVITE that is dropped in silence gets. Recorded, not raised,
+            # because for a stranger's INVITE that is the expected outcome.
+            result["final"] = None
+            result["ended"] = str(error) or "timed out"
+            write(arguments.result, result)
+            return 0
+        code = status_code(message)
+        if code is None:
+            continue
+        result["statuses"].append(code)
+        if 100 < code < 300:
+            result["contacts"].append({"status": code, "contact": header(message, "Contact"),
+                                       "host": host_of(uri_of(header(message, "Contact")))})
+        if code >= 200:
+            final = message
+    code = status_code(final)
+    result["final"] = code
+    to_answered = header(final, "To")
+    remote_target = uri_of(header(final, "Contact")) or arguments.request_uri
+
+    def in_dialog(method, cseq, request_uri=None):
+        return "\r\n".join([
+            "%s %s SIP/2.0" % (method, request_uri or remote_target),
+            via(secrets.token_hex(6) if method != "ACK" or code < 300 else branch),
+            "Max-Forwards: 70",
+            from_header,
+            "To: %s" % to_answered,
+            "Call-ID: %s" % call_id,
+            "CSeq: %d %s" % (cseq, method),
+            "Content-Length: 0",
+            "",
+            "",
+        ])
+
+    if code >= 300:
+        # The ACK of a non-2xx goes to the same Request-URI on the INVITE's own branch (RFC 3261 17.1.1.3).
+        connection.send(in_dialog("ACK", 1, arguments.request_uri))
+        write(arguments.result, result)
+        return 0
+    connection.send(in_dialog("ACK", 1))
+    answer = media_of(body_of(final))
+    result["answer"] = answer
+    if answer:
+        media.run(answer, arguments.talk)
+        result["media"] = media.summary()
+    cseq = 2
+    if arguments.refer_to:
+        # The Teams user pressing transfer. What matters is how fast an answer comes and what it is: a
+        # REFER nobody decides is answered 603 by siphon-sip's own three-second deadline.
+        refer = in_dialog("REFER", cseq).replace(
+            "Content-Length: 0",
+            "Refer-To: <%s>\r\nReferred-By: <sip:%s@sip.pstnhub.microsoft.com>\r\nContent-Length: 0"
+            % (arguments.refer_to, arguments.caller),
+        )
+        cseq += 1
+        sent = time.monotonic()
+        connection.send(refer)
+        while True:
+            message = connection.read()
+            if status_code(message) and "REFER" in (header(message, "CSeq") or ""):
+                if status_code(message) >= 200:
+                    result["refer"] = {
+                        "status": status_code(message),
+                        "reason": message.split("\r\n", 1)[0].split(" ", 2)[2],
+                        "milliseconds": int((time.monotonic() - sent) * 1000),
+                    }
+                    break
+    connection.send(in_dialog("BYE", cseq))
+    try:
+        while True:
+            message = connection.read()
+            line = request_line(message)
+            if line and line[0] == "BYE":
+                connection.send(response(message, "200 OK"))
+                result["bye"] = "theirs"
+                break
+            if status_code(message) and "BYE" in (header(message, "CSeq") or ""):
+                result["bye"] = status_code(message)
+                break
+    except (socket.timeout, ConnectionError):
+        result["bye"] = "no answer"
+    write(arguments.result, result)
+    return 0
+
+
+def write(path, result):
+    with open(path, "w") as handle:
+        json.dump(result, handle)
+    print(json.dumps(result), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="role", required=True)
+    serving = sub.add_parser("serve")
+    serving.add_argument("--listen", required=True)
+    serving.add_argument("--log", required=True)
+    serving.add_argument("--talk", type=float, default=3.0)
+    calling = sub.add_parser("call")
+    calling.add_argument("--target", required=True)
+    calling.add_argument("--source", required=True)
+    calling.add_argument("--sni", required=True)
+    calling.add_argument("--request-uri", default="")
+    calling.add_argument("--caller", default="+15550101")
+    calling.add_argument("--asserted", default="+15550101")
+    calling.add_argument("--call-id", default="teams-%s@fake.invalid" % secrets.token_hex(6))
+    calling.add_argument("--result", required=True)
+    calling.add_argument("--talk", type=float, default=3.0)
+    calling.add_argument("--wait", type=float, default=30.0)
+    calling.add_argument("--options-only", action="store_true")
+    calling.add_argument("--refer-to", default="")
+    for role in (serving, calling):
+        role.add_argument("--ca", required=True)
+        role.add_argument("--cert", required=True)
+        role.add_argument("--key", required=True)
+    arguments = parser.parse_args()
+    if arguments.role == "serve":
+        return serve(arguments)
+    return place_call(arguments)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

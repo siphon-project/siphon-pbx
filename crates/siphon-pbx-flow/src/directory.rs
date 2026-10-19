@@ -106,6 +106,16 @@ pub trait Directory {
     fn has_voice_bot(&self, bot: &VoiceBotId) -> bool {
         self.voice_bots().contains(bot)
     }
+    /// Whether ringing this extension rings a Microsoft Teams user rather than a phone: the organisation
+    /// has bound the extension to a Teams user's number. Such an extension rings Teams only.
+    ///
+    /// The validator needs it because a ring that reaches a Teams user and a phone at once cannot be placed
+    /// (`IssueCode::MixedTeamsRing`), and a live call needs it to know which way to ring.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "no Teams user anywhere", the validator would then publish the
+    /// very ring it exists to refuse, and the simulator would say it worked.
+    fn rings_teams(&self, extension: &ExtensionId) -> bool;
 }
 
 /// Which bot a voice block hands the caller to, or why it hands them to none.
@@ -196,6 +206,7 @@ pub struct StaticDirectory {
     number_plan: Option<NumberPlan>,
     voice_bots: BTreeSet<VoiceBotId>,
     deployment_voice_bot: Option<VoiceBotId>,
+    teams_lines: BTreeSet<ExtensionId>,
 }
 
 impl StaticDirectory {
@@ -313,6 +324,12 @@ impl StaticDirectory {
         self.deployment_voice_bot = Some(bot.into());
         self
     }
+
+    /// Bind an extension to a Microsoft Teams user, so ringing it rings Teams.
+    pub fn with_teams_line(mut self, extension: impl Into<ExtensionId>) -> Self {
+        self.teams_lines.insert(extension.into());
+        self
+    }
 }
 
 impl Directory for StaticDirectory {
@@ -392,11 +409,27 @@ impl Directory for StaticDirectory {
     fn deployment_voice_bot(&self) -> Option<&VoiceBotId> {
         self.deployment_voice_bot.as_ref()
     }
+
+    fn rings_teams(&self, extension: &ExtensionId) -> bool {
+        self.teams_lines.contains(extension)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_extension_bound_to_a_teams_user_rings_teams() {
+        let directory = StaticDirectory::new()
+            .with_extension("201", true)
+            .with_extension("202", false)
+            .with_teams_line("202");
+        assert!(directory.rings_teams(&ExtensionId::from("202")));
+        // The control: an extension of the same organisation with no Teams user rings its phone.
+        assert!(!directory.rings_teams(&ExtensionId::from("201")));
+        assert!(!directory.rings_teams(&ExtensionId::from("299")));
+    }
 
     #[test]
     fn unknown_things_are_absent_and_off() {

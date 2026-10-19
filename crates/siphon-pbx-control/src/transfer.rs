@@ -117,6 +117,9 @@ pub enum Referrer<'a> {
         /// this call can say is one of its own extensions.
         extension: Option<&'a ExtensionId>,
     },
+    /// A party on a Microsoft Teams leg asked: the caller of a call that came in from Teams, or a Teams
+    /// user this call rang. Refused as not served yet ([`Unserved::ThroughTeams`]), whatever was asked.
+    ThroughTeams,
 }
 
 /// Where the other party would be sent, once the `Refer-To` has been resolved against the
@@ -190,6 +193,12 @@ pub enum Unserved {
     /// ordinary unrelated call, which is worse than this refusal. Written up for upstream in
     /// `docs/upstream/`.
     AttendedTransfer,
+    /// The REFER came from a Microsoft Teams leg. A transfer through Teams is not carried out by this
+    /// release: the leg it would place has to present the organisation's derived trunk to Microsoft, which a
+    /// transfer's new leg cannot name on siphon-sip 1.15.0 (`contact_host` on `accept_refer` is refused),
+    /// and Teams' own media profile has to follow it. Refused at once, so the Teams user gets an answer
+    /// rather than the three-second deadline's `603`.
+    ThroughTeams,
 }
 
 /// Carry the transfer out: who the other party is handed to.
@@ -306,6 +315,13 @@ impl Refusal {
                  stays on the consultation call, and the only verb that joins two live dialogs \
                  addresses a channel that an ordinary two-leg consultation call does not have"
             }
+            Self::Unserved {
+                gap: Unserved::ThroughTeams,
+                ..
+            } => {
+                "the transfer was asked for on a Microsoft Teams leg, and a transfer through Teams is not \
+                 carried out by this release"
+            }
             Self::NotPlaced {
                 asked: Asked::ToExtension(_),
             } => {
@@ -373,6 +389,8 @@ pub fn verdict(
                 NotEntitled::NotAnExtensionThisCallRang,
             ));
         }
+        // Read below, once what was asked for is known, so the log says what the Teams user wanted.
+        Referrer::ThroughTeams => {}
     }
 
     // What was asked for, resolved against the organisation the referring phone belongs to, which is
@@ -384,6 +402,12 @@ pub fn verdict(
     };
     // An attended transfer is refused on what it carries rather than on where it points: the `Replaces`
     // is the whole of what cannot be served, so the target above is reported and not acted on.
+    if matches!(referrer, Referrer::ThroughTeams) {
+        return Verdict::Refuse(Refusal::Unserved {
+            asked,
+            gap: Unserved::ThroughTeams,
+        });
+    }
     if requested.attended {
         return Verdict::Refuse(Refusal::Unserved {
             asked,
@@ -605,6 +629,42 @@ mod tests {
         assert_eq!(caller.code(), dialled.code());
         assert_eq!(caller.reason(), dialled.reason());
         assert_ne!(caller.why(), dialled.why());
+    }
+
+    #[test]
+    fn a_transfer_from_a_teams_leg_is_not_served_and_says_what_was_asked_for() {
+        let own = ExtensionId::from("201");
+        for (refer_to, asked) in [
+            (
+                "sip:203@office.test",
+                Asked::ToExtension(ExtensionId::from("203")),
+            ),
+            (
+                "sip:+15550199@office.test",
+                Asked::Outside("+15550199".to_owned()),
+            ),
+        ] {
+            let refused = verdict(&blind(refer_to), &Referrer::ThroughTeams, &directory());
+            assert_eq!(
+                refused,
+                Verdict::Refuse(Refusal::Unserved {
+                    asked,
+                    gap: Unserved::ThroughTeams,
+                })
+            );
+            let Verdict::Refuse(refusal) = refused else {
+                unreachable!()
+            };
+            assert_eq!(
+                (refusal.code(), refusal.reason()),
+                (603, "Transfer Not Available")
+            );
+            // The control: the same request from a phone of ours is carried out.
+            assert!(matches!(
+                verdict(&blind(refer_to), &our_phone(&own), &directory()),
+                Verdict::Carry(_)
+            ));
+        }
     }
 
     #[test]

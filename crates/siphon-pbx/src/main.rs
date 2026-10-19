@@ -714,16 +714,21 @@ async fn serve(
                     sip_notifier.clone(),
                     voicemail_email_wake.clone(),
                 )),
-                resolver: Arc::new(DatabaseResolver::new(
-                    database.clone(),
-                    Arc::clone(&trunk_hosts),
-                    voice_runtime.clone(),
-                    siphon_pbx_control::resolve::IscPolicy {
-                        trusted: config.isc.trusted_networks(),
-                        unknown_served_user: config.isc.unknown_served_user,
-                        own_host: config.isc.own_host().to_owned(),
-                    },
-                )),
+                resolver: Arc::new(
+                    DatabaseResolver::new(
+                        database.clone(),
+                        Arc::clone(&trunk_hosts),
+                        voice_runtime.clone(),
+                        siphon_pbx_control::resolve::IscPolicy {
+                            trusted: config.isc.trusted_networks(),
+                            unknown_served_user: config.isc.unknown_served_user,
+                            own_host: config.isc.own_host().to_owned(),
+                        },
+                    )
+                    .with_teams(
+                        siphon_pbx_control::resolve::TeamsPolicy::from_config(&config.teams),
+                    ),
+                ),
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(
                     database.clone(),
                 )),

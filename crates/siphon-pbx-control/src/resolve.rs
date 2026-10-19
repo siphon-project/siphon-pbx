@@ -21,7 +21,7 @@ use siphon_pbx_core::trunk_hosts::TrunkHosts;
 use siphon_pbx_core::voice_bots::VoiceRuntime;
 use siphon_pbx_core::{
     FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, feature_codes, flows,
-    organisation, registrations, tenants, trunks, voice_bots,
+    organisation, registrations, teams, tenants, trunks, voice_bots,
 };
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
@@ -31,7 +31,7 @@ use siphon_pbx_flow::model::{
 };
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
-use crate::control::{CallerOrigin, ImsLeg};
+use crate::control::{CallerOrigin, ImsLeg, TeamsCaller};
 use crate::ims::{ImsSession, continue_leg};
 use crate::incoming::{CallSource, IscRequest, SessionCase};
 
@@ -66,6 +66,9 @@ pub enum Resolution {
         /// one of this organisation's extensions is. Every leg the flow places for it goes back through
         /// the S-CSCF; see [`crate::ims`].
         ims: Option<ImsSession>,
+        /// What the call came through Microsoft Teams as, when it did: the organisation's derived trunk,
+        /// which every Contact the caller is shown has to name. See [`crate::control::TeamsCaller`].
+        teams: Option<TeamsCaller>,
     },
     /// No flow claims the number and it is not an extension to ring. How the call ends depends on
     /// who placed it.
@@ -104,6 +107,87 @@ impl IscPolicy {
         address.is_some_and(|address| self.trusted.iter().any(|network| network.contains(address)))
     }
 }
+
+/// The deployment as a Microsoft Teams Direct Routing SBC, as the call path needs it: off unless
+/// [`Self::sbc_fqdn`] is set.
+#[derive(Debug, Clone, Default)]
+pub struct TeamsPolicy {
+    /// The SBC's base FQDN, lower-case. `None` is a deployment that is not an SBC, where nothing is ever
+    /// treated as a call from Teams and no extension can ring one.
+    pub sbc_fqdn: Option<String>,
+    /// The networks Microsoft's SIP proxies send from. The whole of the trust in a call from Teams: the
+    /// derived-trunk host in its Request-URI is a header anybody can write.
+    pub trusted: Vec<trunks::SourceNetwork>,
+    /// Microsoft's SIP proxies, in the order a ring tries them.
+    pub proxies: Vec<siphon_pbx_core::config::TeamsProxy>,
+}
+
+impl TeamsPolicy {
+    /// From the process configuration.
+    pub fn from_config(config: &siphon_pbx_core::config::TeamsConfig) -> Self {
+        Self {
+            sbc_fqdn: config.sbc_fqdn(),
+            trusted: config.signalling_networks(),
+            proxies: config.proxies(),
+        }
+    }
+
+    /// The organisation label a call from `address` to the Request-URI host `host` names, when this is a
+    /// Teams SBC, the source is one of Microsoft's, and the host is `<label>.<base>`: one label, directly
+    /// under the base. `None` for anything else, which is then routed as any other call is.
+    fn label_of<'a>(
+        &self,
+        address: Option<std::net::IpAddr>,
+        host: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let base = self.sbc_fqdn.as_deref()?;
+        let address = address?;
+        if !self.trusted.iter().any(|network| network.contains(address)) {
+            return None;
+        }
+        let host = host?;
+        let label = host
+            .strip_suffix(base)
+            .filter(|_| host.len() > base.len())?
+            .strip_suffix('.')?;
+        (!label.is_empty() && !label.contains('.')).then_some(label)
+    }
+
+    /// `<label>.<base>`, the organisation's derived trunk, when this is a Teams SBC.
+    fn derived_trunk(&self, label: &str) -> Option<String> {
+        self.sbc_fqdn
+            .as_deref()
+            .map(|base| format!("{label}.{base}"))
+    }
+}
+
+/// How one extension is reached in Microsoft Teams, if it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamsReach {
+    /// The extension has no Teams user: it rings its phone.
+    NotBound,
+    /// The extension rings this Teams user.
+    Reach(TeamsDestination),
+    /// The extension is bound to a Teams user and cannot ring them, for this reason: the deployment is not
+    /// a Teams SBC, or the organisation has no Teams subdomain. It rings nobody rather than a phone nobody
+    /// set up for it.
+    Unreachable(&'static str),
+}
+
+/// Where a Teams user is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsDestination {
+    /// The Teams user's number, E.164.
+    pub number: String,
+    /// `<label>.<base>`: the organisation's derived trunk, presented in every Contact toward Microsoft.
+    pub contact_host: String,
+    /// Microsoft's proxies as `(host, port)`, in order.
+    pub proxies: Vec<(String, u16)>,
+}
+
+/// An extension's way into Microsoft Teams, once it has been looked up.
+pub type TeamsReachFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<TeamsReach, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// Whether a call siphon-pbx cannot route came from somewhere it has a relationship with.
 ///
@@ -217,14 +301,24 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// `isc` is what the INVITE says about being handed over by an S-CSCF. It counts only when the call
     /// came from one of the configured S-CSCF sources; then the served user, not the source, says which
     /// organisation the call is for.
+    ///
+    /// `asserted_caller` is the caller's number as the INVITE asserts it (`P-Asserted-Identity`, else
+    /// `From`). It counts only for a call from Microsoft Teams — one of Microsoft's sources, to a
+    /// Request-URI host that is an organisation's derived trunk — where it says which of that
+    /// organisation's Teams users is calling. Anywhere else it is a header the sender wrote and is ignored.
+    #[allow(clippy::too_many_arguments)]
     fn resolve<'a>(
         &'a self,
         number: &'a str,
         domain: Option<&'a str>,
         source: CallSource<'a>,
         isc: Option<&'a IscRequest>,
+        asserted_caller: Option<&'a str>,
         now: Timestamp,
     ) -> ResolveFuture<'a>;
+    /// How one of the organisation's extensions is reached in Microsoft Teams, if it is: what ringing an
+    /// extension bound to a Teams user rings.
+    fn teams_reach<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> TeamsReachFuture<'a>;
     /// The IMS line of one of the organisation's extensions, if it has one: what ringing that extension
     /// reaches on a call an S-CSCF handed over.
     fn ims_line<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> ImsLineFuture<'a>;
@@ -313,6 +407,8 @@ pub struct DatabaseResolver {
     voice_runtime: Option<Arc<VoiceRuntime>>,
     /// Who may hand calls over on ISC, and what an unknown served user's call becomes.
     isc: IscPolicy,
+    /// The deployment as a Microsoft Teams SBC; off by default.
+    teams: TeamsPolicy,
 }
 
 impl DatabaseResolver {
@@ -327,7 +423,143 @@ impl DatabaseResolver {
             trunk_hosts,
             voice_runtime,
             isc,
+            teams: TeamsPolicy::default(),
         }
+    }
+
+    /// The same resolver on a deployment that is a Microsoft Teams Direct Routing SBC.
+    pub fn with_teams(mut self, teams: TeamsPolicy) -> Self {
+        self.teams = teams;
+        self
+    }
+
+    /// A call from Microsoft Teams for the organisation whose derived-trunk label is `label`, placed by
+    /// the Teams user whose number is `asserted_caller`.
+    ///
+    /// **Read the way a registered desk phone's call is**, in the same order — a feature code, a number a
+    /// flow claims, an extension of the organisation, the organisation's outbound flow — because a Teams
+    /// user bound to an extension *is* that extension placing a call. The caller's origin is `Elsewhere`:
+    /// Microsoft's media processors send from the address they signal, so no NAT hint is wanted.
+    ///
+    /// **Refused 404 and never routed out when either half is unknown.** A label no organisation holds, or a
+    /// number the organisation has bound to no extension, is a Teams user this PBX does not serve, and the
+    /// last branch here is a call out, which is the one thing this PBX pays for: it is reached only once the
+    /// caller is a bound extension, exactly as a desk phone's call out is reached only from a live
+    /// registration. Microsoft is a known peer, so it is owed the final response rather than silence.
+    async fn resolve_teams(
+        &self,
+        number: &str,
+        label: &str,
+        asserted_caller: Option<&str>,
+        now: Timestamp,
+    ) -> Result<Resolution, siphon_pbx_core::Error> {
+        let Some(tenant) = tenants::tenant_for_teams_label(&self.database, label).await? else {
+            tracing::warn!(
+                label,
+                number,
+                "a call from Microsoft Teams names a derived trunk no organisation has; refusing it 404"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let line = match asserted_caller {
+            Some(caller) => teams::by_number(&self.database, &tenant, caller).await?,
+            None => None,
+        };
+        let Some(line) = line else {
+            tracing::warn!(
+                organisation = %tenant,
+                caller = asserted_caller,
+                number,
+                "a call from Microsoft Teams comes from a number the organisation has bound to no \
+                 extension; refusing it 404 rather than placing anything for it"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let Some(contact_host) = self.teams.derived_trunk(label) else {
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let teams_caller = TeamsCaller { contact_host };
+        let extension = line.extension;
+        let directory = directory::load(&self.database, &tenant, now).await?;
+        let live = |flow_id, version, flow: Flow, directory, tenant: TenantId, caller_extension| {
+            Resolution::Live {
+                tenant,
+                flow_id,
+                version,
+                flow: Arc::new(flow),
+                directory: Arc::new(directory),
+                caller: CallerOrigin::Elsewhere,
+                caller_extension,
+                ims: None,
+                teams: Some(teams_caller.clone()),
+            }
+        };
+        // A pickup code found here still meets the Pick up block's own gate, which refuses a Teams caller
+        // with that reason logged: see `crate::pickup`.
+        if let Some(dialled) =
+            feature_codes::lookup_dialled(&self.database, &tenant, number).await?
+        {
+            tracing::info!(
+                organisation = %tenant,
+                extension = extension.as_str(),
+                code = dialled.code.code.as_str(),
+                "a Teams user dialled one of the organisation's feature codes"
+            );
+            return Ok(live(
+                None,
+                0,
+                feature_code_flow(&dialled),
+                directory,
+                tenant,
+                Some(extension),
+            ));
+        }
+        if let Some(claimed) = flows::live_for_number(&self.database, number).await? {
+            let (directory, caller_extension) = if claimed.tenant == tenant {
+                (directory, Some(extension))
+            } else {
+                (
+                    directory::load(&self.database, &claimed.tenant, now).await?,
+                    None,
+                )
+            };
+            return Ok(live(
+                Some(claimed.flow_id),
+                claimed.version,
+                claimed.document,
+                directory,
+                claimed.tenant,
+                caller_extension,
+            ));
+        }
+        if extensions::exists(&self.database, &tenant, number).await? {
+            let flow = auto_ring_flow(number, &directory);
+            return Ok(live(None, 0, flow, directory, tenant, Some(extension)));
+        }
+        let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
+            tracing::info!(
+                organisation = %tenant,
+                extension = extension.as_str(),
+                "a Teams user dialled out, but the organisation has no outbound flow"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let Some(published) = flows::live_by_id(&self.database, &tenant, &flow_id).await? else {
+            tracing::warn!(
+                organisation = %tenant,
+                flow = flow_id.as_str(),
+                "the organisation's outbound flow has never been published"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        Ok(live(
+            Some(flow_id),
+            published.version,
+            published.document,
+            directory,
+            tenant,
+            Some(extension),
+        ))
     }
 
     /// A call an S-CSCF handed over: the served user says which organisation and extension it is for,
@@ -429,6 +661,7 @@ impl DatabaseResolver {
                     caller: CallerOrigin::Elsewhere,
                     caller_extension,
                     ims: Some(session),
+                    teams: None,
                 })
             }
             SessionCase::Originating => {
@@ -444,6 +677,7 @@ impl DatabaseResolver {
                     caller: CallerOrigin::Elsewhere,
                     caller_extension: Some(extension.clone()),
                     ims: Some(session.clone()),
+                    teams: None,
                 };
                 // The same lookup a registered phone's dial gets. A pickup code found here still meets the
                 // Pick up block's own gate, which admits only the system's registered phones, so an IMS
@@ -469,6 +703,7 @@ impl DatabaseResolver {
                         caller: CallerOrigin::Elsewhere,
                         caller_extension,
                         ims: Some(session.clone()),
+                        teams: None,
                     });
                 }
                 if extensions::exists(&self.database, &tenant, number).await? {
@@ -573,8 +808,18 @@ impl DatabaseResolver {
         domain: Option<&str>,
         source: CallSource<'_>,
         isc: Option<&IscRequest>,
+        asserted_caller: Option<&str>,
         now: Timestamp,
     ) -> Result<Resolution, siphon_pbx_core::Error> {
+        // ── A call from Microsoft Teams: one of Microsoft's sources, to an organisation's derived
+        // trunk. **Both halves are required.** The source alone does not say which organisation; the
+        // Request-URI host alone is the sender's to write, so from anywhere else it counts for nothing
+        // and the call is routed below exactly as it would be without it — which drops a stranger.
+        if let Some(label) = self.teams.label_of(source.address, domain) {
+            return self
+                .resolve_teams(number, label, asserted_caller, now)
+                .await;
+        }
         // ── A call an S-CSCF handed over on ISC, settled before anything reads the source.
         //
         // **Only from a configured S-CSCF**, and that is the whole of the trust: `P-Served-User` is
@@ -659,6 +904,7 @@ impl DatabaseResolver {
                 caller: CallerOrigin::RegisteredPhone,
                 caller_extension: Some(extension.clone()),
                 ims: None,
+                teams: None,
             });
         }
         if let Some(live) = flows::live_for_number(&self.database, number).await? {
@@ -673,6 +919,7 @@ impl DatabaseResolver {
                 caller: origin,
                 caller_extension,
                 ims: None,
+                teams: None,
             });
         }
         // No stored flow claims the number.
@@ -690,6 +937,7 @@ impl DatabaseResolver {
                 caller: CallerOrigin::RegisteredPhone,
                 caller_extension: Some(extension.clone()),
                 ims: None,
+                teams: None,
             });
         }
         // A call from somewhere that is not one of our phones can still reach an extension of the
@@ -711,6 +959,7 @@ impl DatabaseResolver {
                 caller: CallerOrigin::Elsewhere,
                 caller_extension: None,
                 ims: None,
+                teams: None,
             });
         }
         // Nothing here answers on that number, so it is a call going out, which we pay for. It is
@@ -741,6 +990,7 @@ impl DatabaseResolver {
                     caller: CallerOrigin::Elsewhere,
                     caller_extension: None,
                     ims: None,
+                    teams: None,
                 });
             }
             return Ok(Resolution::Unknown { peer });
@@ -775,6 +1025,7 @@ impl DatabaseResolver {
             caller: CallerOrigin::RegisteredPhone,
             caller_extension: Some(extension),
             ims: None,
+            teams: None,
         })
     }
 }
@@ -786,10 +1037,13 @@ impl FlowResolver for DatabaseResolver {
         domain: Option<&'a str>,
         source: CallSource<'a>,
         isc: Option<&'a IscRequest>,
+        asserted_caller: Option<&'a str>,
         now: Timestamp,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
-            let resolution = self.resolve_any(number, domain, source, isc, now).await?;
+            let resolution = self
+                .resolve_any(number, domain, source, isc, asserted_caller, now)
+                .await?;
             // **The one gate on the organisation a call reaches.** Every way a call can land in a flow (a
             // number a flow claims, a block, a catch-all, an extension rung directly, a feature code, the
             // outbound flow, an IMS line's session) comes out of `resolve_any` as `Live` naming its
@@ -827,6 +1081,40 @@ impl FlowResolver for DatabaseResolver {
 
     fn ims_line<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> ImsLineFuture<'a> {
         Box::pin(async move { ims_lines::for_extension(&self.database, tenant, extension).await })
+    }
+
+    fn teams_reach<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> TeamsReachFuture<'a> {
+        Box::pin(async move {
+            let Some(line) = teams::for_extension(&self.database, tenant, extension).await? else {
+                return Ok(TeamsReach::NotBound);
+            };
+            if self.teams.sbc_fqdn.is_none() {
+                return Ok(TeamsReach::Unreachable(
+                    "the extension is bound to a Teams user and this deployment is not a Microsoft Teams SBC",
+                ));
+            }
+            let Some(label) = tenants::teams_label(&self.database, tenant).await? else {
+                return Ok(TeamsReach::Unreachable(
+                    "the extension is bound to a Teams user and the operator has given the organisation no \
+                     Teams subdomain",
+                ));
+            };
+            let Some(contact_host) = self.teams.derived_trunk(&label) else {
+                return Ok(TeamsReach::Unreachable(
+                    "this deployment is not a Microsoft Teams SBC",
+                ));
+            };
+            Ok(TeamsReach::Reach(TeamsDestination {
+                number: line.number,
+                contact_host,
+                proxies: self
+                    .teams
+                    .proxies
+                    .iter()
+                    .map(|proxy| (proxy.host.clone(), proxy.port))
+                    .collect(),
+            }))
+        })
     }
 
     fn registered_aor<'a>(

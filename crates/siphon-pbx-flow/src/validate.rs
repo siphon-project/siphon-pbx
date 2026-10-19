@@ -113,6 +113,9 @@ pub enum IssueCode {
     BotUnderATranscript,
     QueuePositionIsNotSpoken,
     BotUnderARecording,
+    /// A ring that reaches Microsoft Teams users and phones at once, which one ring cannot place: a dial
+    /// names one media profile for every leg, and Teams and a phone need different ones.
+    MixedTeamsRing,
 }
 
 /// One problem found in a flow.
@@ -929,6 +932,7 @@ fn check_block(
             for extension in &block.extensions {
                 check_extension(node, extension, directory, validation);
             }
+            check_teams_ring(node, &block.extensions, directory, validation);
             check_ring_timeout(node, block.timeout_secs, validation);
         }
         Block::Queue(block) => {
@@ -1317,6 +1321,52 @@ fn check_extension(
             format!("extension {extension} does not exist"),
         );
     }
+}
+
+/// Refuse a ring that reaches Microsoft Teams users and phones at once.
+///
+/// **One ring names one media profile for every leg it places**, because siphon-sip's `dial` has no
+/// per-target profile, and the two kinds of leg need different ones: a phone is offered SDES-SRTP with
+/// its NAT taken into account, while Teams is offered SDES-SRTP with no source hint, its media processors
+/// sending from the address they signal. A ring naming both would get one of them wrong, which is audio
+/// that never arrives on a call whose signalling looks healthy. So it is refused here, where the
+/// administrator can split it, rather than placed and left silent. A per-target profile has been asked of
+/// siphon-sip; when it lands this check goes.
+///
+/// A single extension cannot mix, so a Ring extension block never reaches this; only a ring group can.
+/// An extension bound to Teams *after* a flow was published is caught on the call itself instead, where
+/// the live adapter refuses the ring and takes its unavailable port.
+fn check_teams_ring(
+    node: &NodeId,
+    extensions: &[crate::ids::ExtensionId],
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    let (teams, phones): (Vec<_>, Vec<_>) = extensions
+        .iter()
+        .partition(|extension| directory.rings_teams(extension));
+    if teams.is_empty() || phones.is_empty() {
+        return;
+    }
+    let list = |extensions: &[&crate::ids::ExtensionId]| {
+        extensions
+            .iter()
+            .map(|extension| extension.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    validation.error(
+        IssueCode::MixedTeamsRing,
+        Some(node),
+        None,
+        format!(
+            "this ring reaches Microsoft Teams ({}) and phones ({}) at once, and one ring can only name one \
+             media profile for every leg it places, which Teams and a phone cannot share: put the Teams \
+             users and the phones in separate ring blocks, one after the other",
+            list(&teams),
+            list(&phones)
+        ),
+    );
 }
 
 fn check_ring_timeout(node: &NodeId, timeout_secs: u16, validation: &mut Validation) {
@@ -2054,6 +2104,78 @@ mod tests {
         let validation = validate(&flow, &directory());
         assert_eq!(validation.with_code(IssueCode::NoExtensions).count(), 2);
         assert_eq!(validation.with_code(IssueCode::OutOfRange).count(), 2);
+    }
+
+    /// inbound -> a ring group of `extensions` -> hang up on every failure.
+    fn ring_group_of(extensions: &[&str]) -> Flow {
+        Flow {
+            name: "Group".to_owned(),
+            nodes: vec![
+                node("in", inbound()),
+                node(
+                    "group",
+                    Block::RingGroup(RingGroup {
+                        extensions: extensions.iter().copied().map(ExtensionId::from).collect(),
+                        strategy: RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            edges: vec![
+                edge("in", port::NEXT, "group"),
+                edge("group", port::NO_ANSWER, "bye"),
+                edge("group", port::BUSY, "bye"),
+                edge("group", port::UNAVAILABLE, "bye"),
+            ],
+        }
+    }
+
+    /// 201 and 202 ring phones; 205 and 206 ring Teams users.
+    fn directory_with_teams_users() -> StaticDirectory {
+        directory()
+            .with_extension("201", true)
+            .with_extension("202", true)
+            .with_extension("205", false)
+            .with_extension("206", false)
+            .with_teams_line("205")
+            .with_teams_line("206")
+    }
+
+    #[test]
+    fn a_ring_of_teams_users_and_phones_together_is_refused_and_each_kind_alone_publishes() {
+        let directory = directory_with_teams_users();
+        // The refusal: two phones and a Teams user in one ring.
+        let mixed = validate(&ring_group_of(&["201", "205", "202"]), &directory);
+        let refused: Vec<&Issue> = mixed.with_code(IssueCode::MixedTeamsRing).collect();
+        assert_eq!(refused.len(), 1, "{:?}", mixed.issues);
+        assert_eq!(refused[0].severity, Severity::Error);
+        assert_eq!(refused[0].node.as_ref().map(NodeId::as_str), Some("group"));
+        assert!(!mixed.is_publishable());
+        // It says why and what to do instead, naming the extensions on each side.
+        let message = &refused[0].message;
+        for said in ["205", "201, 202", "media profile", "separate ring blocks"] {
+            assert!(message.contains(said), "{said:?} is not in {message:?}");
+        }
+        // The positive controls, against the same directory: Teams users alone, and phones alone, publish.
+        for extensions in [&["205", "206"][..], &["201", "202"][..], &["205"][..]] {
+            let validation = validate(&ring_group_of(extensions), &directory);
+            assert_eq!(validation.issues, vec![], "{extensions:?}");
+            assert!(validation.is_publishable(), "{extensions:?}");
+        }
+    }
+
+    #[test]
+    fn a_ring_naming_a_teams_user_is_only_refused_once_that_extension_is_bound() {
+        // The same group against a directory where 205 is an ordinary phone: nothing is mixed, so the rule
+        // is the binding and not the extension number.
+        let validation = validate(
+            &ring_group_of(&["201", "205"]),
+            &directory()
+                .with_extension("201", true)
+                .with_extension("205", true),
+        );
+        assert_eq!(validation.issues, vec![]);
     }
 
     fn directory_with_own_mailboxes() -> StaticDirectory {

@@ -26503,3 +26503,65 @@ async fn a_teams_number_binds_to_one_extension_per_organisation_and_is_found_by_
     );
     test.finish().await.expect("cleanup");
 }
+
+/// **The directory a flow is validated and run against knows which extensions ring Teams**, from the
+/// organisation's own lines and nobody else's: what the mixed-ring refusal and the live ring both read.
+#[tokio::test]
+async fn the_directory_says_which_extensions_ring_a_teams_user() {
+    use siphon_pbx_core::teams::{self, NewTeamsLine};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    for (organisation, number) in [(&tenant, "251"), (&tenant, "252"), (&other, "252")] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    teams::bind(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        "251",
+        &NewTeamsLine {
+            number: "+15550102".to_owned(),
+        },
+    )
+    .await
+    .expect("bind");
+    // Another organisation's 252 is bound; this one's 252 must not read as bound because of it.
+    teams::bind(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "252",
+        &NewTeamsLine {
+            number: "+15550103".to_owned(),
+        },
+    )
+    .await
+    .expect("bind");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(seen.rings_teams(&ExtensionId::from("251")));
+    // The control: an extension of the same organisation with no Teams user.
+    assert!(!seen.rings_teams(&ExtensionId::from("252")));
+    let theirs = directory::load(database, &other, now())
+        .await
+        .expect("directory");
+    assert!(theirs.rings_teams(&ExtensionId::from("252")));
+    assert!(!theirs.rings_teams(&ExtensionId::from("251")));
+    test.finish().await.expect("cleanup");
+}
