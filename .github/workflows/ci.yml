@@ -80,6 +80,22 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The Wireshark-validated tests fail without tshark and text2pcap rather than skipping, so the
+      # decoder has to be here. Installed only when it is not already runnable; the preseed answers the
+      # capture-permission prompt that otherwise stops a non-interactive install. `sed -n 1p` rather
+      # than `head`, which would close the pipe early and fail the step under pipefail. The runner runs
+      # jobs as root, where tshark loads no `-X lua_script:`; the tests that need one run tshark as nobody
+      # through setpriv (util-linux), so that has to be here too.
+      - name: Wireshark (tshark, text2pcap)
+        run: |
+          if ! tshark --version >/dev/null 2>&1 || ! text2pcap --version >/dev/null 2>&1; then
+            echo 'wireshark-common wireshark-common/install-setuid boolean false' | sudo -n debconf-set-selections
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark
+          fi
+          tshark --version | sed -n 1p
+          text2pcap --version | sed -n 1p
+          setpriv --version
       # Integration tests are not #[ignore]d, so they run here too. --locked keeps the build
       # reproducible against the committed lockfile.
       - run: cargo test --workspace --all-features --locked

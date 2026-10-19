@@ -5,8 +5,8 @@
 //! the classic pcap format with link type 101 (raw IP), which every analyser reads, and a TCP flow
 //! gets sequence numbers so a SIP message split across segments reassembles.
 //!
-//! Checked against an independent decoder: the test writes a file and `tshark -r` must dissect the
-//! SIP and RTCP inside it (see the test at the bottom for the exact command).
+//! The tests below check the bytes directly (header fields, sequence numbers, checksums). No test
+//! hands the file to an independent decoder such as `tshark -r` yet.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

@@ -23,14 +23,18 @@
 //! be visibly refused, so a green run on the real body means the checks can tell the two apart rather
 //! than passing on anything at all.
 //!
-//! Without the tools on the path the decodes cannot run. The test says so on stdout rather than quietly
-//! reporting success for a check it did not make; the inline tests in `dialog_info` are what always run.
+//! Without the tools the decodes cannot run, and then the test FAILS, naming the tool and how to
+//! install it (`support/wireshark.rs`). It used to print a line and return, which `cargo test` reports
+//! as `ok`, so on a machine without Wireshark every check here passed without being made.
 
 // Test code unwraps: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "support/wireshark.rs"]
+mod wireshark;
 
 use siphon_pbx_core::dialog_info::{
     self, CONTENT_TYPE, Dialog, DialogDirection, DialogIdentity, DialogState,
@@ -106,10 +110,21 @@ fn tool_available(tool: &str, version_flag: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-fn wireshark_available() -> bool {
-    ["text2pcap", "tshark"]
-        .iter()
-        .all(|tool| tool_available(tool, "--version"))
+/// Fail unless the decoder is there and the Lua fixture takes effect, so a missing tool or a script
+/// tshark did not load is reported as itself rather than as an empty dissection. The probe is an idle
+/// document, which Wireshark leaves undissected unless the fixture registered its media type.
+///
+/// The probe goes in a subdirectory of the calling test's own directory: tests run in parallel in one
+/// process, so a directory named by the process id alone is shared, and one test's cleanup deleted
+/// another's probe capture mid-read.
+fn require_wireshark(directory: &Path) {
+    wireshark::require_decoder();
+    let probe = directory.join("probe");
+    std::fs::create_dir_all(&probe).expect("a probe directory");
+    let capture = capture_of(&probe, &notify(&dialog_info::document(ENTITY, 0, &[])));
+    let script = wireshark::script_for_tshark(&lua_script(), &probe);
+    wireshark::require_lua_dissects(&script, &capture, "xml.tag");
+    std::fs::remove_dir_all(&probe).ok();
 }
 
 /// A directory of this test's own, removed by the test that made it.
@@ -117,6 +132,7 @@ fn work_directory(name: &str) -> PathBuf {
     let directory =
         std::env::temp_dir().join(format!("siphon-pbx-dialog-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("a working directory");
+    wireshark::share(&directory);
     directory
 }
 
@@ -139,9 +155,9 @@ struct Dissection {
     verbose: String,
 }
 
-/// Dissect `message` with the media type registered. RFC 5737 addresses, UDP 5060 so the SIP dissector
-/// claims it without being told to.
-fn dissect(directory: &Path, message: &[u8]) -> Dissection {
+/// Write `message` as a one-packet capture. RFC 5737 addresses, UDP 5060 so the SIP dissector claims it
+/// without being told to.
+fn capture_of(directory: &Path, message: &[u8]) -> PathBuf {
     let dump = directory.join("notify.txt");
     let capture = directory.join("notify.pcap");
     std::fs::write(&dump, hex_dump(message)).expect("write the hex dump");
@@ -164,16 +180,26 @@ fn dissect(directory: &Path, message: &[u8]) -> Dissection {
         "text2pcap failed: {}",
         String::from_utf8_lossy(&converted.stderr)
     );
+    // Read by a tshark that may have dropped to `nobody` (see `wireshark::tshark_with_lua`).
+    wireshark::share(directory);
+    wireshark::share(&capture);
+    capture
+}
+
+/// Dissect `message` with the media type registered.
+fn dissect(directory: &Path, message: &[u8]) -> Dissection {
+    let capture = capture_of(directory, message);
+    let script = wireshark::script_for_tshark(&lua_script(), directory);
 
     let field = |name: &str| {
-        let read = Command::new("tshark")
-            .arg("-r")
-            .arg(&capture)
-            .args(["-T", "fields", "-E", "aggregator=|", "-e", name])
-            .arg("-X")
-            .arg(format!("lua_script:{}", lua_script().display()))
-            .output()
-            .expect("run tshark");
+        let read = wireshark::output(
+            wireshark::tshark_with_lua()
+                .arg("-r")
+                .arg(&capture)
+                .args(["-T", "fields", "-E", "aggregator=|", "-e", name])
+                .arg("-X")
+                .arg(format!("lua_script:{}", script.display())),
+        );
         assert!(
             read.status.success(),
             "tshark failed for {name}: {}",
@@ -182,14 +208,14 @@ fn dissect(directory: &Path, message: &[u8]) -> Dissection {
         String::from_utf8_lossy(&read.stdout).trim_end().to_owned()
     };
 
-    let verbose = Command::new("tshark")
-        .arg("-r")
-        .arg(&capture)
-        .arg("-V")
-        .arg("-X")
-        .arg(format!("lua_script:{}", lua_script().display()))
-        .output()
-        .expect("run tshark -V");
+    let verbose = wireshark::output(
+        wireshark::tshark_with_lua()
+            .arg("-r")
+            .arg(&capture)
+            .arg("-V")
+            .arg("-X")
+            .arg(format!("lua_script:{}", script.display())),
+    );
 
     Dissection {
         tags: field("xml.tag"),
@@ -203,8 +229,8 @@ fn dissect(directory: &Path, message: &[u8]) -> Dissection {
 /// Whether an XML parser that is not ours accepts `body`, and which one answered.
 ///
 /// `xmllint` is libxml2 and Python's is expat — two separate implementations, either of which will do.
-/// `None` means neither is on the path, which the caller reports rather than treating as a pass.
-fn well_formed(directory: &Path, body: &str) -> Option<(bool, &'static str)> {
+/// Neither being runnable fails the test: a check that cannot run is not a check that passed.
+fn well_formed(directory: &Path, body: &str) -> (bool, &'static str) {
     let path = directory.join("body.xml");
     std::fs::write(&path, body).expect("write the body");
     if tool_available("xmllint", "--version") {
@@ -213,7 +239,7 @@ fn well_formed(directory: &Path, body: &str) -> Option<(bool, &'static str)> {
             .arg(&path)
             .output()
             .expect("run xmllint");
-        return Some((checked.status.success(), "xmllint (libxml2)"));
+        return (checked.status.success(), "xmllint (libxml2)");
     }
     if tool_available("python3", "--version") {
         let checked = Command::new("python3")
@@ -224,22 +250,20 @@ fn well_formed(directory: &Path, body: &str) -> Option<(bool, &'static str)> {
             .arg(&path)
             .output()
             .expect("run python3");
-        return Some((checked.status.success(), "python3 (expat)"));
+        return (checked.status.success(), "python3 (expat)");
     }
-    None
+    panic!(
+        "neither xmllint nor python3 is runnable, so well-formedness cannot be checked and this test \
+         does not pass without one; install libxml2-utils or python3"
+    )
 }
 
 #[test]
 fn wireshark_reads_back_the_dialog_a_ringing_extension_is_reported_with() {
     let body = dialog_info::document(ENTITY, 7, &[ringing()]);
 
-    if !wireshark_available() {
-        println!(
-            "text2pcap and tshark are not both on the path, so the independent decode was not re-run"
-        );
-        return;
-    }
     let directory = work_directory("ringing");
+    require_wireshark(&directory);
     let read = dissect(&directory, &notify(&body));
 
     // The dissector reached the body at all: without the Lua registration this is empty and every
@@ -342,11 +366,11 @@ fn the_escaped_display_name_means_what_it_stood_for() {
     let body = dialog_info::document(ENTITY, 1, &[dialog]);
     let directory = work_directory("escaping");
 
-    if !tool_available("python3", "--version") {
-        println!("python3 is not on the path, so the entity references were not resolved");
-        std::fs::remove_dir_all(&directory).ok();
-        return;
-    }
+    assert!(
+        tool_available("python3", "--version"),
+        "python3 is not runnable, so the entity references cannot be resolved and this test does not \
+         pass without it; install python3"
+    );
     let path = directory.join("body.xml");
     std::fs::write(&path, &body).expect("write the body");
     let read = Command::new("python3")
@@ -385,18 +409,10 @@ fn an_idle_extension_dissects_as_a_document_with_no_dialog_in_it() {
     let body = dialog_info::document(ENTITY, 8, &[]);
 
     let directory = work_directory("idle");
-    match well_formed(&directory, &body) {
-        Some((accepted, parser)) => {
-            assert!(accepted, "{parser} rejected the idle document");
-        }
-        None => println!("no XML parser on the path, so well-formedness was not re-checked"),
-    }
+    let (accepted, parser) = well_formed(&directory, &body);
+    assert!(accepted, "{parser} rejected the idle document");
 
-    if !wireshark_available() {
-        println!("tshark is not on the path, so the independent decode was not re-run");
-        std::fs::remove_dir_all(&directory).ok();
-        return;
-    }
+    require_wireshark(&directory);
     let read = dissect(&directory, &notify(&body));
     assert!(read.tags.contains("dialog-info"), "tags={:?}", read.tags);
     assert!(
@@ -445,23 +461,14 @@ fn a_malformed_body_is_refused_by_the_parser_even_where_wireshark_cannot_see_it(
     // The control for the controls: the real body must be accepted by the same parser, in this same
     // test, or "the parser refuses the bad ones" would hold just as well for a parser that refuses
     // everything.
-    match well_formed(&directory, &good) {
-        Some((accepted, parser)) => {
-            assert!(accepted, "{parser} rejected the body we actually emit");
-            for (what, body, _) in &cases {
-                let (accepted, parser) =
-                    well_formed(&directory, body).expect("the same parser is still there");
-                assert!(!accepted, "{parser} accepted {what}");
-            }
-        }
-        None => println!("no XML parser on the path, so well-formedness was not re-checked"),
+    let (accepted, parser) = well_formed(&directory, &good);
+    assert!(accepted, "{parser} rejected the body we actually emit");
+    for (what, body, _) in &cases {
+        let (accepted, parser) = well_formed(&directory, body);
+        assert!(!accepted, "{parser} accepted {what}");
     }
 
-    if !wireshark_available() {
-        println!("tshark is not on the path, so the decoder asymmetry was not re-measured");
-        std::fs::remove_dir_all(&directory).ok();
-        return;
-    }
+    require_wireshark(&directory);
 
     // What Wireshark makes of the good body, to compare each malformed one against.
     let sound = dissect(&directory, &notify(&good));

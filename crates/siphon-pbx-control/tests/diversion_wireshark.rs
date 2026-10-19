@@ -10,15 +10,19 @@
 //! back flagged `Unrecognised SIP header` and with nothing in `sip.History-Info`, so a green run on the
 //! real headers means the check can tell the two apart rather than passing on anything at all.
 //!
-//! Without `tshark` and `text2pcap` on the path the dissection cannot run. The byte-level assertions
-//! still do — they are what catches a change to the builder — and the test says on stdout that the
-//! decode was not re-run, rather than quietly reporting success for a check it did not make.
+//! Without `tshark` and `text2pcap` the dissection cannot run, and then the test FAILS, naming the tool
+//! and how to install it (`siphon-pbx-core/tests/support/wireshark.rs`). It used to print a line and
+//! return, which `cargo test` reports as `ok`, so on a machine without Wireshark the decode was never
+//! made and nothing said so.
 
 // Test code unwraps: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "../../siphon-pbx-core/tests/support/wireshark.rs"]
+mod wireshark;
 
 use siphon_pbx_control::diversion::{self, Hop, Received};
 use siphon_pbx_core::trunks::DiversionHeaders;
@@ -109,16 +113,6 @@ fn hex_dump(message: &[u8]) -> String {
         dump.push('\n');
     }
     dump
-}
-
-/// Whether the two tools are on the path.
-fn decoder_available() -> bool {
-    ["text2pcap", "tshark"].iter().all(|tool| {
-        Command::new(tool)
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-    })
 }
 
 /// A directory of this test's own, removed by the test that made it.
@@ -224,12 +218,7 @@ fn wireshark_reads_back_the_history_info_chain_and_the_diversion_a_divert_emits(
         "<sip:201@pbx.example.test>;reason=no-answer;counter=1"
     );
 
-    if !decoder_available() {
-        println!(
-            "text2pcap and tshark are not both on the path, so the independent decode was not re-run"
-        );
-        return;
-    }
+    wireshark::require_decoder();
     let directory = work_directory("first");
     let message = invite(&headers, "sip:+15550188@carrier.example.test");
     let dissected = dissect(
@@ -292,12 +281,7 @@ fn wireshark_reads_back_both_hops_of_a_call_diverted_twice() {
          <sip:+15550100@pbx.example.test>;reason=unconditional;counter=1"
     );
 
-    if !decoder_available() {
-        println!(
-            "text2pcap and tshark are not both on the path, so the independent decode was not re-run"
-        );
-        return;
-    }
+    wireshark::require_decoder();
     let directory = work_directory("second");
     let message = invite(&headers, "sip:+15550199@carrier.example.test");
     let dissected = dissect(&directory, &message, &["sip.History-Info", "sip.Diversion"]);
@@ -345,12 +329,7 @@ fn a_chain_a_peer_wrote_cannot_put_a_route_header_on_the_leg_we_send() {
         },
         DiversionHeaders::Both,
     );
-    if !decoder_available() {
-        println!(
-            "text2pcap and tshark are not both on the path, so the independent decode was not re-run"
-        );
-        return;
-    }
+    wireshark::require_decoder();
     let directory = work_directory("injection");
     let message = invite(&headers, "sip:+15550188@carrier.example.test");
     let dissected = dissect(
@@ -378,12 +357,7 @@ fn a_chain_a_peer_wrote_cannot_put_a_route_header_on_the_leg_we_send() {
 
 #[test]
 fn the_decoder_says_so_when_a_header_name_is_wrong_so_a_pass_on_the_right_one_means_something() {
-    if !decoder_available() {
-        println!(
-            "text2pcap and tshark are not both on the path, so the independent decode was not re-run"
-        );
-        return;
-    }
+    wireshark::require_decoder();
     let directory = work_directory("control");
     // The same message, with `History-Info` misspelt and nothing else changed. If the checks above
     // could pass on any message at all, this one would pass them too.
