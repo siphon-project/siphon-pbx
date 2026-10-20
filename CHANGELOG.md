@@ -298,6 +298,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A changed SIP password works at once.** A phone given a reset password, or a number deleted and
+  created again, was refused for up to five minutes, each attempt counting toward the failed-login ban:
+  siphon-sip cached the old hash and has no way to drop one. The cache is now off, so every digest is
+  checked against the database (one indexed lookup, about 0.13 ms). It also ends two other faults of
+  that cache: two organisations with the same extension number refusing each other's phones, and a
+  deleted extension's old password still registering until its entry ran out.
 - **A handset can merge a call that runs through the PBX on ISC into a conference.** Every leg the PBX
   sends back into the IMS now has the party's own identity in its From (the asserted caller, the served
   user, or the company number; a `tel:` identity written in the IMS domain; a withheld caller anonymous),

@@ -2659,6 +2659,50 @@ if register_phone office.test 201 "not-the-password" 5s; then
   fail "a wrong password registered extension 201"
 fi
 
+step "a changed credential is the one siphon-sip checks at once: a number deleted and created again, then a reset password"
+# Each change is followed straight away by a REGISTER with the new password, with no wait in between: the
+# credential backend used to cache the hash it looked up for five minutes, so the phone an administrator had
+# just given a new password was refused until the entry ran out. Every change comes after a REGISTER that
+# succeeded with the old password, because that success is what filled the cache; and each is followed by
+# the old password being refused, so a 200 cannot come from the old credential still being accepted.
+#
+# The number is derived and kept afterwards rather than deleted: registrations are shared state for the run,
+# and a later step that takes `max + 1` would otherwise inherit this one's binding.
+rotate_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$rotate_extension" ] || fail "no numeric extension to derive a free one from"
+rotate_issue() {
+  local password
+  password="$(api_call POST "/extensions/$rotate_extension/credential" | jq -r .password)"
+  [ -n "$password" ] && [ "$password" != null ] || fail "no credential was issued for extension $rotate_extension"
+  printf '%s' "$password"
+}
+rotate_registers() {
+  register_phone office.test "$rotate_extension" "$1" 10s 5107 || {
+    tail -n 40 "$work/sipp-register-$rotate_extension-5107.log" >&2
+    fail "extension $rotate_extension did not register with $2"
+  }
+}
+rotate_refuses() {
+  if register_phone office.test "$rotate_extension" "$1" 5s 5107; then
+    fail "extension $rotate_extension still registered with $2"
+  fi
+}
+api_call POST /extensions "$(jq -cn --arg number "$rotate_extension" \
+  '{number: $number, name: "Rotated", voicemail: false}')" >/dev/null
+rotate_first="$(rotate_issue)"
+rotate_registers "$rotate_first" "its first password"
+rotate_delete_status="$(office_status_for DELETE "/extensions/$rotate_extension")"
+[ "$rotate_delete_status" = 204 ] || fail "deleting extension $rotate_extension answered $rotate_delete_status"
+api_call POST /extensions "$(jq -cn --arg number "$rotate_extension" \
+  '{number: $number, name: "Rotated", voicemail: false}')" >/dev/null
+rotate_second="$(rotate_issue)"
+rotate_registers "$rotate_second" "the password of the extension created again under its number"
+rotate_refuses "$rotate_first" "the password of the extension that was deleted"
+rotate_third="$(rotate_issue)"
+rotate_registers "$rotate_third" "the password it was just reset to"
+rotate_refuses "$rotate_second" "the password it had before the reset"
+
 step "the phone's registration reaches siphon-pbx and shows for the organisation"
 # siphon-sip's REGISTER script pushes the binding to siphon-pbx over the http extension; the push is
 # asynchronous, so poll until the organisation's API shows extension 201 registered.
@@ -4489,10 +4533,7 @@ step "a ring group keeps one leg per branch, each under its own Call-ID, with wh
 #   202: registered, with a SIPp phone on its port that answers.
 #   203: registered at a port nothing listens on any more, so its branch is cancelled when 202 answers.
 #   204: never registered, so it yields no branch at all and must leave no leg behind.
-# 202 keeps the credential the step above already authenticated, and is NOT issued a fresh one: siphon-sip's
-# database auth backend caches an extension's HA1 for five minutes, so a password rotated now is refused
-# until that entry expires — the new digest is checked against the old hash and the phone gets a second 401.
-# 203 has authenticated nothing in this run, so it has no cached entry and a new credential works at once.
+# 202 keeps the credential the step above already authenticated. 203 is issued one here.
 password_203="$(api_call POST /extensions/203/credential | jq -r .password)"
 [ -n "$password_203" ] && [ "$password_203" != null ] || fail "no credential was issued for extension 203"
 register_phone office.test 202 "$password_202" 30s 5081 || {
@@ -6053,9 +6094,8 @@ step "call pickup: a call ringing at one desk is taken at another, the phone tha
 # and siphon-rtp's own per-leg counters say whether the sound crossed.
 #
 # Two extensions of its own, derived ten clear of the live range and from one read, for the reason the
-# queue step records at length: the steps above both derive *and delete* extensions, so `max + 1` can hand
-# back a number this run has already authenticated with, and siphon-sip's database auth backend caches an
-# extension's HA1 for five minutes keyed on the realm and the user rather than on the row.
+# queue step records: the steps above both derive *and delete* extensions, so `max + 1` can hand back a
+# number this run has already used, whose registration may still be bound at a port nobody listens on.
 pickup_highest="$(api_call GET /extensions |
   jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max end')"
 [ -n "$pickup_highest" ] || fail "no numeric extension to derive free ones from for the pickup"
@@ -6340,12 +6380,11 @@ step "a call queue: the caller waits with hold music, an agent is rung, and the 
 # use, and the registration is the queue's own: a registration is shared state for the whole run, and a
 # second binding on an extension another step rings makes *that* step fork to a port nobody is listening on.
 #
-# **`max + 1` is not enough here, and finding out cost a run.** The steps above that derive an extension
-# also *delete* it, so the number comes free again and `max + 1` hands out one a step earlier in this
-# same run already authenticated with — and siphon-sip's database auth backend caches an extension's
-# HA1 for five minutes, keyed on the realm and the user rather than on the row. So a fresh credential
-# for a recycled number is checked against the deleted extension's hash and the phone gets a second
-# 401, which reads exactly like a product fault. Ten clear of the live range is a number no step has
+# **`max + 1` is not enough here.** The steps above that derive an extension also *delete* it, so the
+# number comes free again and `max + 1` hands out one a step earlier in this same run already registered,
+# whose binding can outlive the extension. (This is also where siphon-sip's credential cache first showed:
+# a recycled number's new password was checked against the deleted extension's hash. That cache is now
+# off, and the credential step near the top proves it.) Ten clear of the live range is a number no step has
 # used, and both are derived from one read so they cannot collide with each other either.
 queue_highest="$(api_call GET /extensions |
   jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max end')"

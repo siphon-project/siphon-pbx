@@ -404,9 +404,30 @@ const REATTACH_GRACE_SECS: u64 = 10;
 const HANDOFF_DEADLINE_MS: u64 = 3_000;
 /// How long siphon-sip waits for the media engine to answer a command.
 const ENGINE_TIMEOUT_MS: u64 = 2_000;
-/// How long the credential backend caches a successful lookup: long enough that a registration storm
-/// does not become a query storm, short enough that a rotated password takes effect promptly.
-const CREDENTIAL_CACHE_TTL_SECS: u64 = 300;
+/// How long the credential backend caches a successful lookup: not at all, so the next digest after a
+/// credential changes is checked against the row that is there now.
+///
+/// It was 300 s, and a credential an administrator changed was refused for up to that long: the cache
+/// holds the hash it looked up, not a verdict, so a phone given a reset password, or a number deleted and
+/// created again, had its new digest checked against the old hash and got 401 after 401, each of them
+/// scored toward the failed-authentication ban. siphon-sip has no way to drop an entry once it is cached
+/// (the cache is built once at start-up and only ever written to), so nothing siphon-pbx does on a change
+/// can shorten it. Any length is the same fault for that long.
+///
+/// Two more reasons a cache here is wrong rather than merely slow. The entry is keyed on the digest
+/// username and hash column but **not the realm**, while every organisation numbers its own extensions:
+/// two organisations' `201` share one entry, and whichever registered first has the other refused until
+/// it expires. And a lookup that finds nothing is not cached but one that finds something is, so a deleted
+/// extension's old password keeps authenticating for the life of its entry.
+///
+/// What it costs is one indexed lookup per digest checked (a REGISTER refresh, a SUBSCRIBE), on the
+/// unique SIP domain and the extension's primary key: 0.13 ms measured with pgbench against this view
+/// over 10,000 extensions in 200 organisations, one connection serially, as siphon-sip holds it (about
+/// 7,600 a second). Ten thousand phones refreshing at the registrar's 60 s floor would be some 170 a
+/// second, a few percent of that one connection. The cache never absorbed a registration storm in
+/// the first place: a storm is many phones, each its own entry, and each a miss on its first REGISTER
+/// whatever the TTL.
+const CREDENTIAL_CACHE_TTL_SECS: u64 = 0;
 
 /// Where siphon-sip finds the http extension's config, which it must to inject the `http` namespace the
 /// REGISTER script pushes registration state through (`siphon-bin` gates the namespace on
@@ -2241,6 +2262,20 @@ mod tests {
         value
             .as_str()
             .unwrap_or_else(|| panic!("{value:?} is not a string"))
+    }
+
+    /// Written against a literal, and the key must be there: siphon-sip's own default is also no cache,
+    /// so an absent key would pass a `0` check by accident and leave the choice to whoever changes that
+    /// default.
+    #[test]
+    fn a_changed_sip_credential_is_checked_on_the_next_digest_because_nothing_caches_it() {
+        let config = rendered();
+        let database = &config["auth"]["database"];
+        assert!(
+            database.get("cache_ttl_secs").is_some(),
+            "the cache length is left to siphon-sip's default: {database:?}"
+        );
+        assert_eq!(database["cache_ttl_secs"].as_u64(), Some(0));
     }
 
     #[test]
