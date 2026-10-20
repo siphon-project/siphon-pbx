@@ -681,6 +681,17 @@ async fn serve(
     // siphon-sip reports that state changing.
     let dialog_presence = Arc::new(siphon_pbx_core::dialog_presence::DialogPresence::default());
     let (stop_live_calls, live_calls_stopping) = watch::channel(false);
+    // Said once at start, because nothing on a call says it: a Teams SBC that names no authority for
+    // Microsoft's certificates rings Teams over TLS that is encrypted and not authenticated, as every
+    // release before 1.15.1's verification did. siphon-sip's bundled roots cannot stand in for it (see
+    // `TeamsConfig::server_ca`), so this is a setting to make, not a default to rely on.
+    if config.teams.is_enabled() && !config.teams.verifies_microsoft() {
+        tracing::warn!(
+            variable = siphon_pbx_core::config::environment::TEAMS_SERVER_CA,
+            "Microsoft Teams proxies' certificates are not verified: name the authority they chain to \
+             (DigiCert Global Root CA, when this release was made) to have siphon-sip check them"
+        );
+    }
     // What places a call an API token asks for, when this process takes calls at all: it needs the
     // control-plane connection the supervisor holds, so the two are built together.
     let mut originate: Option<Arc<dyn siphon_pbx_core::originate::Originate>> = None;

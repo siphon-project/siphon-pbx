@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::actor::CallInput;
 use crate::control::{
     CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture, RingTarget,
-    TeamsCaller, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
+    TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -1031,6 +1031,12 @@ fn looping_play_arguments(path: &str) -> serde_json::Value {
 /// call by siphon-sip, as the host later legs of that call present, and nothing clears it: a ring that
 /// went unanswered would leave the organisation's domain behind for a call out placed afterwards. A
 /// target's own identity is that branch's alone.
+///
+/// **A ring of one Microsoft Teams user alone hunts down Microsoft's proxies**, a sequential dial of one
+/// target per proxy, each of which stops the dial once it has rung the user (see [`teams_target`]). Every
+/// other ring is parallel, one target per person, and a Teams user in it goes through the first proxy only:
+/// a parallel dial has no way to nest a sequence inside one of its targets. See
+/// [`crate::control::TeamsLeg`].
 fn ring_arguments(
     targets: &[RingTarget],
     timeout_ms: u64,
@@ -1039,30 +1045,44 @@ fn ring_arguments(
     when_answered: WhenAnswered,
     caller: CallerOrigin,
 ) -> serde_json::Value {
-    let branches: Vec<serde_json::Value> = targets
-        .iter()
-        .map(|target| match (target, presented) {
-            (RingTarget::Aor(aor), Some(caller)) => serde_json::json!({
-                "aor": aor,
-                "from": caller.uri,
-                "from_display": caller.display,
-            }),
-            (RingTarget::Aor(aor), None) => serde_json::json!({ "aor": aor }),
-            // An IMS line is shown the caller the S-CSCF asserted, which the leg carries; the
-            // organisation's SIP domain means nothing inside the IMS, so `presented` is not applied.
-            (RingTarget::Ims(leg), _) => ims_target(leg),
-            // A Teams user is shown the caller the leg carries, named at the organisation's derived
-            // trunk; the organisation's SIP domain means nothing to Microsoft either. One target per
-            // Teams user, through one proxy: see `TeamsLeg` for why there is no hunt.
-            (RingTarget::Teams(leg), _) => teams_target(leg),
-        })
-        .collect();
+    let (branches, strategy): (Vec<serde_json::Value>, &str) = match targets {
+        [RingTarget::Teams(leg)] => (
+            leg.hops()
+                .into_iter()
+                .map(|hop| teams_target(leg, hop, when_answered, caller))
+                .collect(),
+            "sequential",
+        ),
+        _ => (
+            targets
+                .iter()
+                .map(|target| match (target, presented) {
+                    (RingTarget::Aor(aor), Some(caller)) => serde_json::json!({
+                        "aor": aor,
+                        "from": caller.uri,
+                        "from_display": caller.display,
+                    }),
+                    (RingTarget::Aor(aor), None) => serde_json::json!({ "aor": aor }),
+                    // An IMS line is shown the caller the S-CSCF asserted, which the leg carries; the
+                    // organisation's SIP domain means nothing inside the IMS, so `presented` is not applied.
+                    (RingTarget::Ims(leg), _) => ims_target(leg),
+                    // A Teams user is shown the caller the leg carries, named at the organisation's derived
+                    // trunk; the organisation's SIP domain means nothing to Microsoft either. Through the
+                    // first proxy, in a ring of several people at once.
+                    (RingTarget::Teams(leg), _) => {
+                        teams_target(leg, leg.first_hop(), when_answered, caller)
+                    }
+                })
+                .collect(),
+            "parallel",
+        ),
+    };
     // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring is not
     // truncated to zero.
     let timeout_secs = timeout_ms.div_ceil(1000).max(1);
     let mut arguments = serde_json::json!({
         "targets": branches,
-        "strategy": "parallel",
+        "strategy": strategy,
         "timeout": timeout_secs,
     });
     if let Some(profile) = ring_profile(targets, when_answered, caller) {
@@ -1087,25 +1107,20 @@ fn ring_arguments(
 /// without a profile of its own, and an IMS leg signals an address its media really comes from with plain
 /// RTP, which is the trunk profile's shape.
 ///
-/// A ring that reaches **only Teams users** is dialled with the Teams profile: SDES-SRTP toward Teams with
-/// no source hint on Teams' half, the caller answered in its own transport, and the caller's half hinted
-/// only when the caller is one of our phones behind NAT
-/// ([`siphon_pbx_core::siphon_sip::PHONE_TO_TEAMS_PROFILE`]). A Teams user called by another Teams user
-/// takes [`siphon_pbx_core::siphon_sip::TEAMS_PROFILE`] too: both parties offer SRTP and signal the
-/// address their media leaves. A ring mixing Teams users with anything else is refused before it gets
-/// here (the validator, and the call's actor for a flow published before the binding).
+/// A Teams user is dialled with the Teams profile ([`teams_profile`]), and **names it on its own target**
+/// (siphon-sip 1.15.1's per-target `profile`), so a ring can reach Teams users and desk phones at once: each
+/// leg is anchored with its own target's profile, the phones with this one. A ring that reaches only Teams
+/// users names the Teams profile at the dial as well, so the dial's own profile is never one no leg uses.
+/// Every ring that reaches a Teams user names a profile at the dial, which matters: a connecting dial that
+/// names none refuses targets that mix naming one and naming none.
 fn ring_profile(
     targets: &[RingTarget],
     when_answered: WhenAnswered,
     caller: CallerOrigin,
 ) -> Option<&'static str> {
-    use siphon_pbx_core::siphon_sip::{PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE};
     let all = |kind: fn(&RingTarget) -> bool| !targets.is_empty() && targets.iter().all(kind);
     if all(|target| matches!(target, RingTarget::Teams(_))) {
-        return Some(match caller {
-            CallerOrigin::RegisteredPhone => PHONE_TO_TEAMS_PROFILE,
-            CallerOrigin::Elsewhere => TEAMS_PROFILE,
-        });
+        return Some(teams_profile(caller));
     }
     let only_ims = all(|target| matches!(target, RingTarget::Ims(_)));
     match (only_ims, when_answered) {
@@ -1115,25 +1130,65 @@ fn ring_profile(
     }
 }
 
-/// One way to a Teams user as a `dial` target.
+/// The media profile toward a Microsoft Teams user: SDES-SRTP toward Teams with no source hint on Teams'
+/// half, the caller answered in its own transport, and the caller's half hinted only when the caller is one
+/// of our phones behind NAT ([`siphon_pbx_core::siphon_sip::PHONE_TO_TEAMS_PROFILE`]). A Teams user called
+/// by another Teams user takes [`siphon_pbx_core::siphon_sip::TEAMS_PROFILE`] too: both parties offer SRTP
+/// and signal the address their media leaves.
+fn teams_profile(caller: CallerOrigin) -> &'static str {
+    use siphon_pbx_core::siphon_sip::{PHONE_TO_TEAMS_PROFILE, TEAMS_PROFILE};
+    match caller {
+        CallerOrigin::RegisteredPhone => PHONE_TO_TEAMS_PROFILE,
+        CallerOrigin::Elsewhere => TEAMS_PROFILE,
+    }
+}
+
+/// One way to a Teams user, through one of Microsoft's proxies, as a `dial` target.
 ///
 /// `to` names the Teams user's number as the called party, as a call out names its number: left out,
 /// siphon-sip keeps the caller's own `To` user, which inside Teams would be an extension number of ours.
 /// `contact_host` is the organisation's derived-trunk FQDN, which is how Microsoft finds the customer
 /// tenant the INVITE is for. The caller is presented in `From` and asserted in `P-Asserted-Identity` with
 /// the same URI: the carrier trunk is created with `-ForwardPAI $true`.
-fn teams_target(leg: &TeamsLeg) -> serde_json::Value {
-    let hop = leg.hop();
+///
+/// Four more things, all siphon-sip 1.15.1, all the target's own so the desk phones a ring reaches beside
+/// it keep their defaults:
+///
+/// - `profile`, the Teams profile, whatever the dial names for the phones ([`ring_profile`]).
+/// - `reroute_after_progress: false`: once this proxy has rung the user, the dial ends on whatever comes
+///   next — a busy, a decline, the ring timeout — rather than moving on to the next proxy and ringing them
+///   again. A proxy that never rang them still moves the dial on, which is the failover. A parallel dial
+///   ignores the field; it is sent all the same, because it is a property of every route to a Teams user.
+/// - `offer: "early"` on a **bridging** dial (a ring after a prompt, a queue's offer): such a dial's legs go
+///   out without SDP by default, and Direct Routing "doesn't support Delayed Offer Invite (Invite without
+///   SDP)". A connecting dial's legs already carry the caller's offer, and siphon-sip refuses the argument
+///   on one (`requires_bridge`), so it is not sent there.
+/// - `verify_server: true` when the deployment names the authority Microsoft's certificates chain to, so
+///   the proxy's certificate is checked against its host on the connection opened for the leg.
+fn teams_target(
+    leg: &TeamsLeg,
+    hop: &TeamsHop,
+    when_answered: WhenAnswered,
+    caller: CallerOrigin,
+) -> serde_json::Value {
     let mut target = serde_json::json!({
         "uri": hop.uri,
         "to": hop.uri,
         "next_hop": hop.next_hop,
         "contact_host": leg.contact_host(),
+        "profile": teams_profile(caller),
+        "reroute_after_progress": false,
     });
     if let Some(caller) = leg.presented() {
         target["from"] = serde_json::json!(caller.uri);
         target["from_display"] = serde_json::json!(caller.display);
         target["p_asserted_identity"] = serde_json::json!(caller.uri);
+    }
+    if when_answered != WhenAnswered::ConnectTheWaitingCaller {
+        target["offer"] = serde_json::json!("early");
+    }
+    if leg.verify_server() {
+        target["verify_server"] = serde_json::json!(true);
     }
     target
 }
@@ -2962,22 +3017,53 @@ mod tests {
 
     const TRUNK: &str = "office.sbc.example.test";
 
-    fn teams_user(number: &str) -> RingTarget {
-        RingTarget::Teams(TeamsLeg::new(
-            number,
-            "sip.pstnhub.microsoft.com",
-            5061,
-            TRUNK,
-            PresentedCaller::at("+15550142", "Test Caller", TRUNK),
-        ))
+    /// Microsoft's three proxies, in order.
+    fn microsoft() -> Vec<(String, u16)> {
+        ["sip", "sip2", "sip3"]
+            .map(|name| (format!("{name}.pstnhub.microsoft.com"), 5061))
+            .to_vec()
     }
 
-    /// **A Teams user is rung through one proxy, once**: one target, a telephone number at the proxy, sent
-    /// to it over TLS, presenting the organisation's derived trunk as its Contact host and the caller in
-    /// From and P-Asserted-Identity. Never a second target for the same user: a hunt down a second proxy
-    /// rings the same person again whenever they did not answer.
+    fn teams_leg(number: &str, verify_server: bool) -> RingTarget {
+        RingTarget::Teams(
+            TeamsLeg::new(
+                number,
+                &microsoft(),
+                TRUNK,
+                PresentedCaller::at("+15550142", "Test Caller", TRUNK),
+                verify_server,
+            )
+            .expect("three proxies"),
+        )
+    }
+
+    fn teams_user(number: &str) -> RingTarget {
+        teams_leg(number, false)
+    }
+
+    /// The `dial` target toward `number` through `proxy` (`sip`, `sip2`, `sip3`), as a connecting ring from
+    /// a carrier sends it.
+    fn teams_branch(number: &str, proxy: &str) -> serde_json::Value {
+        serde_json::json!({
+            "uri": format!("sip:{number}@{proxy}.pstnhub.microsoft.com;user=phone"),
+            "to": format!("sip:{number}@{proxy}.pstnhub.microsoft.com;user=phone"),
+            "next_hop": format!("sip:{proxy}.pstnhub.microsoft.com:5061;transport=tls"),
+            "contact_host": TRUNK,
+            "from": "sip:+15550142@office.sbc.example.test",
+            "from_display": "Test Caller",
+            "p_asserted_identity": "sip:+15550142@office.sbc.example.test",
+            "profile": siphon_pbx_core::siphon_sip::TEAMS_PROFILE,
+            "reroute_after_progress": false,
+        })
+    }
+
+    /// **A Teams user rung alone is hunted down Microsoft's proxies in order, and never rung twice**: one
+    /// target per proxy, sequential, each a telephone number at its proxy, sent to it over TLS, presenting
+    /// the organisation's derived trunk as its Contact host and the caller in From and P-Asserted-Identity,
+    /// and each with `reroute_after_progress: false` — so once a proxy has rung the person, a busy or a ring
+    /// timeout ends the ring there rather than ringing them again through the next proxy.
     #[test]
-    fn a_teams_user_is_rung_once_through_one_proxy() {
+    fn a_teams_user_rung_alone_is_hunted_down_microsofts_proxies_without_being_rung_twice() {
         let arguments = ring_arguments(
             &[teams_user("+15550101")],
             20_000,
@@ -2986,28 +3072,38 @@ mod tests {
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
         );
-        assert_eq!(arguments["strategy"], "parallel");
+        assert_eq!(arguments["strategy"], "sequential");
         assert_eq!(
             arguments["targets"],
-            serde_json::json!([{
-                "uri": "sip:+15550101@sip.pstnhub.microsoft.com;user=phone",
-                "to": "sip:+15550101@sip.pstnhub.microsoft.com;user=phone",
-                "next_hop": "sip:sip.pstnhub.microsoft.com:5061;transport=tls",
-                "contact_host": TRUNK,
-                "from": "sip:+15550142@office.sbc.example.test",
-                "from_display": "Test Caller",
-                "p_asserted_identity": "sip:+15550142@office.sbc.example.test",
-            }])
+            serde_json::json!([
+                teams_branch("+15550101", "sip"),
+                teams_branch("+15550101", "sip2"),
+                teams_branch("+15550101", "sip3"),
+            ])
         );
         assert_eq!(
             arguments["profile"],
             siphon_pbx_core::siphon_sip::TEAMS_PROFILE
         );
+        // A connecting dial's legs carry the caller's own offer; siphon-sip refuses `offer` on one.
+        assert!(arguments.get("offer").is_none());
+        // Nothing asks for verification unless the deployment named Microsoft's authority.
+        assert!(
+            arguments["targets"]
+                .as_array()
+                .expect("targets")
+                .iter()
+                .all(
+                    |target| target.get("verify_server").is_none() && target.get("offer").is_none()
+                ),
+            "{arguments}"
+        );
     }
 
-    /// Several Teams users at once are rung in parallel, one target each.
+    /// Several Teams users at once are rung in parallel, each through the first proxy alone: a parallel
+    /// dial cannot nest a hunt inside one of its targets.
     #[test]
-    fn several_teams_users_are_rung_at_once_one_target_each() {
+    fn several_teams_users_are_rung_at_once_each_through_the_first_proxy() {
         let arguments = ring_arguments(
             &[teams_user("+15550101"), teams_user("+15550102")],
             20_000,
@@ -3017,19 +3113,178 @@ mod tests {
             CallerOrigin::Elsewhere,
         );
         assert_eq!(arguments["strategy"], "parallel");
-        let uris: Vec<&str> = arguments["targets"]
-            .as_array()
-            .expect("targets")
-            .iter()
-            .filter_map(|target| target["uri"].as_str())
-            .collect();
         assert_eq!(
-            uris,
+            arguments["targets"],
+            serde_json::json!([
+                teams_branch("+15550101", "sip"),
+                teams_branch("+15550102", "sip"),
+            ])
+        );
+    }
+
+    /// **A ring can reach a Teams user and a desk phone at once**: one parallel dial, the phone under the
+    /// dial's phone profile and the Teams user under the Teams profile named on its own target. The control
+    /// is the phone's own target, which names no profile and so takes the dial's.
+    #[test]
+    fn a_ring_of_a_teams_user_and_a_phone_is_one_dial_each_target_with_its_own_profile() {
+        use siphon_pbx_core::siphon_sip::{PHONE_PROFILE, PHONE_TO_TEAMS_PROFILE};
+        for (caller, teams) in [
+            (
+                CallerOrigin::Elsewhere,
+                siphon_pbx_core::siphon_sip::TEAMS_PROFILE,
+            ),
+            (CallerOrigin::RegisteredPhone, PHONE_TO_TEAMS_PROFILE),
+        ] {
+            let arguments = ring_arguments(
+                &[aor("sip:202@office.test"), teams_user("+15550101")],
+                20_000,
+                &[],
+                None,
+                WhenAnswered::ConnectTheWaitingCaller,
+                caller,
+            );
+            assert_eq!(arguments["strategy"], "parallel");
+            assert_eq!(arguments["profile"], PHONE_PROFILE);
+            let targets = arguments["targets"].as_array().expect("targets");
+            assert_eq!(targets.len(), 2, "{arguments}");
+            assert_eq!(
+                targets[0],
+                serde_json::json!({"aor": "sip:202@office.test"})
+            );
+            assert_eq!(targets[1]["profile"], teams, "{arguments}");
+            assert_eq!(
+                targets[1]["uri"],
+                "sip:+15550101@sip.pstnhub.microsoft.com;user=phone"
+            );
+        }
+    }
+
+    /// **A bridging dial offers Teams early, and only Teams**: a ring after a prompt and a queue's offer
+    /// both send `offer: "early"` on every Teams target, because Direct Routing takes no INVITE without
+    /// SDP, while the desk phone beside it keeps the delayed default and the dial itself names none. The
+    /// control is the same ring for a caller still waiting, a connecting dial, which offers nothing.
+    #[test]
+    fn a_bridging_dial_offers_every_teams_target_early_and_leaves_the_phones_alone() {
+        for when in [
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+            WhenAnswered::BridgeWithoutARingback,
+        ] {
+            let alone = ring_arguments(
+                &[teams_user("+15550101")],
+                20_000,
+                &[],
+                None,
+                when,
+                CallerOrigin::Elsewhere,
+            );
+            let offers: Vec<&serde_json::Value> = alone["targets"]
+                .as_array()
+                .expect("targets")
+                .iter()
+                .map(|target| &target["offer"])
+                .collect();
+            assert_eq!(offers, [&serde_json::json!("early"); 3], "{alone}");
+            assert_eq!(alone["on_answer"], "bridge");
+            let mixed = ring_arguments(
+                &[aor("sip:202@office.test"), teams_user("+15550101")],
+                20_000,
+                &[],
+                None,
+                when,
+                CallerOrigin::Elsewhere,
+            );
+            assert!(mixed.get("offer").is_none(), "{mixed}");
+            assert!(mixed["targets"][0].get("offer").is_none(), "{mixed}");
+            assert_eq!(mixed["targets"][1]["offer"], "early", "{mixed}");
+        }
+        let connecting = ring_arguments(
+            &[aor("sip:202@office.test"), teams_user("+15550101")],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
+        );
+        assert!(
+            connecting["targets"]
+                .as_array()
+                .expect("targets")
+                .iter()
+                .all(|target| target.get("offer").is_none()),
+            "{connecting}"
+        );
+    }
+
+    /// **A deployment that names Microsoft's authority has each Teams target verified**, and the desk phone
+    /// beside it is left to siphon-sip's default.
+    #[test]
+    fn a_verifying_deployment_asks_for_the_proxys_certificate_to_be_checked_on_teams_targets_alone()
+    {
+        let arguments = ring_arguments(
+            &[aor("sip:202@office.test"), teams_leg("+15550101", true)],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
+        );
+        assert!(arguments["targets"][0].get("verify_server").is_none());
+        assert_eq!(arguments["targets"][1]["verify_server"], true);
+        let alone = ring_arguments(
+            &[teams_leg("+15550101", true)],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::Elsewhere,
+        );
+        assert!(
+            alone["targets"]
+                .as_array()
+                .expect("targets")
+                .iter()
+                .all(|target| target["verify_server"] == true),
+            "{alone}"
+        );
+    }
+
+    /// The names a branch of a Teams user can be reported by are its Request-URI through each proxy, so a
+    /// branch that went through `sip2` is still traced to the extension it rang.
+    #[test]
+    fn a_teams_users_branch_is_known_by_its_request_uri_through_every_proxy() {
+        let target = teams_user("+15550101");
+        assert_eq!(
+            target.keys(),
             [
                 "sip:+15550101@sip.pstnhub.microsoft.com;user=phone",
-                "sip:+15550102@sip.pstnhub.microsoft.com;user=phone"
+                "sip:+15550101@sip2.pstnhub.microsoft.com;user=phone",
+                "sip:+15550101@sip3.pstnhub.microsoft.com;user=phone",
             ]
         );
+        assert_eq!(target.key(), target.keys()[0]);
+        assert!(TeamsLeg::new("+15550101", &[], TRUNK, None, false).is_none());
+    }
+
+    /// siphon-sip's `caller_relaying` refusal (1.15.1, `dial_bridge.rs`), word for word as the control
+    /// client hands it over, is told from every other `invalid_state`; the control is another
+    /// `invalid_state` of the same verb, which is not.
+    #[test]
+    fn an_early_offer_refusal_is_told_from_siphon_sips_own_words() {
+        let relaying = verb_error(ControlError::Command {
+            code: ControlErrorCode::InvalidState,
+            message:
+                "offer \"early\" needs the caller on a media session of its own, and this caller's \
+                      relays to another party since an earlier bridge — dial with offer \"delayed\""
+                    .to_owned(),
+        });
+        assert!(relaying.is_an_early_offer_refusal(), "{relaying:?}");
+        let dialling = verb_error(ControlError::Command {
+            code: ControlErrorCode::InvalidState,
+            message: "the caller already has phones ringing for it — cancel_dial them or wait for \
+                      DialAnswered / DialFailed"
+                .to_owned(),
+        });
+        assert!(!dialling.is_an_early_offer_refusal(), "{dialling:?}");
     }
 
     /// The Teams ring's profile follows the caller: our phone behind NAT takes the hinted one, anybody

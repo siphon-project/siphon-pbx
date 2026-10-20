@@ -299,33 +299,43 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
 - **A call to Teams.** An extension bound to a Teams user rings Teams and only Teams:
   `sip:+E164@<proxy>;user=phone`, sent to the proxy over TLS with the SBC certificate as the client
   certificate, the derived trunk in the Contact, the caller in `From` and `P-Asserted-Identity` at that
-  host. **A ring goes through the first configured proxy only**, one target per Teams user, never a hunt
-  down `sip2` and `sip3`: siphon-sip's sequential `dial` moves on whenever a target ends unanswered, so a
-  hunt would ring a Teams user again after they did not pick up or were busy. `sip.pstnhub.microsoft.com`
-  routes to Microsoft's nearest healthy region and redirects on a regional failure, so that is the failover
-  this release has. Failover beyond Microsoft's own DNS waits on siphon-sip: a `dial` target
-  `reroute_after_progress` (which a `route` target has) has been asked for upstream. All three proxies stay
-  the probed `teams` gateway group.
+  host, under the Teams profile named on that target alone (siphon-sip 1.15.1's per-target `profile`).
+- **Failover without ringing anyone twice.** A ring of one Teams user alone is a sequential `dial` down
+  `sip`, `sip2` and `sip3`, each target with `reroute_after_progress: false`: a proxy that never rang the
+  user (no connection, a failure before any `101`-`199`, a `503` with `Retry-After`) moves the dial on, and
+  one that rang them ends it on whatever comes next, a busy or the ring timeout included, so nobody is rung
+  again through the next proxy after they did not pick up. A proxy that accepts the INVITE and then says
+  nothing costs a whole ring timeout before the next is tried. **A ring of several people at once takes the
+  first proxy for each Teams user in it**: it is a parallel `dial`, and a parallel dial cannot nest a hunt
+  inside one of its targets. `sip.pstnhub.microsoft.com` routes to Microsoft's nearest healthy region, so
+  that is still failover, only Microsoft's. All three proxies stay the probed `teams` gateway group.
+- **Early offer.** A ring after a prompt, a queue's offer and a divert after one are bridging dials, whose
+  legs go out with no SDP by default; Direct Routing takes no INVITE without one, so every Teams target of
+  such a dial carries `offer: "early"` and the engine offers the caller's media under the Teams profile. A
+  connecting dial's legs already carry the caller's offer, and the desk phones of a mixed ring keep the
+  default. A caller whose media relays to another party since an earlier bridge cannot be offered early
+  (`caller_relaying`); the ring fails, takes its unavailable port, and says why in an error.
 - **A queue offers a Teams-bound agent the caller in Teams**, through the same target selection and media
   profile as a ring, and counts such an agent as reachable although no phone of theirs is registered here
   (Teams presence is not read; a busy Teams user declines and is rested like a busy phone).
-- **A ring cannot reach Teams and a phone at once.** One `dial` names one media profile for every leg, and
-  the two need different ones, so the validator refuses such a ring group (`mixed_teams_ring`) and tells the
-  administrator to split it into two ring blocks. A per-target profile on `dial` has been asked of
-  siphon-sip. A flow published before one of its extensions was bound reaches such a ring on a live call;
-  it is refused there too, taking the ring's unavailable port with an error, rather than ringing only some
-  of the people it names.
-- **Nor can one queue offer.** A ring-all queue offers every free agent of a priority tier at once, so one
-  whose tier holds Teams users and phones is refused at publish (`mixed_teams_queue`); the other strategies
-  offer one agent at a time and never mix. Who is free and who is logged in is only known on the call, so
-  every member of a tier counts. A queue or a binding changed after the flow was published reaches it live:
-  the offer is refused with an error, the queue rests those agents and offers again, and the caller hears
-  the hold music until the queue's maximum wait sends them out by its failover route.
+- **A ring reaches Teams and phones at once.** Each Teams target names its own media profile beside the
+  dial's phone profile, so a ring group, or a ring-all queue tier, of Teams users and phones is one dial
+  that rings both.
 - **What Teams is trusted by.** The source networks, and nothing else: siphon-sip's `verify_client` is one
   setting for every TLS listener, so Microsoft's client certificate cannot be required on the Teams
   listener alone without requiring one of every phone behind the TLS proxy. Asked of siphon-sip as a
-  per-listener setting. siphon-sip does not verify a server certificate on its own outbound TLS either, so
-  the proxies' certificates are not checked.
+  per-listener setting.
+- **Microsoft's certificates are verified once the deployment names what they chain to.**
+  `SIPHON_PBX_TEAMS_SERVER_CA` is a PEM bundle, rendered as siphon-sip's `tls.server_ca`; set, every Teams
+  target and every Teams gateway destination carries `verify_server: true`, so the dial and the OPTIONS probe
+  both check the chain against that bundle and the proxy's host as a SIP domain, exactly (RFC 5922 §7, no
+  wildcards; Microsoft's certificate names `sip`, `sip2` and `sip3.pstnhub.microsoft.com` outright). The
+  bundle replaces siphon-sip's bundled roots, but only the Teams legs and probes are verified, so nothing else
+  is checked against it. It is not on by default because those bundled roots will not do: on 2026-10-20
+  Microsoft's proxies chained to `DigiCert Global Root CA`, which the Mozilla set siphon-sip 1.15.1 bundles no
+  longer carries, so a default of verification would refuse every call. The bundle has to hold whatever root
+  Microsoft's chain ends at when it is deployed, and be updated if Microsoft moves to another. Unset, the
+  connection is encrypted and not authenticated, as before, and siphon-pbx says so once at start.
 - **Known limits.**
   - Transfers: a REFER from a Teams leg is declined `603` at once.
   - Pickup from Teams: a Teams user may dial the organisation's feature codes, but a Pick up block reached

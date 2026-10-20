@@ -1132,12 +1132,13 @@ fn greeting_then_group_flow() -> Arc<Flow> {
 
 // ── ringing Microsoft Teams users ──────────────────────────────────────────────────────────────────
 
-/// **A ring of Teams users publishes and runs as any ring group does, and one that mixes a Teams user
-/// with a phone is refused.** The simulator does not care how a ring is placed — it asks the scenario who
+/// **A ring of Teams users publishes and runs as any ring group does, and so does one that mixes a Teams
+/// user with a phone.** The simulator does not care how a ring is placed — it asks the scenario who
 /// answers — so what is proven here is that a Teams-only group is the ordinary ring it looks like, every
-/// port included, and that the validator the simulate route reports beside it refuses the mixed one.
+/// port included, and that the validator the simulate route reports beside it publishes the mixed one too:
+/// one dial rings both, each leg with its own media profile.
 #[test]
-fn a_ring_of_teams_users_publishes_and_rings_while_a_mixed_one_is_refused() {
+fn a_ring_of_teams_users_publishes_and_rings_and_so_does_a_mixed_one() {
     let teams = directory().with_teams_line("203").with_teams_line("204");
     // The Teams-only group, against a directory where both members ring Teams.
     let flow = greeting_then_group_flow();
@@ -1165,14 +1166,22 @@ fn a_ring_of_teams_users_publishes_and_rings_while_a_mixed_one_is_refused() {
             ),
         }
     }
-    // The same group with only 203 bound: a Teams user and a phone in one ring.
-    let mixed = validate(&flow, &directory().with_teams_line("203"));
+    // The same group with only 203 bound: a Teams user and a phone in one ring, which publishes and rings
+    // whoever answers.
+    let bound = directory().with_teams_line("203");
+    assert_eq!(validate(&flow, &bound).issues, vec![]);
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("203", phone(PhoneState::Available, None)),
+            ("204", phone(PhoneState::Available, Some(6_000))),
+        ],
+    );
     assert_eq!(
-        mixed
-            .with_code(IssueCode::MixedTeamsRing)
-            .map(|issue| (issue.severity, issue.node.clone()))
-            .collect::<Vec<_>>(),
-        vec![(Severity::Error, Some(NodeId::from("sales")))]
+        run_with(Arc::clone(&flow), &bound, &scenario).outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
     );
     // And a phones-only group, the directory with no Teams user at all, is untouched.
     assert_eq!(validate(&flow, &directory()).issues, vec![]);

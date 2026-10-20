@@ -337,6 +337,10 @@ pub fn teams_sbc(namespace: &Namespace, teams: &TeamsConfig) -> Option<TeamsSbc>
             .iter()
             .map(ToString::to_string)
             .collect(),
+        server_ca: teams
+            .server_ca
+            .as_ref()
+            .map(|bundle| bundle.display().to_string()),
     })
 }
 
@@ -719,11 +723,31 @@ mod tests {
                     "52.120.0.0/14".to_owned(),
                     "2603:1063:400::/40".to_owned(),
                 ],
+                server_ca: None,
             }),
             ..rendered_telephony()
         })
         .expect("render");
         assert_eq!(written, expected);
+    }
+
+    /// The authority Microsoft's certificates chain to reaches the rendered SBC as the path given, and an SBC
+    /// that names none renders none.
+    #[test]
+    fn the_authority_microsofts_certificates_chain_to_is_rendered_as_named() {
+        let namespace = Namespace::from_environment();
+        let verifying = TeamsConfig {
+            server_ca: Some(std::path::PathBuf::from("/etc/siphon/teams/microsoft.pem")),
+            ..teams_config()
+        };
+        assert_eq!(
+            teams_sbc(&namespace, &verifying).and_then(|sbc| sbc.server_ca),
+            Some("/etc/siphon/teams/microsoft.pem".to_owned())
+        );
+        assert_eq!(
+            teams_sbc(&namespace, &teams_config()).map(|sbc| sbc.server_ca),
+            Some(None)
+        );
     }
 
     #[test]

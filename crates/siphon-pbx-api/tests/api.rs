@@ -127,10 +127,17 @@ impl App {
 
     /// The same browser, at a server that is a Teams SBC for `fqdn` with Microsoft's own proxies.
     fn as_a_teams_sbc(&self, fqdn: &str) -> Self {
+        self.as_a_teams_sbc_verifying(fqdn, None)
+    }
+
+    /// The same browser, at a Teams SBC for `fqdn` that verifies Microsoft's certificates against the
+    /// authorities in `server_ca`, when it names one.
+    fn as_a_teams_sbc_verifying(&self, fqdn: &str, server_ca: Option<&str>) -> Self {
         let state = AppState {
             teams: Arc::new(siphon_pbx_core::config::TeamsConfig {
                 sbc_fqdn: Some(fqdn.to_owned()),
                 certificate_dir: Some(std::path::PathBuf::from("/etc/siphon/teams")),
+                server_ca: server_ca.map(std::path::PathBuf::from),
                 ..siphon_pbx_core::config::TeamsConfig::default()
             }),
             ..self.state.clone()
@@ -8625,10 +8632,35 @@ async fn a_teams_sbc_serves_microsofts_proxies_as_a_probed_group_beside_the_trun
         json!({
             "version": "1",
             "gateways": [
-                trunk_row,
+                trunk_row.clone(),
                 teams_row("sip.pstnhub.microsoft.com", 1),
                 teams_row("sip2.pstnhub.microsoft.com", 2),
                 teams_row("sip3.pstnhub.microsoft.com", 3),
+            ]
+        })
+    );
+    // An SBC that names the authority Microsoft's certificates chain to has each proxy verified, probe and
+    // all; the trunk's row is untouched, so verification is turned on for Microsoft and nobody else.
+    let mut verifying = without
+        .as_a_teams_sbc_verifying("sbc.example.com", Some("/etc/siphon/teams/microsoft.pem"));
+    let served = verifying
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let verified_row = |host: &str, priority: u32| {
+        let mut row = teams_row(host, priority);
+        row["verify_server"] = json!(true);
+        row
+    };
+    assert_eq!(
+        served.body,
+        json!({
+            "version": "1",
+            "gateways": [
+                trunk_row,
+                verified_row("sip.pstnhub.microsoft.com", 1),
+                verified_row("sip2.pstnhub.microsoft.com", 2),
+                verified_row("sip3.pstnhub.microsoft.com", 3),
             ]
         })
     );

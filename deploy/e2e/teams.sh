@@ -9,12 +9,14 @@
 #
 #   the OPTIONS probe            siphon-sip's probe reaches Microsoft's proxy over TLS presenting the SBC's
 #                                  own certificate (the fake refuses a connection without one), From the
-#                                  base FQDN
+#                                  base FQDN, and VERIFYING the proxy's (SIPHON_PBX_TEAMS_SERVER_CA is the
+#                                  test authority): the second proxy, whose certificate names another host,
+#                                  is refused at the handshake while the first and third are reached
 #   the Teams listener           a TLS client verifying against the test authority completes a handshake
 #                                  for the derived trunk and for the base, and gets 200 to its OPTIONS; for
 #                                  a name the certificate does not cover it cannot
-#   a mixed ring                 refused at publish through the API with mixed_teams_ring, where a ring
-#                                  group of Teams users alone and one of phones alone both validate
+#   a mixed ring                 a ring group of a Teams user and a phone validates through the API, as one
+#                                  of Teams users alone and one of phones alone do
 #   a Teams user calls a         the phone rings and answers; every Contact the Teams user is shown (18x
 #     colleague                    and 2xx) names the derived trunk; the call's record names the bound
 #                                  extension as the caller; the engine accepts the Teams user's SRTP
@@ -29,7 +31,14 @@
 #                                  presented the SBC certificate; SRTP both ways, transcrypted from and to
 #                                  the carrier's plain RTP
 #   a queue with a Teams agent   the offer reaches the fake proxy as the Teams user, never the agent's
-#                                  desk address, and the call is recorded as answered by that agent
+#                                  desk address, OFFERED EARLY (its INVITE carries RTP/SAVP with a=crypto),
+#                                  and the call is recorded as answered by that agent
+#   a ring after a prompt to a   the first proxy rings the user and is declined 486: its INVITE carried an
+#     Teams user who declines      early SRTP offer, and NO later proxy got an INVITE for that user, so they
+#                                  were not rung again (the caller's own scenario fails on a bridge too)
+#   a ring after a prompt that   the first proxy refuses 503 before ringing, the second's certificate fails
+#     fails over                   verification, the third rings, answers and is bridged: failover works,
+#                                  which is the positive control for the line above
 #   an unknown derived trunk     404
 #   an unbound Teams number      404, and the carrier sees nothing (the positive control is the call out)
 #   a source outside Microsoft's no final response at all: the same INVITE that rings the colleague is a
@@ -37,8 +46,9 @@
 #
 # What it does NOT prove, and cannot: that Microsoft's own INVITE names the derived trunk as its
 # Request-URI host, that Microsoft accepts this certificate or this SDP, or how Microsoft's proxies fail
-# over. Those are for a trial tenant. And siphon-sip verifies no server certificate on its own outbound TLS,
-# so the fake proxy's certificate is accepted whatever it is; only the client side is proven.
+# over. Those are for a trial tenant. Verification is proven against an IP-literal proxy (an iPAddress
+# subjectAltName), not against a name, and against the test authority, not the root Microsoft's real chain
+# ends at.
 #
 # Needs Docker with Compose 2.24 or newer, curl, jq and openssl. Everything is published on loopback.
 # SIPHON_PBX_E2E_PROJECT names the compose project and the image it builds (siphon-pbx-teams-e2e unless
@@ -80,7 +90,11 @@ export SIPHON_PBX_PUBLIC_URL=http://pbx.test:8080
 export SIPHON_PBX_TEAMS_SBC_FQDN="$base"
 export SIPHON_PBX_TEAMS_PORT="$teams_port"
 export SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS="$microsoft_address/32"
-export SIPHON_PBX_TEAMS_PROXIES="$microsoft_address:$proxy_port"
+# Three proxies, as Microsoft has: the first and third present a certificate naming the address they are
+# reached at, the second one naming another host, so a verifying SBC must refuse it.
+second_proxy_port=$((proxy_port + 1))
+third_proxy_port=$((proxy_port + 2))
+export SIPHON_PBX_TEAMS_PROXIES="$microsoft_address:$proxy_port,$microsoft_address:$second_proxy_port,$microsoft_address:$third_proxy_port"
 port=""
 
 work="$(mktemp -d)"
@@ -90,6 +104,8 @@ mkdir "$work/scenarios" "$work/teams" "$work/fake" "$work/out"
 chmod 755 "$work" "$work/teams" "$work/fake"
 chmod 777 "$work/out"
 export SIPHON_PBX_TEAMS_CERTIFICATE_DIR="$work/teams"
+# The test authority, inside the certificate directory because that is what is mounted into siphon-sip.
+export SIPHON_PBX_TEAMS_SERVER_CA="$work/teams/microsoft-authority.pem"
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
   -f "$deploy/docker-compose.teams.yml")
 # The image goes by the project's name, for every service built here: image_override.py reads which those
@@ -118,7 +134,8 @@ finish() {
   if [ -n "${proxy_container:-}" ]; then
     docker logs "$proxy_container" >"$work/fake-proxy.log" 2>&1 || true
   fi
-  for container in "${proxy_container:-}" "${phone_container:-}" "${carrier_container:-}"; do
+  for container in "${proxy_container:-}" "${second_proxy_container:-}" "${third_proxy_container:-}" \
+    "${phone_container:-}" "${carrier_container:-}"; do
     [ -n "$container" ] && docker rm --force "$container" >/dev/null 2>&1
   done
   if [ "$status" -ne 0 ]; then
@@ -219,9 +236,11 @@ result() { jq -c "$2" "$work/out/$1.json"; }
 #
 # Nothing logged yet is `null`, said outright: `jq -s` over a file that is not there prints `null` and then
 # fails, so a fallback after it would print a second one and the answer would read as something.
-proxy_log() {
-  if [ -s "$work/out/proxy.jsonl" ]; then
-    jq -s -c "$1" "$work/out/proxy.jsonl"
+proxy_log() { proxy_log_of proxy "$1"; }
+# proxy_log_of <log name> <filter>: the same for one of the other proxies (proxy2, proxy3).
+proxy_log_of() {
+  if [ -s "$work/out/$1.jsonl" ]; then
+    jq -s -c "$2" "$work/out/$1.jsonl"
   else
     printf 'null'
   fi
@@ -251,7 +270,11 @@ certificate() { # <name> <common name> <subjectAltName>
     -CAcreateserial -out "$work/fake/$1.pem" -days 2 -extfile "$work/fake/$1.ext" 2>/dev/null
 }
 certificate sbc "$base" "DNS:$base,DNS:*.$base"
-certificate microsoft fake-microsoft.example.test "DNS:fake-microsoft.example.test"
+# The proxy's certificate names the address it is reached at, which is what a verifying SBC checks an
+# IP-literal next hop against (RFC 5922 section 7); the second proxy's names another host and nothing else.
+certificate microsoft fake-microsoft.example.test "DNS:fake-microsoft.example.test,IP:$microsoft_address"
+certificate elsewhere fake-elsewhere.example.test "DNS:fake-elsewhere.example.test"
+cp "$work/fake/ca.pem" "$work/teams/microsoft-authority.pem"
 cp "$work/fake/sbc.pem" "$work/teams/fullchain.pem"
 openssl x509 -in "$work/fake/ca.pem" >>"$work/teams/fullchain.pem"
 cp "$work/fake/sbc.key" "$work/teams/privkey.pem"
@@ -286,14 +309,24 @@ compose run --rm --no-deps telephony-ready || fail "the telephony stack did not 
 published="$(compose port telephony-net 8080)"
 port="${published##*:}"
 
-step "the fake Microsoft proxy, requiring a client certificate from the test authority"
+step "the fake Microsoft proxies, requiring a client certificate from the test authority"
 # Labelled into the compose project, so a run that is killed before its trap leaves no proxy behind that
 # `compose down --remove-orphans` (and so teardown.sh) cannot find.
 proxy_container="$(docker run --detach $(in_the_stack) \
   --label "com.docker.compose.project=$project" --label com.docker.compose.service=teams-fake --volume "$here:/e2e:ro" --volume "$work/fake:/fake:ro" \
   --volume "$work/out:/out" "$python_image" \
   python /e2e/teams_fake.py serve --listen "$microsoft_address:$proxy_port" --log /out/proxy.jsonl \
-  --talk 4 --ca /fake/ca.pem --cert /fake/microsoft.pem --key /fake/microsoft.key)"
+  --talk 4 --ca /fake/ca.pem --cert /fake/microsoft.pem --key /fake/microsoft.key \
+  --busy +15550103 --refuse +15550104)"
+fake_proxy() { # <log name> <port> <certificate name>
+  docker run --detach $(in_the_stack) \
+    --label "com.docker.compose.project=$project" --label com.docker.compose.service=teams-fake \
+    --volume "$here:/e2e:ro" --volume "$work/fake:/fake:ro" --volume "$work/out:/out" "$python_image" \
+    python /e2e/teams_fake.py serve --listen "$microsoft_address:$2" --log "/out/$1.jsonl" \
+    --talk 4 --ca /fake/ca.pem --cert "/fake/$3.pem" --key "/fake/$3.key"
+}
+second_proxy_container="$(fake_proxy proxy2 "$second_proxy_port" elsewhere)"
+third_proxy_container="$(fake_proxy proxy3 "$third_proxy_port" microsoft)"
 
 step "an organisation as the derived trunk $derived, 201 bound to the Teams user +15550101"
 code=""
@@ -313,11 +346,12 @@ link="$(operator_call POST "/operator/organisations/$organisation/invite" \
 api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
   organisation: {name: "Example Office", time_zone: "Europe/Amsterdam"},
   administrator: {name: "Alex Morgan", password: "correct horse battery staple"},
-  extensions: {first: "201", count: 3, names: ["Alex Morgan", "Sam Carter", "Reception"]}}}')" >/dev/null
+  extensions: {first: "201", count: 4, names: ["Alex Morgan", "Sam Carter", "Reception", "Lee Park"]}}}')" >/dev/null
 operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
 psql_stack "UPDATE tenants SET teams_label = 'office' WHERE id = '$organisation'" >/dev/null
 psql_stack "INSERT INTO teams_lines (tenant_id, extension_number, number)
-  VALUES ('$organisation', '201', '+15550101')" >/dev/null
+  VALUES ('$organisation', '201', '+15550101'), ('$organisation', '203', '+15550103'),
+         ('$organisation', '204', '+15550104')" >/dev/null
 api_call PUT /organisation/dialling-plan \
   '{"plan":{"country_code":"1","national_prefix":"1","international_prefix":"011"}}' >/dev/null
 carrier_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stack_address" '{name: "Loopback carrier",
@@ -379,7 +413,7 @@ docker run --rm $(in_the_stack) --volume "$here:/e2e:ro" --volume "$work/fake:/f
 [[ "$(result options-other .handshake)" == \"refused* ]] ||
   fail "a name the SBC certificate does not cover was verified: $(result options-other .)"
 
-step "a ring of a Teams user and a phone is refused at publish; Teams users alone and phones alone validate"
+step "a ring of a Teams user and a phone validates, as Teams users alone and phones alone do"
 group() { jq -cn --arg name "$1" --argjson members "$2" '{
   name: $name,
   nodes: [
@@ -394,10 +428,11 @@ group() { jq -cn --arg name "$1" --argjson members "$2" '{
     {from: "group", port: "busy", to: "bye"},
     {from: "group", port: "unavailable", to: "bye"}
   ]}'; }
-mixed="$(draft_issues "$(group Mixed '["201", "202"]')")"
-jq -e 'map(select(.code == "mixed_teams_ring" and .severity == "error" and .node == "group")) | length == 1' \
-  <<<"$mixed" >/dev/null || fail "a ring of a Teams user and a phone was not refused: $mixed"
-for members in '["201"]' '["202", "203"]'; do
+# The control that the validator is reading these drafts at all: a member that does not exist is refused.
+unknown="$(draft_issues "$(group Unknown '["201", "299"]')")"
+jq -e 'map(select(.severity == "error" and .node == "group")) | length >= 1' <<<"$unknown" >/dev/null ||
+  fail "a ring naming an extension that does not exist was not refused: $unknown"
+for members in '["201", "202"]' '["201", "203"]' '["202"]'; do
   # A flow's name is unique in its organisation, so each draft is named by its members.
   issues="$(draft_issues "$(group "Group $members" "$members")")"
   [ "$issues" = "[]" ] || fail "the ring group $members does not validate: $issues"
@@ -582,18 +617,89 @@ offer="$(proxy_log "[.[] | select(.event == \"request\" and .method == \"INVITE\
 jq -e --arg proxy "$microsoft_address" --arg host "$derived" --arg port "$teams_port" \
   '.uri == ("sip:+15550101@" + $proxy + ";user=phone") and (.contact | contains($host + ":" + $port))' \
   <<<"$offer" >/dev/null || fail "the queue's offer to the Teams agent was $offer"
-# The caller was answered for the hold music, so the agent is rung by a bridging dial, and that INVITE
-# carries no offer of its own: Teams offers in its 200 and the answer rides the ACK (RFC 3264 late offer).
-# Which is a thing to confirm Microsoft accepts on a trial tenant; what is asserted here is that the media
-# negotiated with Teams is still SDES-SRTP.
-offer_call_id="$(jq -r .call_id <<<"$offer")"
-answer="$(proxy_log "[.[] | select(.event == \"request\" and .method == \"ACK\"
-  and .call_id == \"$offer_call_id\" and .sdp != null)][0].sdp")"
-jq -e '.transport == "RTP/SAVP" and .suite == "AES_CM_128_HMAC_SHA1_80" and (.inline | length) > 0' \
-  <<<"$answer" >/dev/null || fail "the media the queue's offer settled with Teams is not SDES-SRTP: $answer"
+# The caller was answered for the hold music, so the agent is rung by a bridging dial, whose legs go out
+# without SDP unless told otherwise; Direct Routing takes no INVITE without one, so the offer is early: the
+# INVITE itself carries SDES-SRTP.
+jq -e '.sdp.transport == "RTP/SAVP" and .sdp.suite == "AES_CM_128_HMAC_SHA1_80" and (.sdp.inline | length) > 0' \
+  <<<"$offer" >/dev/null || fail "the queue's offer to Teams was not an early SDES-SRTP offer: $(jq -c .sdp <<<"$offer")"
 record="$(call_record "$queue_call")"
 jq -e --arg flow "$queue_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "201"
   and (.legs | length) == 1 and .legs[0].extension_number == "201"' <<<"$record" >/dev/null ||
   fail "the queued call answered in Teams was kept as $record"
+
+# invites_for <log name> <number>: the INVITEs one fake proxy received for one Teams user, as an array.
+invites_for() {
+  local found
+  found="$(proxy_log_of "$1" "[.[] | select(.event == \"request\" and .method == \"INVITE\"
+    and (.uri | startswith(\"sip:$2@\")))]")"
+  [ "$found" = null ] && found='[]'
+  printf '%s' "$found"
+}
+prompt_then_teams() { jq -cn --arg prompt "$prompt_id" --arg number "$1" --arg extension "$2" '{
+  name: ("Teams after a prompt " + $extension),
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "teams", position: {x: 400, y: 0}, block: {type: "ring_extension", extension: $extension, timeout_secs: 15}},
+    {id: "bye", position: {x: 600, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "teams"},
+    {from: "teams", port: "no_answer", to: "bye"},
+    {from: "teams", port: "busy", to: "bye"},
+    {from: "teams", port: "unavailable", to: "bye"}
+  ]}'; }
+
+step "a Teams user rung after a prompt declines: offered early, and not rung again through another proxy"
+declined_flow="$(publish_flow "$(prompt_then_teams +15550130 203)")"
+declined_call="teams-declined-$run@example.invalid"
+cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+# The caller is answered for the greeting, hears the ring, and is hung up on when the ring ends busy. A
+# re-ring through another proxy that answered would bridge the caller with a re-INVITE this scenario does not
+# take, so it would fail here as well as below.
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_answered_uac.xml -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550130 -cid_str "$declined_call" -m 1 -timeout 60s -timeout_error "$stack_address:5060" \
+  >"$work/sipp-$declined_call.log" 2>&1 ||
+  { tail -n 30 "$work/sipp-$declined_call.log" >&2; fail "the call whose Teams user declined did not end as it should"; }
+first="$(invites_for proxy +15550103)"
+jq -e 'length == 1 and (.[0].sdp.transport == "RTP/SAVP") and (.[0].sdp.inline | length) > 0' <<<"$first" \
+  >/dev/null || fail "the first proxy was not offered the declining Teams user once, early, in SRTP: $first"
+for later in proxy2 proxy3; do
+  again="$(invites_for "$later" +15550103)"
+  [ "$again" = '[]' ] || fail "the Teams user who declined was rung again through $later: $again"
+done
+record="$(call_record "$declined_call")"
+jq -e --arg flow "$declined_flow" '.flow_id == $flow and .outcome.outcome != "answered"' <<<"$record" >/dev/null ||
+  fail "the declined Teams call was kept as $record"
+
+step "a Teams user rung after a prompt through a proxy that reached nobody fails over, past one that fails verification"
+failover_flow="$(publish_flow "$(prompt_then_teams +15550131 204)")"
+failover_call="teams-failover-$run@example.invalid"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550131 -cid_str "$failover_call" -m 1 -timeout 60s -timeout_error "$stack_address:5060" \
+  >"$work/sipp-$failover_call.log" 2>&1 ||
+  { tail -n 30 "$work/sipp-$failover_call.log" >&2; fail "the call that should have failed over was not bridged"; }
+refused="$(invites_for proxy +15550104)"
+jq -e 'length == 1' <<<"$refused" >/dev/null || fail "the first proxy did not see the failover call once: $refused"
+reached="$(invites_for proxy3 +15550104)"
+jq -e 'length == 1 and (.[0].sdp.transport == "RTP/SAVP") and (.[0].sdp.inline | length) > 0' <<<"$reached" \
+  >/dev/null || fail "the third proxy was not offered the Teams user early in SRTP: $reached"
+# The second proxy's certificate names another host: verified, every connection to it is refused at the
+# handshake (its own probes included), so no request of any kind ever reaches it.
+[ "$(proxy_log_of proxy2 '[.[] | select(.event == "request")] | length')" = 0 ] ||
+  [ "$(proxy_log_of proxy2 '[.[] | select(.event == "request")] | length')" = null ] ||
+  fail "a request reached the proxy whose certificate names another host: $(proxy_log_of proxy2 .)"
+[ "$(proxy_log_of proxy2 '[.[] | select(.event == "handshake_refused")] | length')" -ge 1 ] 2>/dev/null ||
+  fail "nothing tried the proxy whose certificate names another host, so its silence proves nothing: $(proxy_log_of proxy2 .)"
+[ "$(proxy_log_of proxy3 '[.[] | select(.event == "request" and .method == "OPTIONS")] | length')" -ge 1 ] \
+  2>/dev/null || fail "the third proxy, whose certificate is good, was never probed: $(proxy_log_of proxy3 .)"
+record="$(call_record "$failover_call")"
+jq -e --arg flow "$failover_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "204"' \
+  <<<"$record" >/dev/null || fail "the call answered through the third proxy was kept as $record"
+printf '   (first proxy %s INVITE, second refused at the handshake %s times, third answered)\n' \
+  "$(jq length <<<"$refused")" "$(proxy_log_of proxy2 '[.[] | select(.event == "handshake_refused")] | length')"
 
 step "all Teams steps passed"

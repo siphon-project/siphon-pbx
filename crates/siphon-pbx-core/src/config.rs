@@ -292,6 +292,21 @@ pub struct TeamsConfig {
     /// end-to-end test at a fake.
     #[serde(default = "default_teams_proxies")]
     pub proxies: Vec<String>,
+    /// A PEM bundle of the authorities Microsoft's proxies' certificates must chain to, as siphon-sip sees
+    /// it. **Set, siphon-sip verifies every proxy it dials or probes** (siphon-sip 1.15.1's `verify_server`):
+    /// the chain against this bundle, and the proxy's host as a SIP domain, an exact name with no wildcard
+    /// (RFC 5922 section 7). Unset, the connection is encrypted and not authenticated, which is what every
+    /// release before this one did.
+    ///
+    /// **Not siphon-sip's bundled roots, and that is measured rather than assumed.** On 2026-10-20 all three
+    /// of `sip`, `sip2` and `sip3.pstnhub.microsoft.com` served a leaf naming all three exactly (no wildcard
+    /// needed), issued by `DigiCert SHA2 Secure Server CA`, which chains to `DigiCert Global Root CA`. That
+    /// root is not in the Mozilla set siphon-sip 1.15.1 bundles (`webpki-roots` 1.0.9 has `DigiCert Global
+    /// Root G2` and `G3`, not it), so verifying against the bundled roots would refuse every call to Teams.
+    /// The bundle given here replaces those roots for every verified connection, and only the Teams legs and
+    /// the Teams probes are verified, so it holds what Microsoft's chains end at and nothing else.
+    #[serde(default)]
+    pub server_ca: Option<PathBuf>,
 }
 
 impl Default for TeamsConfig {
@@ -302,6 +317,7 @@ impl Default for TeamsConfig {
             certificate_dir: None,
             signalling_networks: default_teams_signalling_networks(),
             proxies: default_teams_proxies(),
+            server_ca: None,
         }
     }
 }
@@ -369,6 +385,12 @@ impl TeamsConfig {
         self.sbc_fqdn().is_some()
     }
 
+    /// Whether siphon-sip verifies Microsoft's proxies' certificates: Teams is enabled and the authority
+    /// they chain to is named. See [`TeamsConfig::server_ca`].
+    pub fn verifies_microsoft(&self) -> bool {
+        self.is_enabled() && self.server_ca.is_some()
+    }
+
     /// The FQDN as configured, trimmed, blank as unset: an unset compose variable arrives as "".
     fn configured_fqdn(&self) -> Option<&str> {
         self.sbc_fqdn
@@ -426,6 +448,15 @@ impl TeamsConfig {
                 )));
             }
             Some(_) => {}
+        }
+        if let Some(bundle) = &self.server_ca
+            && !bundle.is_absolute()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{} {} is not an absolute path: siphon-sip reads it in its own container",
+                environment::TEAMS_SERVER_CA,
+                bundle.display()
+            )));
         }
         if self.port == 0 {
             return Err(ConfigError::Invalid(format!(
@@ -715,6 +746,9 @@ pub mod environment {
     pub const TEAMS_SIGNALLING_NETWORKS: &str = "SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS";
     /// Comma-separated `host:port` of Microsoft's proxies, in order. See `TeamsConfig::proxies`.
     pub const TEAMS_PROXIES: &str = "SIPHON_PBX_TEAMS_PROXIES";
+    /// The authorities Microsoft's proxies' certificates chain to; set, they are verified. See
+    /// `TeamsConfig::server_ca`.
+    pub const TEAMS_SERVER_CA: &str = "SIPHON_PBX_TEAMS_SERVER_CA";
 }
 
 /// The non-blank entries of a comma-separated list, or `None` when there are none, so an unset compose
@@ -896,6 +930,11 @@ impl Config {
             .and_then(listed)
         {
             config.teams.proxies = proxies;
+        }
+        if let Some(bundle) =
+            lookup(environment::TEAMS_SERVER_CA).filter(|path| !path.trim().is_empty())
+        {
+            config.teams.server_ca = Some(PathBuf::from(bundle.trim()));
         }
         config.control = control_from(
             config.control.take(),
@@ -1509,6 +1548,7 @@ mod tests {
             (environment::TEAMS_CERTIFICATE_DIR, ""),
             (environment::TEAMS_SIGNALLING_NETWORKS, ""),
             (environment::TEAMS_PROXIES, ""),
+            (environment::TEAMS_SERVER_CA, ""),
         ];
         for variables in [&[][..], &blank[..]] {
             let config = Config::load(None, environment(variables)).expect("defaults");
@@ -1580,10 +1620,18 @@ mod tests {
                     "127.0.0.1, 198.51.100.0/24",
                 ),
                 (environment::TEAMS_PROXIES, "127.0.0.1:15061,[::1]:15062"),
+                (
+                    environment::TEAMS_SERVER_CA,
+                    " /certificates/microsoft-roots.pem ",
+                ),
             ]),
         )
         .expect("load");
         assert_eq!(config.teams.port, 5069);
+        assert_eq!(
+            config.teams.server_ca.as_deref(),
+            Some(Path::new("/certificates/microsoft-roots.pem"))
+        );
         assert_eq!(
             config
                 .teams
@@ -1606,6 +1654,32 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// **Microsoft's certificates are verified exactly when the authority they chain to is named**, and only
+    /// on an SBC: siphon-sip's bundled roots do not hold that authority, so verifying without one would refuse
+    /// every call to Teams. The control is the same SBC without it, which verifies nothing, as before.
+    #[test]
+    fn microsofts_certificates_are_verified_only_once_the_authority_they_chain_to_is_named() {
+        let enabled = [
+            (environment::TEAMS_SBC_FQDN, "sbc.example.com"),
+            (environment::TEAMS_CERTIFICATE_DIR, "/etc/siphon/teams"),
+        ];
+        let plain = Config::load(None, environment(&enabled)).expect("an SBC");
+        assert!(!plain.teams.verifies_microsoft());
+        let mut named = enabled.to_vec();
+        named.push((
+            environment::TEAMS_SERVER_CA,
+            "/etc/siphon/teams/microsoft.pem",
+        ));
+        let verified = Config::load(None, environment(&named)).expect("an SBC that verifies");
+        assert!(verified.teams.verifies_microsoft());
+        // Not an SBC at all, a bundle named or not: nothing to verify.
+        let not_an_sbc = TeamsConfig {
+            server_ca: Some(PathBuf::from("/etc/siphon/teams/microsoft.pem")),
+            ..TeamsConfig::default()
+        };
+        assert!(!not_an_sbc.verifies_microsoft());
     }
 
     #[test]
@@ -1641,6 +1715,7 @@ mod tests {
             (environment::TEAMS_SIGNALLING_NETWORKS, "0.0.0.0/0"),
             (environment::TEAMS_PROXIES, "sip.pstnhub.microsoft.com"),
             (environment::TEAMS_PROXIES, "sip pstnhub:5061"),
+            (environment::TEAMS_SERVER_CA, "microsoft-roots.pem"),
         ] {
             let mut variables = enabled.to_vec();
             variables.retain(|(name, _)| *name != variable);

@@ -120,6 +120,10 @@ pub struct TeamsPolicy {
     pub trusted: Vec<trunks::SourceNetwork>,
     /// Microsoft's SIP proxies, in the order a ring tries them.
     pub proxies: Vec<siphon_pbx_core::config::TeamsProxy>,
+    /// Whether siphon-sip checks a proxy's certificate on the connection it opens to ring a Teams user:
+    /// the deployment named the authority Microsoft's certificates chain to (see
+    /// [`siphon_pbx_core::config::TeamsConfig::server_ca`]).
+    pub verify_server: bool,
 }
 
 impl TeamsPolicy {
@@ -129,6 +133,7 @@ impl TeamsPolicy {
             sbc_fqdn: config.sbc_fqdn(),
             trusted: config.signalling_networks(),
             proxies: config.proxies(),
+            verify_server: config.verifies_microsoft(),
         }
     }
 
@@ -181,8 +186,11 @@ pub struct TeamsDestination {
     pub number: String,
     /// `<label>.<base>`: the organisation's derived trunk, presented in every Contact toward Microsoft.
     pub contact_host: String,
-    /// The proxy a ring goes through, `(host, port)`: the first one configured.
-    pub proxy: (String, u16),
+    /// Microsoft's proxies, `(host, port)`, in the order a ring tries them. Never empty: an SBC with none
+    /// configured reaches nobody, and says so as [`TeamsReach::Unreachable`].
+    pub proxies: Vec<(String, u16)>,
+    /// Whether siphon-sip verifies the proxy's certificate on the leg's connection.
+    pub verify_server: bool,
 }
 
 /// An extension's way into Microsoft Teams, once it has been looked up.
@@ -1104,17 +1112,23 @@ impl FlowResolver for DatabaseResolver {
                     "this deployment is not a Microsoft Teams SBC",
                 ));
             };
-            // The first configured proxy, and no other: see `crate::control::TeamsLeg` for why a ring does
-            // not hunt down the rest.
-            let Some(proxy) = self.teams.proxies.first() else {
+            // Every configured proxy, in order: a ring of this user alone hunts down them, and a parallel
+            // ring takes the first. See `crate::control::TeamsLeg`.
+            if self.teams.proxies.is_empty() {
                 return Ok(TeamsReach::Unreachable(
                     "no Microsoft Teams proxy is configured",
                 ));
-            };
+            }
             Ok(TeamsReach::Reach(TeamsDestination {
                 number: line.number,
                 contact_host,
-                proxy: (proxy.host.clone(), proxy.port),
+                proxies: self
+                    .teams
+                    .proxies
+                    .iter()
+                    .map(|proxy| (proxy.host.clone(), proxy.port))
+                    .collect(),
+                verify_server: self.teams.verify_server,
             }))
         })
     }

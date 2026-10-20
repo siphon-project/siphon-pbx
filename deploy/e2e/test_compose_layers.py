@@ -265,6 +265,9 @@ class Layers(unittest.TestCase):
                     environment["SIPHON_PBX_TEAMS_CERTIFICATE_DIR"], TEAMS_CERTIFICATE_DIR
                 )
                 self.assertEqual(environment["SIPHON_PBX_TEAMS_PORT"], "5068")
+                # Both readers, or siphon-sip would be told the authority while siphon-pbx never asked for
+                # verification, or the other way round. Blank here: verification is opt in.
+                self.assertEqual(environment["SIPHON_PBX_TEAMS_SERVER_CA"], "")
         published = [
             (port.get("published"), port.get("target"), port.get("protocol"))
             for port in services["telephony-net"].get("ports") or []

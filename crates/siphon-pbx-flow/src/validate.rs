@@ -113,12 +113,6 @@ pub enum IssueCode {
     BotUnderATranscript,
     QueuePositionIsNotSpoken,
     BotUnderARecording,
-    /// A ring that reaches Microsoft Teams users and phones at once, which one ring cannot place: a dial
-    /// names one media profile for every leg, and Teams and a phone need different ones.
-    MixedTeamsRing,
-    /// A ring-all queue whose agents in one priority tier include both Microsoft Teams users and phones,
-    /// so one offer would ring both: the same one-profile-per-dial limit as [`IssueCode::MixedTeamsRing`].
-    MixedTeamsQueue,
 }
 
 /// One problem found in a flow.
@@ -935,7 +929,6 @@ fn check_block(
             for extension in &block.extensions {
                 check_extension(node, extension, directory, validation);
             }
-            check_teams_ring(node, &block.extensions, directory, validation);
             check_ring_timeout(node, block.timeout_secs, validation);
         }
         Block::Queue(block) => {
@@ -950,7 +943,6 @@ fn check_block(
                 // the same queue reached from three flows is announced the same way in all three, and
                 // whoever publishes any of them is the person who can turn it off.
                 Some(queue) => {
-                    check_teams_queue(node, queue, directory, validation);
                     if queue
                         .announcements
                         .as_ref()
@@ -1327,100 +1319,6 @@ fn check_extension(
     }
 }
 
-/// Refuse a ring that reaches Microsoft Teams users and phones at once.
-///
-/// **One ring names one media profile for every leg it places**, because siphon-sip's `dial` has no
-/// per-target profile, and the two kinds of leg need different ones: a phone is offered SDES-SRTP with
-/// its NAT taken into account, while Teams is offered SDES-SRTP with no source hint, its media processors
-/// sending from the address they signal. A ring naming both would get one of them wrong, which is audio
-/// that never arrives on a call whose signalling looks healthy. So it is refused here, where the
-/// administrator can split it, rather than placed and left silent. A per-target profile has been asked of
-/// siphon-sip; when it lands this check goes.
-///
-/// A single extension cannot mix, so a Ring extension block never reaches this; only a ring group can.
-/// An extension bound to Teams *after* a flow was published is caught on the call itself instead, where
-/// the live adapter refuses the ring and takes its unavailable port.
-fn check_teams_ring(
-    node: &NodeId,
-    extensions: &[crate::ids::ExtensionId],
-    directory: &dyn Directory,
-    validation: &mut Validation,
-) {
-    let (teams, phones): (Vec<_>, Vec<_>) = extensions
-        .iter()
-        .partition(|extension| directory.rings_teams(extension));
-    if teams.is_empty() || phones.is_empty() {
-        return;
-    }
-    let list = |extensions: &[&crate::ids::ExtensionId]| {
-        extensions
-            .iter()
-            .map(|extension| extension.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    validation.error(
-        IssueCode::MixedTeamsRing,
-        Some(node),
-        None,
-        format!(
-            "this ring reaches Microsoft Teams ({}) and phones ({}) at once, and one ring can only name one \
-             media profile for every leg it places, which Teams and a phone cannot share: put the Teams \
-             users and the phones in separate ring blocks, one after the other",
-            list(&teams),
-            list(&phones)
-        ),
-    );
-}
-
-/// Refuse a queue whose one offer could ring a Microsoft Teams user and a phone together, for the reason
-/// [`check_teams_ring`] refuses a ring group.
-///
-/// **Only what one offer can hold is checked, and that is all the validator can see.** A ring-all queue
-/// offers every free agent of the best free priority tier at once; every other strategy offers one agent
-/// at a time, so it can never mix. Which agents are free, and which dynamic members are logged in, is only
-/// known on the call — so every member of a tier counts here, logged in or not. A queue that changes after
-/// the flow was published, or an agent bound to Teams after it, reaches the live call instead, which
-/// refuses that offer and moves on.
-fn check_teams_queue(
-    node: &NodeId,
-    queue: &crate::queue::QueueSettings,
-    directory: &dyn Directory,
-    validation: &mut Validation,
-) {
-    if queue.strategy != crate::queue::QueueStrategy::RingAll {
-        return;
-    }
-    let tiers: BTreeSet<u8> = queue.members.iter().map(|member| member.priority).collect();
-    for tier in tiers {
-        let (teams, phones): (Vec<_>, Vec<_>) = queue
-            .members
-            .iter()
-            .filter(|member| member.priority == tier)
-            .map(|member| member.extension.as_str())
-            .partition(|extension| {
-                directory.rings_teams(&crate::ids::ExtensionId::from(*extension))
-            });
-        if teams.is_empty() || phones.is_empty() {
-            continue;
-        }
-        validation.error(
-            IssueCode::MixedTeamsQueue,
-            Some(node),
-            None,
-            format!(
-                "queue {} rings everyone free at once, and its priority {tier} holds Microsoft Teams users \
-                 ({}) and phones ({}): one offer can only name one media profile for every leg it rings, \
-                 which Teams and a phone cannot share. Put the Teams users and the phones in different \
-                 priorities, or choose a strategy that offers one agent at a time",
-                queue.name,
-                teams.join(", "),
-                phones.join(", ")
-            ),
-        );
-    }
-}
-
 fn check_ring_timeout(node: &NodeId, timeout_secs: u16, validation: &mut Validation) {
     if timeout_secs == 0 || timeout_secs > MAX_RING_SECS {
         validation.error(
@@ -1638,20 +1536,19 @@ mod tests {
         assert_eq!(validate(&rung, &directory_with_a_queue()).issues, vec![]);
     }
 
-    /// **A queue that would offer a caller to a Teams user and a desk phone in one ring is refused at
-    /// publish**, the way a mixed ring group is. Only ring-all can offer several agents at once, and only
-    /// agents of one priority tier together, so those are the only queues refused; the controls show a
-    /// Teams-only tier, a mixed queue that offers one agent at a time, and a queue whose Teams users and
-    /// phones sit in different tiers all publishing.
+    /// **A ring-all queue whose tier holds Teams users and phones publishes**: one offer rings both, each leg
+    /// with its own media profile (siphon-sip 1.15.1). It used to be refused. The control shows the same
+    /// block still checked: naming a queue that does not exist is refused, so the silence above is not a
+    /// validator that has stopped looking at queues.
     #[test]
-    fn a_ring_all_queue_mixing_teams_users_and_phones_in_one_tier_is_refused() {
+    fn a_ring_all_queue_mixing_teams_users_and_phones_in_one_tier_publishes() {
         use crate::queue::{QueueMember, QueueStrategy};
         let member = |extension: &str, priority: u8| QueueMember {
             extension: ExtensionId::from(extension),
             priority,
             dynamic: extension == "206",
         };
-        let validate_queue = |strategy: QueueStrategy, members: Vec<QueueMember>| {
+        let validate_queue = |queue: &str, strategy: QueueStrategy, members: Vec<QueueMember>| {
             let directory = directory()
                 .with_extension("205", false)
                 .with_extension("206", false)
@@ -1667,34 +1564,17 @@ mod tests {
                 );
             validate(
                 &queue_line(Block::Queue(crate::model::QueueBlock {
-                    queue: crate::ids::QueueId::from("sales"),
+                    queue: crate::ids::QueueId::from(queue),
                     breakout_key: None,
                 })),
                 &directory,
             )
         };
-        // The refusal: ring-all, one tier, a Teams user (a dynamic member counts as much as a static one,
-        // since who logs in is not known at publish) beside the phone 204.
-        let mixed = validate_queue(
-            QueueStrategy::RingAll,
-            vec![member("204", 1), member("206", 1)],
-        );
-        let refused: Vec<&Issue> = mixed.with_code(IssueCode::MixedTeamsQueue).collect();
-        assert_eq!(refused.len(), 1, "{:?}", mixed.issues);
-        assert_eq!(refused[0].severity, Severity::Error);
-        assert_eq!(
-            refused[0].node.as_ref().map(NodeId::as_str),
-            Some("waiting")
-        );
-        for said in ["206", "204", "media profile"] {
-            assert!(
-                refused[0].message.contains(said),
-                "{said:?}: {}",
-                refused[0].message
-            );
-        }
-        // The controls.
         for (strategy, members) in [
+            (
+                QueueStrategy::RingAll,
+                vec![member("204", 1), member("206", 1)],
+            ),
             (
                 QueueStrategy::RingAll,
                 vec![member("205", 1), member("206", 1)],
@@ -1703,14 +1583,21 @@ mod tests {
                 QueueStrategy::Linear,
                 vec![member("204", 1), member("205", 1)],
             ),
-            (
-                QueueStrategy::RingAll,
-                vec![member("204", 1), member("205", 2)],
-            ),
         ] {
-            let validation = validate_queue(strategy, members.clone());
+            let validation = validate_queue("sales", strategy, members.clone());
             assert_eq!(validation.issues, vec![], "{strategy:?} {members:?}");
         }
+        let unknown = validate_queue(
+            "nobody",
+            QueueStrategy::RingAll,
+            vec![member("204", 1), member("206", 1)],
+        );
+        assert_eq!(
+            unknown.with_code(IssueCode::UnknownQueue).count(),
+            1,
+            "{:?}",
+            unknown.issues
+        );
     }
 
     /// A queue that reads callers their place in the line says so, because that place is not spoken.
@@ -2269,40 +2156,36 @@ mod tests {
             .with_teams_line("206")
     }
 
+    /// **A ring of Teams users and phones together publishes**, as each kind alone does: one dial rings both,
+    /// each leg with its own media profile (siphon-sip 1.15.1). It used to be refused. The control is the same
+    /// group naming an extension that does not exist, which is refused on the same node, so the silence is
+    /// not a validator that has stopped looking at ring groups.
     #[test]
-    fn a_ring_of_teams_users_and_phones_together_is_refused_and_each_kind_alone_publishes() {
+    fn a_ring_of_teams_users_and_phones_together_publishes_as_each_kind_alone_does() {
         let directory = directory_with_teams_users();
-        // The refusal: two phones and a Teams user in one ring.
-        let mixed = validate(&ring_group_of(&["201", "205", "202"]), &directory);
-        let refused: Vec<&Issue> = mixed.with_code(IssueCode::MixedTeamsRing).collect();
-        assert_eq!(refused.len(), 1, "{:?}", mixed.issues);
-        assert_eq!(refused[0].severity, Severity::Error);
-        assert_eq!(refused[0].node.as_ref().map(NodeId::as_str), Some("group"));
-        assert!(!mixed.is_publishable());
-        // It says why and what to do instead, naming the extensions on each side.
-        let message = &refused[0].message;
-        for said in ["205", "201, 202", "media profile", "separate ring blocks"] {
-            assert!(message.contains(said), "{said:?} is not in {message:?}");
-        }
-        // The positive controls, against the same directory: Teams users alone, and phones alone, publish.
-        for extensions in [&["205", "206"][..], &["201", "202"][..], &["205"][..]] {
+        for extensions in [
+            &["201", "205", "202"][..],
+            &["205", "206"][..],
+            &["201", "202"][..],
+            &["205"][..],
+        ] {
             let validation = validate(&ring_group_of(extensions), &directory);
             assert_eq!(validation.issues, vec![], "{extensions:?}");
             assert!(validation.is_publishable(), "{extensions:?}");
         }
-    }
-
-    #[test]
-    fn a_ring_naming_a_teams_user_is_only_refused_once_that_extension_is_bound() {
-        // The same group against a directory where 205 is an ordinary phone: nothing is mixed, so the rule
-        // is the binding and not the extension number.
-        let validation = validate(
-            &ring_group_of(&["201", "205"]),
-            &directory()
-                .with_extension("201", true)
-                .with_extension("205", true),
+        let unknown = validate(&ring_group_of(&["201", "205", "299"]), &directory);
+        assert!(!unknown.is_publishable(), "{:?}", unknown.issues);
+        assert!(
+            unknown
+                .issues
+                .iter()
+                .any(
+                    |issue| issue.node.as_ref().map(NodeId::as_str) == Some("group")
+                        && issue.severity == Severity::Error
+                ),
+            "{:?}",
+            unknown.issues
         );
-        assert_eq!(validation.issues, vec![]);
     }
 
     fn directory_with_own_mailboxes() -> StaticDirectory {

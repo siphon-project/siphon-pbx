@@ -16,6 +16,13 @@ class Reading(unittest.TestCase):
             self.assertEqual(teams_fake.host_of(teams_fake.uri_of(contact)), host, contact)
         self.assertIsNone(teams_fake.host_of(teams_fake.uri_of(None)))
 
+    def test_the_teams_user_an_invite_is_for_is_the_user_part_of_its_request_uri(self):
+        # What --busy and --refuse match on: the number, whichever proxy the INVITE came through.
+        for uri in ["sip:+15550103@127.0.0.4;user=phone", "sip:+15550103@sip2.pstnhub.microsoft.com:5061"]:
+            self.assertEqual(teams_fake.user_of(uri), "+15550103", uri)
+        self.assertIsNone(teams_fake.user_of("sip:127.0.0.4:5096"))
+        self.assertIsNone(teams_fake.user_of(None))
+
     def test_an_sdp_says_where_its_audio_is_and_under_which_key(self):
         offer = teams_fake.sdp("192.0.2.4", 46000, "a" * 40, tag="2")
         self.assertEqual(

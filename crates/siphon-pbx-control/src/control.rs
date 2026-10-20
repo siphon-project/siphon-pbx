@@ -53,7 +53,27 @@ impl VerbError {
     pub fn is_a_state_a_retry_could_get_past(&self) -> bool {
         matches!(self, Self::Refused { code, .. } if code == A_STATE_A_RETRY_COULD_GET_PAST)
     }
+
+    /// Whether this is siphon-sip refusing a bridging dial's early offer because the caller's media session
+    /// relays to another party since an earlier bridge (`invalid_state`, `reason: "caller_relaying"`,
+    /// siphon-sip 1.15.1).
+    ///
+    /// **Read from the message, because the reason is not on the wire this crate gets.** The control client
+    /// keeps a refusal's code and message and drops its `details`, so the one way to tell this refusal from
+    /// every other `invalid_state` is siphon-sip's own sentence, which names the argument. It matters only to
+    /// say what happened: a Microsoft Teams user cannot be rung with a delayed offer (Direct Routing takes no
+    /// INVITE without SDP), so the ring fails whichever refusal it was, and this decides only whether the log
+    /// says why. `an_early_offer_refusal_is_told_from_siphon_sips_own_words` in `live.rs` binds the phrase to
+    /// siphon-sip's message.
+    pub fn is_an_early_offer_refusal(&self) -> bool {
+        matches!(self, Self::Refused { code, message }
+            if code == A_STATE_A_RETRY_COULD_GET_PAST && message.contains(EARLY_OFFER_REFUSAL))
+    }
 }
+
+/// The part of siphon-sip's `caller_relaying` refusal that names what was refused: the early offer. See
+/// [`VerbError::is_an_early_offer_refusal`].
+const EARLY_OFFER_REFUSAL: &str = "offer \"early\" needs the caller on a media session of its own";
 
 /// Where the caller already is when a dial is placed, and so what the phone that answers is joined to.
 ///
@@ -225,13 +245,15 @@ pub trait CallControl: Send + Sync + 'static {
     /// `presented` is who each phone is shown as calling. See [`PresentedCaller`] for why it is named
     /// rather than left to siphon-sip, and for the one case where it is `None`.
     ///
-    /// A target is a phone registered here ([`RingTarget::Aor`]) or an extension's IMS line, rung back
-    /// through the S-CSCF that handed the call over ([`RingTarget::Ims`]). The media profile the dial
-    /// names follows from the mix: see `live.rs`'s `ring_profile`.
+    /// A target is a phone registered here ([`RingTarget::Aor`]), an extension's IMS line, rung back
+    /// through the S-CSCF that handed the call over ([`RingTarget::Ims`]), or an extension's Microsoft Teams
+    /// user ([`RingTarget::Teams`]). The media profile the dial names follows from the mix, and a Teams
+    /// target names its own beside it, so one ring can reach Teams users and desk phones at once: see
+    /// `live.rs`'s `ring_profile` and `teams_target`.
     ///
-    /// `caller` is where the caller is, for the one ring whose media profile depends on it: a ring of
-    /// Microsoft Teams users, whose profile hints the caller's half when the caller is one of our phones
-    /// behind NAT (see [`siphon_pbx_core::siphon_sip::PHONE_TO_TEAMS_PROFILE`]).
+    /// `caller` is where the caller is, for the one target whose media profile depends on it: a Teams user,
+    /// whose profile hints the caller's half when the caller is one of our phones behind NAT (see
+    /// [`siphon_pbx_core::siphon_sip::PHONE_TO_TEAMS_PROFILE`]).
     #[allow(clippy::too_many_arguments)]
     fn dial(
         &self,
@@ -481,38 +503,58 @@ pub enum RingTarget {
 
 impl RingTarget {
     /// What the control plane will name the branch by: the address-of-record for a registered phone, and
-    /// the Request-URI for an IMS line or a Teams user. How an answering branch is traced back to the
-    /// extension it rang.
+    /// the Request-URI for an IMS line or a Teams user (through the first of Microsoft's proxies). How an
+    /// answering branch is traced back to the extension it rang.
     pub fn key(&self) -> &str {
         match self {
             Self::Aor(aor) => aor,
             Self::Ims(leg) => &leg.uri,
-            Self::Teams(leg) => &leg.hop.uri,
+            Self::Teams(leg) => &leg.first_hop().uri,
+        }
+    }
+
+    /// Every name the control plane may report a branch of this target by: [`Self::key`], and for a Teams
+    /// user the Request-URI through each of the proxies after the first as well, since a branch that failed
+    /// over is named by the proxy it went through.
+    pub fn keys(&self) -> Vec<&str> {
+        match self {
+            Self::Teams(leg) => std::iter::once(&leg.first)
+                .chain(&leg.hops)
+                .map(|hop| hop.uri.as_str())
+                .collect(),
+            Self::Aor(_) | Self::Ims(_) => vec![self.key()],
         }
     }
 }
 
-/// One Microsoft Teams user to ring: their number, the way to them through Microsoft's proxy, the Contact
-/// host Microsoft finds the organisation by, and who the Teams user is shown as calling.
+/// One Microsoft Teams user to ring: their number, the ways to them through Microsoft's proxies in the order
+/// Direct Routing names them, the Contact host Microsoft finds the organisation by, and who the Teams user is
+/// shown as calling.
 ///
-/// **One proxy, and that is the type's job to say.** Direct Routing names three proxies, `sip`, `sip2` and
-/// `sip3.pstnhub.microsoft.com`, and a ring that hunted down them would ring the same person again each
-/// time one ended unanswered: siphon-sip's sequential `dial` moves on whenever a target ends without an
-/// answer, a Teams user who did not pick up or was busy included, and a `dial` target has no
-/// `reroute_after_progress` to stop it once someone has been alerted (a `route` target has). So a ring
-/// goes through the first configured proxy alone, which Microsoft routes to its nearest healthy region and
-/// redirects on a regional failure. Failover beyond Microsoft's own DNS waits on siphon-sip taking that
-/// field on a `dial` target, which has been asked for upstream. All three stay the probed `teams` gateway
-/// group, which keeps the carrier trunk healthy on Microsoft's side.
+/// **Every proxy, and a ring that does not ring the same person twice.** Direct Routing names three proxies,
+/// `sip`, `sip2` and `sip3.pstnhub.microsoft.com`. A ring of this Teams user alone hunts down them in order,
+/// each target with `reroute_after_progress: false` (siphon-sip 1.15.1): a proxy that never rang the user
+/// (refused the connection, failed before any `101`-`199`, or a `503` with `Retry-After`) moves the dial on to
+/// the next, while one that rang them ends the dial on whatever comes next, a busy or a ring timeout
+/// included. Without that flag a sequential dial moves on whenever a target ends unanswered, which rings the
+/// person again through the next proxy after they did not pick up.
+///
+/// **A parallel ring takes the first proxy alone.** A ring of several people at once is a parallel dial, and
+/// a parallel dial cannot nest a sequence per target, so each Teams user in it is rung through the first
+/// proxy only. `sip.pstnhub.microsoft.com` routes to Microsoft's nearest healthy region and redirects on a
+/// regional failure, so that is still failover, only Microsoft's rather than ours. See `live.rs`'s
+/// `ring_arguments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamsLeg {
     number: String,
-    hop: TeamsHop,
+    first: TeamsHop,
+    hops: Vec<TeamsHop>,
     contact_host: String,
     presented: Option<PresentedCaller>,
+    verify_server: bool,
 }
 
-/// The way to a Teams user: through Microsoft's proxy.
+/// The way to a Teams user through one of Microsoft's proxies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamsHop {
     /// `sip:<E.164>@<proxy host>;user=phone`: a telephone number, at the proxy, which is the Request-URI
@@ -522,28 +564,45 @@ pub struct TeamsHop {
     pub next_hop: String,
 }
 
+impl TeamsHop {
+    fn new(number: &str, proxy_host: &str, proxy_port: u16) -> Self {
+        Self {
+            uri: format!("sip:{number}@{proxy_host};user=phone"),
+            next_hop: format!("sip:{proxy_host}:{proxy_port};transport=tls"),
+        }
+    }
+}
+
 impl TeamsLeg {
     /// The Teams user `number` (E.164) of the organisation whose derived-trunk FQDN is `contact_host`,
-    /// through the proxy at `proxy_host`:`proxy_port`.
+    /// through `proxies`, `(host, port)` in the order they are tried. `None` when no proxy is named, since a
+    /// Teams user cannot be reached through none.
     ///
     /// `presented` is who the Teams user sees calling; see [`PresentedCaller`]. For Teams it is named at the
     /// organisation's derived-trunk FQDN rather than its SIP domain, which Microsoft knows nothing about.
+    ///
+    /// `verify_server` is whether siphon-sip checks the proxy's certificate on a connection it opens for the
+    /// leg: the deployment's choice, made with the authority Microsoft's certificates chain to (see
+    /// [`siphon_pbx_core::config::TeamsConfig::server_ca`]).
     pub fn new(
         number: &str,
-        proxy_host: &str,
-        proxy_port: u16,
+        proxies: &[(String, u16)],
         contact_host: &str,
         presented: Option<PresentedCaller>,
-    ) -> Self {
-        Self {
+        verify_server: bool,
+    ) -> Option<Self> {
+        let mut hops = proxies
+            .iter()
+            .map(|(host, port)| TeamsHop::new(number, host, *port));
+        let first = hops.next()?;
+        Some(Self {
             number: number.to_owned(),
-            hop: TeamsHop {
-                uri: format!("sip:{number}@{proxy_host};user=phone"),
-                next_hop: format!("sip:{proxy_host}:{proxy_port};transport=tls"),
-            },
+            first,
+            hops: hops.collect(),
             contact_host: contact_host.to_owned(),
             presented,
-        }
+            verify_server,
+        })
     }
 
     /// The Teams user's number, E.164.
@@ -551,9 +610,14 @@ impl TeamsLeg {
         &self.number
     }
 
-    /// The way to the Teams user.
-    pub fn hop(&self) -> &TeamsHop {
-        &self.hop
+    /// The way to the Teams user through the first proxy: the one a parallel ring uses.
+    pub fn first_hop(&self) -> &TeamsHop {
+        &self.first
+    }
+
+    /// Every way to the Teams user, the first proxy first: the hunt a ring of this user alone makes.
+    pub fn hops(&self) -> Vec<&TeamsHop> {
+        std::iter::once(&self.first).chain(&self.hops).collect()
     }
 
     /// The host this PBX presents in its Contact on the leg: `<label>.<base>`, the organisation's derived
@@ -565,6 +629,11 @@ impl TeamsLeg {
     /// Who the Teams user sees calling.
     pub fn presented(&self) -> Option<&PresentedCaller> {
         self.presented.as_ref()
+    }
+
+    /// Whether siphon-sip verifies the proxy's certificate on the leg's connection.
+    pub fn verify_server(&self) -> bool {
+        self.verify_server
     }
 }
 

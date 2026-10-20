@@ -780,6 +780,11 @@ struct GatewayRow {
     password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     registers: Option<String>,
+    /// Whether siphon-sip verifies this destination's TLS certificate, for everything routed to it and for
+    /// its OPTIONS probe (siphon-sip 1.15.1). Written only for Microsoft's proxies on an SBC that names the
+    /// authority their certificates chain to; a trunk's row leaves it to siphon-sip's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verify_server: Option<bool>,
     enabled: bool,
 }
 
@@ -791,6 +796,10 @@ const TEAMS_PROBE_INTERVAL_SECS: u32 = 60;
 /// Microsoft's SIP proxies as one group, in Microsoft's order: `sip`, then `sip2`, then `sip3`, each over
 /// TLS and probed with an OPTIONS whose From names the SBC's FQDN, which is the carrier trunk Microsoft
 /// knows this SBC by. Empty unless the deployment is a Teams SBC.
+///
+/// Verified when the deployment names the authority Microsoft's certificates chain to
+/// (`TeamsConfig::server_ca`): so a probe of a proxy whose certificate does not name it fails and marks it
+/// down. The ring to a Teams user says so on its own targets too, which is what decides a call.
 fn teams_gateways(teams: &siphon_pbx_core::config::TeamsConfig) -> Vec<GatewayRow> {
     let Some(fqdn) = teams.sbc_fqdn() else {
         return Vec::new();
@@ -810,6 +819,7 @@ fn teams_gateways(teams: &siphon_pbx_core::config::TeamsConfig) -> Vec<GatewayRo
             username: None,
             password: None,
             registers: None,
+            verify_server: teams.verifies_microsoft().then_some(true),
             enabled: true,
         })
         .collect()
@@ -866,6 +876,7 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
                 .then_some(trunk.password)
                 .flatten(),
             registers: trunk.registers,
+            verify_server: None,
             enabled: true,
         })
         .collect();

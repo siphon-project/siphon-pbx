@@ -3171,20 +3171,25 @@ const DERIVED_TRUNK: &str = "office.sbc.example.test";
 const MICROSOFT: &str = "52.112.0.10";
 
 fn teams_resolver(database: &Database) -> DatabaseResolver {
+    teams_resolver_verifying(database, false)
+}
+
+fn teams_resolver_verifying(database: &Database, verify_server: bool) -> DatabaseResolver {
     resolver_for(database).with_teams(siphon_pbx_control::resolve::TeamsPolicy {
         sbc_fqdn: Some(SBC.to_owned()),
         trusted: vec![
             siphon_pbx_core::trunks::SourceNetwork::parse_deployment_network("52.112.0.0/14")
                 .expect("network"),
         ],
-        // All three, as the deployment configures them by default: what a ring is placed through is the
-        // first of them alone, and the test below holds it to that.
+        // All three, as the deployment configures them by default, and the test below holds the reach to
+        // all three in this order: a ring of one Teams user hunts down them.
         proxies: ["sip", "sip2", "sip3"]
             .map(|name| siphon_pbx_core::config::TeamsProxy {
                 host: format!("{name}.pstnhub.microsoft.com"),
                 port: 5061,
             })
             .to_vec(),
+        verify_server,
     })
 }
 
@@ -3380,10 +3385,9 @@ async fn a_bound_teams_user_calls_out_through_the_outbound_flow_and_nobody_else_
     test.finish().await.expect("cleanup");
 }
 
-/// An extension bound to a Teams user is reached through the **first** of Microsoft's proxies, and only
-/// that one, at the organisation's derived trunk; one with no binding rings its phone; and a binding the
-/// deployment cannot serve says why. One proxy, because a hunt down the others rings the same person again
-/// whenever they did not answer; `sip.pstnhub.microsoft.com` does its own regional failover.
+/// An extension bound to a Teams user is reached through **every** one of Microsoft's proxies, in their
+/// order, at the organisation's derived trunk, verified when the deployment says so; one with no binding
+/// rings its phone; and a binding the deployment cannot serve says why.
 #[tokio::test]
 async fn an_extension_bound_to_teams_is_reached_at_the_derived_trunk_and_says_why_when_it_cannot_be()
  {
@@ -3396,9 +3400,20 @@ async fn an_extension_bound_to_teams_is_reached_at_the_derived_trunk_and_says_wh
         TeamsReach::Reach(TeamsDestination {
             number: "+15550101".to_owned(),
             contact_host: DERIVED_TRUNK.to_owned(),
-            proxy: ("sip.pstnhub.microsoft.com".to_owned(), 5061),
+            proxies: ["sip", "sip2", "sip3"]
+                .map(|name| (format!("{name}.pstnhub.microsoft.com"), 5061))
+                .to_vec(),
+            verify_server: false,
         })
     );
+    match teams_resolver_verifying(database, true)
+        .teams_reach(&tenant, "201")
+        .await
+        .expect("reach")
+    {
+        TeamsReach::Reach(destination) => assert!(destination.verify_server),
+        other => panic!("{other:?}"),
+    }
     assert_eq!(
         resolver.teams_reach(&tenant, "202").await.expect("reach"),
         TeamsReach::NotBound

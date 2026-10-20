@@ -2294,52 +2294,12 @@ impl Calling<'_> {
             return;
         };
         // An agent bound to a Microsoft Teams user is offered the caller in Teams, exactly as a ring
-        // reaches them — the same target selection and so the same media profile. An offer that would ring
-        // Teams users and phones at once is the mixed ring the validator refuses for a ring-all queue whose
-        // tier holds both; it reaches here when the queue or a binding changed after the flow was
-        // published. It is refused rather than placed with a profile wrong for half its legs: the queue is
-        // told the offer failed, so it rests those agents for its retry pause and offers again, and the
-        // caller stays in the line hearing the hold music — offered to the same mix each time, until their
-        // maximum wait sends them out by the queue's failover route. Loud, because only the administrator
-        // can fix it.
-        let teams_bound = agents
-            .iter()
-            .filter(|agent| directory.rings_teams(agent))
-            .count();
-        if teams_bound > 0 && teams_bound < agents.len() {
-            tracing::error!(
-                sip_call_id = self.sip_call_id,
-                generation,
-                agents = agents
-                    .iter()
-                    .map(ExtensionId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                teams_bound,
-                "this queue offered the caller to Microsoft Teams users and phones at once, which one ring \
-                 cannot place (one media profile for every leg); the offer is refused and the caller keeps \
-                 waiting until the queue's maximum wait sends them to its failover route. Put the Teams \
-                 users and the phones in different priorities, or offer one agent at a time"
-            );
-            if let Some(queued) = &self.queued {
-                queued.waiting.offer_failed(generation).await;
-            }
-            return;
-        }
-        let rung: Vec<(RingTarget, ExtensionId)> = if teams_bound > 0 {
-            self.teams_ring_targets(&agents, services, tenant).await
-        } else {
-            self.aors_for(&agents, &domain, services, tenant)
-                .await
-                .into_iter()
-                .map(RingTarget::Aor)
-                .zip(agents.iter().cloned())
-                .collect()
-        };
-        self.dialled_at = rung
-            .iter()
-            .map(|(target, extension)| (target.key().to_owned(), extension.clone()))
-            .collect();
+        // reaches them — the same target selection and so the same media profile — and the other agents of
+        // the same offer at their desks, in the same dial: each Teams target names its own profile.
+        let rung = self
+            .ring_targets_by_kind(&agents, Some(&domain), directory, services, tenant)
+            .await;
+        self.dialled_at = dialled_at(&rung);
         self.ringing = agents.clone();
         let dialled = self
             .dialled_at
@@ -2391,13 +2351,17 @@ impl Calling<'_> {
             // ringing, so the queue is told the offer failed and moves on to the next agents. Never a
             // flow error: a queue is exactly the feature that copes with an agent not being there.
             Err(error) => {
-                tracing::info!(
-                    sip_call_id = self.sip_call_id,
-                    dialled,
-                    generation,
-                    %error,
-                    "no phone could be rung for the agents this queue offered the caller to"
-                );
+                if error.is_an_early_offer_refusal() {
+                    self.early_offer_refused(&dialled, &error);
+                } else {
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        dialled,
+                        generation,
+                        %error,
+                        "no phone could be rung for the agents this queue offered the caller to"
+                    );
+                }
                 if let Some(queued) = &self.queued {
                     queued.waiting.offer_failed(generation).await;
                 }
@@ -2740,6 +2704,34 @@ impl Calling<'_> {
     /// mix the two.
     ///
     /// Each is shown the caller at the organisation's derived trunk, which is the host Microsoft knows.
+    /// What a ring of `extensions` reaches, extension by extension in their own order: an extension bound to
+    /// a Microsoft Teams user that user in Teams, and any other its phone at the organisation's SIP domain.
+    /// With no domain, which only a ring of Teams users alone is placed without, the others ring nothing.
+    async fn ring_targets_by_kind(
+        &self,
+        extensions: &[ExtensionId],
+        domain: Option<&str>,
+        directory: &StaticDirectory,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Vec<(RingTarget, ExtensionId)> {
+        let mut rung = Vec::with_capacity(extensions.len());
+        for extension in extensions {
+            let one = std::slice::from_ref(extension);
+            if directory.rings_teams(extension) {
+                rung.extend(self.teams_ring_targets(one, services, tenant).await);
+            } else if let Some(domain) = domain {
+                rung.extend(
+                    self.aors_for(one, domain, services, tenant)
+                        .await
+                        .into_iter()
+                        .map(|aor| (RingTarget::Aor(aor), extension.clone())),
+                );
+            }
+        }
+        rung
+    }
+
     async fn teams_ring_targets(
         &self,
         extensions: &[ExtensionId],
@@ -2759,15 +2751,21 @@ impl Calling<'_> {
                         &self.caller_name,
                         &destination.contact_host,
                     );
-                    let (proxy_host, proxy_port) = &destination.proxy;
-                    let leg = TeamsLeg::new(
+                    match TeamsLeg::new(
                         &destination.number,
-                        proxy_host,
-                        *proxy_port,
+                        &destination.proxies,
                         &destination.contact_host,
                         presented,
-                    );
-                    rung.push((RingTarget::Teams(leg), extension.clone()));
+                        destination.verify_server,
+                    ) {
+                        Some(leg) => rung.push((RingTarget::Teams(leg), extension.clone())),
+                        None => tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            extension = extension.as_str(),
+                            "an extension bound to a Microsoft Teams user cannot be rung: no Microsoft \
+                             proxy is configured"
+                        ),
+                    }
                 }
                 Ok(TeamsReach::Unreachable(why)) => tracing::error!(
                     sip_call_id = self.sip_call_id,
@@ -2790,6 +2788,22 @@ impl Calling<'_> {
             }
         }
         rung
+    }
+
+    /// Say why a ring that reached a Microsoft Teams user rang nobody, when siphon-sip refused its early
+    /// offer: the caller's media session relays to another party since an earlier bridge, so no offer can
+    /// be made from it before an answer, and Direct Routing takes no INVITE without one. An error, because
+    /// the ring takes its unavailable port with nobody rung, and this line is the only place that says the
+    /// Teams user was the reason. See [`VerbError::is_an_early_offer_refusal`].
+    fn early_offer_refused(&self, dialled: &str, error: &VerbError) {
+        tracing::error!(
+            sip_call_id = self.sip_call_id,
+            dialled,
+            %error,
+            "siphon-sip refused to offer a Microsoft Teams user this caller early, because the caller's \
+             media relays to another party since an earlier bridge, and Teams takes no INVITE without an \
+             offer: nobody was rung, and the ring takes its unavailable port"
+        );
     }
 
     /// Which extension an address-of-record was dialled for, as the ring recorded it.
@@ -3366,58 +3380,34 @@ impl Calling<'_> {
             } => {
                 // On a call an S-CSCF handed over, an extension with an IMS line is rung through the
                 // S-CSCF and needs no SIP domain; only a phone registered here does. So the domain is
-                // only demanded of a call with no IMS session, exactly as before.
-                // An extension bound to a Microsoft Teams user rings Teams only, and a ring cannot reach
-                // Teams and a phone at once: one dial names one media profile for every leg it places.
-                // The validator refuses such a ring at publish; a flow published before one of its
-                // extensions was bound reaches it here, and it is refused here the same way rather than
-                // placed with a profile that is wrong for half its legs. The unavailable port, because
-                // nobody could be rung, and an error, because the fix is the administrator's: republishing
-                // the flow shows them the refusal and where. Ringing only the Teams half, or only the
-                // phones, was considered and rejected — it would quietly ring a subset of the people the
-                // flow names, which reads as working while some of them never hear a call.
+                // only demanded of a call with no IMS session that rings at least one phone.
+                // An extension bound to a Microsoft Teams user rings Teams only, and a ring may reach
+                // Teams users and phones at once: each Teams target names its own media profile
+                // (siphon-sip 1.15.1), so one dial places both kinds of leg.
                 let teams_bound = targets
                     .iter()
                     .filter(|extension| directory.rings_teams(extension))
                     .count();
-                if self.ims.is_none() && teams_bound > 0 && teams_bound < targets.len() {
-                    tracing::error!(
-                        sip_call_id = self.sip_call_id,
-                        extensions = targets
-                            .iter()
-                            .map(ExtensionId::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                        teams_bound,
-                        "this ring reaches Microsoft Teams users and phones at once, which one ring cannot \
-                         place (one media profile for every leg); it was published before an extension of \
-                         it was bound to Teams. Taking the ring's unavailable port: put the Teams users \
-                         and the phones in separate ring blocks and publish the flow again"
-                    );
-                    return Step::Restart(executor.handle(
-                        services.clock.now(),
-                        Event::RingUnavailable,
-                        directory,
-                    ));
-                }
                 let (rung, domain) = match &self.ims {
-                    None if teams_bound > 0 => (
-                        self.teams_ring_targets(&targets, services, tenant).await,
-                        None,
-                    ),
                     None => {
-                        let domain =
+                        let domain = if teams_bound < targets.len() {
                             match self.sip_domain(tenant, executor, services, directory).await {
-                                Ok(domain) => domain,
+                                Ok(domain) => Some(domain),
                                 Err(step) => return step,
-                            };
-                        let aors = self.aors_for(&targets, &domain, services, tenant).await;
-                        let rung: Vec<(RingTarget, ExtensionId)> = aors
-                            .into_iter()
-                            .map(RingTarget::Aor)
-                            .zip(targets.iter().cloned())
-                            .collect();
-                        (rung, Some(domain))
+                            }
+                        } else {
+                            None
+                        };
+                        let rung = self
+                            .ring_targets_by_kind(
+                                &targets,
+                                domain.as_deref(),
+                                directory,
+                                services,
+                                tenant,
+                            )
+                            .await;
+                        (rung, domain)
                     }
                     Some(session) => {
                         let domain = match services.resolver.sip_domain(tenant).await {
@@ -3446,10 +3436,7 @@ impl Calling<'_> {
                 };
                 // Which extension each target belongs to, so the branch that answers can be named by the
                 // phone that took it rather than by the first extension of the group.
-                self.dialled_at = rung
-                    .iter()
-                    .map(|(target, extension)| (target.key().to_owned(), extension.clone()))
-                    .collect();
+                self.dialled_at = dialled_at(&rung);
                 let dialled = rung
                     .iter()
                     .map(|(target, _)| target.key())
@@ -3512,6 +3499,8 @@ impl Calling<'_> {
                                 "the caller had gone before the ring was placed; taking the ring's \
                                  unreachable port"
                             );
+                        } else if error.is_an_early_offer_refusal() {
+                            self.early_offer_refused(&dialled, &error);
                         } else {
                             tracing::info!(
                                 sip_call_id = self.sip_call_id,
@@ -3750,7 +3739,7 @@ impl Calling<'_> {
                         }
                         None => RingTarget::Aor(aor),
                     };
-                    self.dialled_at = vec![(target.key().to_owned(), extension.clone())];
+                    self.dialled_at = dialled_at(&[(target.clone(), extension.clone())]);
                     // The diversion headers ride a leg to one of our own phones. An IMS leg goes through a
                     // core with headers of its own, and a Teams leg is left without them in this release:
                     // which of the two Microsoft reads from an SBC is one of the things to settle on a
@@ -3784,6 +3773,15 @@ impl Calling<'_> {
                         Err(error) => {
                             // Nothing rang, so nothing is left for a pickup to claim.
                             self.ring_is_over().await;
+                            if error.is_an_early_offer_refusal() {
+                                let dialled = self
+                                    .dialled_at
+                                    .iter()
+                                    .map(|(key, _)| key.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.early_offer_refused(&dialled, &error);
+                            }
                             self.divert_failed(command, error, executor, services, directory)
                         }
                     }
@@ -5060,6 +5058,20 @@ pub(crate) async fn sleep_until(deadline: Option<Instant>) {
 
 /// The host and port of a next hop, for building the request URI that goes with it. A URI keeps the
 /// dialled number's shape, so it names the trunk's host even though the INVITE is sent to `next_hop`.
+/// Which extension each name a branch of `rung` may be reported by belongs to: a phone by its
+/// address-of-record, an IMS line by its Request-URI, and a Teams user by the Request-URI through **each** of
+/// Microsoft's proxies, since a branch that failed over to `sip2` is reported by that one.
+fn dialled_at(rung: &[(RingTarget, ExtensionId)]) -> Vec<(String, ExtensionId)> {
+    rung.iter()
+        .flat_map(|(target, extension)| {
+            target
+                .keys()
+                .into_iter()
+                .map(move |key| (key.to_owned(), extension.clone()))
+        })
+        .collect()
+}
+
 fn host_of(next_hop: &str) -> &str {
     let without_scheme = next_hop.strip_prefix("sip:").unwrap_or(next_hop);
     without_scheme.split(';').next().unwrap_or(without_scheme)
@@ -5529,6 +5541,17 @@ mod tests {
     const TEAMS_TRUNK: &str = "office.sbc.example.test";
     /// The proxy a ring to Teams goes through: the first the deployment configures.
     const TEAMS_PROXY: &str = "sip.pstnhub.microsoft.com";
+
+    /// Microsoft's three proxies, the first [`TEAMS_PROXY`], as the deployment's defaults name them.
+    fn teams_proxies() -> Vec<(String, u16)> {
+        [
+            TEAMS_PROXY,
+            "sip2.pstnhub.microsoft.com",
+            "sip3.pstnhub.microsoft.com",
+        ]
+        .map(|host| (host.to_owned(), 5061))
+        .to_vec()
+    }
 
     /// One verb the adapter asked the connected siphon-sip to carry out.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7041,7 +7064,8 @@ mod tests {
                 Some((_, number)) => TeamsReach::Reach(crate::resolve::TeamsDestination {
                     number: (*number).to_owned(),
                     contact_host: TEAMS_TRUNK.to_owned(),
-                    proxy: (TEAMS_PROXY.to_owned(), 5061),
+                    proxies: teams_proxies(),
+                    verify_server: false,
                 }),
                 None => TeamsReach::NotBound,
             };
@@ -13587,16 +13611,19 @@ mod tests {
     /// The Teams user 202 is bound to.
     const TEAMS_USER_202: &str = "+15550102";
 
-    /// The Teams user `number` as a ring reaches them: through Microsoft's proxy, at the fixture's derived
+    /// The Teams user `number` as a ring reaches them: through Microsoft's proxies, at the fixture's derived
     /// trunk, shown the fixture's caller there.
     fn teams_target(number: &str) -> RingTarget {
-        RingTarget::Teams(crate::control::TeamsLeg::new(
-            number,
-            TEAMS_PROXY,
-            5061,
-            TEAMS_TRUNK,
-            PresentedCaller::at("+15550142", "Test Caller", TEAMS_TRUNK),
-        ))
+        RingTarget::Teams(
+            crate::control::TeamsLeg::new(
+                number,
+                &teams_proxies(),
+                TEAMS_TRUNK,
+                PresentedCaller::at("+15550142", "Test Caller", TEAMS_TRUNK),
+                false,
+            )
+            .expect("the fixture's proxies"),
+        )
     }
 
     fn rings(finished: &Finished) -> Vec<Vec<RingTarget>> {
@@ -13801,19 +13828,17 @@ mod tests {
         );
     }
 
-    /// **A ring that would reach Teams and a phone at once is refused on the call**, for a flow published
-    /// before one of its extensions was bound: nothing is dialled and the ring takes its unavailable port.
-    /// The control: the same group with both extensions bound rings both Teams users.
+    /// **A ring of a Teams user and a phone rings both, in one dial**: the Teams user in Teams and the phone at
+    /// its desk, each target with its own media profile (siphon-sip 1.15.1). This used to be refused, on the
+    /// call and at publish, because a dial named one profile for every leg. The control is the same group
+    /// with both extensions bound, which rings both Teams users.
     #[tokio::test]
-    async fn a_ring_of_a_teams_user_and_a_phone_together_rings_nobody_and_takes_the_unavailable_port()
-     {
+    async fn a_ring_of_a_teams_user_and_a_phone_rings_both_in_one_dial() {
         let mixed = run_call_with(
             FakeResolver::new(Lookup::Live(ring_group_flow()))
                 .called_in_from_elsewhere()
                 .with_teams_lines(&[("201", TEAMS_USER_201)]),
             handover(Some(NUMBER)),
-            // A ring that was placed regardless ends unanswered, so a regression fails here rather than
-            // leaving the test waiting on a ring nothing would ever settle.
             Plan {
                 ring: Some(RingResult::NoAnswer),
                 ..Plan::default()
@@ -13821,18 +13846,15 @@ mod tests {
             FakeHistory::default(),
         )
         .await;
-        assert!(rings(&mixed).is_empty(), "{:?}", mixed.verbs);
-        let unavailable = mixed
-            .records
-            .first()
-            .expect("a record")
-            .trace
-            .iter()
-            .any(|entry| {
-                entry.node.as_ref().map(NodeId::as_str) == Some("team")
-                    && matches!(&entry.step, siphon_pbx_flow::executor::Step::Left { port, .. } if port.as_str() == port::UNAVAILABLE)
-            });
-        assert!(unavailable, "{:?}", mixed.records);
+        assert_eq!(
+            rings(&mixed),
+            vec![vec![
+                teams_target(TEAMS_USER_201),
+                RingTarget::Aor("sip:202@office.test".to_owned())
+            ]],
+            "{:?}",
+            mixed.verbs
+        );
 
         let teams_only = run_call_with(
             FakeResolver::new(Lookup::Live(ring_group_flow()))
@@ -13852,6 +13874,159 @@ mod tests {
                 teams_target(TEAMS_USER_201),
                 teams_target(TEAMS_USER_202)
             ]]
+        );
+    }
+
+    /// **A ring after a prompt reaches Teams as a bridging dial**, which is the dial whose Teams legs are
+    /// offered early; the same ring with nothing played first connects. Both reach the Teams user.
+    #[tokio::test]
+    async fn a_teams_user_rung_after_a_prompt_is_rung_by_a_bridging_dial() {
+        let after_a_prompt = run_call_with(
+            FakeResolver::new(Lookup::Live(greeting_then_ring_group(&["201"])))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            rings(&after_a_prompt),
+            vec![vec![teams_target(TEAMS_USER_201)]]
+        );
+        assert_eq!(
+            after_a_prompt.dial_answer_handling,
+            vec![WhenAnswered::BridgeOntoTheCallersAnchor]
+        );
+        let direct = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            direct.dial_answer_handling,
+            vec![WhenAnswered::ConnectTheWaitingCaller]
+        );
+    }
+
+    /// **A Teams user whose early offer siphon-sip refuses is a ring that failed, not a ring under way**: the
+    /// caller whose media relays to another party cannot be offered early, Teams cannot be rung without an
+    /// offer, so the ring takes its unavailable port and the flow carries on. The control is the same ring
+    /// accepted, which waits for the ring's own outcome and takes `no_answer`.
+    #[tokio::test]
+    async fn a_teams_ring_whose_early_offer_is_refused_takes_the_unavailable_port() {
+        let refused = run_call_with(
+            FakeResolver::new(Lookup::Live(greeting_then_ring_group(&["201"])))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                dial: Some(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message: "offer \"early\" needs the caller on a media session of its own, and this \
+                              caller's relays to another party since an earlier bridge — dial with offer \
+                              \"delayed\""
+                        .to_owned(),
+                }),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let left_by = |finished: &Finished, wanted: &str| {
+            finished.records.first().is_some_and(|record| {
+                record.trace.iter().any(|entry| {
+                    entry.node.as_ref().map(NodeId::as_str) == Some("desk")
+                        && matches!(&entry.step, siphon_pbx_flow::executor::Step::Left { port, .. } if port.as_str() == wanted)
+                })
+            })
+        };
+        assert!(
+            left_by(&refused, port::UNAVAILABLE),
+            "{:?}",
+            refused.records
+        );
+        assert_eq!(refused.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        let accepted = run_call_with(
+            FakeResolver::new(Lookup::Live(greeting_then_ring_group(&["201"])))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            left_by(&accepted, port::NO_ANSWER),
+            "{:?}",
+            accepted.records
+        );
+    }
+
+    /// **A divert to an extension bound to Teams reaches the Teams user**, through Microsoft's proxies.
+    #[tokio::test]
+    async fn a_divert_to_a_teams_bound_extension_rings_the_teams_user() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_to_extension_flow()))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("204", TEAMS_USER_201)]),
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(rings(&finished), vec![vec![teams_target(TEAMS_USER_201)]]);
+    }
+
+    /// A Teams user who answers through the second proxy, after the first never rang them, is still
+    /// recorded as their extension: the branch is named by the proxy it went through.
+    #[tokio::test]
+    async fn a_teams_user_who_answers_through_a_later_proxy_is_recorded_as_their_extension() {
+        let answering_leg = format!("sip:{TEAMS_USER_201}@sip2.pstnhub.microsoft.com;user=phone");
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .called_in_from_elsewhere()
+                .with_teams_lines(&[("201", TEAMS_USER_201)]),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![CallInput::Branch(crate::legs::Branch {
+                    leg_id: "leg-2".to_owned(),
+                    sip_call_id: "b2b-leg-2@example.invalid".to_owned(),
+                    target: answering_leg,
+                    aor: None,
+                    ended: None,
+                })],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = finished.records.first().expect("a record");
+        assert_eq!(
+            record
+                .legs
+                .iter()
+                .map(|leg| leg.extension_number.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("201")],
+            "{record:?}"
         );
     }
 
@@ -13904,18 +14079,16 @@ mod tests {
         );
     }
 
-    /// **A queue's offer that would ring a Teams user and a phone at once rings nobody**: the offer is
-    /// refused, the caller keeps waiting, and leaves by the failover route when the wait runs out. The
-    /// control is the test above, where the same queue all in Teams is rung and answered.
+    /// **A queue's offer to a Teams agent and a desk agent rings both in one dial**, each at their own end,
+    /// and the caller is connected by whichever answers. This used to be refused offer after offer until the
+    /// caller's wait ran out. The control is the test above, where the same queue all in Teams is rung.
     #[tokio::test(start_paused = true)]
-    async fn a_queue_offer_mixing_a_teams_agent_and_a_phone_rings_nobody_and_fails_over() {
+    async fn a_queue_offer_to_a_teams_agent_and_a_desk_agent_rings_both_in_one_dial() {
         let mixed = run_call_with(
             FakeResolver::new(Lookup::Live(queue_flow()))
                 .called_in_from_elsewhere()
                 .with_teams_lines(&[("201", TEAMS_USER_201)]),
             handover(Some(NUMBER)),
-            // An offer placed regardless would be answered, so a regression connects the caller rather
-            // than failing over, and the path below says so.
             Plan {
                 ring: Some(RingResult::Answered),
                 ..Plan::default()
@@ -13923,8 +14096,20 @@ mod tests {
             FakeHistory::default(),
         )
         .await;
-        assert!(rings(&mixed).is_empty(), "{:?}", mixed.verbs);
-        assert_eq!(mixed.path(), queued_path(&["vm"]));
+        assert_eq!(
+            rings(&mixed),
+            vec![vec![
+                teams_target(TEAMS_USER_201),
+                RingTarget::Aor("sip:202@office.test".to_owned())
+            ]],
+            "{:?}",
+            mixed.verbs
+        );
+        assert_eq!(
+            mixed.dial_answer_handling,
+            vec![WhenAnswered::BridgeWithoutARingback]
+        );
+        assert_eq!(mixed.summary.ending, Ending::Flow(FlowEnding::Answered));
     }
 
     /// One of our own phones ringing a Teams user says so, which is what gives the dial the profile that

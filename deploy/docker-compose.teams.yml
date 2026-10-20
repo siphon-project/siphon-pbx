@@ -26,6 +26,12 @@
 #                                    host firewall must let Microsoft's ranges reach it.
 #   SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS  comma-separated; default Microsoft's published ranges.
 #   SIPHON_PBX_TEAMS_PROXIES         comma-separated host:port; default Microsoft's three. Only a test sets it.
+#   SIPHON_PBX_TEAMS_SERVER_CA       optional: an absolute path, inside the certificate directory (which is the
+#                                    only Teams path mounted into siphon-sip), to a PEM bundle of the roots
+#                                    Microsoft's proxies' certificates chain to. Set, siphon-sip verifies every
+#                                    Teams leg and probe against it and the proxy's exact name. Unset, nothing
+#                                    is verified, as before. Not siphon-sip's bundled roots: on 2026-10-20 the
+#                                    proxies chained to DigiCert Global Root CA, which those no longer carry.
 #
 # **A certbot directory needs care.** certbot's live/<name> holds symlinks into ../../archive/<name>, which
 # a mount of live/<name> alone leaves dangling inside the container. Either point the variable at a
@@ -50,6 +56,7 @@ services:
       SIPHON_PBX_TEAMS_PORT: ${SIPHON_PBX_TEAMS_PORT:-5068}
       SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS: ${SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS:-}
       SIPHON_PBX_TEAMS_PROXIES: ${SIPHON_PBX_TEAMS_PROXIES:-}
+      SIPHON_PBX_TEAMS_SERVER_CA: ${SIPHON_PBX_TEAMS_SERVER_CA:-}
 
   # The same settings, so the gateway route serves Microsoft's proxies; siphon-pbx checks them at start as
   # init-telephony does, so the two cannot be configured apart.
@@ -60,6 +67,7 @@ services:
       SIPHON_PBX_TEAMS_PORT: ${SIPHON_PBX_TEAMS_PORT:-5068}
       SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS: ${SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS:-}
       SIPHON_PBX_TEAMS_PROXIES: ${SIPHON_PBX_TEAMS_PROXIES:-}
+      SIPHON_PBX_TEAMS_SERVER_CA: ${SIPHON_PBX_TEAMS_SERVER_CA:-}
 
   # Published directly, not through the TLS proxy: the proxy's certificates are the wrong ones, and its PROXY
   # hop would put the proxy's address where Microsoft's has to be judged. The same number on both sides of

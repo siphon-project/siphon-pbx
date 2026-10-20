@@ -557,6 +557,20 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **Teams is offered early, fails over without ringing anyone twice, and rings beside desk phones**
+  (siphon-sip 1.15.1). A bridging dial (a ring after a prompt, a queue's offer, a divert after one) sends
+  every Teams target `offer: "early"`, because Direct Routing takes no INVITE without SDP; a connecting dial
+  and the desk phones keep the delayed default. A Teams user rung alone is hunted down `sip`, `sip2` and
+  `sip3` in order with `reroute_after_progress: false`, so a proxy that never rang them moves on and one that
+  did ends the ring on a busy or a ring timeout; a Teams user in a ring of several people is rung through the
+  first proxy only, because a parallel dial cannot nest a hunt. Each Teams target names its own media profile,
+  so `mixed_teams_ring` and `mixed_teams_queue` are gone with their refusals on the call: a ring group, or a
+  ring-all queue tier, of Teams users and phones rings both in one dial. A caller siphon-sip cannot offer early
+  (its media relays to another party since an earlier bridge) is a ring that failed, logged as an error. **New
+  `SIPHON_PBX_TEAMS_SERVER_CA`**: a PEM bundle of the authorities Microsoft's certificates chain to; set, every
+  Teams leg and probe is verified (`verify_server`, the proxy's host matched exactly, RFC 5922). It is not on by
+  default: today Microsoft's proxies chain to `DigiCert Global Root CA`, which siphon-sip's bundled roots no
+  longer carry, so verifying against those would refuse every call. A Teams SBC without it says so once at start.
 - **A new brand or abuse-control setting reaches siphon-sip without a restart.** When siphon-sip's
   configuration changed, `apply-telephony` now asks siphon-sip to reload it (`POST /admin/config/reload`,
   siphon-sip 1.15.0) before anything else, and leaves it running when every change was applied: the SIP

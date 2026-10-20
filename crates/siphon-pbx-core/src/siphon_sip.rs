@@ -216,6 +216,12 @@ pub struct TeamsSbc {
     pub private_key: String,
     /// The networks Microsoft's SIP proxies send from, as CIDRs: exempt from the abuse controls.
     pub signalling_networks: Vec<String>,
+    /// The authorities Microsoft's proxies' certificates chain to, as a file path siphon-sip reads, when the
+    /// deployment verifies them: rendered as `tls.server_ca`, which replaces siphon-sip's bundled roots for
+    /// every connection it verifies. Only the Teams legs and probes are verified (they say so themselves,
+    /// per target and per gateway destination), so nothing else is checked against it. See
+    /// [`crate::config::TeamsConfig::server_ca`] for why the bundled roots will not do.
+    pub server_ca: Option<String>,
 }
 
 /// What siphon-pbx sets in siphon-sip's configuration.
@@ -1164,6 +1170,11 @@ struct TlsServer<'a> {
     client_certificate: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_private_key: Option<&'a str>,
+    /// The authorities an outbound connection siphon-sip verifies has to chain to. `verify_server` itself is
+    /// not rendered here: siphon-sip's default (off) stays for every connection, and the Teams legs and probes
+    /// turn it on for themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_ca: Option<&'a str>,
 }
 
 /// A certificate selected by the server name a client sends (siphon-sip's `SniCertificate`). A name of
@@ -1833,6 +1844,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         fields.push(("Teams SBC FQDN", &teams.fqdn));
         fields.push(("Teams certificate", &teams.certificate));
         fields.push(("Teams private key", &teams.private_key));
+        if let Some(bundle) = &teams.server_ca {
+            fields.push(("Teams server authority", bundle));
+        }
         for cidr in &teams.signalling_networks {
             fields.push(("Teams signalling network", cidr));
         }
@@ -1940,6 +1954,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         certificates: Vec::new(),
         client_certificate: None,
         client_private_key: None,
+        server_ca: None,
     };
     if let Some(teams) = &telephony.teams {
         tls_listeners.push(TlsListener {
@@ -1957,6 +1972,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         });
         tls.client_certificate = Some(&teams.certificate);
         tls.client_private_key = Some(&teams.private_key);
+        tls.server_ca = teams.server_ca.as_deref();
     }
     let mut profiles = BTreeMap::from([
         (ANCHOR_PROFILE, anchor_profile(false)),
@@ -2241,6 +2257,7 @@ mod tests {
                     "52.120.0.0/14".to_owned(),
                     "2603:1063:400::/40".to_owned(),
                 ],
+                server_ca: None,
             }),
             ..telephony()
         }
@@ -4191,6 +4208,36 @@ mod tests {
             text(&config["tls"]["client_private_key"]),
             "/etc/siphon/teams/privkey.pem"
         );
+    }
+
+    /// **The authority Microsoft's certificates chain to is rendered only when the deployment names one**, as
+    /// `tls.server_ca`, and `tls.verify_server` is never rendered: verification is switched on by the Teams
+    /// legs and probes themselves, so every other outbound TLS connection keeps siphon-sip's default. The
+    /// control is the same SBC without the bundle, which renders neither, exactly as before.
+    #[test]
+    fn a_verifying_teams_sbc_names_microsofts_authority_and_turns_verification_on_for_nothing_else()
+    {
+        let plain = rendered_as_teams_sbc();
+        assert!(plain["tls"].get("server_ca").is_none(), "{}", plain["tls"]);
+        assert!(plain["tls"].get("verify_server").is_none());
+        let mut telephony = telephony_as_teams_sbc();
+        if let Some(teams) = &mut telephony.teams {
+            teams.server_ca = Some("/etc/siphon/teams/microsoft-roots.pem".to_owned());
+        }
+        let text_rendered = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let verifying: Value = serde_saphyr::from_str(&text_rendered)
+            .unwrap_or_else(|error| panic!("not YAML: {error}\n{text_rendered}"));
+        assert_eq!(
+            text(&verifying["tls"]["server_ca"]),
+            "/etc/siphon/teams/microsoft-roots.pem"
+        );
+        assert!(verifying["tls"].get("verify_server").is_none());
+        // Nothing else about the TLS block moves.
+        let mut without = verifying["tls"].clone();
+        if let Some(block) = without.as_object_mut() {
+            block.remove("server_ca");
+        }
+        assert_eq!(without, plain["tls"]);
     }
 
     #[test]

@@ -109,12 +109,12 @@ pub trait Directory {
     /// Whether ringing this extension rings a Microsoft Teams user rather than a phone: the organisation
     /// has bound the extension to a Teams user's number. Such an extension rings Teams only.
     ///
-    /// The validator needs it because a ring that reaches a Teams user and a phone at once cannot be placed
-    /// (`IssueCode::MixedTeamsRing`), and a live call needs it to know which way to ring.
+    /// A live call needs it to know which way to ring, and a queue to count such an agent as reachable
+    /// although no phone of theirs is registered here.
     ///
     /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
-    /// the rest and forgot this would answer "no Teams user anywhere", the validator would then publish the
-    /// very ring it exists to refuse, and the simulator would say it worked.
+    /// the rest and forgot this would answer "no Teams user anywhere", and a call would then ring a desk
+    /// address nobody registers at instead of the Teams user the extension belongs to.
     fn rings_teams(&self, extension: &ExtensionId) -> bool;
 }
 

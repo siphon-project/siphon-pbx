@@ -7,6 +7,8 @@ Two roles, one per run:
           authority (which is what proves siphon-sip presented the SBC certificate on its own connections),
           answers OPTIONS, and answers each INVITE for a Teams user 100, 180, 200 with SDES-SRTP. It writes
           one JSON line per request it receives to --log, so the script asserts on what arrived on the wire.
+          --busy NUMBER rings that Teams user and then answers 486, the user declining after being alerted;
+          --refuse NUMBER answers 503 before ringing anyone, a proxy that reached nobody.
 
   call    A Teams user placing a call through Microsoft: a TLS connection to the SBC's Teams port with the
           organisation's derived-trunk FQDN as SNI, the server certificate verified against the test
@@ -159,6 +161,13 @@ class Connection:
             self.buffer += chunk
 
 
+def user_of(uri):
+    """The user part of a sip URI, or None."""
+    if uri is None or "@" not in uri:
+        return None
+    return uri.split(":", 1)[1].split("@", 1)[0] if ":" in uri else uri.split("@", 1)[0]
+
+
 def response(request, status, extra=(), body="", to=None):
     """A response to `request`, its dialog headers copied and a To-tag added where it has none. `to` names
     the To outright, so every response of one dialog carries the same tag."""
@@ -249,6 +258,12 @@ def serve(arguments):
     listener.bind((host, int(port)))
     listener.listen(16)
     log_lock = threading.Lock()
+    # A call's state is the proxy's, not one connection's: an in-dialog request may arrive over a connection
+    # of its own (siphon-sip opens a verified one rather than reuse one it has not verified for that name),
+    # and Microsoft's proxies match a request to its dialog, not to the connection it came on.
+    calls = {}
+    late_offers = {}
+    calls_lock = threading.Lock()
 
     def log(entry):
         with log_lock, open(arguments.log, "a") as handle:
@@ -262,8 +277,7 @@ def serve(arguments):
             return
         subject = dict(item[0] for item in sock.getpeercert().get("subject", ()))
         connection = Connection(sock)
-        calls = {}
-        late_offers = {}
+        started = set()
         try:
             while True:
                 message = connection.read()
@@ -280,6 +294,7 @@ def serve(arguments):
                     "contact": header(message, "Contact"),
                     "p_asserted_identity": header(message, "P-Asserted-Identity"),
                     "client_certificate": subject.get("commonName"),
+                    "peer": "%s:%d" % peer,
                     "call_id": header(message, "Call-ID"),
                     # An INVITE's offer, or for an INVITE that came without one (a late offer, RFC 3264
                     # section 5) the answer the ACK carries to the offer this side made in its 200.
@@ -289,33 +304,48 @@ def serve(arguments):
                     connection.send(response(message, "200 OK"))
                 elif method == "INVITE":
                     offer = media_of(body_of(message))
-                    media = Media(host)
                     contact = "Contact: <sip:%s:%s;transport=tls>" % (host, port)
                     to = "%s;tag=ms%s" % (header(message, "To"), secrets.token_hex(4))
                     connection.send(response(message, "100 Trying"))
+                    called = user_of(uri)
+                    if called in arguments.refuse:
+                        # Before any 101-199: this proxy reached nobody, so a dial may try the next.
+                        connection.send(response(message, "503 Service Unavailable", to=to))
+                        continue
                     connection.send(response(message, "180 Ringing", [contact], to=to))
+                    if called in arguments.busy:
+                        # After the 180: the Teams user was alerted and declined.
+                        connection.send(response(message, "486 Busy Here", [contact], to=to))
+                        continue
+                    media = Media(host)
                     # The answer names the crypto tag of the offer it accepts (RFC 4568 section 5.1.2).
                     answer = sdp(host, media.port, media.inline,
                                  offer["crypto_tag"] if offer and offer["crypto_tag"] else "1")
                     connection.send(response(message, "200 OK", [contact], body=answer, to=to))
+                    started.add(header(message, "Call-ID"))
                     if offer:
                         thread = threading.Thread(target=media.run, args=(offer, arguments.talk), daemon=True)
                         thread.start()
-                        calls[header(message, "Call-ID")] = (media, thread)
+                        with calls_lock:
+                            calls[header(message, "Call-ID")] = (media, thread)
                     else:
-                        late_offers[header(message, "Call-ID")] = media
+                        with calls_lock:
+                            late_offers[header(message, "Call-ID")] = media
                 elif method == "ACK":
                     # A late offer's answer arrives here, and only now is there an address to send to.
-                    media = late_offers.pop(header(message, "Call-ID"), None)
+                    with calls_lock:
+                        media = late_offers.pop(header(message, "Call-ID"), None)
                     answered = media_of(body_of(message))
                     if media is not None and answered:
                         thread = threading.Thread(target=media.run, args=(answered, arguments.talk),
                                                   daemon=True)
                         thread.start()
-                        calls[header(message, "Call-ID")] = (media, thread)
+                        with calls_lock:
+                            calls[header(message, "Call-ID")] = (media, thread)
                 elif method == "BYE":
                     connection.send(response(message, "200 OK"))
-                    entry = calls.pop(header(message, "Call-ID"), None)
+                    with calls_lock:
+                        entry = calls.pop(header(message, "Call-ID"), None)
                     if isinstance(entry, tuple):
                         entry[1].join(timeout=arguments.talk + 2)
                         log({"event": "media", "call_id": header(message, "Call-ID"), **entry[0].summary()})
@@ -324,7 +354,10 @@ def serve(arguments):
         except (ConnectionError, OSError, ssl.SSLError):
             pass
         finally:
-            for call_id, entry in calls.items():
+            # The calls this connection set up and nothing ended: report what their media did.
+            with calls_lock:
+                left = [(call_id, calls.pop(call_id)) for call_id in started if call_id in calls]
+            for call_id, entry in left:
                 if isinstance(entry, tuple):
                     entry[1].join(timeout=arguments.talk + 2)
                     log({"event": "media", "call_id": call_id, **entry[0].summary()})
@@ -504,6 +537,8 @@ def main():
     serving.add_argument("--listen", required=True)
     serving.add_argument("--log", required=True)
     serving.add_argument("--talk", type=float, default=3.0)
+    serving.add_argument("--busy", action="append", default=[])
+    serving.add_argument("--refuse", action="append", default=[])
     calling = sub.add_parser("call")
     calling.add_argument("--target", required=True)
     calling.add_argument("--source", required=True)
