@@ -121,7 +121,7 @@ services:
   # in the audit log against the operator SIPHON_PBX_BRAND_OPERATOR names, who must already exist. The
   # last line it prints is `brand: unchanged` or `brand: changed (...)`; when the SIP product changed, a
   # line before it says so, and `docker compose up -d` has to run again before the wire carries the new
-  # name (init-telephony renders it, and apply-telephony restarts siphon-sip onto it). To see what would
+  # name (init-telephony renders it, and apply-telephony has siphon-sip reload it, no restart). To see what would
   # change without writing anything, give the command yourself:
   #
   #   docker compose run --rm brand-apply brand apply /brand --as operator@example.com --check

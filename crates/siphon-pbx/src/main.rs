@@ -5,7 +5,8 @@
 //! siphon-pbx init-secrets [--key-owner <uid>] <dir>
 //!                                            create the secrets a compose stack needs, if missing
 //! siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's configuration for the telephony stack
-//! siphon-pbx apply-telephony <dir>           restart siphon-sip if it started before <dir>/siphon.yaml
+//! siphon-pbx apply-telephony <dir>           reload siphon-sip, or restart it where a reload cannot
+//!                                            take the change, if it started before <dir>/siphon.yaml
 //!                                            was written
 //! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
 //! siphon-pbx reset-password --operator <email>
@@ -52,7 +53,7 @@ fn recordings_directory() -> std::path::PathBuf {
         .unwrap_or_else(|| "/recordings".into())
 }
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,7 +71,7 @@ use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
     branding, hostnames, instances, leader, message_waiting, operators, password, sip_credentials,
-    system, trunk_hosts, trunks, voicemail_email,
+    siphon_sip_reload, system, trunk_hosts, trunks, voicemail_email,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -89,9 +90,10 @@ usage:
                                              create the compose stack's secrets in <dir> if missing,
                                              the master key owned by <uid> (default 10001)
   siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's siphon.yaml into <dir>
-  siphon-pbx apply-telephony <dir>           restart the siphon-sip in this process namespace if it
-                                             started before <dir>/siphon.yaml was written, and wait
-                                             until one that has read it is running
+  siphon-pbx apply-telephony <dir>           if the siphon-sip in this process namespace started
+                                             before <dir>/siphon.yaml was written, ask it to reload
+                                             the file, and restart it (waiting until one that has
+                                             read it is running) where a reload cannot take it
   siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
   siphon-pbx reset-password --operator <email>
   siphon-pbx reset-password --organisation <hostname> <email>
@@ -383,8 +385,10 @@ fn main() -> ExitCode {
                 proc: PathBuf::from("/proc"),
             };
             let file = sight.config_file.display().to_string();
+            let reload = || ask_siphon_sip_to_reload(&sight.config_file);
             match telephony_apply::apply(
                 &sight,
+                reload,
                 telephony_apply::terminate,
                 telephony_apply::RESTART_DEADLINE,
             ) {
@@ -396,8 +400,29 @@ fn main() -> ExitCode {
                     println!("siphon-sip has read {file}; left running");
                     ExitCode::SUCCESS
                 }
-                Ok(telephony_apply::Outcome::Restarted) => {
-                    println!("siphon-sip started before {file} was written; restarted onto it");
+                Ok(telephony_apply::Outcome::Reloaded { applied, warnings }) => {
+                    for warning in warnings {
+                        eprintln!("siphon-sip reloaded {file} with a warning: {warning}");
+                    }
+                    if applied.is_empty() {
+                        println!(
+                            "siphon-sip started before {file} was written and had applied everything \
+                             in it already; reloaded, left running"
+                        );
+                    } else {
+                        println!(
+                            "siphon-sip started before {file} was written; reloaded it, applying {}; \
+                             left running",
+                            applied.join(", ")
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(telephony_apply::Outcome::Restarted { reason }) => {
+                    println!(
+                        "siphon-sip started before {file} was written and could not take it by a \
+                         reload ({reason}); restarted onto it"
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(message) => {
@@ -1063,6 +1088,36 @@ struct StoredRenderingInputs {
 /// is what lets a trunk added or deleted in the UI be followed without re-rendering this file and
 /// restarting siphon-sip. The brand is read here because siphon-sip has no way to be told its name
 /// after it starts.
+/// Ask the running siphon-sip to read `config_file` again, through the admin API that file names, and
+/// say what to do about its answer. Anything that keeps the question from being asked is a restart,
+/// which is what reached a changed file before siphon-sip could reload one.
+fn ask_siphon_sip_to_reload(config_file: &Path) -> siphon_sip_reload::Verdict {
+    let verdict = match std::fs::read_to_string(config_file)
+        .map_err(|error| format!("cannot read {}: {error}", config_file.display()))
+        .and_then(|rendered| siphon_sip_reload::admin_access(&rendered))
+    {
+        Ok(access) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => {
+                siphon_sip_reload::verdict(runtime.block_on(siphon_sip_reload::reload(&access)))
+            }
+            Err(error) => siphon_sip_reload::Verdict::Restart {
+                reason: format!("cannot start the async runtime to ask for a reload: {error}"),
+            },
+        },
+        Err(reason) => siphon_sip_reload::Verdict::Restart {
+            reason: format!("siphon-sip cannot be asked to reload: {reason}"),
+        },
+    };
+    // Said as soon as it is known, because the restart that follows drains before it says anything.
+    if let siphon_sip_reload::Verdict::Restart { reason } = &verdict {
+        eprintln!("{reason}; restarting siphon-sip instead of reloading it");
+    }
+    verdict
+}
+
 async fn stored_rendering_inputs() -> StoredRenderingInputs {
     let config = match Config::load(
         std::env::var_os("SIPHON_PBX_CONFIG")

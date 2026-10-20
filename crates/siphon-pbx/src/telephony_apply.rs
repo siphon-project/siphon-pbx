@@ -1,26 +1,40 @@
-//! `siphon-pbx apply-telephony <config dir>`: restart siphon-sip when, and only when, the configuration
-//! init-telephony rendered is newer than the siphon-sip process that is running.
+//! `siphon-pbx apply-telephony <config dir>`: bring the running siphon-sip onto the configuration
+//! init-telephony rendered when, and only when, that file is newer than the siphon-sip process: by a
+//! reload where siphon-sip can take every change that way, and by a restart where it cannot.
 //!
-//! siphon-sip reads its configuration once, when it starts, and has no verb to read it again. So a changed
-//! file has to reach it by a restart. The compose stack used to get that restart from Compose itself
-//! (`depends_on: init-telephony: restart: true`), which restarted siphon-sip whenever init-telephony's
-//! container was recreated: on every deploy, since every deploy brings a new image, whether the file had
-//! changed or not. Each of those restarts drops every registration siphon-sip holds in memory and every
-//! call in progress, for nothing.
+//! The compose stack used to get a restart from Compose itself (`depends_on: init-telephony: restart:
+//! true`), which restarted siphon-sip whenever init-telephony's container was recreated: on every
+//! deploy, since every deploy brings a new image, whether the file had changed or not. Each of those
+//! restarts drops every registration siphon-sip holds in memory and every call in progress, for nothing.
 //!
 //! This decides from the two facts that matter instead: when the file was last written, and when the
-//! siphon-sip process started. A process that started after the file was written has read it; one that
-//! started before has not, and is sent SIGTERM, which is what `docker stop` sends: it de-registers its
-//! trunks, drains for its configured drain time and exits, and its restart policy brings it back on the
-//! new file. Then this waits until a siphon-sip that started after the file is running, so a readiness
-//! probe ordered after it sees the new process and not the old one.
+//! siphon-sip process started. A process that started after the file was written has read it, and is
+//! left alone. One that started before has not, and is first asked to read it again through
+//! `POST /admin/config/reload` ([`siphon_pbx_core::siphon_sip_reload`]). When siphon-sip reports every
+//! change applied, that is the end of it: no restart and no registration lost. The brand's SIP product
+//! and the abuse controls' settings are of that kind.
 //!
-//! It needs to see siphon-sip's process and to signal it, and nothing else, so in the compose stack it
-//! shares a PID namespace with siphon-sip (one the pause container holds, so siphon-sip exiting does not
-//! end the namespace and this with it), with every capability dropped but `CAP_KILL`. No container socket.
+//! Otherwise (a change siphon-sip applies only on a restart, such as the advertised address, a listener
+//! or the header policy; an answer that is not a clean report; or no answer at all) it is sent SIGTERM,
+//! which is what `docker stop` sends: it de-registers its trunks, drains for its configured drain time
+//! and exits, and its restart policy brings it back on the new file. Then this waits until a siphon-sip
+//! that started after the file is running, so a readiness probe ordered after it sees the new process
+//! and not the old one. The one answer that is neither is a refusal of the file itself: siphon-sip would
+//! not start on it either, so that is an error, and the running siphon-sip is left as it is.
+//!
+//! A reload leaves the process older than the file, so a later run finds it stale again and asks again.
+//! siphon-sip then reports nothing changed, which is a reload that does nothing, not a restart.
+//!
+//! To see siphon-sip's process and signal it, this shares a PID namespace with siphon-sip (one the pause
+//! container holds, so siphon-sip exiting does not end the namespace and this with it), with every
+//! capability dropped but `CAP_KILL`. To reach the admin API it shares siphon-sip's network namespace,
+//! where that API listens on loopback, and reads the address and token from the file it applies. No
+//! container socket.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use siphon_pbx_core::siphon_sip_reload::Verdict;
 
 /// The name of siphon-sip's executable, as its image starts it (`/usr/local/bin/siphon`).
 pub const SIPHON_SIP_EXECUTABLE: &str = "siphon";
@@ -200,20 +214,28 @@ impl Sight {
 }
 
 /// What became of the running siphon-sip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// None is running: whichever starts next reads the file as it is.
     NotRunning,
     /// It has read the file already, and was left alone.
     Current,
-    /// It had not, so it was restarted, and one that has read it is running now.
-    Restarted,
+    /// It had not, read it again on being asked, and applied every change in it: left running.
+    /// `applied` names what changed, and is empty when an earlier reload had applied it already.
+    Reloaded {
+        applied: Vec<String>,
+        warnings: Vec<String>,
+    },
+    /// It could not take the file by a reload, for `reason`, so it was restarted, and one that has read
+    /// the file is running now.
+    Restarted { reason: String },
 }
 
-/// Check the running siphon-sip against the file, restarting it when it has not read it. `signal` sends
-/// SIGTERM to a process id.
+/// Check the running siphon-sip against the file. When it has not read it, `reload` asks it to and says
+/// what to do about the answer; `signal` sends SIGTERM to a process id when that is a restart.
 pub fn apply(
     sight: &Sight,
+    reload: impl FnOnce() -> Verdict,
     signal: impl Fn(u32) -> Result<(), String>,
     deadline: Duration,
 ) -> Result<Outcome, String> {
@@ -233,6 +255,20 @@ pub fn apply(
     if freshness(written, started) == Freshness::Current {
         return Ok(Outcome::Current);
     }
+    let reason = match reload() {
+        Verdict::Applied { applied, warnings } => {
+            return Ok(Outcome::Reloaded { applied, warnings });
+        }
+        // Never a restart: the restarted process would read the same file and not start on it.
+        Verdict::Invalid { reason } => {
+            return Err(format!(
+                "siphon-sip refused {} as invalid, so it was neither reloaded nor restarted and runs on \
+                 what it read before: {reason}",
+                sight.config_file.display()
+            ));
+        }
+        Verdict::Restart { reason } => reason,
+    };
     signal(pid)?;
     let give_up = std::time::Instant::now() + deadline;
     loop {
@@ -240,12 +276,12 @@ pub fn apply(
             && let Some(started) = sight.started(pid)?
             && freshness(written, started) == Freshness::Current
         {
-            return Ok(Outcome::Restarted);
+            return Ok(Outcome::Restarted { reason });
         }
         if std::time::Instant::now() >= give_up {
             return Err(format!(
-                "siphon-sip was asked to restart onto its new configuration and no siphon-sip that has \
-                 read it was running {deadline:?} later; check `docker compose logs siphon-sip`"
+                "siphon-sip was asked to restart onto its new configuration ({reason}) and no siphon-sip \
+                 that has read it was running {deadline:?} later; check `docker compose logs siphon-sip`"
             ));
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -361,6 +397,15 @@ mod tests {
 
     const SIPHON_SIP: &str = "/usr/local/bin/siphon\0--config\0/etc/siphon/pbx/siphon.yaml\0";
 
+    const RESTART_REASON: &str = "siphon-sip applies these only on a restart: b2bua";
+
+    /// A reload whose answer names a field that needs a restart.
+    fn needs_a_restart() -> Verdict {
+        Verdict::Restart {
+            reason: RESTART_REASON.to_owned(),
+        }
+    }
+
     #[test]
     fn a_siphon_sip_started_after_the_file_was_written_is_left_alone() {
         let system = FakeSystem::new("current");
@@ -369,6 +414,7 @@ mod tests {
         let signalled = RefCell::new(Vec::new());
         let outcome = apply(
             &system.sight(),
+            needs_a_restart,
             |pid| {
                 signalled.borrow_mut().push(pid);
                 Ok(())
@@ -388,6 +434,7 @@ mod tests {
         let signalled = RefCell::new(Vec::new());
         let outcome = apply(
             &system.sight(),
+            needs_a_restart,
             |pid| {
                 signalled.borrow_mut().push(pid);
                 // What the restart policy does with a siphon-sip that exits: another one, started now.
@@ -397,8 +444,91 @@ mod tests {
             },
             Duration::from_secs(5),
         );
-        assert_eq!(outcome, Ok(Outcome::Restarted));
+        assert_eq!(
+            outcome,
+            Ok(Outcome::Restarted {
+                reason: RESTART_REASON.to_owned()
+            })
+        );
         assert_eq!(*signalled.borrow(), vec![40]);
+    }
+
+    #[test]
+    fn a_stale_siphon_sip_that_applies_every_change_on_reload_is_not_restarted() {
+        // The test above with only the reload's answer changed: the same stale process, no signal.
+        let system = FakeSystem::new("reloaded");
+        system.written(Duration::from_secs(300));
+        system.process(40, SIPHON_SIP, Duration::from_secs(600));
+        let signalled = RefCell::new(Vec::new());
+        let asked = RefCell::new(0);
+        let outcome = apply(
+            &system.sight(),
+            || {
+                *asked.borrow_mut() += 1;
+                Verdict::Applied {
+                    applied: vec!["server.server_header".to_owned()],
+                    warnings: vec![],
+                }
+            },
+            |pid| {
+                signalled.borrow_mut().push(pid);
+                Ok(())
+            },
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            outcome,
+            Ok(Outcome::Reloaded {
+                applied: vec!["server.server_header".to_owned()],
+                warnings: vec![]
+            })
+        );
+        assert_eq!(*asked.borrow(), 1);
+        assert!(signalled.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_file_siphon_sip_refuses_as_invalid_is_an_error_and_never_a_restart() {
+        let system = FakeSystem::new("invalid");
+        system.written(Duration::from_secs(300));
+        system.process(40, SIPHON_SIP, Duration::from_secs(600));
+        let signalled = RefCell::new(Vec::new());
+        let outcome = apply(
+            &system.sight(),
+            || Verdict::Invalid {
+                reason: "listen.udp: not an address (nothing was changed)".to_owned(),
+            },
+            |pid| {
+                signalled.borrow_mut().push(pid);
+                Ok(())
+            },
+            Duration::from_secs(1),
+        );
+        assert!(
+            matches!(&outcome, Err(message) if message.contains("neither reloaded nor restarted")
+                && message.contains("listen.udp: not an address")),
+            "{outcome:?}"
+        );
+        assert!(signalled.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_siphon_sip_that_has_read_the_file_is_not_even_asked_to_reload() {
+        let system = FakeSystem::new("not-asked");
+        system.written(Duration::from_secs(600));
+        system.process(40, SIPHON_SIP, Duration::from_secs(300));
+        let asked = RefCell::new(0);
+        let outcome = apply(
+            &system.sight(),
+            || {
+                *asked.borrow_mut() += 1;
+                needs_a_restart()
+            },
+            |_| Ok(()),
+            Duration::from_secs(1),
+        );
+        assert_eq!(outcome, Ok(Outcome::Current));
+        assert_eq!(*asked.borrow(), 0);
     }
 
     #[test]
@@ -408,6 +538,7 @@ mod tests {
         system.process(40, SIPHON_SIP, Duration::from_secs(600));
         let outcome = apply(
             &system.sight(),
+            needs_a_restart,
             |pid| {
                 system.end(pid);
                 Ok(())
@@ -427,7 +558,12 @@ mod tests {
         let system = FakeSystem::new("draining");
         system.written(Duration::from_secs(300));
         system.process(40, SIPHON_SIP, Duration::from_secs(600));
-        let outcome = apply(&system.sight(), |_| Ok(()), Duration::from_millis(300));
+        let outcome = apply(
+            &system.sight(),
+            needs_a_restart,
+            |_| Ok(()),
+            Duration::from_millis(300),
+        );
         assert!(
             matches!(&outcome, Err(message) if message.contains("no siphon-sip that has read it")),
             "{outcome:?}"
@@ -441,6 +577,7 @@ mod tests {
         system.process(40, SIPHON_SIP, Duration::from_secs(600));
         let outcome = apply(
             &system.sight(),
+            needs_a_restart,
             |_| Err("operation not permitted".to_owned()),
             Duration::from_secs(1),
         );
@@ -459,7 +596,12 @@ mod tests {
             Duration::from_secs(900),
         );
         assert_eq!(
-            apply(&system.sight(), |_| Ok(()), Duration::from_secs(1)),
+            apply(
+                &system.sight(),
+                needs_a_restart,
+                |_| Ok(()),
+                Duration::from_secs(1)
+            ),
             Ok(Outcome::NotRunning)
         );
     }
@@ -470,7 +612,12 @@ mod tests {
         system.written(Duration::from_secs(300));
         system.process(40, SIPHON_SIP, Duration::from_secs(600));
         system.process(41, SIPHON_SIP, Duration::from_secs(600));
-        let outcome = apply(&system.sight(), |_| Ok(()), Duration::from_secs(1));
+        let outcome = apply(
+            &system.sight(),
+            needs_a_restart,
+            |_| Ok(()),
+            Duration::from_secs(1),
+        );
         assert!(
             matches!(&outcome, Err(message) if message.contains("more than one")),
             "{outcome:?}"
@@ -481,7 +628,12 @@ mod tests {
     fn a_missing_configuration_file_is_an_error() {
         let system = FakeSystem::new("no-file");
         system.process(40, SIPHON_SIP, Duration::from_secs(600));
-        let outcome = apply(&system.sight(), |_| Ok(()), Duration::from_secs(1));
+        let outcome = apply(
+            &system.sight(),
+            needs_a_restart,
+            |_| Ok(()),
+            Duration::from_secs(1),
+        );
         assert!(
             matches!(&outcome, Err(message) if message.contains("init-telephony renders it")),
             "{outcome:?}"
@@ -499,7 +651,12 @@ mod tests {
             Duration::from_secs(3600),
         );
         system.process(40, SIPHON_SIP, Duration::from_secs(600));
-        let outcome = apply(&system.sight(), |_| Ok(()), Duration::from_secs(1));
+        let outcome = apply(
+            &system.sight(),
+            needs_a_restart,
+            |_| Ok(()),
+            Duration::from_secs(1),
+        );
         assert!(
             matches!(&outcome, Err(message) if message.contains("cannot be read on this system")),
             "{outcome:?}"

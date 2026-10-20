@@ -130,6 +130,21 @@ class Layers(unittest.TestCase):
             "service:telephony-net",
         )
 
+    def test_apply_telephony_shares_siphon_sips_network_in_every_shape(self):
+        # It asks siphon-sip to reload through the admin API, which listens on loopback in siphon-sip's
+        # own namespace: anywhere else the reload cannot be asked for and every changed file is a restart.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files)
+            services = project["services"]
+            with self.subTest(layers=label):
+                sip = services["siphon-sip"].get("network_mode")
+                self.assertIn(sip, ("host", "service:telephony-net"))
+                self.assertEqual(services["apply-telephony"].get("network_mode"), sip)
+                # And still nothing but the signal it sends a restart with.
+                self.assertEqual(services["apply-telephony"].get("cap_drop"), ["ALL"])
+                self.assertEqual(services["apply-telephony"].get("cap_add"), ["KILL"])
+                self.assertTrue(services["apply-telephony"].get("read_only"))
+
     def test_every_database_client_resolves_the_database_in_the_host_namespace(self):
         for label, files in HOST_NAMESPACE.items():
             project = self.load(label, files)

@@ -2030,6 +2030,27 @@ mod tests {
     }
 
     #[test]
+    fn apply_telephony_reads_the_admin_api_this_renders() {
+        // apply-telephony asks siphon-sip to reload through the address and token in the very file it
+        // applies, so it has to read what this writes, not a second idea of the shape.
+        let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
+        let access = crate::siphon_sip_reload::admin_access(&text)
+            .unwrap_or_else(|error| panic!("the admin API: {error}"));
+        assert_eq!(access.base_url, "http://127.0.0.1:9093");
+        let other = render(&Telephony {
+            admin_listen: "127.0.42.1:9093".to_owned(),
+            ..telephony()
+        })
+        .unwrap_or_else(|error| panic!("render: {error}"));
+        assert_eq!(
+            crate::siphon_sip_reload::admin_access(&other)
+                .unwrap_or_else(|error| panic!("the admin API: {error}"))
+                .base_url,
+            "http://127.0.42.1:9093"
+        );
+    }
+
+    #[test]
     fn without_the_internal_route_no_registrant_block_is_rendered() {
         let mut telephony = telephony();
         telephony.registrant_url = None;

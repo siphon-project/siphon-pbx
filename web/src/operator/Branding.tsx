@@ -98,8 +98,9 @@ export const DEFAULT_THEME_CHOICES: { value: BrandDefaultTheme; label: string }[
 export const DEFAULT_THEME_NOTE =
   "What pages open in for someone who has not chosen a theme. Anyone who picks one in their own menu keeps it.";
 
-/** What telephony is told, and when it hears it: siphon-sip reads its identity only when it starts. */
-export const SIP_PRODUCT_NOTE = "Phones and carriers see this from the next telephony restart (any deploy).";
+/** What telephony is told, and when it hears it: siphon-sip reads its identity from the configuration a
+ *  deploy renders, and takes a new one on a reload, so registrations and calls are not dropped for it. */
+export const SIP_PRODUCT_NOTE = "Phones and carriers see this from the next deploy, with no telephony restart.";
 
 export function BrandingPage({ release }: { release: string }) {
   const [stored, setStored] = useState<Branding | undefined>(undefined);

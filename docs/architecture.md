@@ -1125,8 +1125,8 @@ assets:                    # mark, logo_light, logo_dark, favicon, favicon_dark,
   recorded. `--check` does the same comparison and writes nothing either way.
 - **One line to read.** The last line printed is `brand: unchanged`, `brand: changed (<keys and kinds>)`, or
   with `--check` `brand: would change (...)`. When the SIP product changed, the line before it is
-  `sip product changed: siphon-sip must be re-rendered (init-telephony) and restarted`: siphon-sip reads its
-  name only when it starts, so nothing else is needed for any other change. A refusal exits non-zero, naming
+  `sip product changed: siphon-sip must be re-rendered (init-telephony) and reloaded (apply-telephony)`:
+  siphon-sip reads its name from that file, so nothing else is needed for any other change. A refusal exits non-zero, naming
   the key or `assets.<kind>` and why.
 
 The compose stack runs it as the `brand-apply` one-shot, which `up` never starts. A playbook templates
@@ -1141,11 +1141,15 @@ SIPHON_PBX_BRAND_DIR=/srv/brand SIPHON_PBX_BRAND_OPERATOR=operator@example.com \
 docker compose up -d
 ```
 
-`changed_when` reads the last line for `brand: changed`. `up` renders siphon-sip's configuration again and
-restarts siphon-sip only because that file changed (`apply-telephony` restarts it when it started before the
-file was last written, and leaves it running otherwise), so running it when nothing changed costs nothing.
-Restarting siphon-sip drops its in-memory registrations until each phone refreshes, which is why it happens
-only when the SIP product changed.
+`changed_when` reads the last line for `brand: changed`. `up` renders siphon-sip's configuration again, and
+when siphon-sip started before that file was last written `apply-telephony` asks it to reload the file
+(`POST /admin/config/reload`, siphon-sip 1.15.0 and later). The SIP product is applied that way, with no
+restart, so registrations and calls in progress are untouched; running `up` when nothing changed costs
+nothing at all. `apply-telephony` restarts siphon-sip only when the reload names a change siphon-sip applies
+on a restart (the advertised address, a listener, the header policy), or when the admin API does not answer
+with a report, and its last line names the fields or the reason. A file siphon-sip refuses as invalid fails
+`apply-telephony` and leaves siphon-sip running on what it read before, rather than restarting it onto a file
+it would not start on.
 
 ## The voice bot the operator provides
 

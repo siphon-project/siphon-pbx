@@ -38,7 +38,7 @@ describe("the Branding page", () => {
   });
 
   it("says when phones and carriers see a new SIP product", () => {
-    expect(SIP_PRODUCT_NOTE).toBe("Phones and carriers see this from the next telephony restart (any deploy).");
+    expect(SIP_PRODUCT_NOTE).toBe("Phones and carriers see this from the next deploy, with no telephony restart.");
     expect(form(stored)).toContain(SIP_PRODUCT_NOTE);
   });
 

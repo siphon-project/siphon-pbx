@@ -1269,29 +1269,41 @@ place_call +15550100 480 "e2e-480-after-sip-restart-$run@example.invalid"
 # options_server <expected Server value> <local port>: an OPTIONS to siphon-sip, passing only when the
 # answer's Server header is exactly the value. SIPp finishes a call whose check_it failed and says so only
 # in its exit status, so the exit status is what this returns.
+#
+# Each probe gets a branch and a Call-ID of its own. SIPp's are the same on every run from one port
+# (`z9hG4bK-1-1-0`, `1-1@<ip>`), so a second probe within 32 s of the first is, by RFC 3261 §17.2.2, a
+# retransmission of it, and siphon-sip rightly answers it from the server transaction: the first answer
+# again, whatever siphon-sip calls itself now. A restart hid that by emptying the transaction table; a
+# reload does not, which is how the rebrand step found it.
+options_probes=0
 options_server() {
   local expected="$1" port_local="$2" pattern
+  options_probes=$((options_probes + 1))
   # Escaped for the scenario's POSIX regular expression, then for sed's replacement, then anchored.
   pattern="$(printf '%s' "$expected" | sed 's/[].()*+?^$|\\{}[]/\\&/g')"
   # The whole line: the CR LF before it, the header name, the value and nothing else up to its own CR.
   pattern="[[:cntrl:]]Server:[[:space:]]*${pattern}[[:cntrl:]]"
-  sed "s|EXPECTED_SERVER|$(printf '%s' "$pattern" | sed 's/[&|\\]/\\&/g')|" \
+  sed -e "s|EXPECTED_SERVER|$(printf '%s' "$pattern" | sed 's/[&|\\]/\\&/g')|" \
+    -e "s|branch=\[branch\]|branch=z9hG4bK-options-$run-$options_probes|" \
     "$here/options_server_uac.xml" >"$work/scenarios/options_server_uac.xml"
+  # The Call-ID through -cid_str rather than the scenario text: SIPp matches the answer to its call by
+  # [call_id], so a Call-ID written into the message by hand leaves the answer unmatched.
   docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/options_server_uac.xml -i "$stack_address" -p "$port_local" \
+    -cid_str "options-$run-$options_probes-%u@%s" \
     -m 1 -timeout 15s -timeout_error "$stack_address:5060" >"$work/sipp-options-$port_local.log" 2>&1
 }
 
-# siphon-sip reads what it calls itself once, at start, from the file init-telephony renders, and has no
-# verb to be told it afterwards. So the brand is saved through the operator API the console uses and then
-# `docker compose up` is run again, exactly as a deploy runs it: init-telephony renders a different file,
-# and apply-telephony restarts siphon-sip because it started before that file was written. Nothing is
-# restarted by hand, so this is also the proof that a real change still reaches siphon-sip now that Compose
-# no longer restarts it on every `up`. Placed straight after the step above restarts siphon-sip anyway, so
-# it costs no registration a later step relies on. The brand stays set for the rest of the run: the trunk
-# step reads it back off the REGISTER the carrier receives.
-step "a brand saved in the console is what siphon-sip calls itself on the wire, from the next up"
+# siphon-sip reads what it calls itself from the file init-telephony renders, and since 1.15.0 it applies a
+# new value of it on `POST /admin/config/reload` without a restart. So the brand is saved through the
+# operator API the console uses and then `docker compose up` is run again, exactly as a deploy runs it:
+# init-telephony renders a different file, siphon-sip started before it, and apply-telephony has it reload
+# the file rather than restarting it. Nothing is restarted, by hand or otherwise: siphon-sip's start time is
+# the same before and after, and the wire carries the new name. The step after this one is the other side,
+# a change siphon-sip takes only on a restart. The brand stays set for the rest of the run: the trunk step
+# reads it back off the REGISTER the carrier receives.
+step "a brand saved in the console is what siphon-sip calls itself on the wire, from the next up, with no restart"
 brand_product="Example-Voice/7.3 (e2e-$run)"
 # The stock name first, so the check below is seen to pass for the right value before it is seen to fail
 # for the wrong one.
@@ -1304,8 +1316,6 @@ branding_body="$(operator_call GET /operator/branding | jq -c --arg product "$br
 saved_product="$(operator_call PUT /operator/branding "$branding_body" | jq -r '.sip_product')"
 [ "$saved_product" = "$brand_product" ] || fail "the brand was not saved: it reads \"$saved_product\""
 sip_started() { docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)"; }
-engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
-handshakes="$(logged siphon-pbx "control: handshake complete")"
 started_before="$(sip_started)"
 upped="$(compose up --detach 2>&1)" || {
   printf '%s\n' "$upped" >&2
@@ -1320,14 +1330,14 @@ case "$rendered" in
 esac
 applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
 case "$applied" in
-*"restarted onto it"*) ;;
-*) fail "apply-telephony did not restart siphon-sip onto the new configuration: $applied" ;;
+*"reloaded it, applying "*"server.server_header"*"left running"*) ;;
+*) fail "apply-telephony did not have siphon-sip reload the new brand: $applied" ;;
 esac
-[ "$(sip_started)" != "$started_before" ] ||
-  fail "siphon-sip was not restarted, though the configuration it reads changed"
-wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
-wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
-compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after the rebrand"
+[ "$(sip_started)" = "$started_before" ] ||
+  fail "siphon-sip was restarted for a new brand, which it applies on a reload"
+[ "$(logged siphon-sip "config reloaded")" -ge 1 ] ||
+  fail "siphon-sip did not log that it reloaded its configuration"
+compose run --rm --no-deps telephony-ready || fail "the stack did not answer after the rebrand"
 options_server "$brand_product" 5074 || {
   tail -n 40 "$work/sipp-options-5074.log" >&2
   fail "siphon-sip did not answer OPTIONS as the brand \"$brand_product\""
@@ -1337,6 +1347,48 @@ options_server "$brand_product" 5074 || {
 if options_server "SIPhon PBX" 5074; then
   fail "siphon-sip still answers OPTIONS as the stock product after the rebrand"
 fi
+
+# The other side of the reload: a change siphon-sip 1.15.0 applies only on a restart. Naming an S-CSCF
+# renders a header policy for it (`b2bua.default_header_policy`, `header_policies`), which siphon-sip
+# reports as `restart_required`, so apply-telephony must fall back to the restart. The advertised address
+# would do too, but it also moves what the engine advertises and what every later step dials. The S-CSCF is
+# a documentation address nobody sends from, and it is taken away again with a second up, which restarts
+# siphon-sip once more for the same reason: the rest of the run sees the stack it saw before. siphon-pbx
+# reads the same variable, so each up recreates it as well, which is why the control plane is waited for by
+# the connection rather than by a count of log lines a recreated container starts again from zero.
+step "a change siphon-sip applies only on a restart still restarts it, from the next up"
+restart_for() { # <S-CSCF sources, or empty>: up with them, and check siphon-sip was restarted onto it
+  local started_before engine_connections upped rendered applied
+  started_before="$(sip_started)"
+  engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+  upped="$(SIPHON_PBX_ISC_TRUSTED_SOURCES="$1" compose up --detach 2>&1)" || {
+    printf '%s\n' "$upped" >&2
+    fail "docker compose up failed with S-CSCF sources \"$1\""
+  }
+  grep -E 'Recreat|Restart|Stopp' <<<"$upped" || true
+  rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
+  case "$rendered" in
+  *"replaced "*) ;;
+  *) fail "the up with S-CSCF sources \"$1\" did not replace siphon-sip's configuration: $rendered" ;;
+  esac
+  applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+  case "$applied" in
+  *"could not take it by a reload"*"b2bua"*"restarted onto it"*) ;;
+  *) fail "apply-telephony did not restart siphon-sip for a change it applies only on a restart: $applied" ;;
+  esac
+  [ "$(sip_started)" != "$started_before" ] ||
+    fail "siphon-sip was not restarted, though the header policy it reads changed"
+  wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+  wait_until_connected
+  compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after the restart"
+  # The restarted process read the same file the brand is in, so the brand is still what it says.
+  options_server "$brand_product" 5074 || {
+    tail -n 40 "$work/sipp-options-5074.log" >&2
+    fail "siphon-sip restarted onto a file that does not carry the brand \"$brand_product\""
+  }
+}
+restart_for 192.0.2.10
+restart_for ""
 
 # And the other side: `up` again with nothing changed leaves siphon-sip running, its registrations and
 # calls with it. Beside the restart above, so a check that could not see a restart cannot pass here.

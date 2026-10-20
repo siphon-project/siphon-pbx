@@ -229,11 +229,13 @@ if [ "$SHIP_VOICE" = yes ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Starting. The SIP service's config is re-rendered on every start, and the SIP
-# service is restarted only when that changed it (apply-telephony says which).
-# A restart drops its registrations until phones refresh, and calls in progress.
-# The first deploy of this compose file restarts it once more, because the SIP
-# service's own definition changed.
+# Starting. The SIP service's config is re-rendered on every start. When that
+# changed it, apply-telephony asks the SIP service to reload it, and restarts the
+# service only when the change is one it applies on a restart (its last line says
+# which, and names the fields). A restart drops its registrations until phones
+# refresh, and calls in progress. A file the SIP service refuses as invalid fails
+# apply-telephony, and the readiness wait below with it, with the service left
+# running on what it read before.
 # ---------------------------------------------------------------------------
 say "starting"
 ssh "$TARGET" "cd $REMOTE_DIR/deploy && sudo docker compose up -d --no-build"

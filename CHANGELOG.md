@@ -454,6 +454,20 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **A new brand or abuse-control setting reaches siphon-sip without a restart.** When siphon-sip's
+  configuration changed, `apply-telephony` now asks siphon-sip to reload it (`POST /admin/config/reload`,
+  siphon-sip 1.15.0) before anything else, and leaves it running when every change was applied: the SIP
+  product (Server and User-Agent), the trunk networks the abuse controls exempt, and a changed APIBAN key, so
+  registrations and calls in progress are kept. It still restarts siphon-sip when the reload names a field
+  applied only on a restart (the advertised address, a listener, the header policy, turning APIBAN on or
+  off), answers anything but a
+  report, or cannot be reached, and its last line names the fields or the reason. A file siphon-sip refuses
+  as invalid now fails `apply-telephony` and leaves siphon-sip running on what it had, instead of restarting
+  it onto a file it would not start on. To reach the admin API, which listens on loopback in siphon-sip's
+  network namespace, `apply-telephony` now shares that namespace (the host's, under
+  `docker-compose.host.yml`) instead of having no network; it reads the address and token from the file it
+  already mounts and keeps `CAP_KILL` as its only capability. `brand apply` and the console's Branding page
+  say a reload rather than a restart.
 - **siphon-sip 1.14.0 -> 1.15.0 and siphon-rtp 0.15.0 -> 0.15.2** in the telephony stack, by digest.
   siphon-sip 1.15.0 lets `originate` carry a route set, answers a Replaces takeover on the control
   path, sends a 2xx ACK over the flow its INVITE took, and reloads its security and APIBAN settings

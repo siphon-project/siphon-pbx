@@ -82,7 +82,8 @@ services:
   # One-shot: writes siphon-sip's siphon.yaml onto a volume only siphon-sip mounts, readable by root
   # alone, because it carries the control token and the engine secret (siphon-sip reads secrets only
   # literally or from its environment). Running it again rewrites the file only when what it would say
-  # has changed, and apply-telephony then restarts siphon-sip to read it.
+  # has changed, and apply-telephony then has siphon-sip reload it, or restarts siphon-sip where a reload
+  # cannot take the change.
   init-telephony:
     logging: *logging
     build:
@@ -225,7 +226,8 @@ services:
     # No `restart: true` on init-telephony, deliberately. Compose restarts a dependent whenever that one-shot
     # is recreated, which is every deploy (a new image recreates it) whether or not the file changed, and
     # every such restart drops the registrations siphon-sip holds in memory and every call in progress.
-    # apply-telephony restarts it only when the file is newer than the process.
+    # apply-telephony acts only when the file is newer than the process, and restarts it only when a
+    # reload cannot take the change.
     depends_on:
       init-telephony:
         condition: service_completed_successfully
@@ -337,17 +339,24 @@ services:
       init-prompts:
         condition: service_completed_successfully
 
-  # One-shot: restarts siphon-sip when, and only when, it started before the siphon.yaml init-telephony
-  # rendered was last written, then waits until a siphon-sip that has read it is running. siphon-sip reads
-  # its configuration only when it starts and has no verb to read it again, so a changed file (a new SIP
-  # address, the brand's SIP product, the APIBAN key, the trunk networks the abuse controls exempt) needs a
-  # restart; an unchanged one does not, and gets none. Trunks themselves are not in the file: siphon-sip
-  # reads them from siphon-pbx over HTTP and follows a change with no restart at all.
+  # One-shot: brings siphon-sip onto the siphon.yaml init-telephony rendered when, and only when, siphon-sip
+  # started before that file was last written. An unchanged file gets nothing. A changed one is first
+  # offered to siphon-sip's `POST /admin/config/reload`, which applies the brand's SIP product and the abuse
+  # controls (the trunk networks they exempt, the APIBAN key) with no restart and reports anything else by
+  # name. Only when it names a field it applies on a restart (a new SIP address, a listener, the header
+  # policy), or answers anything but a clean report, is siphon-sip restarted, and this then waits until a
+  # siphon-sip that has read the file is running. A file siphon-sip refuses as invalid fails this one-shot,
+  # loudly, and siphon-sip is left as it was rather than restarted onto a file it would not start on.
+  # Trunks themselves are not in the file: siphon-sip reads them from siphon-pbx over HTTP.
   #
   # The restart is a SIGTERM, which is what `docker stop` sends: siphon-sip de-registers its trunks,
   # drains, exits, and its restart policy brings it back on the new file. To send it this shares the pause
-  # container's process namespace with siphon-sip, with every capability dropped but CAP_KILL, no network
-  # and a read-only view of the file. Nothing here reaches a container runtime's socket.
+  # container's process namespace with siphon-sip, with every capability dropped but CAP_KILL and a
+  # read-only view of the file. To ask for the reload it also shares siphon-sip's network namespace,
+  # because the admin API listens on loopback there and nowhere else; the address and the token come from
+  # the file it already reads, so it is handed no secret it did not have. That namespace is the one
+  # siphon-pbx, the engine and the readiness probe already share. Nothing here reaches a container
+  # runtime's socket.
   apply-telephony:
     logging: *logging
     build:
@@ -357,7 +366,7 @@ services:
     user: "0:0"
     command: ["apply-telephony", "/siphon-sip"]
     pid: "service:telephony-net"
-    network_mode: none
+    network_mode: "service:telephony-net"
     cap_drop: [ALL]
     cap_add: [KILL]
     read_only: true

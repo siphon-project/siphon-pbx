@@ -121,6 +121,12 @@ services:
     extra_hosts:
       - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
 
+  # On siphon-sip's namespace, which is the host's here, because it asks siphon-sip to reload through the
+  # admin API on the internal address. Left in telephony-net's namespace it would find nothing there and
+  # restart siphon-sip for every changed file.
+  apply-telephony:
+    network_mode: host
+
   # Holds nothing now. See the header.
   telephony-net:
     ports: !reset []

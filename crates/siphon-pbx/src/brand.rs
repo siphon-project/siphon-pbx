@@ -8,7 +8,7 @@
 //!
 //! The last line it prints is one a playbook can read: `brand: unchanged`, or `brand: changed (<what>)`
 //! (`brand: would change (<what>)` with `--check`). Before it, when the SIP product changed, a line says
-//! siphon-sip must be rendered again and restarted, since siphon-sip reads its name only when it starts.
+//! siphon-sip's configuration must be rendered again and reloaded, which `docker compose up` does.
 
 use siphon_pbx_core::brand_apply::{self, Applied, Mode};
 
@@ -43,11 +43,11 @@ pub async fn run(apply: &Apply) -> Result<Vec<String>, String> {
     Ok(report(&applied, apply.mode))
 }
 
-/// The line that says siphon-sip must be rendered again and restarted to carry a new SIP product.
-pub const SIP_PRODUCT_CHANGED: &str =
-    "sip product changed: siphon-sip must be re-rendered (init-telephony) and restarted";
+/// The line that says siphon-sip's configuration must be rendered again and reloaded to carry a new SIP
+/// product. A reload, not a restart: siphon-sip applies its Server and User-Agent on one.
+pub const SIP_PRODUCT_CHANGED: &str = "sip product changed: siphon-sip must be re-rendered (init-telephony) and reloaded (apply-telephony)";
 /// The same, for `--check`.
-pub const SIP_PRODUCT_WOULD_CHANGE: &str = "sip product would change: siphon-sip would then need to be re-rendered (init-telephony) and restarted";
+pub const SIP_PRODUCT_WOULD_CHANGE: &str = "sip product would change: siphon-sip would then need to be re-rendered (init-telephony) and reloaded (apply-telephony)";
 
 /// What the command prints, the summary a playbook reads last.
 pub fn report(applied: &Applied, mode: Mode) -> Vec<String> {
@@ -190,14 +190,14 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_sip_product_and_nothing_else_asks_for_siphon_sip_to_be_rendered_and_restarted() {
+    fn a_changed_sip_product_and_nothing_else_asks_for_siphon_sip_to_be_rendered_and_reloaded() {
         assert_eq!(
             report(
                 &applied(&["product_name", "sip_product"], true),
                 Mode::Write
             ),
             [
-                "sip product changed: siphon-sip must be re-rendered (init-telephony) and restarted",
+                "sip product changed: siphon-sip must be re-rendered (init-telephony) and reloaded (apply-telephony)",
                 "brand: changed (product_name, sip_product)"
             ]
         );
