@@ -3275,6 +3275,10 @@ impl Calling<'_> {
                     // caller already gone is treated the same; the flow's next step then finds it gone
                     // and does nothing, so no separate handling is needed.)
                     Err(error) => {
+                        // Nothing rang, so nothing is left for a pickup to claim: the flow carries on
+                        // from the unavailable port, and an entry kept until its next ring would be a
+                        // call a `*8` claims and then cannot take.
+                        self.ring_is_over().await;
                         // Say which subject the refusal was about. Both cases end up on the same port,
                         // but they read nothing alike: an extension whose phone is not registered is
                         // the ordinary case on a call that carries on for minutes afterwards, while a
@@ -3524,6 +3528,8 @@ impl Calling<'_> {
                     {
                         Ok(()) => Step::Next,
                         Err(error) => {
+                            // Nothing rang, so nothing is left for a pickup to claim.
+                            self.ring_is_over().await;
                             self.divert_failed(command, error, executor, services, directory)
                         }
                     }
@@ -5462,6 +5468,11 @@ mod tests {
         /// already ringing, and `preload` cannot express it — an input waiting before the call's flow is
         /// looked up ends the call before a queue is ever joined.
         while_the_phones_ring: Vec<CallInput>,
+        /// Another phone of the organisation dials the pickup code at the moment this call is rejected,
+        /// so a test can ask whether anything of this call was still offered for pickup by then. Off by
+        /// default: the probe claims what it finds, which would take a call standing in for another
+        /// actor out from under a pickup test.
+        pickup_dialled_at_reject: bool,
         /// Queue members whose phone is not registered, so the queue cannot ring them. Both of
         /// [`QUEUE_AGENTS`] are there unless named here.
         queue_members_away: Vec<&'static str>,
@@ -5531,6 +5542,10 @@ mod tests {
         bridge: Result<(), VerbError>,
         /// Counted down by each refused `bridge`, so the attempt after the last one is accepted.
         bridge_collisions: Mutex<u32>,
+        /// The organisation's ringing calls, when the plan asks for the pickup probe at reject.
+        ringing: Option<Arc<crate::ringing::RingingCalls>>,
+        /// For each probe, whether the pickup found a call to take.
+        pickups_found: Mutex<Vec<bool>>,
     }
 
     impl FakeControl {
@@ -5596,6 +5611,8 @@ mod tests {
                 briefs: Mutex::new(Vec::new()),
                 bridge: plan.bridge.clone().map_or(Ok(()), Err),
                 bridge_collisions: Mutex::new(plan.bridge_collides_first),
+                ringing: None,
+                pickups_found: Mutex::new(Vec::new()),
             }
         }
 
@@ -5938,7 +5955,17 @@ mod tests {
 
         fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_> {
             self.record(Verb::Reject(code, phrase));
-            self.settle(self.reject.clone())
+            Box::pin(async move {
+                // `*8` from another desk, bare, so it takes whatever this organisation has ringing.
+                if let Some(ringing) = &self.ringing {
+                    let found = ringing.claim(&TenantId::new(TENANT), None).await.is_some();
+                    self.pickups_found
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(found);
+                }
+                self.settle(self.reject.clone()).await
+            })
         }
 
         fn drop_call(&self, reason: &'static str) -> VerbFuture<'_> {
@@ -9047,6 +9074,8 @@ mod tests {
         /// What each call registered as ringing elsewhere was asked, as (the extension that asked, the
         /// channel it gave). Empty unless the plan put something in the pickup registry.
         pickups_asked: Vec<(ExtensionId, String)>,
+        /// Whether a pickup dialled as the call was rejected found anything to take, once per reject.
+        pickups_found_at_reject: Vec<bool>,
     }
 
     async fn call(lookup: Lookup, handover: Handover) -> Finished {
@@ -9087,8 +9116,10 @@ mod tests {
                 .unwrap_or_else(|error| panic!("mailbox closed: {error}"));
         }
         let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
+        let ringing = Arc::new(crate::ringing::RingingCalls::new());
         let control = FakeControl {
             sessions: Some(Arc::clone(&voice_sessions)),
+            ringing: plan.pickup_dialled_at_reject.then(|| Arc::clone(&ringing)),
             ..FakeControl::new(sender.clone(), &plan)
         };
         let overrides = Arc::new(FakeOverrides {
@@ -9113,7 +9144,6 @@ mod tests {
         // own: a task that takes the request to be taken over, records it and answers it. That is
         // exactly the seam the live path uses, so a test driving it exercises the mailbox round trip
         // rather than reaching past it.
-        let ringing = Arc::new(crate::ringing::RingingCalls::new());
         let pickups_asked = Arc::new(Mutex::new(Vec::new()));
         let mut standing_in = Vec::new();
         for extension in &plan.ringing_elsewhere {
@@ -9214,6 +9244,11 @@ mod tests {
             claims: history.claims(),
             recording_parts: history.recording_parts(),
             pickups_asked: pickups_asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            pickups_found_at_reject: control
+                .pickups_found
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
@@ -9581,6 +9616,70 @@ mod tests {
             }),
             "the call ends connected to whoever was ringing"
         );
+    }
+
+    /// **A ring the signalling side refused leaves nothing behind for a pickup to claim.**
+    ///
+    /// The dial is refused up front (no registered contact), so no phone ever rang and the flow takes the
+    /// ring's unavailable port and hangs up. A `*8` dialled at another desk at that moment must find
+    /// nothing ringing: an entry left in the registry would be claimed and then fail to be taken, telling
+    /// the picking phone `failed` about a call that was never ringing.
+    #[tokio::test]
+    async fn a_pickup_after_a_refused_ring_finds_nothing_ringing() {
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                dial: Some(VerbError::TargetNotFound(
+                    "no registered contact for sip:201@office.test".to_owned(),
+                )),
+                pickup_dialled_at_reject: true,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Dial(..))),
+            "the ring has to have been tried for the refusal to be what this measures: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.pickups_found_at_reject,
+            vec![false],
+            "the pickup runs once, at the reject, and has to find nothing"
+        );
+    }
+
+    /// The same for a divert to one of the organisation's own extensions, the other site that offers a
+    /// call for pickup before it dials.
+    #[tokio::test]
+    async fn a_pickup_after_a_refused_divert_finds_nothing_ringing() {
+        let finished = run_call(
+            Lookup::Live(divert_to_extension_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                dial: Some(VerbError::TargetNotFound(
+                    "no registered contact for sip:204@office.test".to_owned(),
+                )),
+                pickup_dialled_at_reject: true,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Dial(..))),
+            "the divert has to have been tried: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.pickups_found_at_reject, vec![false]);
     }
 
     /// A directed pickup aimed at an extension that is not ringing takes `nothing_ringing` and asks
