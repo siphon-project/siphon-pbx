@@ -8936,6 +8936,94 @@ async fn a_pushed_registration_becomes_visible_to_the_organisation() {
     test.finish().await.expect("cleanup");
 }
 
+/// A `snapshot` (siphon-sip 1.15.1, re-delivered for every held AoR after its event loop fell behind) is
+/// the AoR's whole current contact set, so it replaces what was held exactly as a `registered` does, and
+/// an empty one leaves the extension with no bindings. The replacing half is the positive control for the
+/// clearing half: a route that ignored snapshots would keep the first contact and fail both.
+#[tokio::test]
+async fn a_registration_snapshot_replaces_the_bindings_and_an_empty_one_clears_them() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let mut ingest = office.with_registration_token("t0ken");
+    let path = "/internal/registrations";
+    let contact = |address: &str| {
+        json!({
+            "contact": format!("sip:201@{address}:5061;transport=tls"),
+            "source": format!("sip:{address}:5061;transport=tls"),
+            "expires_secs": 3600
+        })
+    };
+    let contacts = |listed: &Reply| -> Vec<String> {
+        listed
+            .body
+            .as_array()
+            .expect("array")
+            .iter()
+            .flat_map(|extension| {
+                extension["contacts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .map(|binding| binding["contact"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    let registered = ingest
+        .push_in_order(
+            path,
+            "t0ken",
+            "1790000000000000100",
+            json!({ "aor": "sip:201@office.test", "event": "registered", "contacts": [contact("192.0.2.50")] }),
+        )
+        .await;
+    assert_eq!(
+        registered.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        registered.body
+    );
+
+    let snapshot = ingest
+        .push_in_order(
+            path,
+            "t0ken",
+            "1790000000000000200",
+            json!({ "aor": "sip:201@office.test", "event": "snapshot", "contacts": [contact("192.0.2.51")] }),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::NO_CONTENT, "{}", snapshot.body);
+    let listed = ingest.get("/api/v1/extensions/registrations").await;
+    assert_eq!(
+        contacts(&listed),
+        vec!["sip:201@192.0.2.51:5061;transport=tls".to_owned()],
+        "{}",
+        listed.body
+    );
+
+    let empty = ingest
+        .push_in_order(
+            path,
+            "t0ken",
+            "1790000000000000300",
+            json!({ "aor": "sip:201@office.test", "event": "snapshot", "contacts": [] }),
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::NO_CONTENT, "{}", empty.body);
+    let listed = ingest.get("/api/v1/extensions/registrations").await;
+    assert!(contacts(&listed).is_empty(), "{}", listed.body);
+    test.finish().await.expect("cleanup");
+}
+
 /// The order a push carries reaches the store through the route: a stale deregister posted after a newer
 /// register leaves the phone registered, through the very header the script sends. A header that is
 /// there but unreadable is refused rather than read as absent, because absent means "store as it

@@ -88,9 +88,10 @@ if not PUSH_ENABLED:
 
 
 # Each state push is its own HTTP request, so two can land at siphon-pbx out of order, and a stale "no
-# bindings" landing after a newer "registered" would show a registered phone as offline. siphon-sip hands
-# an on_change handler no order of its own (the AoR, the event and the contacts, nothing monotonic), so
-# each push carries one drawn here and siphon-pbx keeps only the newest it has seen per AoR. It is the
+# bindings" landing after a newer "registered" would show a registered phone as offline. Before 1.15.1
+# siphon-sip handed an on_change handler no order of its own; 1.15.1 offers a `sequence`, but it restarts
+# at every siphon-sip start, so it cannot order a late push from the previous process. So each push
+# carries one drawn here and siphon-pbx keeps only the newest it has seen per AoR. It is the
 # larger of the wall clock in nanoseconds and one past the last order handed out: monotonic within this
 # process whatever the clock does, and past anything a previous siphon-sip process (or a previous load of
 # this script) handed out, so a late push from before a restart is still recognised as older. A clock
@@ -140,9 +141,12 @@ async def _push(path, payload, order):
 @registrar.on_change
 async def registration_changed(aor, event_type, contacts):
     # The authoritative registration state — an extension registering, refreshing, deregistering or
-    # expiring. The registrar hands the whole current contact set, so it is pushed as is; siphon-pbx
-    # replaces what it holds, and an empty set (a deregister or expiry) reads as offline. The order is
-    # taken first, before anything that waits, so it follows the order the handlers were started in.
+    # expiring, or (from 1.15.1) a `snapshot`, which siphon-sip re-delivers for every held AoR after its
+    # event loop fell behind. Every one of them hands the whole current contact set, read when it is
+    # delivered, so it is pushed as is; siphon-pbx replaces what it holds, and an empty set (a deregister
+    # or expiry) reads as offline. A snapshot is no different: its order is drawn here like any other, so
+    # it is newer than every push before it. The order is taken first, before anything that waits, so it
+    # follows the order the handlers were started in.
     order = _next_order()
     log.info(f"registration {event_type}: {aor} ({len(contacts)} contact(s))")
     await _push(
@@ -163,10 +167,33 @@ async def registration_changed(aor, event_type, contacts):
     )
 
 
+# What a trunk snapshot stands for, by the registration's current state (`state["state"]`, siphon-sip
+# 1.15.1). A state not listed is an attempt in flight (`registering`, `challenging`) or an entry already
+# removed (None): the change it ends in is reported as a change of its own, so a snapshot of it is not
+# pushed rather than guessed at.
+SNAPSHOT = "snapshot"
+TRUNK_SNAPSHOT_EVENTS = {
+    "registered": "registered",
+    "failed": "failed",
+    "unregistered": "deregistered",
+}
+
+
 async def trunk_registration_changed(aor, event_type, state):
     # A registering trunk's outbound registration to its carrier changed. `state` carries expires_in,
-    # failure_count, the registrar, and status_code on a failure. Ordered as a phone's push is.
+    # failure_count, the registrar, status_code on a failure, and from 1.15.1 `state` and `sequence`; it
+    # is read with `.get`, so a key a later release adds never breaks the push. Ordered as a phone's push
+    # is.
     order = _next_order()
+    if event_type == SNAPSHOT:
+        # siphon-sip re-reporting every outbound registration after its event loop fell behind. The event
+        # names no change, so what it is comes from the state it reports.
+        current = state.get("state")
+        settled = TRUNK_SNAPSHOT_EVENTS.get(current)
+        if settled is None:
+            log.info(f"trunk registration snapshot: {aor} is {current}; nothing to push until it settles")
+            return
+        event_type = settled
     log.info(f"trunk registration {event_type}: {aor}")
     refreshed = event_type in ("registered", "refreshed")
     await _push(

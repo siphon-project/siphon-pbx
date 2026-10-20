@@ -524,6 +524,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   `docker-compose.host.yml`) instead of having no network; it reads the address and token from the file it
   already mounts and keeps `CAP_KILL` as its only capability. `brand apply` and the console's Branding page
   say a reload rather than a restart.
+- **siphon-sip 1.15.0 -> 1.15.1 and siphon-control-client 0.9.0 -> 0.10.0** (and siphon-control-proto
+  with it). siphon-rtp stays 0.15.2. The digest credential cache is keyed by realm, so two organisations
+  with the same extension number no longer share one entry (this deployment renders no cache, so it was
+  never exposed, and still renders none: a deleted extension's old password would keep matching a cached
+  hash). A `6xx` from a phone now ends the whole dial: in a ring group, one phone pressing decline stops
+  the others ringing and the call takes the group's unavailable port (`600` takes busy), where before the
+  others rang on. Registration state no longer stops reaching siphon-pbx after a burst of registrations:
+  siphon-sip re-reports every phone and trunk as a `snapshot`, which replaces the stored bindings, and a
+  trunk's snapshot is stored as the state it reports (registered, failed or deregistered). siphon-sip's
+  own 18x and 2xx now carry `Allow`, and a TLS leg to a hostname presents it as SNI. A listener without its
+  own `advertise` no longer borrows another's; this deployment sets none, so what each listener presents
+  is unchanged. None of the new 1.15.1 features is used yet.
 - **siphon-sip 1.14.0 -> 1.15.0 and siphon-rtp 0.15.0 -> 0.15.2** in the telephony stack, by digest.
   siphon-sip 1.15.0 lets `originate` carry a route set, answers a Replaces takeover on the control
   path, sends a 2xx ACK over the flow its INVITE took, and reloads its security and APIBAN settings

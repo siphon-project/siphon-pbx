@@ -113,8 +113,9 @@ pub fn parse_aor(aor: &str) -> Option<(String, Hostname)> {
 /// Where a registration push stands in siphon-sip's order of events: a larger one was sent later.
 ///
 /// siphon-sip's script pushes each change as a separate HTTP request, so two can arrive out of order,
-/// and nothing siphon-sip hands the script at 1.15.0 says which came first. So the script draws the
-/// order itself: the larger of the wall clock in nanoseconds and one past the last order it handed out.
+/// and before 1.15.1 nothing siphon-sip handed the script said which came first. 1.15.1 hands it a
+/// `sequence`, but that restarts with every siphon-sip process, so it cannot order a push across a
+/// restart. So the script draws the order itself: the larger of the wall clock in nanoseconds and one past the last order it handed out.
 /// That is monotonic within one siphon-sip process whatever the clock does, and it orders across a
 /// restart without knowing one happened: a new process starts from the clock, which is past anything
 /// the previous one handed out, since it handed out at most one per event and events are microseconds

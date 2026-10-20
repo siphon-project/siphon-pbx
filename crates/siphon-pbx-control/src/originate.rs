@@ -204,6 +204,9 @@ impl Placer for LivePlacer {
                 on_lost: Some("hangup".to_owned()),
                 vars: Vec::new(),
                 session_timer: None,
+                // siphon-sip's own Contact as it advertises it: no host or user of our choosing.
+                contact_host: None,
+                contact_user: None,
             };
             let call = match &placement.target {
                 Target::Uri(uri) => client

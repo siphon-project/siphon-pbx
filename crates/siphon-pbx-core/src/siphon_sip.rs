@@ -410,15 +410,16 @@ const ENGINE_TIMEOUT_MS: u64 = 2_000;
 /// It was 300 s, and a credential an administrator changed was refused for up to that long: the cache
 /// holds the hash it looked up, not a verdict, so a phone given a reset password, or a number deleted and
 /// created again, had its new digest checked against the old hash and got 401 after 401, each of them
-/// scored toward the failed-authentication ban. siphon-sip has no way to drop an entry once it is cached
-/// (the cache is built once at start-up and only ever written to), so nothing siphon-pbx does on a change
-/// can shorten it. Any length is the same fault for that long.
+/// scored toward the failed-authentication ban. Up to siphon-sip 1.15.0 nothing could drop an entry once
+/// it was cached, and the entry was keyed on the digest username and hash column but **not the realm**,
+/// while every organisation numbers its own extensions: two organisations' `201` shared one entry.
 ///
-/// Two more reasons a cache here is wrong rather than merely slow. The entry is keyed on the digest
-/// username and hash column but **not the realm**, while every organisation numbers its own extensions:
-/// two organisations' `201` share one entry, and whichever registered first has the other refused until
-/// it expires. And a lookup that finds nothing is not cached but one that finds something is, so a deleted
-/// extension's old password keeps authenticating for the life of its entry.
+/// siphon-sip 1.15.1 fixes both of those (the cache is keyed by realm, a digest that fails against a
+/// cached hash re-reads the backend once, and `POST /admin/auth/cache/invalidate` drops an entry). The
+/// one reason that remains is enough to keep this at zero: a lookup that finds nothing is not cached but
+/// one that finds something is, and a digest that *matches* the cached hash is never re-read, so a
+/// deleted extension's old password keeps authenticating for the life of its entry. A cache length above
+/// zero is safe only once every credential write and delete invalidates its entry.
 ///
 /// What it costs is one indexed lookup per digest checked (a REGISTER refresh, a SUBSCRIBE), on the
 /// unique SIP domain and the extension's primary key: 0.13 ms measured with pgbench against this view

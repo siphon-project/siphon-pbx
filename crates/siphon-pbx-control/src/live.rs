@@ -1172,11 +1172,10 @@ fn outbound_profile(caller: CallerOrigin, carrier: trunks::CarrierMedia) -> &'st
 
 /// What the carrier side of this dial takes, across the trunks it may hunt down.
 ///
-/// **A dial names one profile for the whole hunt**, because the control plane's `dial` has no per-target
-/// profile — `DialTarget` carries `uri`, `next_hop`, `flow`, `route`, `headers`, `from`, `from_display`,
-/// `p_asserted_identity`, `privacy` and `aor`, and nothing about media. So a hunt down two trunks that
-/// want *different* media cannot offer each what it wants, and this takes the first trunk's answer. That
-/// is a real limit rather than a choice, and it is filed upstream as R5; a shim here that re-dialled per
+/// **A dial names one profile for the whole hunt.** Until siphon-sip 1.15.1 the control plane's `dial`
+/// had no per-target profile (filed upstream as R5). 1.15.1 added one (`profile` on a `dial` target), but
+/// this release does not send it yet, so a hunt down two trunks that want *different* media still cannot
+/// offer each what it wants, and this takes the first trunk's answer. A shim here that re-dialled per
 /// trunk would turn one call into several and is not worth the cost of the thing it papers over.
 ///
 /// The divergence is logged rather than passed over in silence: it is a configuration an operator can
@@ -1458,8 +1457,8 @@ mod tests {
 
     #[test]
     fn a_hunt_across_trunks_that_want_different_media_takes_the_first_and_says_so() {
-        // A dial names one profile for the whole hunt — `DialTarget` has no media field, filed upstream
-        // as R5 — so the only honest options are "the first trunk's" and "refuse the call". Refusing a
+        // A dial names one profile for the whole hunt — this release sends no per-target profile, which
+        // siphon-sip only gained at 1.15.1 — so the only honest options are "the first trunk's" and "refuse the call". Refusing a
         // call because two trunks disagree about SRTP would take outbound calling out over a setting,
         // so it takes the first and the divergence is logged rather than passed over.
         let legs = [

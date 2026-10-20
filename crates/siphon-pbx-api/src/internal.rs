@@ -23,7 +23,8 @@ use siphon_pbx_core::{
 use crate::AppState;
 
 /// A push of an extension's current bindings. The registrar hands its whole current contact set on
-/// every change, so the bindings are authoritative and `event` is kept only for the log line.
+/// every change, and on the `snapshot` siphon-sip 1.15.1 re-delivers every held AoR under after its
+/// event loop fell behind, so the bindings are authoritative and `event` is kept only for the log line.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtensionPush {

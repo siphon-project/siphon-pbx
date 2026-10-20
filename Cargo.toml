@@ -57,7 +57,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = "1.0.151"
 serde_path_to_error = "0.1.20"
-siphon-control-client = "=0.9.0"
+siphon-control-client = "=0.10.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "0.7.18"
