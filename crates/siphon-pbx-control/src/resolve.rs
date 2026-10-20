@@ -79,6 +79,10 @@ pub enum Resolution {
     /// that brought it here, so there is no session to continue. Refused rather than guessed at; the
     /// S-CSCF's default handling decides what the caller gets.
     IscWithoutReturnRoute,
+    /// The call is to or from an organisation the operator has disabled: one of its numbers, an extension of
+    /// it, or one of its own phones or IMS lines calling anyone. Refused before anything runs, whatever it
+    /// would otherwise have reached.
+    OrganisationDisabled { tenant: TenantId },
 }
 
 /// How a call handed over on ISC is treated, from the process configuration.
@@ -372,6 +376,13 @@ impl DatabaseResolver {
                 },
             });
         };
+        // A disabled organisation's line takes no call either way, terminating or originating, whatever the
+        // call would have reached.
+        if tenants::is_disabled(&self.database, &line.tenant).await? {
+            return Ok(Resolution::OrganisationDisabled {
+                tenant: line.tenant,
+            });
+        }
         let ims_domain = tenants::ims_domain(&self.database, &line.tenant).await?;
         let session = ImsSession::new(
             request,
@@ -554,6 +565,218 @@ impl DatabaseResolver {
             },
         )
     }
+
+    /// What a dialled number leads to, before [`FlowResolver::resolve`] refuses a disabled organisation's.
+    async fn resolve_any(
+        &self,
+        number: &str,
+        domain: Option<&str>,
+        source: CallSource<'_>,
+        isc: Option<&IscRequest>,
+        now: Timestamp,
+    ) -> Result<Resolution, siphon_pbx_core::Error> {
+        // ── A call an S-CSCF handed over on ISC, settled before anything reads the source.
+        //
+        // **Only from a configured S-CSCF**, and that is the whole of the trust: `P-Served-User` is
+        // a header anybody can write, and believed from anywhere else it would let a stranger name
+        // any organisation's user and have that user's flow — and their outbound calling — run for
+        // them. From any other source the header is ignored and the call is routed exactly as it
+        // would be without it.
+        if let Some(request) = isc
+            && self.isc.trusts(source.address)
+        {
+            return self.resolve_isc(number, request, now).await;
+        }
+        // Who is calling is settled first, because two branches below need it: it decides which
+        // organisation an internal number is looked up in, and it is the gate on a call going out at
+        // all, which is the one branch that spends money. The only thing that says who is calling is
+        // the connection the INVITE arrived on. A phone that dials `sip:202@<the server's address>`
+        // instead of the organisation's SIP domain is still calling 202, and a Request-URI host is
+        // the sender's to write anyway.
+        let caller = match source.binding {
+            Some(binding) => registrations::extension_by_source(&self.database, binding).await?,
+            None => None,
+        };
+        // A phone of a disabled organisation places no call at all: not out, not internal, not to another
+        // organisation's number, not a feature code. Checked here, before any of those branches, because
+        // the gate in `resolve` only sees the organisation the call reached, which for a call to another
+        // organisation's number is not the caller's.
+        if let Some((tenant, _)) = &caller
+            && tenants::is_disabled(&self.database, tenant).await?
+        {
+            return Ok(Resolution::OrganisationDisabled {
+                tenant: tenant.clone(),
+            });
+        }
+        // A stored flow claims the number, and anyone may have dialled it — one of our phones on an
+        // internal number, or a carrier delivering a call to a DID. Which it was still matters: the
+        // flow may place a call out, and the caller's leg is anchored under that dial's profile.
+        let origin = match caller {
+            Some(_) => CallerOrigin::RegisteredPhone,
+            None => CallerOrigin::Elsewhere,
+        };
+        // ── A feature code comes first, and only ever for one of the organisation's own phones.
+        //
+        // **Why first.** It cannot collide with anything below it, so the order is not what makes
+        // this safe — a code must begin with `*` or `#` (`feature_codes::check_code`), and every
+        // other claim in this function is digits: a flow's number goes through the validator's
+        // `is_dialable` (an optional `+` then digits), an extension is 2 to 6 digits and a block of
+        // numbers 7 to 15. `a_feature_code_can_never_be_a_number` holds those apart across the
+        // crate boundary. It is first because it is the cheapest: `lookup` returns without a query
+        // for anything not shaped like a code, which is every ordinary call.
+        //
+        // **Why only a registered phone, and keyed on that phone's own organisation.** This is the
+        // whole of the feature's security. A feature code changes the organisation's configuration,
+        // so the one thing it must not be is reachable by a stranger — and the Request-URI's host,
+        // which is the other way to guess at an organisation here, is spoofable: anybody on the
+        // internet can send `INVITE sip:*72@pbx.example.com`. The registrar is the only thing on
+        // this path that has checked a credential, so a code is read against the organisation whose
+        // registration the call came from and against no other. A call from a carrier, from an
+        // unregistered source, or from a phone of a *different* organisation finds no code here and
+        // falls through to the number lookup, where `*72` matches nothing and the call is refused
+        // exactly as it is today.
+        if let Some((tenant, extension)) = &caller
+            && let Some(dialled) =
+                feature_codes::lookup_dialled(&self.database, tenant, number).await?
+        {
+            let directory = directory::load(&self.database, tenant, now).await?;
+            let flow = feature_code_flow(&dialled);
+            tracing::info!(
+                organisation = %tenant,
+                extension = extension.as_str(),
+                code = dialled.code.code.as_str(),
+                // What was dialled after the code, for an action that takes a target. Logged
+                // because `*8` and `*8201` are one row and two very different calls.
+                argument = dialled.argument.as_deref(),
+                "a registered phone dialled one of the organisation's feature codes"
+            );
+            return Ok(Resolution::Live {
+                tenant: tenant.clone(),
+                flow_id: None,
+                version: 0,
+                flow: Arc::new(flow),
+                directory: Arc::new(directory),
+                caller: CallerOrigin::RegisteredPhone,
+                caller_extension: Some(extension.clone()),
+                ims: None,
+            });
+        }
+        if let Some(live) = flows::live_for_number(&self.database, number).await? {
+            let directory = directory::load(&self.database, &live.tenant, now).await?;
+            let caller_extension = own_extension(caller.as_ref(), &live.tenant);
+            return Ok(Resolution::Live {
+                tenant: live.tenant,
+                flow_id: Some(live.flow_id),
+                version: live.version,
+                flow: Arc::new(live.document),
+                directory: Arc::new(directory),
+                caller: origin,
+                caller_extension,
+                ims: None,
+            });
+        }
+        // No stored flow claims the number.
+        if let Some((tenant, extension)) = &caller
+            && extensions::exists(&self.database, tenant, number).await?
+        {
+            let directory = directory::load(&self.database, tenant, now).await?;
+            let flow = auto_ring_flow(number, &directory);
+            return Ok(Resolution::Live {
+                tenant: tenant.clone(),
+                flow_id: None,
+                version: 0,
+                flow: Arc::new(flow),
+                directory: Arc::new(directory),
+                caller: CallerOrigin::RegisteredPhone,
+                caller_extension: Some(extension.clone()),
+                ims: None,
+            });
+        }
+        // A call from somewhere that is not one of our phones can still reach an extension of the
+        // organisation it was addressed to, which is how a trunk delivers one.
+        if let Some(domain) = domain.and_then(|host| Hostname::parse(host).ok())
+            && let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await?
+            && extensions::exists(&self.database, &tenant, number).await?
+        {
+            let directory = directory::load(&self.database, &tenant, now).await?;
+            let flow = auto_ring_flow(number, &directory);
+            return Ok(Resolution::Live {
+                tenant,
+                flow_id: None,
+                version: 0,
+                flow: Arc::new(flow),
+                directory: Arc::new(directory),
+                // This branch is reached only because the caller is not one of this organisation's
+                // phones: none at all, or one of another organisation's, whose number is nothing here.
+                caller: CallerOrigin::Elsewhere,
+                caller_extension: None,
+                ims: None,
+            });
+        }
+        // Nothing here answers on that number, so it is a call going out, which we pay for. It is
+        // placed only for a caller tied to a live registration; an unidentified caller reaches
+        // nothing, whatever it wrote in its From or Request-URI.
+        let Some((tenant, extension)) = caller else {
+            // No registration owns the source and nothing here answers on the number, so the only
+            // relationship left that could make this call worth a response is a trunk configured
+            // at its address. This is the path a swept number takes, and the only extra lookup it
+            // costs — the registrar has already answered above.
+            let (peer, owner) = self.unregistered_peer(source, now).await?;
+            // A number of the organisation's own that none of its flows claims: the last and least
+            // specific claim, and the one that stops a carrier being told `404` for a number the
+            // organisation really has. Reached only for a call that came in over that one
+            // organisation's trunk, so a stranger's call ends exactly as it did before — the drop
+            // above still wins, because a stranger never has an organisation here.
+            if let Some(owner) = owner
+                && let Some(live) = flows::live_catch_all(&self.database, &owner).await?
+            {
+                let directory = directory::load(&self.database, &live.tenant, now).await?;
+                return Ok(Resolution::Live {
+                    tenant: live.tenant,
+                    flow_id: Some(live.flow_id),
+                    version: live.version,
+                    flow: Arc::new(live.document),
+                    directory: Arc::new(directory),
+                    // This branch is reached only because no registration owns the source.
+                    caller: CallerOrigin::Elsewhere,
+                    caller_extension: None,
+                    ims: None,
+                });
+            }
+            return Ok(Resolution::Unknown { peer });
+        };
+        let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
+            tracing::info!(
+                organisation = %tenant,
+                extension = extension.as_str(),
+                "an extension dialled out, but the organisation has no outbound flow"
+            );
+            // One of our own phones: its user hears nothing unless the call is answered.
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let Some(live) = flows::live_by_id(&self.database, &tenant, &flow_id).await? else {
+            tracing::warn!(
+                organisation = %tenant,
+                flow = flow_id.as_str(),
+                "the organisation's outbound flow has never been published"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        };
+        let directory = directory::load(&self.database, &tenant, now).await?;
+        Ok(Resolution::Live {
+            tenant,
+            flow_id: Some(flow_id),
+            version: live.version,
+            flow: Arc::new(live.document),
+            directory: Arc::new(directory),
+            // A call out is placed only for a caller tied to a live registration, which is the
+            // guard a few lines above: so this flow's caller is one of our own phones, and the
+            // organisation whose outbound flow it is is that phone's own.
+            caller: CallerOrigin::RegisteredPhone,
+            caller_extension: Some(extension),
+            ims: None,
+        })
+    }
 }
 
 impl FlowResolver for DatabaseResolver {
@@ -566,198 +789,20 @@ impl FlowResolver for DatabaseResolver {
         now: Timestamp,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
-            // ── A call an S-CSCF handed over on ISC, settled before anything reads the source.
-            //
-            // **Only from a configured S-CSCF**, and that is the whole of the trust: `P-Served-User` is
-            // a header anybody can write, and believed from anywhere else it would let a stranger name
-            // any organisation's user and have that user's flow — and their outbound calling — run for
-            // them. From any other source the header is ignored and the call is routed exactly as it
-            // would be without it.
-            if let Some(request) = isc
-                && self.isc.trusts(source.address)
-            {
-                return self.resolve_isc(number, request, now).await;
-            }
-            // Who is calling is settled first, because two branches below need it: it decides which
-            // organisation an internal number is looked up in, and it is the gate on a call going out at
-            // all, which is the one branch that spends money. The only thing that says who is calling is
-            // the connection the INVITE arrived on. A phone that dials `sip:202@<the server's address>`
-            // instead of the organisation's SIP domain is still calling 202, and a Request-URI host is
-            // the sender's to write anyway.
-            let caller = match source.binding {
-                Some(binding) => {
-                    registrations::extension_by_source(&self.database, binding).await?
-                }
-                None => None,
-            };
-            // A stored flow claims the number, and anyone may have dialled it — one of our phones on an
-            // internal number, or a carrier delivering a call to a DID. Which it was still matters: the
-            // flow may place a call out, and the caller's leg is anchored under that dial's profile.
-            let origin = match caller {
-                Some(_) => CallerOrigin::RegisteredPhone,
-                None => CallerOrigin::Elsewhere,
-            };
-            // ── A feature code comes first, and only ever for one of the organisation's own phones.
-            //
-            // **Why first.** It cannot collide with anything below it, so the order is not what makes
-            // this safe — a code must begin with `*` or `#` (`feature_codes::check_code`), and every
-            // other claim in this function is digits: a flow's number goes through the validator's
-            // `is_dialable` (an optional `+` then digits), an extension is 2 to 6 digits and a block of
-            // numbers 7 to 15. `a_feature_code_can_never_be_a_number` holds those apart across the
-            // crate boundary. It is first because it is the cheapest: `lookup` returns without a query
-            // for anything not shaped like a code, which is every ordinary call.
-            //
-            // **Why only a registered phone, and keyed on that phone's own organisation.** This is the
-            // whole of the feature's security. A feature code changes the organisation's configuration,
-            // so the one thing it must not be is reachable by a stranger — and the Request-URI's host,
-            // which is the other way to guess at an organisation here, is spoofable: anybody on the
-            // internet can send `INVITE sip:*72@pbx.example.com`. The registrar is the only thing on
-            // this path that has checked a credential, so a code is read against the organisation whose
-            // registration the call came from and against no other. A call from a carrier, from an
-            // unregistered source, or from a phone of a *different* organisation finds no code here and
-            // falls through to the number lookup, where `*72` matches nothing and the call is refused
-            // exactly as it is today.
-            if let Some((tenant, extension)) = &caller
-                && let Some(dialled) =
-                    feature_codes::lookup_dialled(&self.database, tenant, number).await?
-            {
-                let directory = directory::load(&self.database, tenant, now).await?;
-                let flow = feature_code_flow(&dialled);
-                tracing::info!(
-                    organisation = %tenant,
-                    extension = extension.as_str(),
-                    code = dialled.code.code.as_str(),
-                    // What was dialled after the code, for an action that takes a target. Logged
-                    // because `*8` and `*8201` are one row and two very different calls.
-                    argument = dialled.argument.as_deref(),
-                    "a registered phone dialled one of the organisation's feature codes"
-                );
-                return Ok(Resolution::Live {
-                    tenant: tenant.clone(),
-                    flow_id: None,
-                    version: 0,
-                    flow: Arc::new(flow),
-                    directory: Arc::new(directory),
-                    caller: CallerOrigin::RegisteredPhone,
-                    caller_extension: Some(extension.clone()),
-                    ims: None,
-                });
-            }
-            if let Some(live) = flows::live_for_number(&self.database, number).await? {
-                let directory = directory::load(&self.database, &live.tenant, now).await?;
-                let caller_extension = own_extension(caller.as_ref(), &live.tenant);
-                return Ok(Resolution::Live {
-                    tenant: live.tenant,
-                    flow_id: Some(live.flow_id),
-                    version: live.version,
-                    flow: Arc::new(live.document),
-                    directory: Arc::new(directory),
-                    caller: origin,
-                    caller_extension,
-                    ims: None,
-                });
-            }
-            // No stored flow claims the number.
-            if let Some((tenant, extension)) = &caller
-                && extensions::exists(&self.database, tenant, number).await?
-            {
-                let directory = directory::load(&self.database, tenant, now).await?;
-                let flow = auto_ring_flow(number, &directory);
-                return Ok(Resolution::Live {
-                    tenant: tenant.clone(),
-                    flow_id: None,
-                    version: 0,
-                    flow: Arc::new(flow),
-                    directory: Arc::new(directory),
-                    caller: CallerOrigin::RegisteredPhone,
-                    caller_extension: Some(extension.clone()),
-                    ims: None,
-                });
-            }
-            // A call from somewhere that is not one of our phones can still reach an extension of the
-            // organisation it was addressed to, which is how a trunk delivers one.
-            if let Some(domain) = domain.and_then(|host| Hostname::parse(host).ok())
-                && let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await?
-                && extensions::exists(&self.database, &tenant, number).await?
-            {
-                let directory = directory::load(&self.database, &tenant, now).await?;
-                let flow = auto_ring_flow(number, &directory);
-                return Ok(Resolution::Live {
-                    tenant,
-                    flow_id: None,
-                    version: 0,
-                    flow: Arc::new(flow),
-                    directory: Arc::new(directory),
-                    // This branch is reached only because the caller is not one of this organisation's
-                    // phones: none at all, or one of another organisation's, whose number is nothing here.
-                    caller: CallerOrigin::Elsewhere,
-                    caller_extension: None,
-                    ims: None,
-                });
-            }
-            // Nothing here answers on that number, so it is a call going out, which we pay for. It is
-            // placed only for a caller tied to a live registration; an unidentified caller reaches
-            // nothing, whatever it wrote in its From or Request-URI.
-            let Some((tenant, extension)) = caller else {
-                // No registration owns the source and nothing here answers on the number, so the only
-                // relationship left that could make this call worth a response is a trunk configured
-                // at its address. This is the path a swept number takes, and the only extra lookup it
-                // costs — the registrar has already answered above.
-                let (peer, owner) = self.unregistered_peer(source, now).await?;
-                // A number of the organisation's own that none of its flows claims: the last and least
-                // specific claim, and the one that stops a carrier being told `404` for a number the
-                // organisation really has. Reached only for a call that came in over that one
-                // organisation's trunk, so a stranger's call ends exactly as it did before — the drop
-                // above still wins, because a stranger never has an organisation here.
-                if let Some(owner) = owner
-                    && let Some(live) = flows::live_catch_all(&self.database, &owner).await?
+            let resolution = self.resolve_any(number, domain, source, isc, now).await?;
+            // **The one gate on the organisation a call reaches.** Every way a call can land in a flow (a
+            // number a flow claims, a block, a catch-all, an extension rung directly, a feature code, the
+            // outbound flow, an IMS line's session) comes out of `resolve_any` as `Live` naming its
+            // organisation, so checking that one field here refuses all of them, including any branch added
+            // later. The caller's own organisation is checked inside, where the registrar is asked.
+            match resolution {
+                Resolution::Live { tenant, .. }
+                    if tenants::is_disabled(&self.database, &tenant).await? =>
                 {
-                    let directory = directory::load(&self.database, &live.tenant, now).await?;
-                    return Ok(Resolution::Live {
-                        tenant: live.tenant,
-                        flow_id: Some(live.flow_id),
-                        version: live.version,
-                        flow: Arc::new(live.document),
-                        directory: Arc::new(directory),
-                        // This branch is reached only because no registration owns the source.
-                        caller: CallerOrigin::Elsewhere,
-                        caller_extension: None,
-                        ims: None,
-                    });
+                    Ok(Resolution::OrganisationDisabled { tenant })
                 }
-                return Ok(Resolution::Unknown { peer });
-            };
-            let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
-                tracing::info!(
-                    organisation = %tenant,
-                    extension = extension.as_str(),
-                    "an extension dialled out, but the organisation has no outbound flow"
-                );
-                // One of our own phones: its user hears nothing unless the call is answered.
-                return Ok(Resolution::Unknown { peer: Peer::Known });
-            };
-            let Some(live) = flows::live_by_id(&self.database, &tenant, &flow_id).await? else {
-                tracing::warn!(
-                    organisation = %tenant,
-                    flow = flow_id.as_str(),
-                    "the organisation's outbound flow has never been published"
-                );
-                return Ok(Resolution::Unknown { peer: Peer::Known });
-            };
-            let directory = directory::load(&self.database, &tenant, now).await?;
-            Ok(Resolution::Live {
-                tenant,
-                flow_id: Some(flow_id),
-                version: live.version,
-                flow: Arc::new(live.document),
-                directory: Arc::new(directory),
-                // A call out is placed only for a caller tied to a live registration, which is the
-                // guard a few lines above: so this flow's caller is one of our own phones, and the
-                // organisation whose outbound flow it is is that phone's own.
-                caller: CallerOrigin::RegisteredPhone,
-                caller_extension: Some(extension),
-                ims: None,
-            })
+                other => Ok(other),
+            }
         })
     }
 
@@ -853,6 +898,12 @@ impl FlowResolver for DatabaseResolver {
 
     fn outbound_flow<'a>(&'a self, tenant: &'a TenantId, now: Timestamp) -> OutboundFlowFuture<'a> {
         Box::pin(async move {
+            // A transfer out of a call already up when the organisation was disabled: the call itself goes on,
+            // but nothing new leaves through its trunks, which is what placing this leg would be.
+            if tenants::is_disabled(&self.database, tenant).await? {
+                tracing::info!(organisation = %tenant, "a transfer out of a disabled organisation's call is refused");
+                return Ok(None);
+            }
             let Some(flow_id) = organisation::outbound_flow(&self.database, tenant).await? else {
                 return Ok(None);
             };

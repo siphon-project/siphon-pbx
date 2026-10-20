@@ -39,7 +39,8 @@ export type BrandDefaultTheme = "system" | "light" | "dark";
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
   | { site: "operator"; setup_required: boolean; release: string; schema_version: number; brand: StatusBrand }
-  | { site: "organisation"; release: string; schema_version: number; brand: StatusBrand }
+  /** `disabled`: the operator has disabled the organisation, and nothing else here answers it. */
+  | { site: "organisation"; release: string; schema_version: number; brand: StatusBrand; disabled: boolean }
   | { site: "unknown" };
 
 /** What an operator sets of the brand: everything but its mark. */
@@ -356,6 +357,9 @@ export interface OrganisationRecord extends Organisation {
   external_ref: string | null;
   has_administrator: boolean;
   open_invite: OpenInvite | null;
+  /** When the operator disabled it, or null while it is enabled. A disabled organisation takes no new call
+   *  and nobody signs in on its hostnames; its data is kept. */
+  disabled_at: string | null;
 }
 
 /** An extension reached through an IMS core: the public identity the S-CSCF hands its calls over for. */

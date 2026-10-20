@@ -1713,13 +1713,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
     // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, the
     // language an invite was issued in, the token and trunk of a call placed through the API, the second
-    // thing a feature code may do, and the node each process runs as with the leader lease. No mailbox reads
-    // any of them.
+    // thing a feature code may do, the node each process runs as with the leader lease, and whether an
+    // organisation is disabled. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
         ]
     );
     drop(connection);
@@ -3772,13 +3772,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
         // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
         // the language an invite was issued in, the token and trunk of a call placed through the API, the
-        // second thing a feature code may do, and the node each process runs as with the leader lease, none of
-        // which a capture reads.
+        // second thing a feature code may do, the node each process runs as with the leader lease, and
+        // whether an organisation is disabled, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
             ]
         );
     }
@@ -25210,5 +25210,519 @@ async fn a_scope_a_release_does_not_know_fails_its_organisations_whole_token_lis
             .len(),
         1
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── disabling and deleting an organisation ───────────────────────────────────────────────────────────
+
+/// Row counts of every table in the schema, by the organisation a row names: `(table, rows naming
+/// `tenant`, rows naming anything else or nothing)`. A table with no `tenant_id` column counts every row as
+/// the second. Partitions are read through their parent, which is the table every query uses.
+async fn rows_by_table(
+    database: &siphon_pbx_core::db::Database,
+    tenant: &TenantId,
+) -> std::collections::BTreeMap<String, (i64, i64)> {
+    let connection = database.get().await.expect("connection");
+    let tables: Vec<(String, bool)> = connection
+        .query(
+            "SELECT c.relname,
+                    EXISTS (SELECT 1 FROM pg_attribute a
+                            WHERE a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped)
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+             ORDER BY c.relname",
+            &[],
+        )
+        .await
+        .expect("tables")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for (table, has_tenant) in tables {
+        // The organisations themselves are keyed by their own id.
+        let column = if table == "tenants" {
+            "id"
+        } else {
+            "tenant_id"
+        };
+        let row = if has_tenant || table == "tenants" {
+            connection
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FILTER (WHERE {column} = $1::text::uuid),
+                                count(*) FILTER (WHERE {column} IS DISTINCT FROM $1::text::uuid)
+                         FROM \"{table}\""
+                    ),
+                    &[&tenant.as_str()],
+                )
+                .await
+        } else {
+            connection
+                .query_one(&format!("SELECT 0::bigint, count(*) FROM \"{table}\""), &[])
+                .await
+        }
+        .expect("count");
+        counts.insert(table, (row.get(0), row.get(1)));
+    }
+    counts
+}
+
+#[tokio::test]
+async fn an_organisation_is_disabled_and_enabled_idempotently_and_its_data_is_kept() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let before = rows_by_table(database, &tenant).await;
+    assert!(!tenants::is_disabled(database, &tenant).await.expect("read"));
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("read")
+            .disabled_at,
+        None
+    );
+
+    assert_eq!(
+        tenants::disable(database, &operator, &tenant)
+            .await
+            .expect("disable"),
+        tenants::Switched::Changed
+    );
+    assert!(tenants::is_disabled(database, &tenant).await.expect("read"));
+    let disabled_at = tenants::get(database, &tenant)
+        .await
+        .expect("read")
+        .disabled_at
+        .expect("a disabled organisation says since when");
+    // Again: nothing changes, not even the instant.
+    assert_eq!(
+        tenants::disable(database, &operator, &tenant)
+            .await
+            .expect("disable again"),
+        tenants::Switched::Unchanged
+    );
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("read")
+            .disabled_at,
+        Some(disabled_at)
+    );
+    // Its data is all still there: every table holds what it held, the audit log aside.
+    let disabled = rows_by_table(database, &tenant).await;
+    for (table, counts) in &before {
+        if table != "audit_log" {
+            assert_eq!(disabled.get(table), Some(counts), "{table} changed");
+        }
+    }
+
+    assert_eq!(
+        tenants::enable(database, &operator, &tenant)
+            .await
+            .expect("enable"),
+        tenants::Switched::Changed
+    );
+    assert_eq!(
+        tenants::enable(database, &operator, &tenant)
+            .await
+            .expect("enable again"),
+        tenants::Switched::Unchanged
+    );
+    assert!(!tenants::is_disabled(database, &tenant).await.expect("read"));
+
+    let ours: Vec<(String, String)> = audit_entries(database)
+        .await
+        .into_iter()
+        .filter(|entry| entry.organisation_id.as_ref() == Some(&tenant))
+        .filter(|entry| {
+            entry.action.starts_with("organisation.") && entry.action != "organisation.created"
+        })
+        .map(|entry| (entry.action, entry.subject))
+        .collect();
+    assert_eq!(
+        ours,
+        vec![
+            (
+                "organisation.enabled".to_owned(),
+                "Example Office".to_owned()
+            ),
+            (
+                "organisation.disabled".to_owned(),
+                "Example Office".to_owned()
+            ),
+        ],
+        "one entry each, newest first; none for the repeats"
+    );
+    // An organisation that does not exist is not found, and is not disabled.
+    let nobody = TenantId::new("00000000-0000-4000-8000-000000000000");
+    assert!(matches!(
+        tenants::disable(database, &operator, &nobody).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(!tenants::is_disabled(database, &nobody).await.expect("read"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
+    let (test, office, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let operator_host = Hostname::parse("pbx.test").unwrap();
+
+    // The organisation to delete, provisioned under an external reference and set up by its administrator
+    // with extensions, then given one of nearly everything an organisation can have, including the two
+    // references that are RESTRICT (a feature code's toggle and its confirmation prompt) and the ones
+    // between its own tables that are left at no action.
+    let provision = |name: &str| tenants::Provision {
+        organisation: amsterdam(name),
+        external_ref: Some("CUST-0900".to_owned()),
+        hostname: Some(Hostname::parse("doomed.test").unwrap()),
+        sip_domain: Some(Hostname::parse("sip.doomed.test").unwrap()),
+        ims_domain: None,
+        invite: Some(tenants::NewInvite {
+            email: "admin@example.com".to_owned(),
+            locale: None,
+        }),
+    };
+    let tenants::Provisioned::Created { tenant, invite } = tenants::provision(
+        database,
+        &operator,
+        &operator_host,
+        &provision("Doomed Office"),
+    )
+    .await
+    .expect("provisioned") else {
+        panic!("the reference was taken");
+    };
+    invites::accept(
+        database,
+        &tenant,
+        &invite.expect("an invite").token,
+        &TenantSetup {
+            organisation: amsterdam("Doomed Office"),
+            administrator: InvitedAdministrator {
+                name: "Kim Lee".to_owned(),
+                password: PASSWORD.to_owned(),
+            },
+            extensions: Some(ExtensionRange {
+                first: "201".to_owned(),
+                count: 3,
+                names: vec!["Kim Lee".to_owned()],
+            }),
+        },
+    )
+    .await
+    .expect("accepted");
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let prompt = prompts::create(database, by, &tenant, "Done", &wav(1000))
+        .await
+        .expect("prompt");
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: Some(prompt.id.clone()),
+        },
+    )
+    .await
+    .expect("feature code");
+    api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("Builder", vec![Scope::FlowsRead], None),
+    )
+    .await
+    .expect("token");
+    let flow = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550190".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("published");
+    let trunk = trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[]))
+        .await
+        .expect("trunk")
+        .id;
+    let at: jiff::Timestamp = "2026-10-01T09:00:00Z".parse().expect("timestamp");
+    calls::record(
+        database,
+        &CallRecord {
+            tenant: tenant.clone(),
+            sip_call_id: "doomed-1@example.invalid".to_owned(),
+            dialled_number: "+15550190".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: Some(flow.clone()),
+            flow_version: 1,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: Outcome::HungUp {
+                node: NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("call");
+    let before = rows_by_table(database, &tenant).await;
+    let held: Vec<&String> = before
+        .iter()
+        .filter(|(_, (ours, _))| *ours > 0)
+        .map(|(table, _)| table)
+        .collect();
+    // A positive control on the inventory: the organisation really has rows across the schema, so "none
+    // left" below is not vacuous.
+    for table in [
+        "users",
+        "sessions",
+        "extensions",
+        "mailboxes",
+        "prompts",
+        "toggles",
+        "feature_codes",
+        "api_tokens",
+        "flows",
+        "flow_versions",
+        "flow_numbers",
+        "trunks",
+        "calls",
+        "audit_log",
+        "tenant_hostnames",
+    ] {
+        assert!(
+            held.iter().any(|held| held.as_str() == table),
+            "the organisation has no row in {table}: {held:?}"
+        );
+    }
+
+    // Refused while it is enabled, with the same organisation's later delete as the control.
+    match tenants::delete(database, &operator, &tenant, 0).await {
+        Err(Error::Conflict(message)) => assert!(message.contains("disable it first"), "{message}"),
+        result => panic!("an enabled organisation was deleted: {result:?}"),
+    }
+    tenants::disable(database, &operator, &tenant)
+        .await
+        .expect("disabled");
+    // Refused while a carrier still routes here by its number and its trunk, naming both.
+    match tenants::delete(database, &operator, &tenant, 0).await {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("1 number"), "{message}");
+            assert!(message.contains("1 trunk"), "{message}");
+        }
+        result => panic!("an organisation with a number and a trunk was deleted: {result:?}"),
+    }
+    flows::delete(database, by, &tenant, &flow)
+        .await
+        .expect("the flow claiming the number");
+    match tenants::delete(database, &operator, &tenant, 0).await {
+        Err(Error::Conflict(message)) => {
+            assert!(!message.contains("1 number"), "{message}");
+            assert!(message.contains("1 trunk"), "{message}");
+        }
+        result => panic!("an organisation with a trunk was deleted: {result:?}"),
+    }
+    trunks::delete(database, by, &tenant, &trunk)
+        .await
+        .expect("the trunk");
+    let refused = rows_by_table(database, &tenant).await;
+
+    tenants::delete(database, &operator, &tenant, 0)
+        .await
+        .expect("deleted");
+    let after = rows_by_table(database, &tenant).await;
+    for (table, (ours, others)) in &after {
+        // The capture is the one table that names an organisation without a reference, on purpose: its rows
+        // age out with their partition. This organisation captured nothing, so it holds none either way.
+        assert_eq!(
+            *ours, 0,
+            "{table} still holds rows of the deleted organisation"
+        );
+        let (_, others_before) = refused.get(table).expect("the same tables");
+        // Nothing of anybody else's went, and the one row anybody else gained is the operator's entry.
+        let gained = i64::from(table == "audit_log");
+        assert_eq!(
+            *others,
+            others_before + gained,
+            "{table}: rows not of the deleted organisation changed"
+        );
+    }
+    assert!(matches!(
+        tenants::get(database, &tenant).await,
+        Err(Error::NotFound(_))
+    ));
+    // The other organisation is untouched, and its administrator still signs in.
+    assert_eq!(
+        tenants::get(database, &office)
+            .await
+            .expect("still there")
+            .organisation
+            .name,
+        "Example Office"
+    );
+    the_administrator(&test, &office).await;
+    // The operator's own log says it happened, under no organisation, since its own log went with it.
+    let deleted: Vec<(Option<TenantId>, String)> = audit_entries(database)
+        .await
+        .into_iter()
+        .filter(|entry| entry.action == "organisation.deleted")
+        .map(|entry| (entry.organisation_id, entry.subject))
+        .collect();
+    assert_eq!(
+        deleted,
+        vec![(
+            None,
+            format!("Doomed Office ({tenant}, external reference CUST-0900)")
+        )]
+    );
+    // Its external reference and hostname are free: provisioning under the reference creates a new one.
+    let tenants::Provisioned::Created { tenant: again, .. } = tenants::provision(
+        database,
+        &operator,
+        &operator_host,
+        &provision("Doomed Office"),
+    )
+    .await
+    .expect("provisioned again") else {
+        panic!("the deleted organisation's reference still named an organisation");
+    };
+    assert_ne!(again, tenant);
+    assert_eq!(
+        tenants::with_external_ref(database, "CUST-0900")
+            .await
+            .expect("look up")
+            .map(|found| found.id),
+        Some(again)
+    );
+    // Deleting it again finds nothing.
+    assert!(matches!(
+        tenants::delete(database, &operator, &tenant, 0).await,
+        Err(Error::NotFound(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_has_ended() {
+    let (test, _office, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let tenant = tenants::create(database, &operator, &amsterdam("Busy Office"))
+        .await
+        .expect("organisation");
+    tenants::disable(database, &operator, &tenant)
+        .await
+        .expect("disabled");
+    let started = jiff::Timestamp::now();
+    let call_record = |sip_call_id: &str, legs: Vec<calls::LegRecord>| CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550190".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
+        flow_id: None,
+        flow_version: 0,
+        started_at: started,
+        ended_at: started,
+        final_code: Some(200),
+        outcome: Outcome::HungUp {
+            node: NodeId::from("bye"),
+        },
+        trace: Vec::new(),
+        legs,
+    };
+    let refused_for_calls = |result: Result<(), Error>, count: &str| match result {
+        Err(Error::Conflict(message)) => assert!(message.contains(count), "{message}"),
+        result => panic!("deleted with {count}: {result:?}"),
+    };
+
+    // A call its flow took, and the leg it placed: both claimed as they started, as the actor claims them,
+    // and neither recorded yet. One call in progress.
+    capture::claim(database, &tenant, "busy-1@example.invalid", started)
+        .await
+        .expect("claim");
+    capture::claim(database, &tenant, "busy-1-leg@example.invalid", started)
+        .await
+        .expect("claim the leg");
+    // A claim from longer ago than siphon-sip lets any call run is no call, whatever happened to its record.
+    capture::claim(
+        database,
+        &tenant,
+        "long-gone@example.invalid",
+        started - jiff::SignedDuration::from_hours(5),
+    )
+    .await
+    .expect("claim");
+    refused_for_calls(
+        tenants::delete(database, &operator, &tenant, 0).await,
+        "2 calls in progress",
+    );
+    // The call ends: its record names the call and its leg, and nothing is in progress any more. But a call
+    // the API placed, which claims nothing, still is: the count the caller passes in.
+    calls::record(
+        database,
+        &call_record(
+            "busy-1@example.invalid",
+            vec![calls::LegRecord {
+                leg_id: "leg-1".to_owned(),
+                sip_call_id: "busy-1-leg@example.invalid".to_owned(),
+                target: "sip:202@192.0.2.10:5060".to_owned(),
+                aor: None,
+                extension_number: None,
+                started_at: started,
+                ended: Some(calls::LegEnd {
+                    outcome: calls::LegOutcome::Answered,
+                    code: Some(200),
+                    reason: None,
+                    at: started,
+                }),
+            }],
+        ),
+    )
+    .await
+    .expect("record");
+    refused_for_calls(
+        tenants::delete(database, &operator, &tenant, 1).await,
+        "1 call in progress",
+    );
+    // The positive control: with nothing in progress the same organisation is deleted.
+    tenants::delete(database, &operator, &tenant, 0)
+        .await
+        .expect("deleted once its calls have ended");
+    assert!(matches!(
+        tenants::get(database, &tenant).await,
+        Err(Error::NotFound(_))
+    ));
     test.finish().await.expect("cleanup");
 }

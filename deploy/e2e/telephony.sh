@@ -6792,4 +6792,155 @@ request provisioned.test "$provisioned_cookies" POST /setup "$(jq -cn --arg invi
 request provisioned.test "$provisioned_cookies" GET /session | jq -e '.locale == "nl"' >/dev/null ||
   fail "the administrator did not start in the language the invite named"
 
+# Disabling refuses an organisation's calls and closes its hostnames, and keeps everything; enabling restores
+# it on the same paths. What only the live stack proves: a carrier's INVITE to its number gets the 403 the
+# resolver chose, a REGISTER from one of its phones is still accepted (registration is deliberately left
+# alone, so the office's address is never scored toward a ban by phones that cannot authenticate), and a
+# call from that phone is refused 403 too. Deleting it is refused while one of its flows claims a number.
+step "a disabled organisation's calls are refused 403 and its hostname is closed; enabled, the same calls go through"
+disabled_before="$(metric 'siphon_pbx_calls_ended_total{outcome="organisation_disabled"}')"
+[ -n "$disabled_before" ] || fail "siphon-pbx serves no counter for calls refused as a disabled organisation's"
+# A number no earlier step has used, rather than `max + 1`: steps before this one create and delete their
+# own `max + 1`, and siphon-sip caches a credential it has read for minutes, so a number reused that soon
+# registers against the deleted extension's password and is refused 401.
+disabled_extension=8800
+api_call GET /extensions | jq -e --arg number "$disabled_extension" 'all(.[]; .number != $number)' >/dev/null ||
+  fail "extension $disabled_extension already exists"
+api_call POST /extensions "$(jq -cn --arg number "$disabled_extension" \
+  '{number: $number, name: "Disabled office phone", voicemail: false}')" >/dev/null
+disabled_password="$(api_call POST "/extensions/$disabled_extension/credential" | jq -r .password)"
+[ -n "$disabled_password" ] && [ "$disabled_password" != null ] ||
+  fail "no credential was issued for extension $disabled_extension"
+# phone_call <expected status> <call id>: a call to the closed line from the phone's own port.
+phone_call() {
+  local status="$1" call_id="$2" scenario="invite_phone_$1.xml"
+  sed "s/EXPECTED_STATUS/$status/" "$here/invite_final_uac.xml" >"$work/scenarios/$scenario"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$scenario" -i "$stack_address" -p 5092 -s +15550100 -cid_str "$call_id" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    fail "the call from extension $disabled_extension's phone did not end in $status"
+  fi
+}
+register_phone office.test "$disabled_extension" "$disabled_password" 30s 5092 || {
+  tail -n 40 "$work/sipp-register-$disabled_extension-5092.log" >&2
+  fail "extension $disabled_extension did not register while the organisation was enabled"
+}
+# The controls, enabled: the carrier's call and the phone's reach the flow that hangs up, 480.
+place_call +15550100 480 "e2e-enabled-carrier-$run@example.invalid"
+phone_call 480 "e2e-enabled-phone-$run@example.invalid"
+[ "$(office_status /session)" = 200 ] || fail "the administrator's session did not work while the organisation was enabled"
+
+disabled="$(token_call POST "/operator/organisations/$organisation/disable")"
+[ "$(tail -n 1 <<<"$disabled")" = 200 ] || fail "the operator token could not disable the organisation: $disabled"
+head -n -1 <<<"$disabled" | jq -e '.disabled_at != null' >/dev/null || fail "the organisation does not say it is disabled: $disabled"
+# Refused 403 from a carrier and from its own phone, and the refusal is a final answer, never a ring.
+call_id="e2e-disabled-carrier-$run@example.invalid"
+place_call +15550100 403 "$call_id"
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 403"))'
+# A REGISTER is still accepted: registration is not what is refused.
+register_phone office.test "$disabled_extension" "$disabled_password" 30s 5092 || {
+  tail -n 40 "$work/sipp-register-$disabled_extension-5092.log" >&2
+  fail "extension $disabled_extension's REGISTER was refused while the organisation was disabled"
+}
+phone_call 403 "e2e-disabled-phone-$run@example.invalid"
+for _ in $(seq 20); do
+  disabled_after="$(metric 'siphon_pbx_calls_ended_total{outcome="organisation_disabled"}')"
+  [ "$disabled_after" = "$((disabled_before + 2))" ] && break
+  sleep 0.5
+done
+[ "$disabled_after" = "$((disabled_before + 2))" ] ||
+  fail "the two refused calls were not counted: the counter went from $disabled_before to $disabled_after"
+# Its hostname is closed to its own administrator, signing in included, and says why.
+[ "$(office_status /session)" = 403 ] || fail "the administrator's session still worked while the organisation was disabled"
+[ "$(office_status_for POST /session '{"email": "admin@example.com", "password": "correct horse battery staple"}')" = 403 ] ||
+  fail "the administrator could sign in while the organisation was disabled"
+curl --silent --resolve "office.test:$port:$stack_address" "http://office.test:$port/api/v1/status" |
+  jq -e '.site == "organisation" and .disabled == true' >/dev/null ||
+  fail "the status of a disabled organisation's hostname does not say it is disabled"
+# Deleting the office is refused: it still has numbers its flows claim.
+refused_delete="$(token_call DELETE "/operator/organisations/$organisation")"
+[ "$(tail -n 1 <<<"$refused_delete")" = 409 ] || fail "an organisation with numbers was deleted: $refused_delete"
+head -n -1 <<<"$refused_delete" | jq -e '.error.message | test("numbers")' >/dev/null ||
+  fail "the refused delete did not name the numbers: $refused_delete"
+
+# Enabled again: the same calls and the same session work, with nothing reconfigured.
+operator_call POST "/operator/organisations/$organisation/enable" | jq -e '.disabled_at == null' >/dev/null ||
+  fail "the organisation was not enabled again"
+place_call +15550100 480 "e2e-reenabled-carrier-$run@example.invalid"
+phone_call 480 "e2e-reenabled-phone-$run@example.invalid"
+[ "$(office_status /session)" = 200 ] || fail "the administrator's session did not work again once the organisation was enabled"
+office_status_for DELETE "/extensions/$disabled_extension" >/dev/null
+
+step "an organisation is deleted only once disabled and free of numbers, and its reference then creates a new one"
+# The provisioned branch from the step above: its administrator publishes a flow claiming a number.
+branch_call() { request provisioned.test "$provisioned_cookies" "$@"; }
+branch_flow="$(branch_call POST /flows '{"name": "Branch line"}' | jq -r .id)"
+branch_call PUT "/flows/$branch_flow/draft" '{"revision": 1, "flow": {"name": "Branch line",
+  "nodes": [{"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550188"]}},
+            {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]}}' >/dev/null
+branch_call POST "/flows/$branch_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the branch's flow was not published"
+branch_path="/operator/organisations/$provisioned_id"
+enabled_delete="$(token_call DELETE "$branch_path")"
+[ "$(tail -n 1 <<<"$enabled_delete")" = 409 ] || fail "an enabled organisation was deleted: $enabled_delete"
+token_call POST "$branch_path/disable" >/dev/null
+# Disabled, its number is refused on the wire like any disabled organisation's.
+place_call +15550188 403 "e2e-branch-disabled-$run@example.invalid"
+numbered_delete="$(token_call DELETE "$branch_path")"
+[ "$(tail -n 1 <<<"$numbered_delete")" = 409 ] || fail "an organisation whose flow claims a number was deleted: $numbered_delete"
+head -n -1 <<<"$numbered_delete" | jq -e '.error.message | test("1 number")' >/dev/null ||
+  fail "the refused delete did not name the number: $numbered_delete"
+token_call POST "$branch_path/enable" >/dev/null
+[ "$(request provisioned.test "$provisioned_cookies" DELETE "/flows/$branch_flow" >/dev/null 2>&1; echo $?)" = 0 ] ||
+  fail "the branch's administrator could not delete its flow"
+# A call held open across the delete. It reaches an extension by the branch's SIP domain, which no number
+# claims, so nothing but the call itself stands in the way. The caller leaves a long message, and the branch
+# is disabled while it does: the call is not torn down (the caller's own BYE is answered, which the scenario
+# checks), and deleting is refused while it is up, naming it.
+branch_call POST /extensions '{"number": "301", "name": "Branch desk", "voicemail": true}' >/dev/null ||
+  fail "the branch could not create an extension"
+sed -e 's/@office\.test/@provisioned.test/g' -e 's/<pause milliseconds="2500" \/>/<pause milliseconds="10000" \/>/g' \
+  "$here/invite_auto_ring_voicemail_uac.xml" >"$work/scenarios/invite_held_voicemail_uac.xml"
+[ "$(grep -c 'milliseconds="10000"' "$work/scenarios/invite_held_voicemail_uac.xml")" = 2 ] ||
+  fail "the held call's scenario does not hold the call"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+held_call="e2e-branch-held-$run@example.invalid"
+held_phone="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_held_voicemail_uac.xml -i "$stack_address" -p 5107 -mi "$stack_address" -mp 6107 \
+  -s 301 -cid_str "$held_call" -m 1 -timeout 60s -timeout_error "$stack_address:5060")"
+# Up once siphon-pbx has answered it, which is after it claimed the call.
+captured operator_call /operator/captures "$held_call" 'any(startswith("SIP/2.0 200"))'
+token_call POST "$branch_path/disable" >/dev/null
+busy_delete="$(token_call DELETE "$branch_path")"
+[ "$(tail -n 1 <<<"$busy_delete")" = 409 ] || fail "an organisation with a call in progress was deleted: $busy_delete"
+head -n -1 <<<"$busy_delete" | jq -e '.error.message | test("1 call in progress")' >/dev/null ||
+  fail "the refused delete did not name the call in progress: $busy_delete"
+phone_passed "$held_phone" "a call held open across the delete was torn down or failed"
+docker rm --force "$held_phone" >/dev/null 2>&1 || true
+# Once the call has ended and been recorded, the same delete goes through.
+deleted=""
+for _ in $(seq 20); do
+  deleted="$(token_call DELETE "$branch_path")"
+  [ "$(tail -n 1 <<<"$deleted")" = 204 ] && break
+  sleep 0.5
+done
+[ "$(tail -n 1 <<<"$deleted")" = 204 ] || fail "a disabled organisation with no numbers and no call was not deleted: $deleted"
+[ "$(tail -n 1 <<<"$(token_call GET "$branch_path")")" = 404 ] || fail "the deleted organisation is still there"
+# Its number is nobody's now, and its hostname serves nothing.
+place_call +15550188 404 "e2e-branch-deleted-$run@example.invalid"
+curl --silent --resolve "provisioned.test:$port:$stack_address" "http://provisioned.test:$port/api/v1/status" |
+  jq -e '.site == "unknown"' >/dev/null || fail "the deleted organisation's hostname still answers as an organisation"
+operator_call GET '/operator/audit?limit=100' |
+  jq -e --arg ref "$provision_ref" 'any(.[]; .action == "organisation.deleted" and .organisation_id == null
+    and (.subject | contains($ref)))' >/dev/null ||
+  fail "the operator's audit log does not record the deletion"
+recreated="$(token_call PUT "$provision_path" "$provision_body")"
+[ "$(tail -n 1 <<<"$recreated")" = 201 ] || fail "provisioning the deleted organisation's reference did not create a new one: $recreated"
+head -n -1 <<<"$recreated" | jq -e --arg id "$provisioned_id" '.id != $id and .disabled_at == null' >/dev/null ||
+  fail "provisioning the deleted organisation's reference answered the deleted organisation: $recreated"
+
 step "passed"

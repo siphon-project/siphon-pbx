@@ -364,6 +364,53 @@ pub async fn update(
     Ok(Json(tenants::get(&state.database, &tenant).await?))
 }
 
+/// Disable an organisation: no new call to or from it, nobody signs in on its hostnames, its tokens are
+/// refused. Its data is kept and a call already up carries on. 200 with the organisation, whether it was
+/// enabled or already disabled.
+pub async fn disable(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    if tenants::disable(&state.database, &operator, &tenant).await? == tenants::Switched::Changed {
+        tracing::warn!(organisation = %tenant, operator = %operator.operator_id, "organisation disabled: its calls, sign-ins and tokens are refused from now on");
+    }
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+/// Enable a disabled organisation again. 200 with the organisation, whether it was disabled or not.
+pub async fn enable(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    if tenants::enable(&state.database, &operator, &tenant).await? == tenants::Switched::Changed {
+        tracing::info!(organisation = %tenant, operator = %operator.operator_id, "organisation enabled");
+    }
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+/// Delete a disabled organisation and everything it has. 409, naming what, while it is enabled or still has
+/// a number, a trunk or an IMS line another system routes calls here by.
+pub async fn delete(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let tenant = organisation_id(&id)?;
+    // Calls placed through the API claim no capture, so the originator's own registry counts them. It is this
+    // process's memory: see `tenants::delete` for what that means once there is more than one instance.
+    let placed = state
+        .originate
+        .as_ref()
+        .map_or(0, |originate| originate.calls_in_progress(&tenant));
+    tenants::delete(&state.database, &operator, &tenant, placed).await?;
+    tracing::warn!(organisation = %tenant, operator = %operator.operator_id, "organisation deleted with all of its data");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewHostname {

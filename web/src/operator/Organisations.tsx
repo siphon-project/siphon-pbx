@@ -8,16 +8,10 @@ import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { progress } from "../organisationState";
 import { Link, navigate } from "../router";
 import { browserZone, timeZones } from "../timezones";
 
-/** The one thing to know about an organisation at a glance: what, if anything, it is waiting for. */
-function progress(organisation: OrganisationRecord): { className: string; label: string } {
-  if (organisation.hostnames.length === 0) return { className: "pill warn", label: "No hostname" };
-  if (organisation.has_administrator) return { className: "pill ok", label: "Set up" };
-  if (organisation.open_invite) return { className: "pill live", label: "Invited" };
-  return { className: "pill idle", label: "Not invited" };
-}
 
 export function Organisations() {
   const [organisations, setOrganisations] = useState<OrganisationRecord[] | null>(null);

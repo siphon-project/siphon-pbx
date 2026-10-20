@@ -338,6 +338,8 @@ pub enum Ending {
     Dropped,
     /// The number's flow could not be looked up.
     LookupFailed,
+    /// The call was to or from an organisation the operator has disabled, and was refused.
+    OrganisationDisabled,
     /// siphon-sip ended the call before its flow was looked up.
     EndedBeforeFlow,
     /// A call an S-CSCF handed over that this PBX has nothing to do with, sent back to the S-CSCF
@@ -547,6 +549,22 @@ pub async fn run(
                     500,
                     "Server Internal Error",
                     Ending::LookupFailed,
+                )
+                .await;
+            }
+            // **403, in both directions.** The service is withdrawn rather than briefly away: a 480 or 503
+            // invites a carrier to retry or fail over to another route that reaches the same refusal, and
+            // tells a phone's user to try again later. A 403 is final and says "not permitted", which is
+            // what a disabled organisation is. The phrase is the standard one, so a stranger dialling the
+            // number learns no more than that it is refused.
+            Ok(Resolution::OrganisationDisabled { tenant }) => {
+                tracing::info!(sip_call_id, %number, organisation = %tenant, "the call is to or from a disabled organisation; refusing it 403");
+                return refuse(
+                    control,
+                    sip_call_id,
+                    403,
+                    "Forbidden",
+                    Ending::OrganisationDisabled,
                 )
                 .await;
             }
@@ -6465,6 +6483,8 @@ mod tests {
         ContinueSession(crate::control::ImsLeg),
         /// An S-CSCF's call with no Route to send it back through.
         IscWithoutReturnRoute,
+        /// The call is to or from a disabled organisation.
+        OrganisationDisabled,
     }
 
     struct FakeResolver {
@@ -6758,6 +6778,9 @@ mod tests {
                         onward: onward.clone(),
                     }),
                     Lookup::IscWithoutReturnRoute => Ok(Resolution::IscWithoutReturnRoute),
+                    Lookup::OrganisationDisabled => Ok(Resolution::OrganisationDisabled {
+                        tenant: TenantId::new(TENANT),
+                    }),
                 }
             })
         }
@@ -10890,6 +10913,17 @@ mod tests {
         assert_eq!(finished.summary.ending, Ending::UnknownNumber);
         assert_eq!(finished.summary.final_code, Some(404));
         assert!(finished.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_to_or_from_a_disabled_organisation_is_refused_403_runs_nothing_and_is_not_recorded()
+     {
+        let finished = call(Lookup::OrganisationDisabled, handover(Some(NUMBER))).await;
+        assert_eq!(finished.rejects, vec![(403, "Forbidden")]);
+        assert_eq!(finished.summary.ending, Ending::OrganisationDisabled);
+        assert_eq!(finished.summary.final_code, Some(403));
+        assert!(finished.records.is_empty());
+        assert!(finished.dials.is_empty() && finished.dials_out.is_empty());
     }
 
     #[tokio::test]

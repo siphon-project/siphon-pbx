@@ -38,6 +38,9 @@ pub struct Tenant {
     /// Whether its first administrator has an account. Until then it takes an invite.
     pub has_administrator: bool,
     pub open_invite: Option<OpenInvite>,
+    /// When the operator disabled it, or `None` while it is enabled. A disabled organisation takes no new
+    /// call and is closed on its own hostnames; see [`disable`].
+    pub disabled_at: Option<jiff::Timestamp>,
 }
 
 /// An invite that is neither accepted nor expired. Its token is not kept, so it cannot be shown again.
@@ -55,7 +58,7 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
               ORDER BY tenant_hostnames.created_at, tenant_hostnames.hostname),
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
         tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain, tenants.ims_domain,
-        tenants.ims_pcscf, tenants.external_ref
+        tenants.ims_pcscf, tenants.external_ref, tenants.disabled_at
     FROM tenants
     LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
         AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
@@ -594,6 +597,225 @@ async fn existing_with(database: &Database, reference: &str) -> Result<Option<Te
     Ok(row.map(|row| TenantId::new(row.get::<_, String>(0))))
 }
 
+/// Whether an organisation is disabled. An id that names no organisation is not: there is nothing to refuse
+/// on its behalf, and whatever asked finds that out from its own lookup.
+pub async fn is_disabled(database: &Database, id: &TenantId) -> Result<bool> {
+    if !is_uuid(id.as_str()) {
+        return Ok(false);
+    }
+    let connection = database.get().await?;
+    Ok(connection
+        .query_opt(
+            "SELECT disabled_at IS NOT NULL FROM tenants WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?
+        .is_some_and(|row| row.get::<_, bool>(0)))
+}
+
+/// What [`disable`] or [`enable`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switched {
+    /// The organisation was in the other state and is now in the one asked for.
+    Changed,
+    /// It already was; nothing was written, not even to the audit log.
+    Unchanged,
+}
+
+/// Disable an organisation. Its data is kept, untouched; from now on siphon-pbx refuses every **new** call to
+/// any of its numbers and from any of its phones, and every request on its own hostnames but the status and
+/// the brand, so its people cannot sign in, its sessions stop working and its API tokens and provisioning
+/// links are refused. A call already up is not torn down. Its phones may still register, and its trunks still
+/// register with their carriers, so enabling it again restores everything at once.
+///
+/// Idempotent: disabling a disabled organisation changes nothing and is not recorded again. Recorded in the
+/// organisation's own audit log against the operator.
+pub async fn disable(database: &Database, by: &SessionOperator, id: &TenantId) -> Result<Switched> {
+    switch(database, by, id, true).await
+}
+
+/// Enable a disabled organisation again: everything [`disable`] refused works again at once. Idempotent.
+pub async fn enable(database: &Database, by: &SessionOperator, id: &TenantId) -> Result<Switched> {
+    switch(database, by, id, false).await
+}
+
+async fn switch(
+    database: &Database,
+    by: &SessionOperator,
+    id: &TenantId,
+    disable: bool,
+) -> Result<Switched> {
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
+        .query_opt(
+            "SELECT name, disabled_at IS NOT NULL FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    let (name, disabled): (String, bool) = (row.get(0), row.get(1));
+    if disabled == disable {
+        return Ok(Switched::Unchanged);
+    }
+    transaction
+        .execute(
+            "UPDATE tenants SET disabled_at = CASE WHEN $2 THEN now() ELSE NULL END
+             WHERE id = $1::text::uuid",
+            &[&id.as_str(), &disable],
+        )
+        .await?;
+    let action = if disable {
+        "organisation.disabled"
+    } else {
+        "organisation.enabled"
+    };
+    audit::record(&transaction, Some(id), Actor::Operator(by), action, &name).await?;
+    transaction.commit().await?;
+    Ok(Switched::Changed)
+}
+
+/// Delete an organisation and everything it has.
+///
+/// **Two deliberate steps:** it must be disabled first, so no new call is taking its numbers while it goes and
+/// whoever deletes it has already seen what disabling it did. And it is refused while it still has anything
+/// another system routes to this PBX by: a number, a block of numbers or a catch-all one of its flows claims (a
+/// carrier still delivers those here), a trunk (which registers with its carrier) or an IMS line (which an
+/// S-CSCF hands calls over for). Each is named with its count, so the operator knows what to release first.
+///
+/// **Nor while it has a call in progress**, since deleting would take away the rows the call is writing to.
+/// Disabling stops new calls; this waits for the ones already up. Two signals, counted together:
+///
+/// * **Calls a flow took**, read from `capture_claims`: the actor claims a call's capture, in the shared
+///   database, as soon as its flow is looked up, and every leg it places as it places it. A claim from the
+///   last four hours (the `b2bua.max_call_duration_secs` this deployment renders) with neither a `calls` row nor a `call_legs` row of
+///   that Call-ID is a call not yet recorded, which is a call not yet over. Because it is in the database it
+///   sees a call on **any** instance, so it holds as it is once there is more than one node. It errs toward
+///   refusing: a call whose record failed, or that was up when its process died, keeps counting until it is
+///   four hours old, the longest siphon-sip lets any call run.
+/// * **Calls placed through the API**, which claim nothing: `placed_in_progress`, the caller's count from the
+///   originator's registry. **That registry is this process's memory**, so with more than one node a call
+///   another node placed is not seen. A placed call is bounded by the voice block's own limit and its
+///   organisation's tokens are refused once it is disabled, so the gap is a short one, but it is a gap.
+///
+/// Everything else goes with it in the same transaction, through the `ON DELETE CASCADE` every table holding an
+/// organisation's rows has on `tenants` or on a parent that has: its users and their sessions, extensions,
+/// flows and versions, prompts, mailboxes and messages, calls and their recordings and transcripts, API
+/// tokens, providers, voice bots and its own audit log. Captured SIP attributed to it is not a reference
+/// (`capture_packets` has none, on purpose) and ages out with its partition, as it does for anything deleted.
+/// Its external reference is free again, so a provisioning request naming it creates a new organisation.
+///
+/// Recorded in the operator's own audit log, with no organisation, since the organisation's log goes with it.
+pub async fn delete(
+    database: &Database,
+    by: &SessionOperator,
+    id: &TenantId,
+    placed_in_progress: usize,
+) -> Result<()> {
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
+        .query_opt(
+            "SELECT name, external_ref, disabled_at IS NOT NULL,
+                    (SELECT count(*) FROM flow_numbers WHERE tenant_id = tenants.id),
+                    (SELECT count(*) FROM flow_number_ranges WHERE tenant_id = tenants.id),
+                    (SELECT count(*) FROM flow_catch_all WHERE tenant_id = tenants.id),
+                    (SELECT count(*) FROM trunks WHERE tenant_id = tenants.id),
+                    (SELECT count(*) FROM ims_lines WHERE tenant_id = tenants.id),
+                    (SELECT count(*) FROM capture_claims
+                     WHERE capture_claims.tenant_id = tenants.id
+                       AND capture_claims.claimed_at > now() - make_interval(secs => $2::bigint::double precision)
+                       AND NOT EXISTS (SELECT 1 FROM calls
+                                       WHERE calls.tenant_id = tenants.id
+                                         AND calls.sip_call_id = capture_claims.call_id)
+                       AND NOT EXISTS (SELECT 1 FROM call_legs JOIN calls ON calls.id = call_legs.call_id
+                                       WHERE calls.tenant_id = tenants.id
+                                         AND call_legs.sip_call_id = capture_claims.call_id))
+             FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[
+                &id.as_str(),
+                &i64::from(crate::siphon_sip::MAX_CALL_DURATION_SECS),
+            ],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    let name: String = row.get(0);
+    let external_ref: Option<String> = row.get(1);
+    if !row.get::<_, bool>(2) {
+        return Err(Error::Conflict(format!(
+            "{name} is enabled; disable it first, then delete it"
+        )));
+    }
+    let blockers: [(i64, &str, &str); 5] = [
+        (row.get(3), "number", "numbers"),
+        (row.get(4), "block of numbers", "blocks of numbers"),
+        (row.get(5), "catch-all flow", "catch-all flows"),
+        (row.get(6), "trunk", "trunks"),
+        (row.get(7), "IMS line", "IMS lines"),
+    ];
+    let named: Vec<String> = blockers
+        .iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(count, one, many)| format!("{count} {}", if *count == 1 { one } else { many }))
+        .collect();
+    let calls = usize::try_from(row.get::<_, i64>(8))
+        .unwrap_or(usize::MAX)
+        .saturating_add(placed_in_progress);
+    let mut refusals = Vec::new();
+    if !named.is_empty() {
+        refusals.push(format!(
+            "{name} still has {}: another system routes calls here by them, so release them first (unpublish \
+             or change the flows that claim numbers, delete the trunks, unbind the IMS lines)",
+            named.join(", ")
+        ));
+    }
+    if calls > 0 {
+        refusals.push(format!(
+            "{name} has {calls} {} in progress; wait for {} to end, or end {} from the System view",
+            if calls == 1 { "call" } else { "calls" },
+            if calls == 1 { "it" } else { "them" },
+            if calls == 1 { "it" } else { "them" },
+        ));
+    }
+    if !refusals.is_empty() {
+        return Err(Error::Conflict(refusals.join(". ")));
+    }
+    // The organisation's outbound flow is a reference from its own row to one of its own flows; cleared first
+    // so the flows' cascade has no column to set on the row being deleted.
+    transaction
+        .execute(
+            "UPDATE tenants SET outbound_flow_id = NULL WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    transaction
+        .execute(
+            "DELETE FROM tenants WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    let subject = match &external_ref {
+        Some(reference) => format!("{name} ({id}, external reference {reference})"),
+        None => format!("{name} ({id})"),
+    };
+    audit::record(
+        &transaction,
+        None,
+        Actor::Operator(by),
+        "organisation.deleted",
+        &subject,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 fn tenant(row: &Row) -> Result<Tenant> {
     let open_invite = match (
         row.get::<_, Option<String>>(5),
@@ -622,6 +844,10 @@ fn tenant(row: &Row) -> Result<Tenant> {
         external_ref: row.get(10),
         has_administrator: row.get(4),
         open_invite,
+        disabled_at: row
+            .get::<_, Option<SystemTime>>(11)
+            .map(time::timestamp)
+            .transpose()?,
     })
 }
 

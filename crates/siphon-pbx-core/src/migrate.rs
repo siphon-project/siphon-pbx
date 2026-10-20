@@ -585,6 +585,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 62,
         sql: include_str!("../migrations/0063_node_membership.sql"),
     },
+    Migration {
+        version: 64,
+        name: "organisation disabled",
+        // Expanding: a nullable column an older release neither reads nor writes, so it carries 62's
+        // `compatible_from`. **But such a release serves a disabled organisation as if it were enabled**
+        // (calls, sign-in, tokens), because it knows nothing of disabling: that is the rollback hazard the
+        // CHANGELOG states, not a schema incompatibility.
+        compatible_from: 62,
+        sql: include_str!("../migrations/0064_organisation_disabled.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

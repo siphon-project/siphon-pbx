@@ -625,7 +625,7 @@ const SESSION_REFRESHER: &str = "uac";
 ///
 /// Four hours: an all-day conference bridge is not what this PBX is, the longest real office call is
 /// well under it, and a fraud run cut at four hours is bounded rather than open-ended.
-const MAX_CALL_DURATION_SECS: u32 = 14_400;
+pub(crate) const MAX_CALL_DURATION_SECS: u32 = 14_400;
 
 /// The header policy every B-leg is built under.
 ///

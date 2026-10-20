@@ -78,6 +78,7 @@
       "show_release": false,
       "support_url": "mailto:help@example.com"
     },
+    "disabled": false,
     "release": "test",
     "schema_version": 1,
     "site": "organisation"

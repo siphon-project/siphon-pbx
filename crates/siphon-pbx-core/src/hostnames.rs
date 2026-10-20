@@ -142,6 +142,24 @@ pub async fn tenant_for(database: &Database, hostname: &Hostname) -> Result<Opti
     Ok(row.map(|row| TenantId::new(row.get::<_, String>(0))))
 }
 
+/// The organisation `hostname` belongs to, and whether it is disabled, in one lookup: what every request to
+/// one of its hostnames needs to know before it is served.
+pub async fn tenant_and_state_for(
+    database: &Database,
+    hostname: &Hostname,
+) -> Result<Option<(TenantId, bool)>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT tenant_hostnames.tenant_id::text, tenants.disabled_at IS NOT NULL
+             FROM tenant_hostnames JOIN tenants ON tenants.id = tenant_hostnames.tenant_id
+             WHERE tenant_hostnames.hostname = $1",
+            &[&hostname.as_str()],
+        )
+        .await?;
+    Ok(row.map(|row| (TenantId::new(row.get::<_, String>(0)), row.get(1))))
+}
+
 /// Whether reading an organisation's hostnames locks their rows until the transaction ends, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lock {

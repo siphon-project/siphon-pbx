@@ -482,6 +482,15 @@ impl Originate for Originator {
             .get(call_id)
             .is_some_and(|owner| owner == tenant)
     }
+
+    fn calls_in_progress(&self, tenant: &TenantId) -> usize {
+        self.in_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|owner| *owner == tenant)
+            .count()
+    }
 }
 
 /// How a placed call ended, as its record says.

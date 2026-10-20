@@ -260,6 +260,7 @@ fn outcome_of(ending: Ending) -> CallOutcome {
         Ending::UnknownNumber => CallOutcome::UnknownNumber,
         Ending::Dropped => CallOutcome::Dropped,
         Ending::LookupFailed => CallOutcome::LookupFailed,
+        Ending::OrganisationDisabled => CallOutcome::OrganisationDisabled,
         Ending::EndedBeforeFlow => CallOutcome::EndedBeforeFlow,
         Ending::ContinuedSession => CallOutcome::ContinuedSession,
         Ending::Flow(FlowEnding::HungUp) => CallOutcome::HungUp,
@@ -359,6 +360,10 @@ mod tests {
         let cases = [
             (Ending::UnknownNumber, CallOutcome::UnknownNumber),
             (Ending::LookupFailed, CallOutcome::LookupFailed),
+            (
+                Ending::OrganisationDisabled,
+                CallOutcome::OrganisationDisabled,
+            ),
             (Ending::EndedBeforeFlow, CallOutcome::EndedBeforeFlow),
             (Ending::ContinuedSession, CallOutcome::ContinuedSession),
             (Ending::Flow(FlowEnding::HungUp), CallOutcome::HungUp),

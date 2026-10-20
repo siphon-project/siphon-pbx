@@ -29,6 +29,39 @@ All notable changes to siphon-pbx are documented here. The format follows
   abandoned engine recordings off the recordings volume, and creating capture partitions, stay on every
   node: each node has its own volume and writes its own captures. Running two nodes end to end is not yet
   tested; registrations, calls, trunks and ringing are not yet node-aware.
+- **An operator can disable, enable and delete an organisation**, from its page in the operator console or
+  through the operator API (`POST /operator/organisations/{id}/disable`, `/enable`, and
+  `DELETE /operator/organisations/{id}`, all under the `organisations:write` scope). The list shows a
+  disabled organisation as such.
+
+  A disabled organisation keeps all of its data. Every **new** call to one of its numbers, extensions or
+  IMS lines, and every new call from one of its phones, is refused with `403 Forbidden` (final, so a
+  carrier does not retry it on another route). A call already up is not torn down, but a transfer out of
+  it is refused. Its hostnames answer nothing but the status and the brand's files, so its people cannot
+  sign in, an open session stops working, and its API tokens, `/mcp` and provisioning links are refused,
+  all with `403 organisation_disabled`; the page says the organisation is disabled rather than offering a
+  sign-in. Its phones may still **register**, on purpose: a phone refused at the digest retries forever and
+  each failure is scored toward a ban of the office's address, which would outlast enabling it again. Its
+  trunks keep registering with their carriers for the same reason. Enabling restores everything at once.
+  Both are recorded in the organisation's audit log, and repeating either changes nothing.
+
+  Deleting takes two steps: the organisation must be disabled, and it is refused with a 409 naming what is
+  in the way while one of its flows claims a number, a block of numbers or a catch-all, or it has a trunk
+  or an IMS line, since another system still routes calls here by those, and while it has a call in
+  progress, naming how many. A call a flow took counts from its capture claim in the database until its
+  record is written, so it is seen on any instance; a call that was never recorded (a record that failed, a
+  process that died mid-call) keeps counting for four hours, siphon-sip's longest call, so a delete errs
+  toward refusing. A call placed through the API is counted from the originator's registry, which is one
+  process's memory: with more than one node, a call another node placed is not seen. Everything else it
+  has goes with it, its own audit log included; the deletion is recorded in the operator's log. Captured SIP attributed
+  to it ages out with its partition as before. Its external reference is free again, so provisioning by
+  that reference creates a new organisation.
+
+  **Rollback hazard:** migration 0064 adds `tenants.disabled_at` and is expanding, so an older release
+  starts against it, but an older release knows nothing of disabling and **serves a disabled organisation
+  as if it were enabled**: its calls, its sign-ins and its tokens all work again until the newer release is
+  back. A deleted organisation stays deleted.
+
 - **Call pickup: a phone can take a call ringing on somebody else's desk.** A new **Pick up** block,
   reached in practice by a feature code: `*8` takes whichever call has been ringing longest anywhere in
   the organisation, and `*8201` takes the call ringing at 201 — the form a desk phone's busy-lamp pickup

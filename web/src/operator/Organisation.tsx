@@ -13,7 +13,8 @@ import { externalRefIsOpen, readExternalRef } from "../externalRef";
 import { day } from "../format";
 import { inviteNotice } from "../invites";
 import { toHostname } from "../hostname";
-import { Link } from "../router";
+import { serviceActions } from "../organisationState";
+import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
 import { ImsCard } from "./ImsCard";
 
@@ -32,7 +33,9 @@ export function OrganisationPage({ id }: { id: string }) {
   const [sipDomain, setSipDomain] = useState("");
   const [changingDomain, setChangingDomain] = useState(false);
   const [externalRef, setExternalRef] = useState("");
-  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | "sip" | "ref" | "enter" | null>(null);
+  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | "sip" | "ref" | "enter" | "service" | null>(null);
+  const [confirming, setConfirming] = useState<"disable" | "enable" | "delete" | null>(null);
+  const [blocked, setBlocked] = useState<string | null>(null);
 
   const show = (updated: OrganisationRecord) => {
     setRecord(updated);
@@ -199,6 +202,35 @@ export function OrganisationPage({ id }: { id: string }) {
   };
 
   const notice = invitation ? inviteNotice(invitation, day(invitation.expires_at)) : null;
+  const actions = serviceActions(record);
+
+  const switchService = async (to: "disable" | "enable") => {
+    setBusy("service");
+    try {
+      const updated = await (to === "disable" ? api.operator.organisations.disable(id) : api.operator.organisations.enable(id));
+      show(updated);
+      toast(to === "disable" ? `${updated.name} disabled` : `${updated.name} enabled`);
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const deleteOrganisation = async () => {
+    setBlocked(null);
+    setBusy("service");
+    try {
+      await api.operator.organisations.delete(id);
+      toast(`${record.name} deleted`);
+      navigate("/organisations", { replace: true });
+    } catch (error) {
+      // What is in the way (its numbers, trunks or IMS lines) is said beside the button, until the next try.
+      if (error instanceof ApiError && error.status === 409) setBlocked(error.message);
+      else toastError(error);
+      setBusy(null);
+    }
+  };
 
   return (
     <>
@@ -464,9 +496,78 @@ export function OrganisationPage({ id }: { id: string }) {
             </div>
 
             <ImsCard id={id} record={record} onRecord={show} />
+
+            <div className="card panel stack">
+              <div className="panel-head">
+                <h2>Service</h2>
+                {record.disabled_at ? <span className="pill crit">Disabled</span> : <span className="pill ok">Enabled</span>}
+              </div>
+              {record.disabled_at ? (
+                <p className="muted" style={{ margin: 0 }}>
+                  Disabled since {day(record.disabled_at)}. Its numbers refuse every new call, its phones place none, and
+                  nobody can sign in at its addresses or use its API tokens. A call already up was left to finish. All of
+                  its data is kept until it is deleted.
+                </p>
+              ) : (
+                <p className="muted" style={{ margin: 0 }}>
+                  Disabling refuses every new call to and from the organisation and closes its addresses to everyone, keeping
+                  all of its data, so enabling it again restores it as it was. Delete an organisation by disabling it first.
+                </p>
+              )}
+              {blocked ? (
+                <div className="notice warn" role="alert">
+                  <Icon name="warning" />
+                  <span>{blocked}</span>
+                </div>
+              ) : null}
+              <div className="panel-foot">
+                {actions.enable ? (
+                  <button className="btn" type="button" disabled={busy === "service"} onClick={() => setConfirming("enable")}>
+                    Enable
+                  </button>
+                ) : null}
+                {actions.disable ? (
+                  <button className="btn" type="button" disabled={busy === "service"} onClick={() => setConfirming("disable")}>
+                    Disable
+                  </button>
+                ) : null}
+                {actions.delete ? (
+                  <button className="btn danger" type="button" disabled={busy === "service"} onClick={() => setConfirming("delete")}>
+                    Delete
+                  </button>
+                ) : null}
+              </div>
+            </div>
           </div>
         </div>
       </div>
+      {confirming === "disable" ? (
+        <Confirm
+          title={`Disable ${record.name}?`}
+          message="Every new call to its numbers and from its phones is refused, and nobody can sign in at its addresses or use its API tokens. Calls already up are left to finish. Nothing is deleted: enabling it again restores everything."
+          confirm="Disable"
+          onConfirm={() => void switchService("disable")}
+          onClose={() => setConfirming(null)}
+        />
+      ) : null}
+      {confirming === "enable" ? (
+        <Confirm
+          title={`Enable ${record.name}?`}
+          message="Its numbers take calls again, its phones can call out, and its people can sign in, at once."
+          confirm="Enable"
+          onConfirm={() => void switchService("enable")}
+          onClose={() => setConfirming(null)}
+        />
+      ) : null}
+      {confirming === "delete" ? (
+        <Confirm
+          title={`Delete ${record.name} for good?`}
+          message="Its users, extensions, flows, prompts, voicemail, call history, recordings, transcripts, tokens and its own audit log are deleted, and this cannot be undone. It is refused while the organisation still has a number its flows claim, a trunk, an IMS line or a call in progress. Its external reference becomes free, so provisioning it again creates a new organisation."
+          confirm="Delete"
+          onConfirm={() => void deleteOrganisation()}
+          onClose={() => setConfirming(null)}
+        />
+      ) : null}
       {changingDomain ? (
         <Confirm
           title={domainValue ? `Change the SIP domain to ${domainValue}?` : "Remove the SIP domain?"}

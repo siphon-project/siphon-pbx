@@ -892,7 +892,24 @@ and its own hostnames.
   function its own route uses, in one transaction, so a part that fails creates nothing. The invite's link
   carries a token that is not kept, so it is in the 201 answer's `invitation` and nowhere else: not in a log,
   not in a 200 replay, and a replay issues no invite. An invite's `locale` becomes the administrator's own
-  language when they accept it. Disabling and deleting organisations are not on the API yet.
+  language when they accept it. After the organisation is deleted the reference is free, and the same request
+  creates a new organisation.
+- **Disabling and deleting.** `POST /api/v1/operator/organisations/{id}/disable` and `/enable` are
+  idempotent and keep every row. A disabled organisation's calls are refused in the resolver, the one place
+  every call comes out of naming the organisation it reached (and, for a registered phone, the one it is
+  from): `403 Forbidden`, final, in both directions. A call already up is not torn down; a transfer out of
+  it finds no outbound flow. Its hostnames are closed in `site::resolve`, which every request to them passes
+  first, so a session, a sign-in, a passkey, an API token, `/mcp` and a provisioning link are all refused
+  with `403 organisation_disabled`, and only `/status` (which says `disabled: true`) and the brand's files
+  answer. REGISTER is not refused: siphon-sip's digest failures would score the office's address toward a
+  ban that outlasts enabling it. `DELETE /api/v1/operator/organisations/{id}` deletes a disabled one through
+  the `ON DELETE CASCADE` every organisation-scoped table has, and is a 409 naming them while it has a number,
+  block or catch-all a flow claims, a trunk or an IMS line, or a call in progress. A call in progress is a
+  `capture_claims` row from the last four hours with no `calls` or `call_legs` row of its Call-ID (shared
+  database, so every instance's calls count; an unrecorded call counts until it ages out, erring toward
+  refusing), plus the originator's per-process count of calls placed through the API, which another
+  instance's placed calls do not reach. The deletion is in the operator's audit log; the
+  organisation's own goes with it.
 - **Onboarding.** An operator creates an organisation, gives it a hostname and issues an invite for its
   first administrator. The invite works once, for seven days, on the organisation's own hostname; only
   a hash of it is stored, and issuing another voids it.
@@ -999,7 +1016,7 @@ the table does not name, and a route missing from it is closed to tokens.
 | Scope | Routes |
 | --- | --- |
 | `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines` |
-| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `invite` |
+| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `invite` |
 | `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts` |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |
 

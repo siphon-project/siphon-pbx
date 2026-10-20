@@ -112,6 +112,11 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/operator/organisations/{id}", READ),
     route("PUT", "/operator/organisations/{id}", WRITE),
+    // Disabling, enabling and deleting are how a provisioning system ends a customer: the same scope that
+    // creates one.
+    route("DELETE", "/operator/organisations/{id}", WRITE),
+    route("POST", "/operator/organisations/{id}/disable", WRITE),
+    route("POST", "/operator/organisations/{id}/enable", WRITE),
     route("POST", "/operator/organisations/{id}/hostnames", WRITE),
     route(
         "DELETE",

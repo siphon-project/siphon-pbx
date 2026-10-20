@@ -36,10 +36,17 @@ pub enum Site {
 /// host that is no site gets 404 on everything but the status.
 pub async fn resolve(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let host = request_host(&request);
-    let site = match site_of(&state, host.as_ref()).await {
-        Ok(site) => site,
+    let (site, disabled) = match lookup(&state, host.as_ref()).await {
+        Ok(found) => found,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    // **The one gate for everything on a disabled organisation's hostnames.** Signing in, a session, a
+    // passkey, an API token, `/mcp`, a provisioning link, an operator's way in and every page's data all
+    // arrive here first, so closing them here closes them all, including any route added later. Only what
+    // the page needs to say so is left open.
+    if disabled && !open_while_disabled(request.uri().path()) {
+        return organisation_disabled().into_response();
+    }
     if site == Site::Unknown && request.uri().path() != STATUS_PATH {
         return ApiError::new(
             StatusCode::NOT_FOUND,
@@ -63,14 +70,39 @@ pub(crate) async fn site_of(
     state: &AppState,
     host: Option<&Hostname>,
 ) -> Result<Site, siphon_pbx_core::Error> {
+    Ok(lookup(state, host).await?.0)
+}
+
+/// The site a request sent to `host` is for, and whether it is a disabled organisation's.
+async fn lookup(
+    state: &AppState,
+    host: Option<&Hostname>,
+) -> Result<(Site, bool), siphon_pbx_core::Error> {
     Ok(match host {
-        Some(host) if host == state.public_address.host() => Site::Operator,
-        Some(host) => match hostnames::tenant_for(&state.database, host).await? {
-            Some(tenant) => Site::Tenant(tenant),
-            None => Site::Unknown,
+        Some(host) if host == state.public_address.host() => (Site::Operator, false),
+        Some(host) => match hostnames::tenant_and_state_for(&state.database, host).await? {
+            Some((tenant, disabled)) => (Site::Tenant(tenant), disabled),
+            None => (Site::Unknown, false),
         },
-        None => Site::Unknown,
+        None => (Site::Unknown, false),
     })
+}
+
+/// What a disabled organisation's hostnames still answer: the status, which tells the page the organisation
+/// is disabled, and the brand's files the page shows that on. Paths as the API router sees them, under
+/// `/api/v1`.
+fn open_while_disabled(path: &str) -> bool {
+    path == STATUS_PATH || path.starts_with("/brand/")
+}
+
+/// 403 for anything on a disabled organisation's hostnames. Never 401: nothing is wrong with whoever is
+/// asking, and the page must say why rather than send them to a sign-in that cannot succeed.
+pub fn organisation_disabled() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "organisation_disabled",
+        "this organisation has been disabled by the operator of this service, so nobody can sign in or use it; its data is kept",
+    )
 }
 
 /// The site of `request`, by the host it was sent to.

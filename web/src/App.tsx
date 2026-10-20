@@ -51,6 +51,7 @@ type Boot =
   | { state: "loading" }
   | { state: "unreachable"; message: string }
   | { state: "unknown-site" }
+  | { state: "organisation-disabled" }
   | { state: "operator-setup"; code: string }
   | { state: "operator-signed-out" }
   | { state: "operator-join"; token: string }
@@ -116,6 +117,9 @@ export function App() {
           // A host that is no site is told nothing, not even what it is talking to.
           document.title = "Nothing is set up here";
           setBoot({ state: "unknown-site" });
+          break;
+        case "organisation-disabled":
+          setBoot({ state: "organisation-disabled" });
           break;
         case "operator-setup":
           // Read once: from here on the code stays out of the address bar and the history.
@@ -199,6 +203,21 @@ export function App() {
       break;
     case "unknown-site":
       body = <UnknownSite />;
+      break;
+    case "organisation-disabled":
+      // Said plainly rather than shown as a sign-in that cannot succeed: everything here is refused while the
+      // operator has the organisation disabled, and nobody in it can change that.
+      body = (
+        <div className="center">
+          <div className="card auth-card stack">
+            <h1 style={{ fontSize: 18 }}>This organisation is disabled</h1>
+            <p className="muted" style={{ margin: 0 }}>
+              The provider of this service has disabled it. Nobody can sign in, and its phone numbers take no calls.
+              Its data is kept. Contact your provider to have it enabled again.
+            </p>
+          </div>
+        </div>
+      );
       break;
     case "operator-setup":
       // A new account has chosen no language yet.

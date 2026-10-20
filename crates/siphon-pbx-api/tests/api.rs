@@ -19035,6 +19035,15 @@ impl siphon_pbx_core::originate::Originate for RecordingPlacer {
             .iter()
             .any(|request| &request.tenant == tenant && request.call_id == call_id)
     }
+
+    fn calls_in_progress(&self, tenant: &siphon_pbx_core::TenantId) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| &request.tenant == tenant)
+            .count()
+    }
 }
 
 impl App {
@@ -19559,5 +19568,263 @@ async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_
     assert_eq!(listed["origin"], "api");
     assert_eq!(listed["api_token"]["name"], "Backend");
     assert_eq!(listed["trunk_name"], "Carrier");
+    test.finish().await.expect("cleanup");
+}
+
+// ── disabling and deleting an organisation ───────────────────────────────────────────────────────────
+
+/// A 2026-07-28 MCP discover with `token`, at `app`'s host.
+async fn mcp_discover(app: &mut App, token: &str) -> Reply {
+    let bearer = format!("Bearer {token}");
+    let request = mcp_request(
+        app,
+        &[
+            ("authorization", bearer.as_str()),
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "server/discover"),
+        ],
+        &discover_body(),
+    );
+    app.send(request).await
+}
+
+#[tokio::test]
+async fn a_disabled_organisation_is_closed_on_its_hostnames_to_everyone_and_opens_again_when_enabled()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let id = tenant_of(&test, "office.test").await.as_str().to_owned();
+    let (token, _) = mcp_token(&mut office, "Assistant").await;
+    let (theirs, _) = mcp_token(&mut other, "Theirs").await;
+    let (reader, _) = operator_token(&mut operator, "Reader", &["organisations:read"]).await;
+    let (writer, _) = operator_token(&mut operator, "Provisioning", &EVERY_OPERATOR_SCOPE).await;
+    let sign_in = json!({ "email": "admin@example.com", "password": PASSWORD });
+
+    // Everything works while it is enabled: the controls for every refusal below, on the same paths.
+    assert_eq!(office.get("/api/v1/session").await.status, StatusCode::OK);
+    assert_eq!(
+        mcp_discover(&mut office, &token).await.status,
+        StatusCode::OK
+    );
+    let status = office.get("/api/v1/status").await;
+    assert_eq!(status.body["disabled"], false, "{}", status.body);
+    let fresh = office
+        .at("office.test")
+        .json("POST", "/api/v1/session", sign_in.clone())
+        .await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.body);
+    assert_ne!(
+        office.at("office.test").get("/provision/0000").await.body["error"]["code"],
+        "organisation_disabled"
+    );
+
+    // A token without the write scope may not disable it, and nothing changes.
+    let refused = operator
+        .as_a_program(
+            "POST",
+            &format!("/api/v1/operator/organisations/{id}/disable"),
+            &reader,
+            None,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "missing_scope");
+    assert_eq!(office.get("/api/v1/session").await.status, StatusCode::OK);
+
+    let disabled = operator
+        .as_a_program(
+            "POST",
+            &format!("/api/v1/operator/organisations/{id}/disable"),
+            &writer,
+            None,
+        )
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    let since = disabled.body["disabled_at"]
+        .as_str()
+        .expect("since when")
+        .to_owned();
+    // Twice is the same answer, and the same instant.
+    let again = operator
+        .post(&format!("/api/v1/operator/organisations/{id}/disable"))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["disabled_at"], since);
+    // The list says so too.
+    let listed = operator.get("/api/v1/operator/organisations").await;
+    let row = listed
+        .body
+        .as_array()
+        .expect("organisations")
+        .iter()
+        .find(|row| row["id"] == id.as_str())
+        .expect("listed");
+    assert_eq!(row["disabled_at"], since);
+
+    // Its session, a fresh sign-in, its API token, a provisioning link and the passkey document are all
+    // refused with one answer that says why, never a 401 that would send them to a sign-in.
+    let closed = [
+        office.get("/api/v1/session").await,
+        office
+            .at("office.test")
+            .json("POST", "/api/v1/session", sign_in.clone())
+            .await,
+        office.get("/api/v1/flows").await,
+        mcp_discover(&mut office, &token).await,
+        office.at("office.test").get("/provision/0000").await,
+        office.at("office.test").get("/.well-known/webauthn").await,
+    ];
+    for reply in &closed {
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+        assert_eq!(
+            reply.body["error"]["code"], "organisation_disabled",
+            "{}",
+            reply.body
+        );
+    }
+    // The page can still learn why, and show the brand while it says so.
+    let status = office.get("/api/v1/status").await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.body["site"], "organisation");
+    assert_eq!(status.body["disabled"], true, "{}", status.body);
+    // The other organisation is untouched on the very same routes.
+    assert_eq!(other.get("/api/v1/session").await.status, StatusCode::OK);
+    assert_eq!(
+        mcp_discover(&mut other, &theirs).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(other.get("/api/v1/status").await.body["disabled"], false);
+
+    // Enabled again, the same session works again: nothing was deleted.
+    let enabled = operator
+        .post(&format!("/api/v1/operator/organisations/{id}/enable"))
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    assert_eq!(enabled.body["disabled_at"], Value::Null);
+    assert_eq!(office.get("/api/v1/session").await.status, StatusCode::OK);
+    assert_eq!(
+        mcp_discover(&mut office, &token).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        operator
+            .post(&format!("/api/v1/operator/organisations/{id}/enable"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // One entry for each change in the organisation's own log, none for the repeats.
+    let disables = operator_audit(&mut operator, "organisation.disabled").await;
+    let enables = operator_audit(&mut operator, "organisation.enabled").await;
+    assert_eq!((disables.len(), enables.len()), (1, 1));
+    assert_eq!(disables[0]["organisation_id"], id.as_str());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_is_deleted_only_once_disabled_and_free_of_numbers_and_its_reference_is_free_again()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let id = tenant_of(&test, "office.test").await.as_str().to_owned();
+    let (writer, _) = operator_token(&mut operator, "Provisioning", &EVERY_OPERATOR_SCOPE).await;
+    let (reader, _) = operator_token(&mut operator, "Reader", &["organisations:read"]).await;
+    let path = format!("/api/v1/operator/organisations/{id}");
+    let referenced = operator
+        .json(
+            "PUT",
+            &format!("{path}/external-ref"),
+            json!({ "external_ref": "CUST-0700" }),
+        )
+        .await;
+    assert_eq!(referenced.status, StatusCode::OK, "{}", referenced.body);
+    let flow = publish_closed_line(&mut office).await;
+
+    // Enabled: refused, saying to disable it first.
+    let enabled = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(enabled.status, StatusCode::CONFLICT, "{}", enabled.body);
+    assert!(
+        enabled.body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("disable it first"),
+        "{}",
+        enabled.body
+    );
+    assert_eq!(
+        operator.post(&format!("{path}/disable")).await.status,
+        StatusCode::OK
+    );
+    // Disabled, but a carrier still delivers its number here: refused, naming it.
+    let numbered = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(numbered.status, StatusCode::CONFLICT, "{}", numbered.body);
+    assert!(
+        numbered.body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("1 number"),
+        "{}",
+        numbered.body
+    );
+    // Its administrator releases the number, which takes enabling it for a moment.
+    operator.post(&format!("{path}/enable")).await;
+    assert_eq!(
+        office.delete(&format!("/api/v1/flows/{flow}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    operator.post(&format!("{path}/disable")).await;
+    // A token that may only read may not delete it.
+    let read_only = operator.as_a_program("DELETE", &path, &reader, None).await;
+    assert_eq!(
+        read_only.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        read_only.body
+    );
+    assert_eq!(read_only.body["error"]["code"], "missing_scope");
+
+    let deleted = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(operator.get(&path).await.status, StatusCode::NOT_FOUND);
+    // Its hostname is nobody's now, so nothing is served there; the other organisation carries on.
+    let gone = office.get("/api/v1/session").await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+    assert_eq!(gone.body["error"]["code"], "unknown_site");
+    assert_eq!(other.get("/api/v1/session").await.status, StatusCode::OK);
+    assert_eq!(
+        operator
+            .as_a_program("DELETE", &path, &writer, None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // The operator's log keeps the deletion, under no organisation: the organisation's own went with it.
+    let entries = operator_audit(&mut operator, "organisation.deleted").await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["organisation_id"], Value::Null);
+    assert!(
+        entries[0]["subject"]
+            .as_str()
+            .expect("subject")
+            .contains("CUST-0700"),
+        "{entries:?}"
+    );
+
+    // Provisioning under its reference creates a new organisation, not the deleted one.
+    let recreated = operator
+        .as_a_program(
+            "PUT",
+            "/api/v1/operator/organisations/by-ref/CUST-0700",
+            &writer,
+            Some(json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam", "hostname": "office.test" })),
+        )
+        .await;
+    assert_eq!(recreated.status, StatusCode::CREATED, "{}", recreated.body);
+    assert_ne!(recreated.body["id"], id.as_str());
+    assert_eq!(recreated.body["disabled_at"], Value::Null);
     test.finish().await.expect("cleanup");
 }

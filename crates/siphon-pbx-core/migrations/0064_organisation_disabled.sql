@@ -1,0 +1,11 @@
+-- An organisation the operator has disabled: when, or null while it is enabled.
+--
+-- A disabled organisation keeps all of its data. siphon-pbx refuses every new call to or from it, refuses
+-- every request on its own hostnames but the status and the brand, so its people cannot sign in and its API
+-- tokens and provisioning links stop working, and it may then be deleted.
+--
+-- **Expanding, and a rollback hazard.** A nullable column with no default, which a release that knows
+-- nothing of it neither reads nor writes. But that release does not know an organisation can be disabled
+-- either: rolled back to it, a disabled organisation takes calls, signs its people in and honours its
+-- tokens again, as if it had been enabled. The column is kept, so rolling forward again disables it again.
+ALTER TABLE tenants ADD COLUMN disabled_at timestamptz;

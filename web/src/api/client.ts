@@ -374,6 +374,11 @@ export const api = {
       create: (organisation: Organisation) => post<OrganisationRecord>("/operator/organisations", organisation),
       update: (id: string, organisation: Organisation) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}`, organisation),
+      /** Refuse its calls, sign-ins and tokens, keeping its data. Disabling a disabled one changes nothing. */
+      disable: (id: string) => post<OrganisationRecord>(`/operator/organisations/${segment(id)}/disable`, {}),
+      enable: (id: string) => post<OrganisationRecord>(`/operator/organisations/${segment(id)}/enable`, {}),
+      /** Delete a disabled organisation and all of its data; a 409 says what is in the way. */
+      delete: (id: string) => remove(`/operator/organisations/${segment(id)}`),
       addHostname: (id: string, hostname: string) =>
         post<OrganisationRecord>(`/operator/organisations/${segment(id)}/hostnames`, { hostname }),
       removeHostname: (id: string, hostname: string) =>

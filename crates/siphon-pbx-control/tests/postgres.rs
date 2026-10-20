@@ -175,7 +175,8 @@ fn placed_by(resolution: &Resolution) -> Option<&str> {
         } => caller_extension.as_ref().map(ExtensionId::as_str),
         Resolution::Unknown { .. }
         | Resolution::ContinueSession { .. }
-        | Resolution::IscWithoutReturnRoute => {
+        | Resolution::IscWithoutReturnRoute
+        | Resolution::OrganisationDisabled { .. } => {
             panic!("expected a live resolution, got {resolution:?}")
         }
     }
@@ -3066,5 +3067,289 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
         .await
         .expect("the organisation's half");
     assert_eq!(sources.trunk, None);
+    test.finish().await.expect("cleanup");
+}
+
+// ── a disabled organisation ───────────────────────────────────────────────────────────────────────────
+
+fn refused_as_disabled(resolution: &Resolution, tenant: &TenantId, what: &str) {
+    assert!(
+        matches!(resolution, Resolution::OrganisationDisabled { tenant: refused } if refused == tenant),
+        "{what}: expected the disabled organisation's refusal, got {resolution:?}"
+    );
+}
+
+fn reaches(resolution: &Resolution, tenant: &TenantId, what: &str) {
+    assert!(
+        matches!(resolution, Resolution::Live { tenant: resolved, .. } if resolved == tenant),
+        "{what}: expected the call to reach the organisation's flow, got {resolution:?}"
+    );
+}
+
+/// **Every way a call reaches a disabled organisation, or leaves one, is refused, and each is shown to work on
+/// the same path while it is enabled, before and after.** One test, so the control and the refusal run against
+/// the very same configuration: a number its flow claims, an extension reached by its SIP domain, an internal
+/// call, a call out, a feature code, a call from one of its phones to another organisation's number, a call an
+/// S-CSCF hands over for its IMS line, and a transfer out of a call already up.
+#[tokio::test]
+async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works_while_it_is_enabled()
+ {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = isc_resolver(database, Default::default());
+    let by = Actor::Operator(&operator);
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    extensions::create(
+        database,
+        by,
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("203"),
+            name: "Alex Morgan".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension");
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &tenant,
+        "203",
+        "sip:203@office.test:5061",
+        &[Binding {
+            contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
+            source: Some(ours.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+    let outbound = flows::create(database, by, &tenant, "Going out", FlowDirection::Outbound)
+        .await
+        .expect("flow");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(matches!(
+        flows::publish(
+            database,
+            by,
+            &tenant,
+            &outbound.summary.id,
+            outbound.summary.revision,
+            &seen
+        )
+        .await
+        .expect("publish"),
+        PublishOutcome::Published { .. }
+    ));
+    organisation::set_outbound_flow(database, by, &tenant, Some(&outbound.summary.id))
+        .await
+        .expect("choose");
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("feature code");
+    bind_202(database, &operator, &tenant).await;
+    // Another organisation, enabled throughout, with a number of its own.
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+    )
+    .await
+    .expect("organisation");
+    publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Their line",
+        Inbound {
+            numbers: vec!["+15550177".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let terminating = isc_request("sip:+15550102@ims.example.test", SessionCase::Terminating);
+
+    // Each case: what it is, and what it resolves to.
+    async fn check(
+        resolver: &DatabaseResolver,
+        terminating: &siphon_pbx_control::incoming::IscRequest,
+        ours: &str,
+    ) -> Vec<(&'static str, Resolution)> {
+        let resolve =
+            |number: &'static str, domain: Option<&'static str>, source: CallSource<'static>| {
+                resolver.resolve(number, domain, source, None, now())
+            };
+        vec![
+            (
+                "a carrier delivering a number its flow claims",
+                resolve("+15550100", Some("office.test"), CallSource::default())
+                    .await
+                    .expect("resolve"),
+            ),
+            (
+                "an extension reached by its SIP domain",
+                resolve("202", Some("office.test"), CallSource::default())
+                    .await
+                    .expect("resolve"),
+            ),
+            (
+                "its phone calling a colleague",
+                resolver
+                    .resolve("202", Some("office.test"), arriving_from(ours), None, now())
+                    .await
+                    .expect("resolve"),
+            ),
+            (
+                "its phone calling out",
+                resolver
+                    .resolve(
+                        "0015550199",
+                        Some("office.test"),
+                        arriving_from(ours),
+                        None,
+                        now(),
+                    )
+                    .await
+                    .expect("resolve"),
+            ),
+            (
+                "its phone dialling a feature code",
+                resolver
+                    .resolve("*72", Some("office.test"), arriving_from(ours), None, now())
+                    .await
+                    .expect("resolve"),
+            ),
+            (
+                "an S-CSCF handing over a call for its IMS line",
+                resolver
+                    .resolve(
+                        "+15550102",
+                        None,
+                        from_the_s_cscf(),
+                        Some(terminating),
+                        now(),
+                    )
+                    .await
+                    .expect("resolve"),
+            ),
+        ]
+    }
+
+    // ── Enabled: every one reaches the organisation's flow.
+    for (what, resolution) in check(&resolver, &terminating, ours).await {
+        reaches(&resolution, &tenant, what);
+    }
+    let to_another = resolver
+        .resolve(
+            "+15550177",
+            Some("office.test"),
+            arriving_from(ours),
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    reaches(
+        &to_another,
+        &other,
+        "its phone calling another organisation's number",
+    );
+    assert!(
+        resolver
+            .outbound_flow(&tenant, now())
+            .await
+            .expect("read")
+            .is_some(),
+        "a transfer out finds the outbound flow"
+    );
+
+    // ── Disabled: every one is refused, whatever it would have reached.
+    tenants::disable(database, &operator, &tenant)
+        .await
+        .expect("disable");
+    for (what, resolution) in check(&resolver, &terminating, ours).await {
+        refused_as_disabled(&resolution, &tenant, what);
+    }
+    let to_another = resolver
+        .resolve(
+            "+15550177",
+            Some("office.test"),
+            arriving_from(ours),
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    refused_as_disabled(
+        &to_another,
+        &tenant,
+        "its phone calling another organisation's number",
+    );
+    assert!(
+        resolver
+            .outbound_flow(&tenant, now())
+            .await
+            .expect("read")
+            .is_none(),
+        "a transfer out of a disabled organisation's call found a way out"
+    );
+    // The other organisation is untouched: a carrier still reaches its number.
+    reaches(
+        &resolver
+            .resolve("+15550177", None, CallSource::default(), None, now())
+            .await
+            .expect("resolve"),
+        &other,
+        "another organisation's number",
+    );
+
+    // ── Enabled again: every one reaches its flow again, with nothing reconfigured.
+    tenants::enable(database, &operator, &tenant)
+        .await
+        .expect("enable");
+    for (what, resolution) in check(&resolver, &terminating, ours).await {
+        reaches(&resolution, &tenant, what);
+    }
     test.finish().await.expect("cleanup");
 }

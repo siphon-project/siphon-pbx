@@ -88,6 +88,9 @@ pub trait Originate: Send + Sync + 'static {
     /// Whether the call `call_id` of `tenant` was accepted and is not over yet: what a program polling for
     /// its call is told before the call has a record.
     fn in_progress(&self, tenant: &TenantId, call_id: &str) -> bool;
+    /// How many calls of `tenant` this process is placing or holding now. **This process's only**: a call
+    /// another instance placed is not counted, which is what deleting an organisation has to say about it.
+    fn calls_in_progress(&self, tenant: &TenantId) -> usize;
 }
 
 /// A fresh call id: a random UUID in its canonical form, version 4.

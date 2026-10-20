@@ -328,7 +328,19 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/operator/organisations/{id}",
-            get(routes::operator::get).put(routes::operator::update),
+            get(routes::operator::get)
+                .put(routes::operator::update)
+                .delete(routes::operator::delete),
+        )
+        // Disabling refuses an organisation's calls, sign-ins and tokens and keeps its data; deleting a
+        // disabled one takes its data with it.
+        .route(
+            "/operator/organisations/{id}/disable",
+            post(routes::operator::disable),
+        )
+        .route(
+            "/operator/organisations/{id}/enable",
+            post(routes::operator::enable),
         )
         .route(
             "/operator/organisations/{id}/hostnames",

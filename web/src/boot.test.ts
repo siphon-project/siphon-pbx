@@ -11,10 +11,20 @@ const operator = (setup_required: boolean): Status => ({
   schema_version: 6,
   brand,
 });
-const organisation: Status = { site: "organisation", release: "test", schema_version: 6, brand };
+const organisation: Status = { site: "organisation", release: "test", schema_version: 6, brand, disabled: false };
 const at = (path: string) => new URL(path, "http://pbx.test");
 
 describe("what the UI starts with", () => {
+  it("says a disabled organisation is disabled, whatever link opened it", () => {
+    const disabled: Status = { ...organisation, disabled: true };
+    for (const path of ["/", "/flows", "/setup?invite=0f3a", "/join?invite=0f3a", "/view?token=0f3a"]) {
+      expect(startFor(disabled, at(path))).toEqual({ kind: "organisation-disabled" });
+    }
+    // The control: the same links on the same organisation enabled open as they always did.
+    expect(startFor(organisation, at("/flows"))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/view?token=0f3a"))).toEqual({ kind: "view", token: "0f3a" });
+  });
+
   it("tells a host siphon-pbx does not serve so, whatever the link", () => {
     expect(startFor({ site: "unknown" }, at("/setup?invite=0f3a"))).toEqual({ kind: "unknown-site" });
     expect(startFor({ site: "unknown" }, at("/setup?code=0123456789abcdef"))).toEqual({ kind: "unknown-site" });

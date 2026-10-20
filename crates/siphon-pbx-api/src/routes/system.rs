@@ -50,6 +50,9 @@ pub enum Status {
         release: &'static str,
         schema_version: i32,
         brand: PublicBrand,
+        /// The operator has disabled the organisation: every other request here is refused, and the page
+        /// says so instead of offering a sign-in that cannot succeed.
+        disabled: bool,
     },
     /// A host siphon-pbx does not serve is told nothing more, not even whose deployment it is: it gets
     /// no brand.
@@ -65,10 +68,11 @@ pub async fn status(State(state): State<AppState>, site: Site) -> ApiResult<Json
             schema_version: latest_version(),
             brand: branding::get(&state.database).await?.public(),
         },
-        Site::Tenant(_) => Status::Organisation {
+        Site::Tenant(tenant) => Status::Organisation {
             release: state.release,
             schema_version: latest_version(),
             brand: branding::get(&state.database).await?.public(),
+            disabled: siphon_pbx_core::tenants::is_disabled(&state.database, &tenant).await?,
         },
         Site::Unknown => Status::Unknown,
     }))

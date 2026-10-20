@@ -1417,6 +1417,12 @@ async fn a_call_is_refused_while_the_control_plane_is_away_and_placed_once_it_is
         !originator.in_progress(&TenantId::new(OTHER_TENANT), CALL_ID),
         "another organisation cannot see the call"
     );
+    // What deleting an organisation asks: one of this organisation's, none of the other's.
+    assert_eq!(originator.calls_in_progress(&tenant()), 1);
+    assert_eq!(
+        originator.calls_in_progress(&TenantId::new(OTHER_TENANT)),
+        0
+    );
     // At its cap of one while the call is up.
     assert!(matches!(
         originator.place(to_the_bot()),
@@ -1434,6 +1440,11 @@ async fn a_call_is_refused_while_the_control_plane_is_away_and_placed_once_it_is
         "the call ended and is no longer in progress"
     );
     assert!(!originator.in_progress(&tenant(), CALL_ID));
+    assert_eq!(
+        originator.calls_in_progress(&tenant()),
+        0,
+        "an ended call no longer counts"
+    );
     assert_eq!(
         harness
             .history
