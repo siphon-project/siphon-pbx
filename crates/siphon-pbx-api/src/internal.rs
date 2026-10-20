@@ -54,6 +54,9 @@ pub async fn extension(State(state): State<AppState>, headers: HeaderMap, body: 
     if !authorised(&state, &headers) {
         return unauthorized();
     }
+    let Ok(sequence) = sequence(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Ok(push) = serde_json::from_slice::<ExtensionPush>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -74,23 +77,31 @@ pub async fn extension(State(state): State<AppState>, headers: HeaderMap, body: 
     };
     // The AoR is stored as the registrar keyed it (its port included), so a ring dials exactly what the
     // registrar will match rather than a reconstruction that would miss a TLS phone's ported AoR.
-    if let Err(error) = registrations::record_extension(
+    let recorded = match registrations::record_extension(
         &state.database,
         &tenant,
         &number,
         &push.aor,
         &push.contacts,
+        sequence,
     )
     .await
     {
-        tracing::warn!(%error, organisation = %tenant, number, "storing an extension registration failed");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
+        Ok(recorded) => recorded,
+        Err(error) => {
+            tracing::warn!(%error, organisation = %tenant, number, "storing an extension registration failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    // A stale push is answered like any other: it was received and dealt with, and the script has
+    // nothing to retry. Leaving it out is what keeps the newer state.
     tracing::debug!(
         organisation = %tenant,
         number,
         event = push.event.as_deref().unwrap_or("update"),
         contacts = push.contacts.len(),
+        sequence,
+        stale = recorded == registrations::Recorded::Stale,
         "extension registration"
     );
     StatusCode::NO_CONTENT.into_response()
@@ -102,6 +113,9 @@ pub async fn trunk(State(state): State<AppState>, headers: HeaderMap, body: Byte
     if !authorised(&state, &headers) {
         return unauthorized();
     }
+    let Ok(sequence) = sequence(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Ok(push) = serde_json::from_slice::<TrunkPush>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -125,7 +139,7 @@ pub async fn trunk(State(state): State<AppState>, headers: HeaderMap, body: Byte
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    if let Err(error) = registrations::record_trunk(
+    let recorded = match registrations::record_trunk(
         &state.database,
         &tenant,
         &trunk_id,
@@ -133,14 +147,47 @@ pub async fn trunk(State(state): State<AppState>, headers: HeaderMap, body: Byte
         push.expires_secs,
         push.failure_count,
         push.status_code,
+        sequence,
     )
     .await
     {
-        tracing::warn!(%error, organisation = %tenant, trunk = %trunk_id, "storing a trunk registration failed");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    tracing::debug!(organisation = %tenant, trunk = %trunk_id, event = %push.event, "trunk registration");
+        Ok(recorded) => recorded,
+        Err(error) => {
+            tracing::warn!(%error, organisation = %tenant, trunk = %trunk_id, "storing a trunk registration failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    tracing::debug!(
+        organisation = %tenant,
+        trunk = %trunk_id,
+        event = %push.event,
+        sequence,
+        stale = recorded == registrations::Recorded::Stale,
+        "trunk registration"
+    );
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The header a registration push carries its place in siphon-sip's order of events in
+/// ([`registrations::Sequence`]). A header rather than a body field because both bodies refuse a field
+/// they do not know: an older siphon-pbx put back behind a newer script would answer every push `400`,
+/// and phones would drop out of its view one by one as their bindings lapsed. A header it does not know
+/// it simply ignores.
+pub const SEQUENCE_HEADER: &str = "siphon-pbx-sequence";
+
+/// The order a push carries, or `None` for a push from a script that predates it, which is stored as it
+/// arrives. A header that is there but is not a whole number is refused rather than read as absent:
+/// reading it as absent would store the push unordered, which is the very overwrite this exists to stop.
+fn sequence(headers: &HeaderMap) -> Result<Option<registrations::Sequence>, ()> {
+    let Some(value) = headers.get(SEQUENCE_HEADER) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|text| text.trim().parse::<registrations::Sequence>().ok())
+        .map(Some)
+        .ok_or(())
 }
 
 /// What siphon-sip's SUBSCRIBE handler asks about a phone that wants its mailbox's message summary

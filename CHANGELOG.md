@@ -337,6 +337,23 @@ All notable changes to siphon-pbx are documented here. The format follows
   checked against the database (one indexed lookup, about 0.13 ms). It also ends two other faults of
   that cache: two organisations with the same extension number refusing each other's phones, and a
   deleted extension's old password still registering until its entry ran out.
+
+- **A phone no longer shows offline while it is registered.** siphon-sip's script pushes every
+  registration change as its own HTTP request, so two could land out of order, and a stale "no
+  bindings" landing after a newer "registered" wiped it. Each push now carries its place in siphon-sip's
+  order of events, in a `siphon-pbx-sequence` header, and siphon-pbx keeps only the newest per extension
+  and per trunk, decided in the same statement that writes it so two pushes at once cannot both win. The
+  order outlives an extension's bindings, so a stale "registered" cannot bring back a phone that has
+  deregistered either.
+
+  siphon-sip hands the script no order of its own, so the script draws one: the larger of the clock in
+  nanoseconds and one past the last it handed out. That only goes up within a process, and a restarted
+  siphon-sip starts past anything the old one sent, so a late push from before a restart is refused too.
+  A clock stepped back across a restart delays the new process's pushes by the size of the step, never
+  longer. A push without the header (an older script during an upgrade) is stored as it arrives, as
+  before. It is a header rather than a body field so an older siphon-pbx put back behind this script
+  ignores it instead of refusing every push. Migration 0065 is expanding.
+
 - **A handset can merge a call that runs through the PBX on ISC into a conference.** Every leg the PBX
   sends back into the IMS now has the party's own identity in its From (the asserted caller, the served
   user, or the company number; a `tel:` identity written in the IMS domain; a withheld caller anonymous),

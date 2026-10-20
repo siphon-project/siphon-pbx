@@ -346,6 +346,25 @@ impl App {
         self.send(request).await
     }
 
+    /// A registration push carrying its place in siphon-sip's order of events in the header the script
+    /// sends it in.
+    async fn push_in_order(
+        &mut self,
+        path: &str,
+        token: &str,
+        sequence: &str,
+        body: Value,
+    ) -> Reply {
+        let request = self
+            .builder("POST", path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("siphon-pbx-sequence", sequence)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.send(request).await
+    }
+
     /// A read of an internal provisioning route, with an optional Bearer token and an optional browser
     /// Origin, as siphon-sip's own source would send it (minus the token or Origin under test).
     async fn fetch(&mut self, path: &str, token: Option<&str>, origin: bool) -> Reply {
@@ -8914,6 +8933,134 @@ async fn a_pushed_registration_becomes_visible_to_the_organisation() {
             .is_empty()
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+/// The order a push carries reaches the store through the route: a stale deregister posted after a newer
+/// register leaves the phone registered, through the very header the script sends. A header that is
+/// there but unreadable is refused rather than read as absent, because absent means "store as it
+/// arrives", which is the overwrite the order exists to stop.
+///
+/// The later deregister is the positive control: without it, a route that dropped every empty set would
+/// pass the first half.
+#[tokio::test]
+async fn a_stale_registration_push_through_the_route_leaves_the_newer_state() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let mut ingest = office.with_registration_token("t0ken");
+    let registered = json!({
+        "aor": "sip:201@office.test",
+        "event": "registered",
+        "contacts": [{
+            "contact": "sip:201@192.0.2.50:5061;transport=tls",
+            "source": "sip:192.0.2.50:5061;transport=tls",
+            "expires_secs": 3600
+        }]
+    });
+    let deregistered =
+        json!({ "aor": "sip:201@office.test", "event": "deregistered", "contacts": [] });
+    let path = "/internal/registrations";
+
+    let unreadable = ingest
+        .push_in_order(path, "t0ken", "soon", registered.clone())
+        .await;
+    assert_eq!(unreadable.status, StatusCode::BAD_REQUEST);
+    assert!(
+        ingest
+            .get("/api/v1/extensions/registrations")
+            .await
+            .body
+            .as_array()
+            .expect("array")
+            .is_empty(),
+        "a push refused for its header was stored anyway"
+    );
+
+    let newer = ingest
+        .push_in_order(path, "t0ken", "1790000000000000200", registered)
+        .await;
+    assert_eq!(newer.status, StatusCode::NO_CONTENT, "{}", newer.body);
+    let stale = ingest
+        .push_in_order(path, "t0ken", "1790000000000000100", deregistered.clone())
+        .await;
+    assert_eq!(stale.status, StatusCode::NO_CONTENT, "{}", stale.body);
+    let listed = ingest.get("/api/v1/extensions/registrations").await;
+    assert_eq!(listed.body[0]["number"], "201", "{}", listed.body);
+
+    let later = ingest
+        .push_in_order(path, "t0ken", "1790000000000000300", deregistered)
+        .await;
+    assert_eq!(later.status, StatusCode::NO_CONTENT);
+    assert!(
+        ingest
+            .get("/api/v1/extensions/registrations")
+            .await
+            .body
+            .as_array()
+            .expect("array")
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A trunk's outbound-registration push is ordered through its route the same way, and a later state is
+/// the positive control for the stale one beside it.
+#[tokio::test]
+async fn a_stale_trunk_registration_push_through_the_route_leaves_the_newer_state() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier",
+                "direction": "both",
+                "host": "carrier.example",
+                "port": 5060,
+                "transport": "udp",
+                "authentication": "digest",
+                "username": "office-pbx",
+                "password": "the carrier's shared secret",
+                "realm": "carrier.example",
+                "registers": true,
+                "registration_interval_secs": 600
+            }),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    let mut ingest = office.with_registration_token("t0ken");
+    let path = "/internal/trunk-registrations";
+    let event = |event: &str| json!({ "aor": "sip:office-pbx@carrier.example", "event": event });
+    let state = |listed: &Reply| listed.body[0]["state"].clone();
+
+    for (order, kind) in [
+        ("1790000000000000200", "registered"),
+        ("1790000000000000100", "deregistered"),
+    ] {
+        let pushed = ingest
+            .push_in_order(path, "t0ken", order, event(kind))
+            .await;
+        assert_eq!(pushed.status, StatusCode::NO_CONTENT, "{}", pushed.body);
+    }
+    let listed = ingest.get("/api/v1/trunks/registrations").await;
+    assert_eq!(state(&listed), "registered", "{}", listed.body);
+
+    let later = ingest
+        .push_in_order(path, "t0ken", "1790000000000000300", event("deregistered"))
+        .await;
+    assert_eq!(later.status, StatusCode::NO_CONTENT);
+    let listed = ingest.get("/api/v1/trunks/registrations").await;
+    assert_eq!(state(&listed), "deregistered", "{}", listed.body);
     test.finish().await.expect("cleanup");
 }
 

@@ -110,19 +110,74 @@ pub fn parse_aor(aor: &str) -> Option<(String, Hostname)> {
     Some((user.to_owned(), domain))
 }
 
+/// Where a registration push stands in siphon-sip's order of events: a larger one was sent later.
+///
+/// siphon-sip's script pushes each change as a separate HTTP request, so two can arrive out of order,
+/// and nothing siphon-sip hands the script at 1.15.0 says which came first. So the script draws the
+/// order itself: the larger of the wall clock in nanoseconds and one past the last order it handed out.
+/// That is monotonic within one siphon-sip process whatever the clock does, and it orders across a
+/// restart without knowing one happened: a new process starts from the clock, which is past anything
+/// the previous one handed out, since it handed out at most one per event and events are microseconds
+/// apart at the least. So a push the old process sent, landing after the new one's, is refused as the
+/// stale push it is. A random process identity could not do that: it says two processes differ, not
+/// which is newer.
+///
+/// The one case it gets wrong is a clock stepped back across a restart by more than the restart took.
+/// Then the new process's pushes read as older than the old one's last, and are refused until the clock
+/// passes that point again: staleness bounded by the size of the step, never permanent.
+pub type Sequence = i64;
+
+/// What became of a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// It was stored.
+    Applied,
+    /// A push sent later has already been stored, so this one was left out rather than overwriting it.
+    Stale,
+}
+
 /// Replace the whole set of bindings an extension has, so the stored state matches what the registrar
 /// now holds. An event with no bindings (a deregister or an expiry) leaves the extension with none, so
 /// it reads as offline. Each binding's expiry is set on the database clock, the same clock reads
 /// compare against.
+///
+/// With a `sequence`, the push is stored only when it is newer than every push already applied for this
+/// extension, and that is decided and acted on in one transaction holding the extension's order row, so
+/// two pushes posted at once cannot both read the old order and both write. The order outlives the
+/// bindings, so a stale "registered" is refused after a deregister too. Without one (a script from
+/// before the order existed) the push is stored as it arrives, as it always was, and the order is left
+/// untouched.
 pub async fn record_extension(
     database: &Database,
     tenant: &TenantId,
     number: &str,
     aor: &str,
     bindings: &[Binding],
-) -> Result<()> {
+    sequence: Option<Sequence>,
+) -> Result<Recorded> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    if let Some(sequence) = sequence {
+        // `ON CONFLICT ... DO UPDATE ... WHERE` locks the existing row and evaluates the condition against
+        // its newest committed version, so a concurrent push waits here for the other to commit and is
+        // then compared against what that one wrote. A first push for an extension that races another
+        // waits on the primary key the same way. No row back means a newer push is already stored.
+        let advanced = transaction
+            .query_opt(
+                "INSERT INTO extension_registration_order (tenant_id, number, sequence, updated_at)
+                 VALUES ($1::text::uuid, $2, $3, now())
+                 ON CONFLICT (tenant_id, number) DO UPDATE
+                    SET sequence = EXCLUDED.sequence, updated_at = now()
+                    WHERE extension_registration_order.sequence < EXCLUDED.sequence
+                 RETURNING 1",
+                &[&tenant.as_str(), &number, &sequence],
+            )
+            .await?;
+        if advanced.is_none() {
+            transaction.rollback().await?;
+            return Ok(Recorded::Stale);
+        }
+    }
     transaction
         .execute(
             "DELETE FROM extension_registrations WHERE tenant_id = $1::text::uuid AND number = $2",
@@ -147,7 +202,7 @@ pub async fn record_extension(
             .await?;
     }
     transaction.commit().await?;
-    Ok(())
+    Ok(Recorded::Applied)
 }
 
 /// The address-of-record to dial to reach `number`'s phone: the exact AoR the registrar keyed a live
@@ -275,6 +330,12 @@ pub async fn trunk_for(
 
 /// Record the state siphon-sip reported for a trunk's outbound registration. `expires_secs` is set
 /// only while it is registered; `status_code` only when it failed.
+///
+/// With a `sequence`, the state is stored only when it is newer than the one already held, decided in
+/// the one upsert that writes it (the conflicting row is locked and compared against its newest
+/// committed version), so two pushes at once cannot both win. Without one (an older script) it is
+/// stored as it arrives and the stored order is kept, as [`record_extension`] does.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_trunk(
     database: &Database,
     tenant: &TenantId,
@@ -283,19 +344,25 @@ pub async fn record_trunk(
     expires_secs: Option<i64>,
     failure_count: i32,
     status_code: Option<i32>,
-) -> Result<()> {
+    sequence: Option<Sequence>,
+) -> Result<Recorded> {
     let connection = database.get().await?;
-    connection
+    let written = connection
         .execute(
             "INSERT INTO trunk_registrations
-                (tenant_id, trunk_id, state, expires_at, failure_count, status_code, updated_at)
+                (tenant_id, trunk_id, state, expires_at, failure_count, status_code, updated_at,
+                 sequence)
              VALUES ($1::text::uuid, $2::text::uuid, $3,
                 CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + ($4 * interval '1 second') END,
-                $5, $6, now())
+                $5, $6, now(), $7)
              ON CONFLICT (tenant_id, trunk_id) DO UPDATE SET
                 state = EXCLUDED.state, expires_at = EXCLUDED.expires_at,
                 failure_count = EXCLUDED.failure_count, status_code = EXCLUDED.status_code,
-                updated_at = now()",
+                updated_at = now(),
+                sequence = coalesce(EXCLUDED.sequence, trunk_registrations.sequence)
+             WHERE EXCLUDED.sequence IS NULL
+                OR trunk_registrations.sequence IS NULL
+                OR trunk_registrations.sequence < EXCLUDED.sequence",
             &[
                 &tenant.as_str(),
                 &trunk_id.as_str(),
@@ -303,10 +370,15 @@ pub async fn record_trunk(
                 &expires_secs,
                 &failure_count,
                 &status_code,
+                &sequence,
             ],
         )
         .await?;
-    Ok(())
+    Ok(if written == 0 {
+        Recorded::Stale
+    } else {
+        Recorded::Applied
+    })
 }
 
 /// Every trunk registration state an organisation has, by trunk.
@@ -347,16 +419,37 @@ pub async fn list_trunks(database: &Database, tenant: &TenantId) -> Result<Vec<T
         .collect()
 }
 
-/// Delete the extension bindings that have lapsed. Called periodically so the table drains rather
-/// than keeping a row for every phone that ever registered.
+/// How long an extension's order is kept once it has no live binding. A push can only be overtaken
+/// while it is in flight, which is seconds (the script gives up on a push after three, siphon-sip on a
+/// handler after ten), so a day is far past any push that could still land and short enough that the
+/// table drains with the bindings.
+const ORDER_KEPT: &str = "1 day";
+
+/// Delete the extension bindings that have lapsed, and the order of every extension that has had no
+/// live binding and no push for a day. Called periodically so the tables drain rather than
+/// keeping a row for every phone that ever registered. Answers how many rows went, of both.
 pub async fn prune(database: &Database) -> Result<u64> {
     let connection = database.get().await?;
-    Ok(connection
+    let bindings = connection
         .execute(
             "DELETE FROM extension_registrations WHERE expires_at <= now()",
             &[],
         )
-        .await?)
+        .await?;
+    let orders = connection
+        .execute(
+            &format!(
+                "DELETE FROM extension_registration_order AS ordered
+                 WHERE ordered.updated_at <= now() - interval '{ORDER_KEPT}'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM extension_registrations AS bound
+                       WHERE bound.tenant_id = ordered.tenant_id AND bound.number = ordered.number
+                   )"
+            ),
+            &[],
+        )
+        .await?;
+    Ok(bindings + orders)
 }
 
 #[cfg(test)]

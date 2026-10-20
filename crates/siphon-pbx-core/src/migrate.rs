@@ -595,6 +595,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 62,
         sql: include_str!("../migrations/0064_organisation_disabled.sql"),
     },
+    // Expanding: a table and a nullable column an older release neither reads nor writes. Such a release
+    // stores every registration push as it arrives, as it always did.
+    Migration {
+        version: 65,
+        name: "registration order",
+        compatible_from: 62,
+        sql: include_str!("../migrations/0065_registration_order.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

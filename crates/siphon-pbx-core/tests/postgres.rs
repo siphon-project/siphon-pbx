@@ -1713,13 +1713,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
     // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, the
     // language an invite was issued in, the token and trunk of a call placed through the API, the second
-    // thing a feature code may do, the node each process runs as with the leader lease, and whether an
-    // organisation is disabled. No mailbox reads any of them.
+    // thing a feature code may do, the node each process runs as with the leader lease, whether an
+    // organisation is disabled, and the order registration pushes are kept in. No mailbox reads any of
+    // them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
         ]
     );
     drop(connection);
@@ -3772,13 +3773,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
         // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
         // the language an invite was issued in, the token and trunk of a call placed through the API, the
-        // second thing a feature code may do, the node each process runs as with the leader lease, and
-        // whether an organisation is disabled, none of which a capture reads.
+        // second thing a feature code may do, the node each process runs as with the leader lease, whether
+        // an organisation is disabled, and the order registration pushes are kept in, none of which a
+        // capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
             ]
         );
     }
@@ -14316,6 +14318,7 @@ async fn an_extension_registers_and_deregisters() {
             source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
             expires_secs: 3600,
         }],
+        None,
     )
     .await
     .expect("record");
@@ -14345,6 +14348,7 @@ async fn an_extension_registers_and_deregisters() {
         "201",
         "sip:201@sip.office.test:5061",
         &[],
+        None,
     )
     .await
     .expect("deregister");
@@ -14445,6 +14449,7 @@ async fn a_registered_extension_is_available_in_the_directory_and_an_unregistere
             source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
             expires_secs: 3600,
         }],
+        None,
     )
     .await
     .expect("record");
@@ -14470,6 +14475,7 @@ async fn a_registered_extension_is_available_in_the_directory_and_an_unregistere
         "201",
         "sip:201@sip.office.test:5061",
         &[],
+        None,
     )
     .await
     .expect("deregister");
@@ -14505,6 +14511,7 @@ async fn an_extensions_contacts_gather_under_one_number() {
                 expires_secs: 3600,
             },
         ],
+        None,
     )
     .await
     .expect("record");
@@ -14532,6 +14539,7 @@ async fn a_lapsed_binding_is_not_listed_and_prunes_away() {
             source: None,
             expires_secs: -1,
         }],
+        None,
     )
     .await
     .expect("record");
@@ -14597,6 +14605,7 @@ async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
         Some(1800),
         0,
         None,
+        None,
     )
     .await
     .expect("record registered");
@@ -14616,6 +14625,7 @@ async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
         None,
         3,
         Some(403),
+        None,
     )
     .await
     .expect("record failed");
@@ -14999,6 +15009,7 @@ async fn an_outbound_call_is_tied_to_the_connection_its_phone_registered_on() {
             source: Some(source.to_owned()),
             expires_secs: 120,
         }],
+        None,
     )
     .await
     .expect("record");
@@ -15030,6 +15041,7 @@ async fn an_outbound_call_is_tied_to_the_connection_its_phone_registered_on() {
             source: Some(source.to_owned()),
             expires_secs: -1,
         }],
+        None,
     )
     .await
     .expect("record");
@@ -25725,4 +25737,402 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
         Err(Error::NotFound(_))
     ));
     test.finish().await.expect("cleanup");
+}
+
+/// A stale registration push must never overwrite newer state: siphon-sip's script pushes each change
+/// as its own HTTP request, so two can land out of order, and each push carries its place in siphon-sip's
+/// order of events (`registrations::Sequence`).
+mod registration_order {
+    use super::*;
+    use siphon_pbx_core::db::Database;
+    use siphon_pbx_core::registrations::Recorded;
+
+    const AOR: &str = "sip:201@sip.office.test:5061";
+
+    fn bound() -> Vec<Binding> {
+        vec![Binding {
+            contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
+            source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
+            expires_secs: 3600,
+        }]
+    }
+
+    async fn push(
+        database: &Database,
+        tenant: &TenantId,
+        bindings: &[Binding],
+        sequence: Option<i64>,
+    ) -> Recorded {
+        registrations::record_extension(database, tenant, "201", AOR, bindings, sequence)
+            .await
+            .expect("record")
+    }
+
+    async fn registered(database: &Database, tenant: &TenantId) -> bool {
+        registrations::list_extensions(database, tenant)
+            .await
+            .expect("list")
+            .iter()
+            .any(|registration| registration.number.as_str() == "201")
+    }
+
+    /// The live symptom: "registered" arrives, then a stale "no bindings" sent before it lands after it.
+    /// The newer state stays.
+    ///
+    /// The deregister that follows is the positive control: without it this would pass identically
+    /// against an ingest that stopped storing empty sets at all, which would leave every phone online for
+    /// ever.
+    #[tokio::test]
+    async fn a_stale_deregister_landing_after_a_newer_register_is_left_out() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+
+        assert_eq!(
+            push(database, &tenant, &bound(), Some(200)).await,
+            Recorded::Applied
+        );
+        assert_eq!(
+            push(database, &tenant, &[], Some(100)).await,
+            Recorded::Stale
+        );
+        assert!(
+            registered(database, &tenant).await,
+            "the stale deregister wiped the newer registration"
+        );
+        // The same order again is the same push again (a retry), and changes nothing either.
+        assert_eq!(
+            push(database, &tenant, &[], Some(200)).await,
+            Recorded::Stale
+        );
+        assert!(registered(database, &tenant).await);
+
+        assert_eq!(
+            push(database, &tenant, &[], Some(300)).await,
+            Recorded::Applied
+        );
+        assert!(
+            !registered(database, &tenant).await,
+            "a deregister sent later than the registration must take the phone offline"
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    /// The tombstone: once an extension has deregistered, a stale "registered" sent before that cannot
+    /// bring it back, although no binding row is left to hold the order on.
+    ///
+    /// The later register is the positive control: a tombstone that refused everything would pass the
+    /// first half and keep the phone offline after it really registered again.
+    #[tokio::test]
+    async fn a_stale_register_cannot_bring_back_an_extension_that_has_deregistered() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+
+        push(database, &tenant, &bound(), Some(100)).await;
+        assert_eq!(
+            push(database, &tenant, &[], Some(200)).await,
+            Recorded::Applied
+        );
+        assert!(!registered(database, &tenant).await);
+
+        assert_eq!(
+            push(database, &tenant, &bound(), Some(150)).await,
+            Recorded::Stale
+        );
+        assert!(
+            !registered(database, &tenant).await,
+            "a register sent before the deregister brought the phone back"
+        );
+
+        assert_eq!(
+            push(database, &tenant, &bound(), Some(250)).await,
+            Recorded::Applied
+        );
+        assert!(registered(database, &tenant).await);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// A siphon-sip restart. The script's order is drawn from the clock, so the new process's first push
+    /// is ordered after anything the old one sent; a push the old process sent before it went down,
+    /// landing after the new process's, is refused.
+    ///
+    /// The values are what each process's script would hand out: the old one started at `old_start` and
+    /// handed out a few hundred orders, the new one starts five seconds (in nanoseconds) later, from its
+    /// own clock. The new process's deregister at the end is the positive control.
+    #[tokio::test]
+    async fn after_a_siphon_sip_restart_a_late_push_from_the_old_process_is_refused() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let old_start: i64 = 1_790_000_000_000_000_000;
+        let old_last = old_start + 300;
+        let new_start = old_start + 5_000_000_000;
+
+        // The old process had registered the phone; siphon-sip restarted and the phone registered with
+        // the new process.
+        push(database, &tenant, &bound(), Some(old_last - 1)).await;
+        assert_eq!(
+            push(database, &tenant, &bound(), Some(new_start)).await,
+            Recorded::Applied
+        );
+        // Now the old process's last push, delayed in flight, lands.
+        assert_eq!(
+            push(database, &tenant, &[], Some(old_last)).await,
+            Recorded::Stale
+        );
+        assert!(
+            registered(database, &tenant).await,
+            "the old process's late push overwrote what the new process reported"
+        );
+
+        assert_eq!(
+            push(database, &tenant, &[], Some(new_start + 1)).await,
+            Recorded::Applied
+        );
+        assert!(!registered(database, &tenant).await);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// A push from a script that predates the order (an older deployment during an upgrade) is stored as
+    /// it arrives, as it always was. It leaves the stored order alone, so an ordered push older than the
+    /// last ordered one is still refused afterwards.
+    ///
+    /// The unordered push being applied is the positive control for the ordered refusal beside it.
+    #[tokio::test]
+    async fn a_push_without_an_order_is_stored_as_it_arrives() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+
+        // With no order ever seen, unordered pushes replace each other as before.
+        assert_eq!(
+            push(database, &tenant, &bound(), None).await,
+            Recorded::Applied
+        );
+        assert!(registered(database, &tenant).await);
+        assert_eq!(push(database, &tenant, &[], None).await, Recorded::Applied);
+        assert!(!registered(database, &tenant).await);
+
+        // After an ordered push, an unordered one is still applied...
+        push(database, &tenant, &bound(), Some(200)).await;
+        assert_eq!(push(database, &tenant, &[], None).await, Recorded::Applied);
+        assert!(!registered(database, &tenant).await);
+        // ...and the order it did not carry is still the one an ordered push is compared against.
+        assert_eq!(
+            push(database, &tenant, &bound(), Some(150)).await,
+            Recorded::Stale
+        );
+        assert!(!registered(database, &tenant).await);
+        assert_eq!(
+            push(database, &tenant, &bound(), Some(201)).await,
+            Recorded::Applied
+        );
+        assert!(registered(database, &tenant).await);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// Two pushes at once: the older one, arriving while the newer one's transaction is still open, waits
+    /// for it and is then compared against what it wrote. An ingest that read the order and wrote later
+    /// would read the old order (nothing yet), decide it was newer, and overwrite.
+    ///
+    /// The newer push is held open by hand, on a connection of its own, so the interleaving is the one
+    /// under test every time rather than whatever the scheduler picks.
+    #[tokio::test]
+    async fn an_older_push_racing_a_newer_one_waits_for_it_and_is_left_out() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+
+        let mut newer = database.get().await.expect("connection");
+        let open = newer.transaction().await.expect("transaction");
+        open.execute(
+            "INSERT INTO extension_registration_order (tenant_id, number, sequence)
+             VALUES ($1::text::uuid, '201', 500)",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("the newer push takes the order");
+
+        let racing = {
+            let database = database.clone();
+            let tenant = tenant.clone();
+            tokio::spawn(async move {
+                registrations::record_extension(&database, &tenant, "201", AOR, &bound(), Some(400))
+                    .await
+                    .expect("record")
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !racing.is_finished(),
+            "the older push did not wait for the newer one's transaction"
+        );
+        open.commit().await.expect("commit");
+        assert_eq!(racing.await.expect("join"), Recorded::Stale);
+        assert!(!registered(database, &tenant).await);
+
+        // Positive control: a push newer than what is held is applied.
+        assert_eq!(
+            push(database, &tenant, &bound(), Some(501)).await,
+            Recorded::Applied
+        );
+        assert!(registered(database, &tenant).await);
+        drop(newer);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// Many pushes at once, posted newest first: whatever order they land in, the state left is the one
+    /// the newest push carried. Even orders register and odd ones deregister, and in each round the
+    /// oldest push (posted last, so the likeliest to land last) says the opposite of the newest, so an
+    /// ingest that let the last to land win would most likely be caught. Run twice, once with the newest
+    /// registering and once deregistering, so neither answer can pass by being the only one the ingest
+    /// ever gives. The interleaving itself is the scheduler's, so this is the broad check; the racing
+    /// test above is the one that pins the lock.
+    #[tokio::test]
+    async fn whatever_order_concurrent_pushes_land_in_the_newest_one_wins() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        for (oldest, newest) in [(1_i64, 40_i64), (42, 79)] {
+            assert_ne!(oldest % 2, newest % 2);
+            let orders: Vec<i64> = (oldest..=newest).rev().collect();
+            let tasks: Vec<_> = orders
+                .into_iter()
+                .map(|order| {
+                    let database = database.clone();
+                    let tenant = tenant.clone();
+                    tokio::spawn(async move {
+                        let bindings = if order % 2 == 0 { bound() } else { Vec::new() };
+                        registrations::record_extension(
+                            &database,
+                            &tenant,
+                            "201",
+                            AOR,
+                            &bindings,
+                            Some(order),
+                        )
+                        .await
+                        .expect("record")
+                    })
+                })
+                .collect();
+            for task in tasks {
+                task.await.expect("join");
+            }
+            assert_eq!(
+                registered(database, &tenant).await,
+                newest % 2 == 0,
+                "the newest push (order {newest}) did not decide the state"
+            );
+        }
+        test.finish().await.expect("cleanup");
+    }
+
+    /// The order of an extension that has had no binding and no push for a day is swept, and nothing
+    /// fresher is: a tombstone dropped too soon would let a stale push through.
+    #[tokio::test]
+    async fn an_old_tombstone_is_swept_and_a_fresh_or_live_one_is_kept() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        for (number, bindings) in [("201", Vec::new()), ("202", bound()), ("203", Vec::new())] {
+            registrations::record_extension(database, &tenant, number, AOR, &bindings, Some(10))
+                .await
+                .expect("record");
+        }
+        let connection = database.get().await.expect("connection");
+        connection
+            .execute(
+                "UPDATE extension_registration_order SET updated_at = now() - interval '2 days'
+                 WHERE tenant_id = $1::text::uuid AND number IN ('201', '202')",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("age two of them");
+
+        assert_eq!(registrations::prune(database).await.expect("prune"), 1);
+        let kept: Vec<String> = connection
+            .query(
+                "SELECT number FROM extension_registration_order
+                 WHERE tenant_id = $1::text::uuid ORDER BY number",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("orders")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        // 201 was old and unbound, so it went. 202 is as old but still has a live binding, and 203 is a
+        // tombstone from a moment ago.
+        assert_eq!(kept, vec!["202".to_owned(), "203".to_owned()]);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// A trunk's outbound-registration state is ordered the same way, in the one upsert that writes it.
+    /// The later failure is the positive control: a guard that refused every update would pass the first
+    /// half and freeze the trunk at its first state.
+    #[tokio::test]
+    async fn a_stale_trunk_state_landing_after_a_newer_one_is_left_out() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let administrator = the_administrator(&test, &tenant).await;
+        let key = master_key();
+        let trunk = trunks::create(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            Some(&key),
+            &digest_trunk("Carrier", Some("s3cret")),
+        )
+        .await
+        .expect("trunk");
+        let record = |state: TrunkState, sequence: Option<i64>| {
+            registrations::record_trunk(
+                database,
+                &tenant,
+                &trunk.id,
+                state,
+                (state == TrunkState::Registered).then_some(1800),
+                0,
+                None,
+                sequence,
+            )
+        };
+        let state = || async {
+            registrations::list_trunks(database, &tenant)
+                .await
+                .expect("list")[0]
+                .state
+        };
+
+        assert_eq!(
+            record(TrunkState::Registered, Some(200))
+                .await
+                .expect("record"),
+            Recorded::Applied
+        );
+        assert_eq!(
+            record(TrunkState::Deregistered, Some(100))
+                .await
+                .expect("record"),
+            Recorded::Stale
+        );
+        assert_eq!(state().await, TrunkState::Registered);
+
+        assert_eq!(
+            record(TrunkState::Failed, Some(300)).await.expect("record"),
+            Recorded::Applied
+        );
+        assert_eq!(state().await, TrunkState::Failed);
+
+        // An unordered push (an older script) is stored as it arrives and keeps the order it did not
+        // carry.
+        assert_eq!(
+            record(TrunkState::Registered, None).await.expect("record"),
+            Recorded::Applied
+        );
+        assert_eq!(state().await, TrunkState::Registered);
+        assert_eq!(
+            record(TrunkState::Deregistered, Some(250))
+                .await
+                .expect("record"),
+            Recorded::Stale
+        );
+        assert_eq!(state().await, TrunkState::Registered);
+        test.finish().await.expect("cleanup");
+    }
 }

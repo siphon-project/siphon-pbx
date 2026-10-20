@@ -2771,6 +2771,41 @@ api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
 
+step "a registration push that lands after a newer one is left out, and the real script orders its pushes"
+# The real script's push for 201 carried its order: the row siphon-pbx keeps it in exists only when a
+# push arrived with a readable order header, and its value is the script's nanosecond clock. Without it,
+# everything below would prove the ingest and nothing about what siphon-sip actually sends.
+script_order="$(compose exec -T postgres psql -U siphon_pbx -d siphon_pbx -Atc \
+  "SELECT coalesce(max(sequence), 0) FROM extension_registration_order WHERE number = '201'")"
+[ "${script_order:-0}" -gt 1700000000000000000 ] ||
+  fail "the script's push for 201 reached siphon-pbx without an order (stored: '${script_order}')"
+# Two pushes posted straight at the ingest route, the newer first, for an address-of-record nothing else
+# in this run registers, so no real push can interleave with them and nothing later reads it. That is
+# the live symptom: a stale deregister landing after a newer register used to wipe it.
+order_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | tr -d '\r\n')"
+[ -n "$order_token" ] || fail "the stack has no registration token"
+order_probe() { # <order> <json body>: the HTTP status of one ordered push
+  curl --silent --output /dev/null --write-out '%{http_code}' \
+    --header "authorization: Bearer $order_token" --header 'content-type: application/json' \
+    --header "siphon-pbx-sequence: $1" --data "$2" \
+    "http://$stack_address:$port/internal/registrations"
+}
+probe_bound='{"aor":"sip:ordering-probe@office.test","event":"registered","contacts":[{"contact":"sip:ordering-probe@192.0.2.60:5061;transport=tls","expires_secs":120}]}'
+probe_empty='{"aor":"sip:ordering-probe@office.test","event":"deregistered","contacts":[]}'
+probe_order="$(date +%s%N)"
+probe_listed() {
+  api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "ordering-probe")'
+}
+[ "$(order_probe "$probe_order" "$probe_bound")" = 204 ] || fail "the newer push was not accepted"
+[ "$(order_probe "$((probe_order - 1000))" "$probe_empty")" = 204 ] ||
+  fail "the stale push was not answered as received"
+[ "$(probe_listed)" = true ] || fail "a stale deregister landing after a newer register wiped it"
+# The positive control: a deregister newer than the register does take it offline, so the refusal above
+# is the order at work and not an ingest that ignores empty sets.
+[ "$(order_probe "$((probe_order + 1000))" "$probe_empty")" = 204 ] ||
+  fail "the newer deregister was not accepted"
+[ "$(probe_listed)" = false ] || fail "a deregister newer than the register left it listed"
+
 step "the operator console's System view reads the rendered admin API, and it is the rendered file that says so"
 # Read the block back off the volume siphon-sip actually loads, rather than trusting the renderer's own
 # tests: the file is written by init-telephony into a volume only siphon-sip mounts, so the only honest

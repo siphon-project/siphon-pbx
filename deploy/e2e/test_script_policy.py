@@ -27,6 +27,7 @@ Run with: python3 -m unittest discover -s deploy/e2e -p 'test_*.py'
 import importlib.util
 import json
 import sys
+import threading
 import unittest
 import warnings
 from pathlib import Path
@@ -308,6 +309,138 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
         await self.policy.register(register_request(credentialed=False))
         self.assertEqual(self.logged("warn"), "")
         self.assertIn("unauthenticated", self.logged("info"))
+
+
+class StatePushes(unittest.IsolatedAsyncioTestCase):
+    """The order each registration-state push carries, so siphon-pbx can refuse one that lands late.
+
+    siphon-pbx keeps only the newest push it has seen per address-of-record, so the property that matters
+    is that the order only ever goes up: within one load of the script whatever the clock does, and across
+    a siphon-sip restart (a fresh load) as long as the clock has not been stepped back by more than the
+    restart took.
+    """
+
+    ORDER = "siphon-pbx-sequence"
+
+    def setUp(self):
+        warnings.filterwarnings("error", message="coroutine .* was never awaited")
+        self.script = Script()
+        self.policy = self.script.module
+        self.script.exchange.answers["/internal/registrations"] = Answer(204)
+        self.script.exchange.answers["/internal/trunk-registrations"] = Answer(204)
+
+    def tearDown(self):
+        warnings.resetwarnings()
+
+    def clock(self, script, *readings):
+        """Make the script's clock read these nanoseconds, the last one for ever after."""
+        remaining = list(readings)
+
+        def time_ns():
+            return remaining.pop(0) if len(remaining) > 1 else remaining[0]
+
+        return patch.object(script.module, "time", SimpleNamespace(time_ns=time_ns))
+
+    def orders(self, script=None):
+        script = script or self.script
+        return [int(headers[self.ORDER]) for _path, _payload, headers in script.exchange.sent]
+
+    async def changed(self, script=None, contacts=()):
+        script = script or self.script
+        await script.module.registration_changed("sip:201@office.test", "registered", list(contacts))
+
+    async def test_a_phone_push_carries_its_order_in_a_header_and_its_body_is_unchanged(self):
+        contact = SimpleNamespace(
+            uri="sip:201@192.0.2.20:5061", received="sip:192.0.2.20:5061;transport=tls", expires=3600
+        )
+        with self.clock(self.script, 1_790_000_000_000_000_000):
+            await self.changed(contacts=[contact])
+        path, payload, headers = self.script.exchange.sent[0]
+        self.assertEqual(path, "/internal/registrations")
+        self.assertEqual(headers[self.ORDER], "1790000000000000000")
+        # In a header, not the body: an older siphon-pbx refuses a body field it does not know.
+        self.assertEqual(
+            payload,
+            {
+                "aor": "sip:201@office.test",
+                "event": "registered",
+                "contacts": [
+                    {
+                        "contact": "sip:201@192.0.2.20:5061",
+                        "source": "sip:192.0.2.20:5061;transport=tls",
+                        "expires_secs": 3600,
+                    }
+                ],
+            },
+        )
+
+    async def test_a_trunk_push_is_ordered_the_same_way(self):
+        with self.clock(self.script, 500, 500):
+            await self.changed()
+            await self.policy.trunk_registration_changed(
+                "sip:office@registrar.example.test", "registered", {"expires_in": 1800}
+            )
+        self.assertEqual(self.script.exchange.paths()[1], "/internal/trunk-registrations")
+        self.assertEqual(self.orders(), [500, 501])
+
+    async def test_the_order_goes_up_when_the_clock_stands_still_or_goes_back(self):
+        # The clock stands still for two pushes, then is stepped back a second, then catches up.
+        start = 1_790_000_000_000_000_000
+        with self.clock(self.script, start, start, start - 1_000_000_000, start + 10):
+            for _ in range(4):
+                await self.changed()
+        self.assertEqual(self.orders(), [start, start + 1, start + 2, start + 10])
+
+    async def test_a_new_process_orders_after_the_one_before_it(self):
+        # The old process handed out a thousand orders inside one clock reading; the new one starts five
+        # seconds later. A counter that restarted at zero would order every one of its pushes before the
+        # old process's last, and siphon-pbx would refuse them all as stale.
+        start = 1_790_000_000_000_000_000
+        with self.clock(self.script, start):
+            for _ in range(1000):
+                await self.changed()
+        old_last = self.orders()[-1]
+        self.assertEqual(old_last, start + 999)
+
+        restarted = Script()
+        restarted.exchange.answers["/internal/registrations"] = Answer(204)
+        with self.clock(restarted, start + 5_000_000_000):
+            await self.changed(restarted)
+        self.assertGreater(self.orders(restarted)[0], old_last)
+
+    async def test_a_clock_stepped_back_across_a_restart_delays_the_new_process_by_the_step(self):
+        # The one case the order gets wrong, pinned so it stays what the comment says: the new process's
+        # pushes read as older than the old one's last until its clock passes that point again, after
+        # which they are newer. Bounded by the step, never permanent.
+        start = 1_790_000_000_000_000_000
+        with self.clock(self.script, start):
+            await self.changed()
+        restarted = Script()
+        restarted.exchange.answers["/internal/registrations"] = Answer(204)
+        with self.clock(restarted, start - 2_000_000_000, start + 1):
+            await self.changed(restarted)
+            await self.changed(restarted)
+        stepped_back, caught_up = self.orders(restarted)
+        self.assertLess(stepped_back, start)
+        self.assertGreater(caught_up, start)
+
+    def test_orders_taken_on_many_threads_at_once_are_all_different(self):
+        # Handlers can run on more than one of siphon-sip's asyncio loops at once, each on its own thread.
+        with self.clock(self.script, 7):
+            seen = []
+            gate = threading.Barrier(8)
+
+            def take():
+                gate.wait()
+                seen.extend(self.policy._next_order() for _ in range(2000))
+
+            threads = [threading.Thread(target=take) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(seen), 16000)
+        self.assertEqual(len(set(seen)), 16000)
 
 
 THIRD_PARTY_BODY = (

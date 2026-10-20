@@ -23,10 +23,11 @@
 # is best-effort: it never delays or fails a REGISTER, and it is skipped when the http extension or the
 # token is not present (a UI-only or older build).
 #
-# The script keeps no state of its own. Everything durable is siphon-pbx's, over that same http hop, and
-# every SIP dialog is siphon-sip's, in `proxy.subscribe_state`. So there is no module-level table here
-# and no lock: a lock in an `async def` handler would block the asyncio driver it runs on, and with it
-# every other coroutine on that driver — which is the stall 1.10.0's awaitable APIs exist to remove.
+# The script keeps no state of its own but one number. Everything durable is siphon-pbx's, over that same
+# http hop, and every SIP dialog is siphon-sip's, in `proxy.subscribe_state`. So there is no module-level
+# table here. The one number is the order of the last state push (see `_next_order`), and its lock is
+# held for two integer operations with no await inside it, so it cannot stall the asyncio driver the way
+# a lock held across an await would — which is the stall 1.10.0's awaitable APIs exist to remove.
 #
 # Every siphon API that waits on the network is awaitable from 1.10.0, and an un-awaited call returns a
 # coroutine, which is truthy — so `auth.require_digest`, `subscribe_state.get`, `handle.notify` and
@@ -44,6 +45,8 @@
 
 import json
 import os
+import threading
+import time
 from hmac import compare_digest
 
 from siphon import auth, log, proxy, registrar
@@ -84,7 +87,31 @@ if not PUSH_ENABLED:
     )
 
 
-async def _post(path, payload):
+# Each state push is its own HTTP request, so two can land at siphon-pbx out of order, and a stale "no
+# bindings" landing after a newer "registered" would show a registered phone as offline. siphon-sip hands
+# an on_change handler no order of its own (the AoR, the event and the contacts, nothing monotonic), so
+# each push carries one drawn here and siphon-pbx keeps only the newest it has seen per AoR. It is the
+# larger of the wall clock in nanoseconds and one past the last order handed out: monotonic within this
+# process whatever the clock does, and past anything a previous siphon-sip process (or a previous load of
+# this script) handed out, so a late push from before a restart is still recognised as older. A clock
+# stepped back across a restart can only delay the pushes after it by the size of the step.
+_order_lock = threading.Lock()
+_last_order = 0
+
+
+def _next_order():
+    global _last_order
+    with _order_lock:
+        _last_order = max(_last_order + 1, time.time_ns())
+        return _last_order
+
+
+# The header siphon-pbx reads the order from. A header, not a body field, so a siphon-pbx older than this
+# script ignores it rather than refusing a body with a field it does not know.
+ORDER_HEADER = "siphon-pbx-sequence"
+
+
+async def _post(path, payload, order=None):
     # The one way this script talks to siphon-pbx: its internal routes on loopback, with the shared
     # token. Returns the response, or None when it could not be sent at all.
     body = json.dumps(payload).encode()
@@ -92,16 +119,18 @@ async def _post(path, payload):
         "Authorization": f"Bearer {REGISTRATION_TOKEN}",
         "Content-Type": "application/json",
     }
+    if order is not None:
+        headers[ORDER_HEADER] = str(order)
     async with http.Client(base_url=INTERNAL_URL, timeout_ms=3000) as client:
         return await client.post(path, body=body, headers=headers)
 
 
-async def _push(path, payload):
+async def _push(path, payload, order):
     # Best-effort: any failure is logged and swallowed, so a registration is never held up by it.
     if not PUSH_ENABLED:
         return
     try:
-        response = await _post(path, payload)
+        response = await _post(path, payload, order)
         if response.status >= 300:
             log.warn(f"registration push to {path} was refused: {response.status}")
     except Exception as error:  # noqa: BLE001 — a push must never break registration handling
@@ -112,7 +141,9 @@ async def _push(path, payload):
 async def registration_changed(aor, event_type, contacts):
     # The authoritative registration state — an extension registering, refreshing, deregistering or
     # expiring. The registrar hands the whole current contact set, so it is pushed as is; siphon-pbx
-    # replaces what it holds, and an empty set (a deregister or expiry) reads as offline.
+    # replaces what it holds, and an empty set (a deregister or expiry) reads as offline. The order is
+    # taken first, before anything that waits, so it follows the order the handlers were started in.
+    order = _next_order()
     log.info(f"registration {event_type}: {aor} ({len(contacts)} contact(s))")
     await _push(
         "/internal/registrations",
@@ -128,12 +159,14 @@ async def registration_changed(aor, event_type, contacts):
                 for contact in contacts
             ],
         },
+        order,
     )
 
 
 async def trunk_registration_changed(aor, event_type, state):
     # A registering trunk's outbound registration to its carrier changed. `state` carries expires_in,
-    # failure_count, the registrar, and status_code on a failure.
+    # failure_count, the registrar, and status_code on a failure. Ordered as a phone's push is.
+    order = _next_order()
     log.info(f"trunk registration {event_type}: {aor}")
     refreshed = event_type in ("registered", "refreshed")
     await _push(
@@ -145,6 +178,7 @@ async def trunk_registration_changed(aor, event_type, state):
             "failure_count": state.get("failure_count", 0),
             "status_code": state.get("status_code"),
         },
+        order,
     )
 
 

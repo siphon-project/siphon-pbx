@@ -49,8 +49,11 @@ credential view and saves the binding; it registers no INVITE handler, so calls 
 from configuration. The same script pushes registration state (which phones are registered, and each
 registering trunk's outbound-registration state) back to siphon-pbx over the http extension, on
 loopback and authenticated with a shared token, because the control plane does not surface
-registrations to a control app yet. The script is deleted when siphon-sip answers REGISTER from
-configuration and reports registrations over the control plane.
+registrations to a control app yet. Each push is its own request, so two can land out of order; each
+carries an order the script draws from its clock (a `siphon-pbx-sequence` header), and siphon-pbx keeps
+only the newest per extension and per trunk, so a stale push never overwrites a newer one. The script is
+deleted when siphon-sip answers REGISTER from configuration and reports registrations over the control
+plane.
 
 The same script answers SUBSCRIBE, for the same reason and with the same split. A subscription is a SIP
 dialog, which siphon-sip holds (`proxy.subscribe_state`), while who may watch what and what a
