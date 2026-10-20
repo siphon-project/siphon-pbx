@@ -69,8 +69,8 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
-    branding, hostnames, instances, message_waiting, operators, password, sip_credentials, system,
-    trunk_hosts, trunks, voicemail_email,
+    branding, hostnames, instances, leader, message_waiting, operators, password, sip_credentials,
+    system, trunk_hosts, trunks, voicemail_email,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -324,8 +324,10 @@ fn main() -> ExitCode {
             // process configuration, not the database, so it renders whatever the database's state.
             let mut exempt_networks = stored.trunk_networks;
             // The same sources also make this PBX an IMS application server, whose responses back to the
-            // S-CSCF must keep the IMS headers (`siphon_sip::Telephony::isc_application_server`).
-            let isc_application_server = match Config::load(
+            // S-CSCF must keep the IMS headers (`siphon_sip::Telephony::isc_application_server`). The node
+            // id comes from the same configuration `serve` reads, so the identity siphon-sip claims to the
+            // media engine is the node siphon-pbx registers as.
+            let (isc_application_server, node_id) = match Config::load(
                 std::env::var_os("SIPHON_PBX_CONFIG")
                     .map(PathBuf::from)
                     .as_deref(),
@@ -334,10 +336,12 @@ fn main() -> ExitCode {
                 Ok(loaded) => {
                     let s_cscfs = loaded.isc.trusted_networks();
                     exempt_networks.extend(s_cscfs.iter().map(ToString::to_string));
-                    !s_cscfs.is_empty()
+                    (!s_cscfs.is_empty(), loaded.node_id)
                 }
                 Err(error) => {
-                    eprintln!("cannot load the configuration to read the S-CSCF sources: {error}");
+                    eprintln!(
+                        "cannot load the configuration to read the S-CSCF sources and the node id: {error}"
+                    );
                     return ExitCode::FAILURE;
                 }
             };
@@ -351,6 +355,7 @@ fn main() -> ExitCode {
                 telephony::apiban_api_key(),
                 stored.sip_product,
                 isc_application_server,
+                &node_id,
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
@@ -571,10 +576,15 @@ async fn serve(
         tracing::info!("siphon-sip's credential login role is ready");
     }
 
-    let registration = instances::register(&database, RELEASE, latest_version())
+    let registration = instances::register(&database, &config.node_id, RELEASE, latest_version())
         .await
         .map_err(|error| format!("cannot register this instance: {error}"))?;
-    let heartbeat = tokio::spawn(beat(database.clone(), registration.clone()));
+    tracing::info!(node = %registration.node, instance = %registration.id, "registered this node");
+    // Claimed once now rather than at the first beat, so a node alone on its database leads from the
+    // start. A lease a predecessor still holds (one that stopped without deregistering) is taken at the
+    // first beat after it runs out; the sweeps wait for that rather than skipping a period.
+    let leading = claim_lease(&database, &registration, false).await;
+    let heartbeat = tokio::spawn(beat(database.clone(), registration.clone(), leading));
     // Which addresses the trunks whose host is a DNS name are at. A call that nothing can route reads
     // this to tell a carrier from a stranger, so it is resolved here, on a schedule and whenever an
     // operator changes a trunk, and never on a call's path. Until the first sweep finishes nothing is
@@ -843,6 +853,7 @@ async fn serve(
                 config.hep_key.clone(),
                 config.capture_retention_days,
                 Arc::clone(&state.metrics),
+                registration.clone(),
             )
             .await?
         }
@@ -855,6 +866,7 @@ async fn serve(
         database.clone(),
         config.recording_retention_days,
         recordings_directory(),
+        registration.clone(),
     );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
@@ -875,7 +887,9 @@ async fn serve(
     for task in collecting {
         task.abort();
     }
-    sweeping.abort();
+    for task in sweeping {
+        task.abort();
+    }
     if let Some(metrics) = metrics {
         metrics.abort();
     }
@@ -936,7 +950,11 @@ async fn migrate_when_safe(database: &Database) -> Result<(), String> {
     }
 }
 
-async fn beat(database: Database, registration: instances::Registration) {
+/// Refresh this process's registration and renew or claim the leader lease, every heartbeat.
+///
+/// The registration first: the claim can wait up to its lock timeout on a sweep the leader is running,
+/// and membership must not lapse behind it.
+async fn beat(database: Database, registration: instances::Registration, mut leading: bool) {
     loop {
         tokio::time::sleep(instances::HEARTBEAT_EVERY).await;
         if let Err(error) =
@@ -944,7 +962,36 @@ async fn beat(database: Database, registration: instances::Registration) {
         {
             tracing::warn!(%error, "could not refresh this instance's registration");
         }
+        leading = claim_lease(&database, &registration, leading).await;
     }
+}
+
+/// Claim or renew the leader lease, say so when this node starts or stops leading, and return whether it
+/// leads now. `leading` is what the previous beat found; a claim that could not be answered keeps it.
+///
+/// This is only the node's own account, for the log. Whether leader-only work may run is decided by
+/// the database each time, inside `leader::hold`, so a node that lost the lease cannot start it whatever
+/// this says.
+async fn claim_lease(
+    database: &Database,
+    registration: &instances::Registration,
+    leading: bool,
+) -> bool {
+    let now_leading = match leader::claim(database, registration, leader::LEASE).await {
+        Ok(leader::Lease::Held) => true,
+        Ok(leader::Lease::HeldElsewhere) => false,
+        Ok(leader::Lease::Busy) => return leading,
+        Err(error) => {
+            tracing::warn!(%error, "could not claim or renew the leader lease");
+            return leading;
+        }
+    };
+    if now_leading && !leading {
+        tracing::info!(node = %registration.node, "this node leads: it runs the deployment-wide sweeps");
+    } else if leading && !now_leading {
+        tracing::warn!(node = %registration.node, "this node no longer leads: another node holds the lease");
+    }
+    now_leading
 }
 
 /// How often lapsed extension bindings and IMS registrations are swept, so the tables drain.

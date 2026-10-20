@@ -336,14 +336,21 @@ pub async fn render(state: &AppState) -> String {
         }
     }
 
-    match instances::running(&state.database).await {
+    match instances::live(&state.database).await {
         Ok(running) => {
             metric(
                 &mut out,
                 "siphon_pbx_instances_running",
                 "gauge",
-                "siphon-pbx processes running against this database. More than one during a rolling upgrade.",
+                "siphon-pbx processes running against this database. More than one during a rolling upgrade, or when several nodes share it.",
                 running.len(),
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_leaders",
+                "gauge",
+                "Live siphon-pbx processes holding the leader lease, which runs the deployment-wide sweeps. One when healthy; zero means nothing is expiring recordings or captures.",
+                running.iter().filter(|instance| instance.leader).count(),
             );
         }
         Err(error) => tracing::warn!(%error, "metrics could not read the instance registry"),

@@ -416,6 +416,10 @@ export interface InviteDetails {
 
 export interface Instance {
   id: string;
+  /** The siphon-pbx node the process runs as; two rows share one only while that node restarts. */
+  node_id: string;
+  /** Whether this process holds the leader lease, which runs the deployment-wide sweeps. */
+  leader: boolean;
   release: string;
   schema_version: number;
   started_at: string;

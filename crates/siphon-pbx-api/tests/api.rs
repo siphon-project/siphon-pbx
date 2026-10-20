@@ -5247,6 +5247,7 @@ async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
     // The running instances and the state of live calls, for the operator.
     siphon_pbx_core::instances::register(
         database,
+        &siphon_pbx_core::instances::NodeId::default(),
         "test",
         siphon_pbx_core::migrate::latest_version(),
     )
@@ -13970,8 +13971,10 @@ async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_ze
     // be right: the test harness is not the binary, so nothing registers an instance for it. That is the
     // whole distinction the `Reading` shape exists for — read-and-empty is not the same answer as
     // could-not-be-read, and neither is a zero.
+    let node = siphon_pbx_core::instances::NodeId::parse("pbx-node-a").expect("node id");
     let registration = siphon_pbx_core::instances::register(
         &test.database,
+        &node,
         "test",
         siphon_pbx_core::migrate::latest_version(),
     )
@@ -13986,6 +13989,25 @@ async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_ze
         1
     );
     assert_eq!(pbx.body["instances"]["unavailable"], Value::Null);
+    // The node it runs as, and not yet the leader: nothing has claimed the lease. That is the control for
+    // the claim below, which is what makes `leader` a value read rather than a constant.
+    assert_eq!(
+        pbx.body["instances"]["value"][0]["node_id"],
+        json!("pbx-node-a")
+    );
+    assert_eq!(pbx.body["instances"]["value"][0]["leader"], json!(false));
+    assert_eq!(
+        siphon_pbx_core::leader::claim(
+            &test.database,
+            &registration,
+            siphon_pbx_core::leader::LEASE
+        )
+        .await
+        .expect("claim"),
+        siphon_pbx_core::leader::Lease::Held
+    );
+    let pbx = operator.get("/api/v1/operator/system/pbx").await;
+    assert_eq!(pbx.body["instances"]["value"][0]["leader"], json!(true));
     siphon_pbx_core::instances::deregister(&test.database, &registration)
         .await
         .expect("deregister");

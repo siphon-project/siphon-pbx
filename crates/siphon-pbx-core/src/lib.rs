@@ -39,6 +39,7 @@ pub mod ims_registrations;
 pub mod instances;
 pub mod invite_email;
 pub mod invites;
+pub mod leader;
 pub mod linphone;
 pub mod live_calls;
 pub mod locale;

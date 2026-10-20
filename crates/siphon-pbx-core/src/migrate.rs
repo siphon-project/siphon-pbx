@@ -576,6 +576,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 62,
         sql: include_str!("../migrations/0062_pick_up_codes.sql"),
     },
+    // Expanding: a node id on each instance, defaulted for the rows an older release writes, and the
+    // leader lease, which an older release never reads. Its sweeps keep their advisory locks meanwhile,
+    // which at worst runs an idempotent delete once on each side. `compatible_from` carries 62's value.
+    Migration {
+        version: 63,
+        name: "node membership",
+        compatible_from: 62,
+        sql: include_str!("../migrations/0063_node_membership.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

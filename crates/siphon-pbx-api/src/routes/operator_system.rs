@@ -261,7 +261,7 @@ pub async fn pbx(
         schema_version: latest_version(),
         // Not `?`-propagated: a registry that cannot be read is one panel saying so, not a System view
         // that fails whole. The existing `/operator/system` endpoint keeps its own behaviour.
-        instances: Reading::from(instances::running(&state.database).await),
+        instances: Reading::from(instances::live(&state.database).await),
         counts: Reading::from(counts::system(&state.database).await),
         live_calls: state.live_calls.snapshot(),
     }))

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::{instances, leader};
 
 /// How often recordings past their window are deleted.
 ///
@@ -36,42 +37,67 @@ const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// away audio of a real conversation, and the cost of waiting a day is a few megabytes.
 const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Sweep recordings past their retention window, and engine files nothing came back for.
+/// Sweep recordings past their retention window, as the leader, and engine files nothing came back for,
+/// on every node. `registration` is this process.
+///
+/// Two tasks, because the two halves belong to different scopes. The rows are the deployment's, so one
+/// node deletes them, the one holding the leader lease. The files are on the volume this node's own media
+/// engine writes, which no other node can see, so every node clears its own.
 pub fn sweep(
     database: Database,
     retention_days: u16,
     directory: PathBuf,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    registration: instances::Registration,
+) -> [tokio::task::JoinHandle<()>; 2] {
+    let rows = tokio::spawn(async move {
         loop {
-            let now = jiff::Timestamp::now();
-            match call_recordings::prune(&database, retention_days, now).await {
-                Ok(0) => {}
-                Ok(parts) => {
-                    tracing::info!(
-                        parts,
-                        retention_days,
-                        "deleted recorded audio past its retention"
-                    );
+            let turn = match call_recordings::prune(
+                &database,
+                &registration,
+                retention_days,
+                jiff::Timestamp::now(),
+            )
+            .await
+            {
+                Ok(Some(parts)) => {
+                    if parts > 0 {
+                        tracing::info!(
+                            parts,
+                            retention_days,
+                            "deleted recorded audio past its retention"
+                        );
+                    }
+                    // After the delete, so the number is what the deployment is holding now. It is the
+                    // one figure that says what recording is costing a disk somebody has to size, and it
+                    // is the deployment's, so the leader says it.
+                    match call_recordings::stored_bytes(&database).await {
+                        Ok(bytes) => tracing::info!(
+                            stored_bytes = bytes,
+                            retention_days,
+                            "recorded audio held after the sweep"
+                        ),
+                        Err(error) => {
+                            tracing::debug!(%error, "could not measure the recorded audio held");
+                        }
+                    }
+                    leader::Turn::Ran
                 }
+                Ok(None) => leader::Turn::NotLeader,
                 Err(error) => {
                     tracing::warn!(%error, "recorded audio could not be swept");
+                    leader::Turn::Failed
                 }
-            }
-            // After the delete, so the number is what the deployment is holding now. It is the one
-            // figure that says what recording is costing a disk somebody has to size.
-            match call_recordings::stored_bytes(&database).await {
-                Ok(bytes) => tracing::info!(
-                    stored_bytes = bytes,
-                    retention_days,
-                    "recorded audio held after the sweep"
-                ),
-                Err(error) => tracing::debug!(%error, "could not measure the recorded audio held"),
-            }
+            };
+            tokio::time::sleep(leader::wait_after(turn, SWEEP_EVERY)).await;
+        }
+    });
+    let files = tokio::spawn(async move {
+        loop {
             remove_abandoned_engine_files(&directory).await;
             tokio::time::sleep(SWEEP_EVERY).await;
         }
-    })
+    });
+    [rows, files]
 }
 
 /// Remove engine recordings on the volume that no import ever came back for.

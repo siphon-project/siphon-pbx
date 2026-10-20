@@ -726,21 +726,30 @@ function PbxPanel({ pbx }: { pbx: PbxSystem | null }) {
         >
           {(instances) => (
             <div className="stack-tight">
-              <span className="metric-label">Running instances</span>
+              <span className="metric-label">Nodes</span>
               {instances.map((instance) => (
                 <div key={instance.id} className="list-row">
                   <Icon name="server" size={15} />
-                  <span className="mono">{instance.release}</span>
+                  <span className="mono">{instance.node_id}</span>
+                  {instance.leader ? <span className="chip">leader</span> : null}
+                  <span className="mono faint">{instance.release}</span>
                   <span className="faint">schema {instance.schema_version}</span>
                   <span className="faint" style={{ marginLeft: "auto" }}>
                     started {ago(instance.started_at)}
                   </span>
                 </div>
               ))}
+              {instances.length > 0 && !instances.some((instance) => instance.leader) ? (
+                <span className="faint">
+                  No node holds the leader lease yet, so recordings and captures past their window are
+                  not being removed. A node takes it within a heartbeat of the last leader's lease running
+                  out.
+                </span>
+              ) : null}
               {instances.length > 1 ? (
                 <span className="faint">
-                  More than one is running: an upgrade is in progress, or siphon-pbx runs on several
-                  machines.
+                  More than one is running: an upgrade is in progress, or siphon-pbx runs as several
+                  nodes on one database.
                 </span>
               ) : null}
             </div>

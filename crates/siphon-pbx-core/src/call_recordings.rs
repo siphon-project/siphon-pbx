@@ -250,42 +250,33 @@ pub async fn which_have_one(
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
-/// The lock the retention sweep takes, so two instances do not both delete.
+/// Delete every recording older than `retention_days`, and say how many parts went; `None` when
+/// `leader`'s process does not hold the leader lease, in which case nothing is deleted.
 ///
-/// Its own number rather than the capture sweep's: the two sweeps are independent and one waiting on the
-/// other would mean a slow recording sweep delaying the partition housekeeping that keeps capture writable.
-const SWEEP_LOCK: i64 = 0x5349_5048_5245_4344;
-
-/// Delete every recording older than `retention_days`, and say how many parts went.
-///
-/// Returns zero without waiting when another instance holds the sweep lock. Deleting is by row rather than
-/// by dropping a partition — the shape captured traffic uses — because a recording is addressed by its call
+/// One sweep across the whole deployment, run by the leader inside [`crate::leader::hold`], so two nodes
+/// never delete at once and a node that lost the lease cannot start. Deleting is by row rather than by
+/// dropping a partition — the shape captured traffic uses — because a recording is addressed by its call
 /// for its whole life and partitioning by day would put a call's parts in different tables as a call
 /// crossing midnight gains one.
-pub async fn prune(database: &Database, retention_days: u16, now: jiff::Timestamp) -> Result<u64> {
+pub async fn prune(
+    database: &Database,
+    leader: &crate::instances::Registration,
+    retention_days: u16,
+    now: jiff::Timestamp,
+) -> Result<Option<u64>> {
     let cutoff = now - jiff::SignedDuration::from_hours(24 * i64::from(retention_days));
-    let connection = database.get().await?;
-    let taken: bool = connection
-        .query_one("SELECT pg_try_advisory_lock($1)", &[&SWEEP_LOCK])
-        .await?
-        .get(0);
-    if !taken {
-        return Ok(0);
-    }
-    let swept = connection
+    let mut connection = database.get().await?;
+    let Some(transaction) = crate::leader::hold(&mut connection, leader).await? else {
+        return Ok(None);
+    };
+    let swept = transaction
         .execute(
             "DELETE FROM call_recordings WHERE created_at < $1",
             &[&time::system_time(cutoff)],
         )
-        .await;
-    // Released whatever the delete did: a lock left held would stop every later sweep on every instance.
-    if let Err(error) = connection
-        .execute("SELECT pg_advisory_unlock($1)", &[&SWEEP_LOCK])
-        .await
-    {
-        tracing::warn!(%error, "the call-recording sweep lock could not be released");
-    }
-    Ok(swept?)
+        .await?;
+    transaction.commit().await?;
+    Ok(Some(swept))
 }
 
 /// How much recorded audio the deployment is holding, in bytes, so the sweep can say so.

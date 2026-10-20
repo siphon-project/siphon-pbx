@@ -37,6 +37,7 @@ use std::path::Path;
 
 use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
 use siphon_pbx_core::config::DEFAULT_CONTROL_APP;
+use siphon_pbx_core::instances::NodeId;
 use siphon_pbx_core::siphon_sip::{Telephony, render};
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
@@ -143,7 +144,8 @@ pub enum Written {
 /// deployment has one (see [`apiban_api_key`]); `None` renders no such block. `stored_sip_product` is the
 /// brand's SIP product as the database holds it, `None` when it could not be read (see [`sip_product`]).
 /// `isc_application_server` is whether an S-CSCF hands this PBX calls on ISC, which keeps the IMS headers
-/// on the responses relayed back to it (`Telephony::isc_application_server`).
+/// on the responses relayed back to it (`Telephony::isc_application_server`). `node_id` is the siphon-pbx
+/// node this siphon-sip belongs to, which it claims to the media engine (`Telephony::node_id`).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
@@ -155,6 +157,7 @@ pub fn init(
     apiban_api_key: Option<String>,
     stored_sip_product: Option<String>,
     isc_application_server: bool,
+    node_id: &NodeId,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
@@ -218,6 +221,7 @@ pub fn init(
         apiban_api_key,
         sip_product: sip_product(stored_sip_product),
         isc_application_server,
+        node_id: node_id.clone(),
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -553,10 +557,42 @@ mod tests {
                 None,
                 None,
                 false,
+                &NodeId::default(),
             ),
             Ok(Written::Created)
         );
         let expected = render(&rendered_telephony()).expect("render");
+        assert_eq!(scratch.written(), expected);
+    }
+
+    #[test]
+    fn the_node_this_process_runs_as_is_the_identity_siphon_sip_is_rendered_with() {
+        // The whole way, rather than at the renderer alone: the node id `init-telephony` is given is the
+        // one in the file siphon-sip reads, which is what stops a second node claiming the first's calls.
+        let scratch = Scratch::new("node-id").with_secrets();
+        let node = NodeId::parse("pbx-node-2").expect("valid");
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            &node,
+        )
+        .expect("init");
+        assert!(
+            scratch.written().contains("instance_id: pbx-node-2"),
+            "the node id never reached the file"
+        );
+        let expected = render(&Telephony {
+            node_id: node,
+            ..rendered_telephony()
+        })
+        .expect("render");
         assert_eq!(scratch.written(), expected);
     }
 
@@ -594,6 +630,7 @@ mod tests {
             apiban_api_key: None,
             sip_product: "SIPhon PBX".to_owned(),
             isc_application_server: false,
+            node_id: NodeId::default(),
         }
     }
 
@@ -612,6 +649,7 @@ mod tests {
             None,
             None,
             false,
+            &NodeId::default(),
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -639,6 +677,7 @@ mod tests {
             None,
             None,
             false,
+            &NodeId::default(),
         )
         .expect("init");
         assert!(
@@ -674,6 +713,7 @@ mod tests {
             Some(FAKE_APIBAN_KEY.to_owned()),
             None,
             false,
+            &NodeId::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -708,6 +748,7 @@ mod tests {
                 key.clone(),
                 None,
                 false,
+                &NodeId::default(),
             )
             .expect("init");
             let written = scratch.written();
@@ -731,6 +772,7 @@ mod tests {
             None,
             None,
             true,
+            &NodeId::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -759,6 +801,7 @@ mod tests {
             None,
             None,
             false,
+            &NodeId::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -782,6 +825,7 @@ mod tests {
             None,
             stored,
             false,
+            &NodeId::default(),
         )
         .expect("init");
         scratch.written()
@@ -904,6 +948,7 @@ mod tests {
             None,
             None,
             false,
+            &NodeId::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1016,6 +1061,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &NodeId::default(),
             ),
             Ok(Written::Created)
         );
@@ -1030,6 +1076,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &NodeId::default(),
             ),
             Ok(Written::Unchanged)
         );
@@ -1046,6 +1093,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &NodeId::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1061,6 +1109,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &NodeId::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1087,6 +1136,7 @@ mod tests {
             None,
             None,
             false,
+            &NodeId::default(),
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -1108,6 +1158,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    &NodeId::default(),
                 )
                 .is_err(),
                 "{address:?}"
@@ -1129,6 +1180,7 @@ mod tests {
             None,
             None,
             false,
+            &NodeId::default(),
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

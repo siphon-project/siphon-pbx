@@ -520,7 +520,7 @@ pub async fn operator_system(
     Ok(Json(System {
         release: state.release,
         schema_version: latest_version(),
-        instances: instances::running(&state.database).await?,
+        instances: instances::live(&state.database).await?,
         live_calls: live_calls(&state),
     }))
 }

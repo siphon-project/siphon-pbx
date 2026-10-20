@@ -123,6 +123,11 @@ services:
       # renders a header policy that keeps the IMS P-headers on the responses relayed back to the S-CSCF.
       # Unset, as it normally is, there is no S-CSCF. siphon-pbx below reads the same variable.
       SIPHON_PBX_ISC_TRUSTED_SOURCES: ${SIPHON_PBX_ISC_TRUSTED_SOURCES:-}
+      # The node this stack's siphon-pbx runs as, rendered as siphon-sip's server.instance_id: the identity
+      # the media engine holds this siphon-sip's calls under, and reattaches them by after a restart. So it
+      # must be the same variable siphon-pbx reads, and stable. Unset renders "siphon-pbx", the value every
+      # release before node ids rendered, which is what keeps the calls up during an upgrade.
+      SIPHON_PBX_NODE_ID: ${SIPHON_PBX_NODE_ID:-}
     volumes:
       - secrets:/secrets:ro
       - siphon-sip-config:/siphon-sip

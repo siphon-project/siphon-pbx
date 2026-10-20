@@ -283,6 +283,16 @@ pub struct Telephony {
     /// `HEADER_POLICY` to `ISC_HEADER_POLICY`, which keeps the IMS headers on the responses relayed
     /// back to the S-CSCF. False renders exactly the file a PBX with no S-CSCF always had.
     pub isc_application_server: bool,
+    /// The siphon-pbx node this siphon-sip belongs to, rendered as `server.instance_id`: the identity
+    /// siphon-sip claims to the media engine and stamps on each accepted registration.
+    ///
+    /// Unset there, siphon-sip falls back to `$HOSTNAME`, which in a container is the container id and so
+    /// changes every time the stack is recreated. siphon-rtp scopes a controller to this identity: the
+    /// calls a connection owns, and the calls a reconnecting siphon-sip may enumerate and reclaim (or reap
+    /// at startup), are the ones claimed under it. So it has to be stable across restarts of one node and
+    /// distinct between nodes, which is what a node id is; its default keeps the value every release before
+    /// node ids rendered (see [`crate::instances::NodeId`]). Already checked, so it is written as it is.
+    pub node_id: crate::instances::NodeId,
 }
 
 /// Why siphon-sip's configuration could not be rendered.
@@ -706,16 +716,6 @@ const MIN_EXPIRES_SECS: u32 = 60;
 /// of us to tell, so there is nothing to gain from the path we cannot test.
 const LIVENESS_DEREG_MODE: &str = "local_only";
 
-/// The identity siphon-sip claims to the media engine and stamps on each accepted registration.
-///
-/// Unset, siphon-sip falls back to `$HOSTNAME`, which in a container is the container id and so changes
-/// every time the stack is recreated. siphon-rtp 0.8.0 scopes a controller to this identity: the calls a
-/// connection owns, and the calls a reconnecting siphon-sip may enumerate and reclaim, are the ones
-/// claimed under it. A value that changes on every recreate makes a restarted siphon-sip a stranger to
-/// its own calls. A constant is right here because siphon-pbx renders one siphon-sip per stack; a
-/// deployment that ever ran two would need one value each.
-const INSTANCE_ID: &str = "siphon-pbx";
-
 #[derive(Serialize)]
 struct Document<'a> {
     listen: Listen<'a>,
@@ -1104,13 +1104,13 @@ struct RegistrarLiveness {
 }
 
 /// What this product calls itself on the wire. A carrier and a phone both read it, and it is the PBX
-/// they are talking to, not the SIP stack inside it. See [`INSTANCE_ID`] for the third field, which
-/// nothing on the wire reads and the media engine does.
+/// they are talking to, not the SIP stack inside it. The third field, which nothing on the wire reads
+/// and the media engine does, is the node id ([`Telephony::node_id`]).
 #[derive(Serialize)]
 struct ServerIdentity<'a> {
     server_header: &'a str,
     user_agent_header: &'a str,
-    instance_id: &'static str,
+    instance_id: &'a str,
 }
 
 /// Where siphon-sip reads the carriers a call may be placed out through. An http source rather than
@@ -1195,8 +1195,8 @@ struct Media<'a> {
     ///
     /// Off in siphon-sip because of rtpengine, whose enumeration is unscoped and would hand back another
     /// node's live calls. The native engine scopes it to the controller identity instead, so the reap
-    /// can only ever reach calls this node created — which is what makes [`INSTANCE_ID`] a prerequisite
-    /// rather than a nicety.
+    /// can only ever reach calls this node created — which is what makes a stable, per-node
+    /// [`Telephony::node_id`] a prerequisite rather than a nicety.
     reap_orphans_at_startup: bool,
     profiles: BTreeMap<&'static str, MediaProfile>,
 }
@@ -1788,7 +1788,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         server: ServerIdentity {
             server_header: &sip_product,
             user_agent_header: &sip_product,
-            instance_id: INSTANCE_ID,
+            instance_id: telephony.node_id.as_str(),
         },
         registrant,
         gateway: telephony.gateway_url.as_ref().map(|url| Gateway {
@@ -1992,6 +1992,7 @@ mod tests {
             apiban_api_key: None,
             sip_product: crate::branding::DEFAULT_SIP_PRODUCT.to_owned(),
             isc_application_server: false,
+            node_id: crate::instances::NodeId::default(),
         }
     }
 
@@ -3137,6 +3138,22 @@ mod tests {
             !text(&config["server"]["instance_id"]).contains('$'),
             "the identity must not be resolved from the environment"
         );
+    }
+
+    #[test]
+    fn siphon_sip_claims_the_node_it_belongs_to_as_its_identity() {
+        // A second node's siphon-sip must not claim the first's calls, so a configured node id reaches the
+        // file as it is. The default above is the positive control: same field, the constant every release
+        // before node ids rendered.
+        let node = crate::instances::NodeId::parse("pbx-node-2").expect("valid");
+        let text_rendered = render(&Telephony {
+            node_id: node.clone(),
+            ..telephony()
+        })
+        .expect("render");
+        let config: Value = serde_saphyr::from_str(&text_rendered).expect("yaml");
+        assert_eq!(text(&config["server"]["instance_id"]), node.as_str());
+        assert_eq!(text(&rendered()["server"]["instance_id"]), "siphon-pbx");
     }
 
     #[test]

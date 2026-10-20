@@ -1,51 +1,155 @@
-//! The registry of running siphon-pbx processes.
+//! The registry of running siphon-pbx processes, and which nodes are members right now.
 //!
 //! Each process registers when it starts, refreshes its row while it runs and removes it when it
 //! stops. During a rolling upgrade this is how the new release knows an older one is still running
-//! (and which schema it needs), and how the UI can show both.
+//! (and which schema it needs), and how the UI can show both. When more than one siphon-pbx node runs
+//! on one database, [`live`] is the membership every node reads, and each row names its node by
+//! [`NodeId`]; which one leads is [`crate::leader`]'s.
 
 use std::time::{Duration, SystemTime};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::error::Result;
 use crate::migrate::INSTANCE_LIVENESS;
 
-/// How often a running process refreshes its registration. Well inside [`INSTANCE_LIVENESS`], so a
-/// missed beat or two does not make it look gone.
+/// How often a running process refreshes its registration and renews or claims the leader lease. Well
+/// inside [`INSTANCE_LIVENESS`], so a missed beat or two does not make it look gone.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+
+/// The longest a node id may be: a DNS label's length, so a hostname-shaped id always fits.
+pub const NODE_ID_MAX: usize = 63;
+
+/// Which siphon-pbx node a process is, and what that node's siphon-sip calls itself to the media engine
+/// (`server.instance_id`).
+///
+/// **The default is the constant [`NodeId::DEFAULT`], not the hostname, deliberately.** siphon-rtp
+/// scopes a controller to this identity: the calls a connection owns, and the calls a reconnecting
+/// siphon-sip may enumerate and reclaim, are the ones claimed under it. In a container the hostname is
+/// the container id, which changes every time the stack is recreated, so a hostname default would make a
+/// restarted siphon-sip a stranger to its own calls — and the upgrade that introduced it would strand
+/// every call up during that restart, since the value would move from the constant every earlier release
+/// rendered to something new. The constant keeps the rendered file byte-for-byte what it was, so a
+/// single-node deployment changes nothing. Running more than one node on one database means setting a
+/// distinct, stable id on each (`SIPHON_PBX_NODE_ID`); two nodes on the default would claim one identity.
+///
+/// ASCII letters, digits, `.`, `_` and `-`, starting with a letter or a digit, at most [`NODE_ID_MAX`]
+/// characters. That keeps it safe in siphon-sip's YAML (no `${`, no quoting) and in a log line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct NodeId(String);
+
+/// Why a node id was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NodeIdError {
+    #[error("a node id cannot be empty")]
+    Empty,
+    #[error("a node id may have at most {NODE_ID_MAX} characters")]
+    TooLong,
+    #[error(
+        "a node id may hold only ASCII letters, digits, '.', '_' and '-', and must start with a letter or a digit"
+    )]
+    Characters,
+}
+
+impl NodeId {
+    /// The id a node has when none is configured: what siphon-sip's `server.instance_id` was before node
+    /// ids existed. See the type's own documentation for why it is not the hostname.
+    pub const DEFAULT: &'static str = "siphon-pbx";
+
+    /// `text`, trimmed, if it is a usable node id.
+    pub fn parse(text: &str) -> std::result::Result<Self, NodeIdError> {
+        let text = text.trim();
+        let mut characters = text.chars();
+        let Some(first) = characters.next() else {
+            return Err(NodeIdError::Empty);
+        };
+        if text.len() > NODE_ID_MAX {
+            return Err(NodeIdError::TooLong);
+        }
+        if !first.is_ascii_alphanumeric()
+            || !characters.all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+            })
+        {
+            return Err(NodeIdError::Characters);
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The id as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for NodeId {
+    fn default() -> Self {
+        Self(Self::DEFAULT.to_owned())
+    }
+}
+
+impl TryFrom<String> for NodeId {
+    type Error = NodeIdError;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<NodeId> for String {
+    fn from(value: NodeId) -> Self {
+        value.0
+    }
+}
+
+impl std::fmt::Display for NodeId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
 
 /// A running process as the registry records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Instance {
     pub id: String,
+    /// The node it runs as. Two rows share one only while a node restarts or upgrades in place.
+    pub node_id: String,
     pub release: String,
     pub schema_version: i32,
     pub started_at: jiff::Timestamp,
     pub last_seen: jiff::Timestamp,
+    /// Whether this process holds the leader lease now, by the database's clock.
+    pub leader: bool,
 }
 
-/// This process's registration.
+/// This process's registration: its own row, and the node it registered as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     pub id: String,
+    pub node: NodeId,
 }
 
-/// Register this process.
+/// Register this process as `node`.
 pub async fn register(
     database: &Database,
+    node: &NodeId,
     release: &str,
     schema_version: i32,
 ) -> Result<Registration> {
     let connection = database.get().await?;
     let row = connection
         .query_one(
-            "INSERT INTO instances (release, schema_version) VALUES ($1, $2) RETURNING id::text",
-            &[&release, &schema_version],
+            "INSERT INTO instances (node_id, release, schema_version) VALUES ($1, $2, $3)
+             RETURNING id::text",
+            &[&node.as_str(), &release, &schema_version],
         )
         .await?;
-    Ok(Registration { id: row.get(0) })
+    Ok(Registration {
+        id: row.get(0),
+        node: node.clone(),
+    })
 }
 
 /// Refresh this process's registration. A row that is gone (removed by hand, or pruned after a
@@ -59,9 +163,15 @@ pub async fn heartbeat(
     let connection = database.get().await?;
     connection
         .execute(
-            "INSERT INTO instances (id, release, schema_version) VALUES ($1::text::uuid, $2, $3)
+            "INSERT INTO instances (id, node_id, release, schema_version)
+             VALUES ($1::text::uuid, $2, $3, $4)
              ON CONFLICT (id) DO UPDATE SET last_seen = now()",
-            &[&registration.id, &release, &schema_version],
+            &[
+                &registration.id,
+                &registration.node.as_str(),
+                &release,
+                &schema_version,
+            ],
         )
         .await?;
     connection
@@ -73,7 +183,8 @@ pub async fn heartbeat(
     Ok(())
 }
 
-/// Remove this process's registration, on a clean shutdown.
+/// Remove this process's registration, on a clean shutdown. The leader lease, when this process holds
+/// it, goes with the row, so another node takes over at its next beat rather than after the lease runs out.
 pub async fn deregister(database: &Database, registration: &Registration) -> Result<()> {
     let connection = database.get().await?;
     connection
@@ -85,15 +196,26 @@ pub async fn deregister(database: &Database, registration: &Registration) -> Res
     Ok(())
 }
 
-/// Processes seen within [`INSTANCE_LIVENESS`], oldest schema first.
-pub async fn running(database: &Database) -> Result<Vec<Instance>> {
+/// The members: every process whose heartbeat the database saw within [`INSTANCE_LIVENESS`], oldest
+/// schema first, each saying whether it holds the leader lease.
+///
+/// **The one place membership is read.** The migration guard, the System view and the metrics all ask
+/// this, so a node is a member by one rule everywhere. Both the liveness window and the lease's expiry
+/// are measured against the database's `now()`, never a node's own clock, so two nodes whose clocks
+/// disagree still agree on who is live and who leads.
+pub async fn live(database: &Database) -> Result<Vec<Instance>> {
     let connection = database.get().await?;
     let liveness = i64::try_from(INSTANCE_LIVENESS.as_secs()).unwrap_or(i64::MAX);
     let rows = connection
         .query(
-            "SELECT id::text, release, schema_version, started_at, last_seen FROM instances
-             WHERE last_seen > now() - make_interval(secs => $1::bigint::double precision)
-             ORDER BY schema_version, started_at",
+            "SELECT instances.id::text, instances.node_id, instances.release,
+                    instances.schema_version, instances.started_at, instances.last_seen,
+                    cluster_leader.instance_id IS NOT NULL
+             FROM instances
+             LEFT JOIN cluster_leader
+               ON cluster_leader.instance_id = instances.id AND cluster_leader.expires_at > now()
+             WHERE instances.last_seen > now() - make_interval(secs => $1::bigint::double precision)
+             ORDER BY instances.schema_version, instances.started_at",
             &[&liveness],
         )
         .await?;
@@ -101,11 +223,75 @@ pub async fn running(database: &Database) -> Result<Vec<Instance>> {
         .map(|row| {
             Ok(Instance {
                 id: row.get(0),
-                release: row.get(1),
-                schema_version: row.get(2),
-                started_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
-                last_seen: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
+                node_id: row.get(1),
+                release: row.get(2),
+                schema_version: row.get(3),
+                started_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
+                last_seen: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
+                leader: row.get(6),
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_node_id_is_what_siphon_sip_was_always_told() {
+        // A single-node deployment that sets nothing must render the identity every earlier release did,
+        // or the upgrade restart strands every call siphon-rtp holds under the old one.
+        assert_eq!(NodeId::default().as_str(), "siphon-pbx");
+        assert_eq!(
+            NodeId::parse(NodeId::DEFAULT).expect("the default parses"),
+            NodeId::default()
+        );
+    }
+
+    #[test]
+    fn a_node_id_is_trimmed_and_takes_hostname_shaped_names() {
+        assert_eq!(
+            NodeId::parse("  pbx-node-2 ").expect("valid").as_str(),
+            "pbx-node-2"
+        );
+        assert!(NodeId::parse("node_a.example").is_ok());
+        assert!(NodeId::parse("7f3c9a2b1d04").is_ok());
+        assert!(NodeId::parse(&"a".repeat(NODE_ID_MAX)).is_ok());
+    }
+
+    #[test]
+    fn a_node_id_that_could_not_be_written_safely_is_refused() {
+        assert_eq!(NodeId::parse("   "), Err(NodeIdError::Empty));
+        assert_eq!(
+            NodeId::parse(&"a".repeat(NODE_ID_MAX + 1)),
+            Err(NodeIdError::TooLong)
+        );
+        for bad in [
+            "-node",
+            ".node",
+            "node one",
+            "node${HOME}",
+            "nöde",
+            "node:1",
+            "a/b",
+        ] {
+            assert_eq!(
+                NodeId::parse(bad),
+                Err(NodeIdError::Characters),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_id_deserialises_through_the_same_check() {
+        let parsed: NodeId = serde_json::from_str("\"node-b\"").expect("valid");
+        assert_eq!(parsed.as_str(), "node-b");
+        assert!(serde_json::from_str::<NodeId>("\"bad id\"").is_err());
+        assert_eq!(
+            serde_json::to_string(&parsed).expect("serialise"),
+            "\"node-b\""
+        );
+    }
 }

@@ -90,6 +90,11 @@ services:
       # expose is a gauge or a counter, and a counter is not a rate, so the graphs are Prometheus
       # queries rather than a second copy of what Prometheus is for. Unset, the graphs say so.
       SIPHON_PBX_PROMETHEUS_URL: http://prometheus:9090
+      # Which siphon-pbx node this is, when more than one runs on one database: letters, digits, '.', '_'
+      # and '-'. Unset is the default node, which is what a single-node deployment wants; each node of
+      # several sets its own, the same on every restart. The telephony layer's init-telephony reads the
+      # same variable, since it is also what this node's siphon-sip calls itself to the media engine.
+      SIPHON_PBX_NODE_ID: ${SIPHON_PBX_NODE_ID:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${SIPHON_PBX_PORT:-8080}:8080"

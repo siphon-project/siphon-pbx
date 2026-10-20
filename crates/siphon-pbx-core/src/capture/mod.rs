@@ -395,57 +395,32 @@ pub async fn ensure_partitions(database: &Database, now: Timestamp) -> Result<Ve
 /// overlapping, which is a create that fails and a day of traffic with nowhere to go.
 const DAY_BEGINS: &str = " 00:00:00+00";
 
-/// This module's own number in the sweep's advisory-lock key, unrelated to the migration lock's.
-pub const SWEEP_LOCK: i64 = 0x5349_5048_434f_5054;
-
-/// The key the sweep's advisory lock is held under, as SQL, with `$1` carrying [`SWEEP_LOCK`].
-///
-/// The database's identity is mixed in so the lock is this deployment's own: a cluster may hold more
-/// than one, and one deployment's sweep has nothing to do with another's.
-pub const SWEEP_LOCK_KEY: &str =
-    "$1 # (SELECT oid::bigint FROM pg_database WHERE datname = current_database())";
-
 /// Drop the partitions whose days ended before the retention window, and the claims that pointed into
-/// them. Returns what it dropped, empty when another instance was already sweeping.
+/// them. Returns what it dropped; `None` when `leader`'s process does not hold the leader lease, in which
+/// case nothing is dropped.
 ///
 /// A partition is dropped only once **every** hour it covers is out of the window, so the window is
 /// rounded up to whole days rather than cutting a day in half: a 7-day retention keeps 7 to 8 days.
 ///
-/// One sweep at a time across the whole deployment: it takes an advisory lock and returns rather than
-/// waiting when another instance holds it, so sweeps cannot queue up behind each other.
+/// One sweep across the whole deployment, run by the leader inside [`crate::leader::hold`], so two nodes
+/// never drop at once and a node that lost the lease cannot start. The drops commit together.
 pub async fn prune(
     database: &Database,
+    leader: &crate::instances::Registration,
     retention_days: u16,
     now: Timestamp,
-) -> Result<Vec<String>> {
+) -> Result<Option<Vec<String>>> {
     let cutoff = cutoff_day(retention_days, now);
-    let connection = database.get().await?;
-    let taken: bool = connection
-        .query_one(
-            &format!("SELECT pg_try_advisory_lock({SWEEP_LOCK_KEY})"),
-            &[&SWEEP_LOCK],
-        )
-        .await?
-        .get(0);
-    if !taken {
-        return Ok(Vec::new());
-    }
-    let swept = sweep(&connection, cutoff).await;
-    // Released whether or not the sweep worked: a lock left held would stop every later sweep, and the
-    // connection goes back to the pool rather than being closed.
-    if let Err(error) = connection
-        .execute(
-            &format!("SELECT pg_advisory_unlock({SWEEP_LOCK_KEY})"),
-            &[&SWEEP_LOCK],
-        )
-        .await
-    {
-        tracing::warn!(%error, "the capture sweep's lock could not be released");
-    }
-    swept
+    let mut connection = database.get().await?;
+    let Some(transaction) = crate::leader::hold(&mut connection, leader).await? else {
+        return Ok(None);
+    };
+    let dropped = sweep(&transaction, cutoff).await?;
+    transaction.commit().await?;
+    Ok(Some(dropped))
 }
 
-async fn sweep(connection: &tokio_postgres::Client, cutoff: Date) -> Result<Vec<String>> {
+async fn sweep(connection: &tokio_postgres::Transaction<'_>, cutoff: Date) -> Result<Vec<String>> {
     let rows = connection
         .query(
             "SELECT child.relname::text

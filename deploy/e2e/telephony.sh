@@ -350,6 +350,10 @@ fi
 export SIPHON_PBX_SIP_ADDRESS="$stack_address"
 # The restart assertions observe the SDK handshake; a caller's warn-only filter hides it.
 export RUST_LOG=info
+# A node id that is not the default, so the System view step can tell the configured value reaching both
+# siphon-pbx and the siphon-sip file it renders from a default that merely agrees with itself. Every restart
+# step below runs under it too, which is what shows the media engine re-attaching by a configured identity.
+export SIPHON_PBX_NODE_ID=e2e-node-a
 # The compose files publish "<port>:<container port>"; the address with an empty port makes that
 # "<address>::<container port>", a free port on that address which Docker picks. Nothing publishes anything
 # in the host-namespace shape, so these are the published-port shape's alone.
@@ -2775,6 +2779,31 @@ jq -e '.live_calls.configured == true and .live_calls.connected == true' <<<"$pb
   fail "siphon-pbx does not report itself connected to the control plane: $pbx_system"
 jq -e '.counts.value.schema_version == .schema_version' <<<"$pbx_system" >/dev/null ||
   fail "the schema siphon-pbx expects and the one in the database disagree: $pbx_system"
+
+step "the node siphon-pbx runs as is the identity siphon-sip claims, and that node leads"
+# Read off the volume siphon-sip loads, like the admin block above: the renderer's own tests cannot show the
+# variable crossed from the compose file into init-telephony.
+rendered_server="$(compose run --rm --no-deps -T --entrypoint sh init-telephony \
+  -c 'sed -n "/^server:/,/^[a-z]/p" /siphon-sip/siphon.yaml')" ||
+  fail "siphon-sip's rendered configuration could not be read back"
+grep -qx "  instance_id: $SIPHON_PBX_NODE_ID" <<<"$rendered_server" ||
+  fail "siphon-sip is not rendered with the node id as its instance_id: $rendered_server"
+# Exactly one live process leads, and it is this node. Polled, because a siphon-pbx restarted by an earlier
+# step claims the lease at its start only if its predecessor deregistered; otherwise at its next beat.
+leader_seen=""
+for _ in $(seq 1 30); do
+  pbx_system="$(operator_call GET /operator/system/pbx)"
+  leaders="$(jq -c --arg node "$SIPHON_PBX_NODE_ID" \
+    '[.instances.value[] | select(.leader)] | {count: length, ours: ([.[] | select(.node_id == $node)] | length)}' \
+    <<<"$pbx_system")"
+  if [ "$leaders" = '{"count":1,"ours":1}' ]; then
+    leader_seen=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$leader_seen" ] ||
+  fail "this node does not hold the leader lease alone (leaders: $leaders): $pbx_system"
 
 step "siphon-sip's retained log and siphon-pbx's own both reach the console, filtered"
 sip_log="$(operator_call GET /operator/system/sip/log)"

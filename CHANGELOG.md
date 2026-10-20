@@ -8,6 +8,27 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Groundwork for running more than one siphon-pbx node on one database: node identity, membership and
+  one leader.** `SIPHON_PBX_NODE_ID` names the node (letters, digits, `.`, `_`, `-`, at most 63
+  characters, starting with a letter or digit). It is stored on the process's registry row and rendered
+  into that node's siphon-sip as `server.instance_id`, replacing the fixed value. **Unset, it defaults to
+  `siphon-pbx`, the value every earlier release rendered, deliberately not the hostname:** the media
+  engine holds and re-attaches calls by that identity, and a container's hostname changes every time it is
+  recreated, so a hostname default would have stranded every call up during the upgrade restart and after
+  every recreate. A single-node deployment changes nothing; each node of several needs its own stable id.
+  Membership is every process whose heartbeat the database saw in the last 30 seconds, and one process
+  holds a leader lease (20 seconds, renewed each 10-second heartbeat in one statement, expiry measured by
+  the database's clock). A node that stops renewing is replaced within two heartbeats; one that stops
+  cleanly hands over at the next beat. The operator console's System view lists the nodes and marks the
+  leader, and `siphon_pbx_leaders` reports how many live processes hold the lease. Migration 0063,
+  expanding.
+- **Recording and capture retention now run on the leader only, and the advisory locks they took are
+  gone.** Each sweep runs inside a transaction that re-reads the lease and locks it, so a node that lost
+  the lease cannot start one and a takeover waits for one in progress. A node that does not lead asks
+  again at its next heartbeat, so a new leader sweeps within a beat instead of hours later. Clearing
+  abandoned engine recordings off the recordings volume, and creating capture partitions, stay on every
+  node: each node has its own volume and writes its own captures. Running two nodes end to end is not yet
+  tested; registrations, calls, trunks and ringing are not yet node-aware.
 - **Call pickup: a phone can take a call ringing on somebody else's desk.** A new **Pick up** block,
   reached in practice by a feature code: `*8` takes whichever call has been ringing longest anywhere in
   the organisation, and `*8201` takes the call ringing at 201 — the form a desk phone's busy-lamp pickup

@@ -225,6 +225,16 @@ pub struct Config {
     /// it is by default, no call is treated as one an S-CSCF handed over, whatever headers it carries.
     #[serde(default)]
     pub isc: IscConfig,
+    /// Which siphon-pbx node this process is, when more than one runs on one database. Recorded on the
+    /// process's registry row, shown in the System view, and rendered into its siphon-sip as
+    /// `server.instance_id` by `init-telephony`, which reads it from this same configuration.
+    ///
+    /// Defaults to [`crate::instances::NodeId::DEFAULT`], the identity every release before node ids
+    /// rendered, so a single-node deployment that sets nothing keeps the calls the media engine holds for it
+    /// across the upgrade. Each node of a multi-node deployment sets its own, stable across restarts; see
+    /// [`crate::instances::NodeId`] for why a hostname is the wrong default in a container.
+    #[serde(default)]
+    pub node_id: crate::instances::NodeId,
 }
 
 /// siphon-pbx as an IMS application server: who may hand it calls on ISC, and what a call for a served
@@ -390,6 +400,7 @@ impl Default for Config {
             media_metrics_url: None,
             prometheus_url: None,
             isc: IscConfig::default(),
+            node_id: crate::instances::NodeId::default(),
         }
     }
 }
@@ -460,6 +471,9 @@ pub mod environment {
     pub const ISC_UNKNOWN_SERVED_USER: &str = "SIPHON_PBX_ISC_UNKNOWN_SERVED_USER";
     /// The host phones, trunks and the S-CSCF reach this machine at. See `IscConfig::sip_address`.
     pub const SIP_ADDRESS: &str = "SIPHON_PBX_SIP_ADDRESS";
+    /// This process's node id. Blank is unset, so a compose variable passed through empty takes the
+    /// default. See `Config::node_id`.
+    pub const NODE_ID: &str = "SIPHON_PBX_NODE_ID";
 }
 
 impl Config {
@@ -588,6 +602,14 @@ impl Config {
                     variable: environment::ISC_UNKNOWN_SERVED_USER,
                     reason: format!("{policy:?} is neither reject nor continue"),
                 })?;
+        }
+        if let Some(node) = lookup(environment::NODE_ID).filter(|node| !node.trim().is_empty()) {
+            config.node_id = crate::instances::NodeId::parse(&node).map_err(|error| {
+                ConfigError::Environment {
+                    variable: environment::NODE_ID,
+                    reason: error.to_string(),
+                }
+            })?;
         }
         config.control = control_from(
             config.control.take(),
@@ -939,6 +961,29 @@ mod tests {
             "metrics are off unless an address is given"
         );
         assert_eq!(config.base_url(), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn a_node_is_the_default_one_until_the_environment_names_another() {
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(unset.node_id.as_str(), crate::instances::NodeId::DEFAULT);
+        // Compose passes an unset variable through as an empty string, which must mean the same thing.
+        let blank =
+            Config::load(None, environment(&[(environment::NODE_ID, "  ")])).expect("blank");
+        assert_eq!(blank.node_id.as_str(), crate::instances::NodeId::DEFAULT);
+        let named = Config::load(None, environment(&[(environment::NODE_ID, "pbx-node-2")]))
+            .expect("named");
+        assert_eq!(named.node_id.as_str(), "pbx-node-2");
+    }
+
+    #[test]
+    fn a_node_id_that_cannot_be_rendered_safely_is_refused_by_its_variable() {
+        let message = match Config::load(None, environment(&[(environment::NODE_ID, "node ${X}")]))
+        {
+            Err(error @ ConfigError::Environment { .. }) => error.to_string(),
+            other => panic!("expected an environment error, got {other:?}"),
+        };
+        assert!(message.contains(environment::NODE_ID), "{message}");
     }
 
     #[test]

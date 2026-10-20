@@ -67,7 +67,8 @@ use siphon_pbx_core::wav;
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
     AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
-    base64url, directory, instances, password, prompts, queues, sessions, sip_credentials, totp,
+    base64url, directory, instances, leader, password, prompts, queues, sessions, sip_credentials,
+    totp,
 };
 use siphon_pbx_flow::directory::{Directory, ExtensionState};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -566,9 +567,7 @@ async fn second_factors_wait_for_older_releases_to_stop_and_older_releases_refus
     migrate(&mut connection, before)
         .await
         .expect("the older release migrates");
-    let old = instances::register(&test.database, "0.1.0", known_before)
-        .await
-        .expect("register");
+    let old = register_as_an_older_release(&test.database, "0.1.0", known_before).await;
 
     let blocked = migrate(&mut connection, with)
         .await
@@ -614,9 +613,14 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     // A release from before the next migrations, still running: it knows this release's schema and
     // nothing later.
     let current = latest_version();
-    let old = instances::register(&test.database, "0.1.0", current)
-        .await
-        .expect("register");
+    let old = instances::register(
+        &test.database,
+        &instances::NodeId::default(),
+        "0.1.0",
+        current,
+    )
+    .await
+    .expect("register");
     let mut connection = test.database.get().await.expect("connection");
 
     // Two migrations after the ones this release ships: one that only adds, and so keeps the
@@ -655,7 +659,7 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
             .to_string()
             .contains(&format!("release 0.1.0 (schema {current})"))
     );
-    let running = instances::running(&test.database).await.expect("running");
+    let running = instances::live(&test.database).await.expect("running");
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].release, "0.1.0");
 
@@ -667,6 +671,350 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
         .expect("nothing in the way any more");
     assert_eq!(report.applied, vec![next + 1]);
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// Register a process the way a release from before node ids did: its row names no node, so this works
+/// against a schema older than the one that added the column, where `instances::register` cannot.
+async fn register_as_an_older_release(
+    database: &siphon_pbx_core::db::Database,
+    release: &str,
+    schema_version: i32,
+) -> instances::Registration {
+    let connection = database.get().await.expect("connection");
+    let row = connection
+        .query_one(
+            "INSERT INTO instances (release, schema_version) VALUES ($1, $2) RETURNING id::text",
+            &[&release, &schema_version],
+        )
+        .await
+        .expect("register as an older release");
+    instances::Registration {
+        id: row.get(0),
+        node: instances::NodeId::default(),
+    }
+}
+
+/// A process registered as `node` on `database`, as the binary registers one.
+async fn node(database: &siphon_pbx_core::db::Database, node: &str) -> instances::Registration {
+    instances::register(
+        database,
+        &instances::NodeId::parse(node).expect("node id"),
+        "test",
+        latest_version(),
+    )
+    .await
+    .expect("register")
+}
+
+/// A process alone on its database, holding the leader lease as such a process does from its first beat.
+async fn leading(database: &siphon_pbx_core::db::Database) -> instances::Registration {
+    let registration = node(database, "pbx-node-a").await;
+    assert_eq!(
+        leader::claim(database, &registration, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::Held,
+        "a node alone on its database leads"
+    );
+    registration
+}
+
+#[tokio::test]
+async fn two_nodes_on_one_database_are_both_live_under_their_own_ids_and_exactly_one_leads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let first = node(database, "pbx-node-a").await;
+    let second = node(database, "pbx-node-b").await;
+    // Both beat; both try for the lease, as each does every heartbeat.
+    let claims = [
+        leader::claim(database, &first, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::claim(database, &second, leader::LEASE)
+            .await
+            .expect("claim"),
+    ];
+    assert_eq!(claims, [leader::Lease::Held, leader::Lease::HeldElsewhere]);
+    // Renewing is idempotent for the holder and still refused to the other.
+    assert_eq!(
+        leader::claim(database, &first, leader::LEASE)
+            .await
+            .expect("renew"),
+        leader::Lease::Held
+    );
+    assert_eq!(
+        leader::claim(database, &second, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::HeldElsewhere
+    );
+
+    let live = instances::live(database).await.expect("live");
+    let mut nodes: Vec<&str> = live
+        .iter()
+        .map(|instance| instance.node_id.as_str())
+        .collect();
+    nodes.sort_unstable();
+    assert_eq!(
+        nodes,
+        ["pbx-node-a", "pbx-node-b"],
+        "both are members, each by its own id"
+    );
+    let leaders: Vec<&str> = live
+        .iter()
+        .filter(|instance| instance.leader)
+        .map(|instance| instance.id.as_str())
+        .collect();
+    assert_eq!(
+        leaders,
+        [first.id.as_str()],
+        "exactly one leads, and it is the first to claim"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_whose_heartbeat_stopped_is_no_longer_a_member() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let stalled = node(database, "pbx-node-a").await;
+    let beating = node(database, "pbx-node-b").await;
+    // The window is the database's clock against the row's last beat, so age the row rather than wait.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '31 seconds' WHERE id = $1::text::uuid",
+            &[&stalled.id],
+        )
+        .await
+        .expect("age the stalled node");
+    let live = instances::live(database).await.expect("live");
+    let ids: Vec<&str> = live.iter().map(|instance| instance.id.as_str()).collect();
+    // The positive control is the other node, which is still listed by the same query.
+    assert_eq!(ids, [beating.id.as_str()]);
+    // A beat puts it back.
+    instances::heartbeat(database, &stalled, "test", latest_version())
+        .await
+        .expect("beat");
+    assert_eq!(instances::live(database).await.expect("live").len(), 2);
+    test.finish().await.expect("cleanup");
+}
+
+/// A heartbeat short enough that a takeover is measured in a second rather than in half a minute, with a
+/// lease of two of them, the same proportion `leader::LEASE` has to `instances::HEARTBEAT_EVERY`.
+const TEST_BEAT: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[tokio::test]
+async fn a_leader_that_stops_renewing_is_replaced_within_two_heartbeats_and_not_before_its_lease_ends()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let lease = TEST_BEAT * 2;
+    assert_eq!(
+        leader::LEASE.as_millis() / siphon_pbx_core::instances::HEARTBEAT_EVERY.as_millis(),
+        lease.as_millis() / TEST_BEAT.as_millis(),
+        "the test keeps the real lease-to-beat proportion"
+    );
+    let first = node(database, "pbx-node-a").await;
+    let second = node(database, "pbx-node-b").await;
+    assert_eq!(
+        leader::claim(database, &first, lease).await.expect("claim"),
+        leader::Lease::Held
+    );
+    // The first node stops here: it never beats again. The second beats on its own schedule.
+    let mut beats = 0;
+    let took_over_at = loop {
+        tokio::time::sleep(TEST_BEAT).await;
+        beats += 1;
+        match leader::claim(database, &second, lease)
+            .await
+            .expect("claim")
+        {
+            leader::Lease::Held => break beats,
+            leader::Lease::HeldElsewhere => {}
+            leader::Lease::Busy => panic!("nothing holds the lease row"),
+        }
+        assert!(beats < 10, "the second node never took over");
+    };
+    // Not on the first beat, when the stopped leader's lease is still good: a takeover before the lease
+    // ends would let two nodes lead at once.
+    assert!(
+        took_over_at >= 2,
+        "taken over at beat {took_over_at}, before the lease ran out"
+    );
+    // And by the third, which is two beats after the first renewal the stopped leader missed.
+    assert!(took_over_at <= 3, "taken over only at beat {took_over_at}");
+    // The stopped node, back at last, finds it has lost the lease rather than taking it back.
+    assert_eq!(
+        leader::claim(database, &first, lease).await.expect("claim"),
+        leader::Lease::HeldElsewhere
+    );
+    let leaders: Vec<String> = instances::live(database)
+        .await
+        .expect("live")
+        .into_iter()
+        .filter(|instance| instance.leader)
+        .map(|instance| instance.id)
+        .collect();
+    assert_eq!(leaders, std::slice::from_ref(&second.id));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_leader_that_stops_cleanly_hands_over_at_the_next_beat_rather_than_after_its_lease() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let first = leading(database).await;
+    let second = node(database, "pbx-node-b").await;
+    assert_eq!(
+        leader::claim(database, &second, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::HeldElsewhere,
+        "the control: while the leader runs, its lease is its own"
+    );
+    instances::deregister(database, &first).await.expect("stop");
+    // Twenty seconds of lease were left, and none of it has to run out.
+    assert_eq!(
+        leader::claim(database, &second, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::Held
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_lost_the_lease_cannot_start_leader_only_work() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let lease = TEST_BEAT;
+    let first = node(database, "pbx-node-a").await;
+    let second = node(database, "pbx-node-b").await;
+    assert_eq!(
+        leader::claim(database, &first, lease).await.expect("claim"),
+        leader::Lease::Held
+    );
+    {
+        let mut connection = database.get().await.expect("connection");
+        assert!(
+            leader::hold(&mut connection, &first)
+                .await
+                .expect("hold")
+                .is_some(),
+            "the control: while its lease is good, the leader may work"
+        );
+    }
+    tokio::time::sleep(lease + std::time::Duration::from_millis(200)).await;
+    // Expired and not yet taken: the first node has not renewed, so it is not the leader any more, whatever
+    // it last believed.
+    {
+        let mut connection = database.get().await.expect("connection");
+        assert!(
+            leader::hold(&mut connection, &first)
+                .await
+                .expect("hold")
+                .is_none(),
+            "a lease past its expiry by the database's clock lets no work start"
+        );
+    }
+    assert_eq!(
+        leader::claim(database, &second, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::Held
+    );
+    let mut connection = database.get().await.expect("connection");
+    assert!(
+        leader::hold(&mut connection, &first)
+            .await
+            .expect("hold")
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_takeover_waits_for_the_leader_only_work_in_progress() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let lease = TEST_BEAT;
+    let first = node(database, "pbx-node-a").await;
+    let second = node(database, "pbx-node-b").await;
+    assert_eq!(
+        leader::claim(database, &first, lease).await.expect("claim"),
+        leader::Lease::Held
+    );
+    let mut working = database.get().await.expect("connection");
+    let work = leader::hold(&mut working, &first)
+        .await
+        .expect("hold")
+        .expect("the leader may work");
+    // The lease runs out while the work is still going.
+    tokio::time::sleep(lease + std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        leader::claim(database, &second, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::Busy,
+        "the lease has run out, but the work under it has not finished, so nobody else may lead yet"
+    );
+    work.commit().await.expect("the work finishes");
+    drop(working);
+    assert_eq!(
+        leader::claim(database, &second, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::Held,
+        "the positive control: once the work is done the expired lease is taken"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_sweep_runs_once_across_two_nodes_and_still_runs_on_one() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let first = leading(database).await;
+    let second = node(database, "pbx-node-b").await;
+    let call = a_finished_call(database, &tenant, "b2b-two-node-sweep@invalid").await;
+    call_recordings::store(
+        database,
+        &tenant,
+        &call,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "two-node-part",
+            audio: &wav(1_000),
+        },
+    )
+    .await
+    .expect("store");
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48);
+    // Both nodes sweep at the same moment, as their schedules will sometimes have them do.
+    let (on_first, on_second) = tokio::join!(
+        call_recordings::prune(database, &first, 1, later),
+        call_recordings::prune(database, &second, 1, later),
+    );
+    assert_eq!(on_first.expect("sweep"), Some(1), "the leader sweeps");
+    assert_eq!(on_second.expect("sweep"), None, "the other node does not");
+    // The capture sweep is held to the same lease.
+    assert!(
+        capture::prune(database, &second, 1, later)
+            .await
+            .expect("prune")
+            .is_none()
+    );
+    assert!(
+        capture::prune(database, &first, 1, later)
+            .await
+            .expect("prune")
+            .is_some()
+    );
     test.finish().await.expect("cleanup");
 }
 
@@ -1364,13 +1712,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
     // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
     // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, the
-    // language an invite was issued in, the token and trunk of a call placed through the API, and the second
-    // thing a feature code may do. No mailbox reads any of them.
+    // language an invite was issued in, the token and trunk of a call placed through the API, the second
+    // thing a feature code may do, and the node each process runs as with the leader lease. No mailbox reads
+    // any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
         ]
     );
     drop(connection);
@@ -3422,13 +3771,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
         // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
         // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
-        // the language an invite was issued in, the token and trunk of a call placed through the API, and the
-        // second thing a feature code may do, none of which a capture reads.
+        // the language an invite was issued in, the token and trunk of a call placed through the API, the
+        // second thing a feature code may do, and the node each process runs as with the leader lease, none of
+        // which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
             ]
         );
     }
@@ -3486,6 +3836,7 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
     capture::ensure_partitions(database, now)
         .await
         .expect("partitions");
+    let sweeper = leading(database).await;
 
     // A packet on each of the days around the seven-day boundary, plus one in a month partitioned the
     // way a release before the grain changed would have.
@@ -3626,7 +3977,10 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
 
     // Seven days back from the 27th cuts at the 20th. The 20th's own partition runs to the 21st, so it
     // is not yet wholly past the window and stays: the window is rounded up, never down.
-    let mut dropped = capture::prune(database, 7, now).await.expect("prune");
+    let mut dropped = capture::prune(database, &sweeper, 7, now)
+        .await
+        .expect("prune")
+        .expect("the leader sweeps");
     dropped.sort();
     assert_eq!(
         dropped,
@@ -3655,40 +4009,28 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
         "the boundary day is kept and the day before it is gone"
     );
 
-    // Running again changes nothing, and running it twice at once does not drop anything twice: the
-    // second sweep finds the lock held and returns rather than queueing behind the first.
-    let again = capture::prune(database, 7, now).await.expect("prune");
+    // Running again changes nothing, and a node that does not lead drops nothing even with everything
+    // past the window: the lease, not a lock taken per sweep, is what keeps two nodes from both sweeping.
+    let again = capture::prune(database, &sweeper, 7, now)
+        .await
+        .expect("prune")
+        .expect("the leader sweeps");
     assert!(again.is_empty(), "there is nothing left past the window");
-    let concurrent = database.get().await.expect("connection");
-    let held: bool = concurrent
-        .query_one(
-            &format!("SELECT pg_try_advisory_lock({})", capture::SWEEP_LOCK_KEY),
-            &[&capture::SWEEP_LOCK],
-        )
-        .await
-        .expect("take the sweep's lock")
-        .get(0);
-    assert!(held, "nothing else holds the sweep's lock");
-    assert!(
-        capture::prune(database, 1, now)
+    let follower = node(database, "pbx-node-b").await;
+    assert_eq!(
+        capture::prune(database, &follower, 1, now)
             .await
-            .expect("prune")
-            .is_empty(),
-        "a sweep that cannot take the lock drops nothing, even with everything past the window"
+            .expect("prune"),
+        None,
+        "a sweep on a node that does not lead drops nothing, even with everything past the window"
     );
-    concurrent
-        .execute(
-            &format!("SELECT pg_advisory_unlock({})", capture::SWEEP_LOCK_KEY),
-            &[&capture::SWEEP_LOCK],
-        )
-        .await
-        .expect("release");
     assert!(
-        !capture::prune(database, 1, now)
+        !capture::prune(database, &sweeper, 1, now)
             .await
             .expect("prune")
+            .expect("the leader sweeps")
             .is_empty(),
-        "once the lock is free the sweep runs again"
+        "the positive control: the leader's sweep with the same window drops what is past it"
     );
     test.finish().await.expect("cleanup");
 }
@@ -7016,9 +7358,11 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
     let long_after = now
         .checked_add(jiff::SignedDuration::from_hours(24 * 120))
         .expect("in range");
-    capture::prune(database, 30, long_after)
+    let sweeper = leading(database).await;
+    capture::prune(database, &sweeper, 30, long_after)
         .await
-        .expect("prune");
+        .expect("prune")
+        .expect("the leader sweeps");
     assert!(
         capture::claim(database, &other, ours, long_after)
             .await
@@ -16325,10 +16669,11 @@ async fn the_sweep_deletes_recordings_past_the_window_and_keeps_the_rest() {
             .expect("age the old part");
     }
 
-    let swept = call_recordings::prune(database, 30, jiff::Timestamp::now())
+    let sweeper = leading(database).await;
+    let swept = call_recordings::prune(database, &sweeper, 30, jiff::Timestamp::now())
         .await
         .expect("sweep");
-    assert_eq!(swept, 1, "exactly the part past the window");
+    assert_eq!(swept, Some(1), "exactly the part past the window");
     assert!(
         call_recordings::parts(database, &viewer, &old_call)
             .await
@@ -16347,22 +16692,23 @@ async fn the_sweep_deletes_recordings_past_the_window_and_keeps_the_rest() {
 
     // Running it again deletes nothing, so the sweep is not quietly eating a day's worth each pass.
     assert_eq!(
-        call_recordings::prune(database, 30, jiff::Timestamp::now())
+        call_recordings::prune(database, &sweeper, 30, jiff::Timestamp::now())
             .await
             .expect("sweep again"),
-        0
+        Some(0)
     );
     // And a window short enough to cover the fresh one does take it, which proves the cutoff is read
     // rather than the age being compared against something fixed.
     assert_eq!(
         call_recordings::prune(
             database,
+            &sweeper,
             1,
             jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48)
         )
         .await
         .expect("sweep with a short window"),
-        1
+        Some(1)
     );
 
     assert!(
