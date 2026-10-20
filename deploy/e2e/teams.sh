@@ -259,7 +259,28 @@ chmod 644 "$work/teams/"* "$work/fake/"*
 
 step "starting the telephony stack as a Teams SBC: $base on port $teams_port, Microsoft at $microsoft_address"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
-compose pull --ignore-buildable --quiet-pull 2>/dev/null || true
+# Pulling is its own step with its own exit status, as in telephony.sh, and not quiet: a pull that failed
+# unseen used to surface only as a confusing `No such image` when the stack started. A pull can still fail
+# for an image that is already here (the registry unreachable for a digest this machine holds), so a failed
+# pull is checked image by image rather than swallowed: carrying on only if every image the stack does not
+# build is present, and naming the ones that are not.
+if ! compose pull --ignore-buildable; then
+  # Read before checking, so a configuration that cannot be read fails here rather than reading as "no
+  # images to check".
+  pulled_images="$(compose config --format json | python3 -c '
+import json, sys
+for service in json.load(sys.stdin)["services"].values():
+    if "build" not in service and service.get("image"):
+        print(service["image"])
+')" || fail "the pull failed, and the stack's images could not be read to see which are missing"
+  [ -n "$pulled_images" ] || fail "the pull failed, and the stack names no image to check"
+  missing=()
+  while IFS= read -r image; do
+    docker image inspect "$image" >/dev/null 2>&1 || missing+=("$image")
+  done <<<"$pulled_images"
+  [ "${#missing[@]}" -eq 0 ] || fail "could not pull the stack's images, and these are not here: ${missing[*]}"
+  echo "the pull failed, but every image the stack does not build is already here; carrying on"
+fi
 compose up --detach --build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
 published="$(compose port telephony-net 8080)"
