@@ -24,6 +24,7 @@ pub mod presence;
 pub mod prompts;
 pub mod queues;
 pub mod recordings;
+pub mod registration_sync;
 pub mod resolve;
 pub mod ringing;
 pub mod supervisor;

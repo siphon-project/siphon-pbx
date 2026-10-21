@@ -8,7 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use siphon_control_client::{AppEventStream, Call, ClientConfig, ControlError, SipClient};
+use siphon_control_client::proto::sip::SipEvent;
+use siphon_control_client::{AppEvent, Call, ClientConfig, ControlError, SipClient};
 use siphon_pbx_core::live_calls::{CallOutcome, LiveCalls};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -19,6 +20,7 @@ use crate::incoming;
 use crate::live::{LiveCall, pump_events};
 use crate::originate::{ControlSlot, Originator, Reattachments};
 use crate::presence::Presence;
+use crate::registration_sync::{self, Change, RegistrationRail, RegistrationStore};
 
 /// How long the first retry waits.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -57,12 +59,14 @@ pub struct Placing {
     pub originator: Originator,
 }
 
-/// Keep the control plane connected and run every handed-over call, until `shutdown` turns true.
+/// Keep the control plane connected and run every handed-over call, until `shutdown` turns true. While
+/// it is connected, this node's registration state is kept in step with its siphon-sip in `registrations`.
 pub async fn supervise(
     settings: Settings,
     services: Services,
     live: Arc<LiveCalls>,
     placing: Placing,
+    registrations: Arc<dyn RegistrationStore>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     live.set_configured();
@@ -102,14 +106,27 @@ pub async fn supervise(
         let probe = tokio::spawn(probe(Arc::clone(&client), Arc::clone(&live)));
         // The application-level events this app subscribed to, which concern the deployment rather than
         // any one call and so reach no call's stream. Attached before `run()` drives the connection, and
-        // on its own stream rather than the call handler's: taking the generic event sink would replace
-        // the facade's own router and silently stop every call.
+        // through the app event handler rather than the call handler's: taking the generic event sink
+        // would replace the facade's own router and silently stop every call.
         //
-        // Pumped in a task of its own, aborted with the connection like the probe, because handling one
-        // is an HTTP push to siphon-sip and must not sit in the loop that accepts calls.
+        // There is one app event handler, so it sorts each event onto the channel of the task that
+        // follows its class. Each task runs on its own, aborted with the connection like the probe:
+        // handling a dialog state is an HTTP push to siphon-sip and handling a registration is a database
+        // write, and neither may sit in the loop that accepts calls, nor wait on the other.
+        let (dialog_states, dialog_receiver) = mpsc::unbounded_channel();
+        let (registration_changes, registration_receiver) = mpsc::unbounded_channel();
+        client.set_app_event_handler(move |event| {
+            route_app_event(event, &dialog_states, &registration_changes);
+        });
         let lamps = tokio::spawn(watch_dialog_state(
-            client.app_events(),
+            dialog_receiver,
             services.presence.clone(),
+        ));
+        // The whole state is read as the task starts, which is this connection's first read.
+        let following = tokio::spawn(registration_sync::follow(
+            Arc::clone(&client) as Arc<dyn RegistrationRail>,
+            Arc::clone(&registrations),
+            registration_receiver,
         ));
 
         let finished = {
@@ -146,6 +163,7 @@ pub async fn supervise(
         placing.slot.set(None);
         probe.abort();
         lamps.abort();
+        following.abort();
         live.set_connected(false);
         if let Err(error) = finished {
             live.connect_failed();
@@ -172,6 +190,32 @@ pub async fn supervise(
     live.set_connected(false);
 }
 
+/// Hand one application-level event to the task that follows its class. A class nothing here follows is
+/// left alone: `events` decides which arrive, and a release of siphon-sip may publish one this release
+/// does not read. A task that has stopped (one that has nothing to do on this deployment) is not an error.
+fn route_app_event(
+    event: AppEvent,
+    dialog_states: &mpsc::UnboundedSender<AppEvent>,
+    registration_changes: &mpsc::UnboundedSender<Change>,
+) {
+    match event.kind {
+        SipEvent::DialogStateChanged => {
+            let _ = dialog_states.send(event);
+        }
+        SipEvent::RegistrationChanged | SipEvent::RegistrantChanged => match Change::of(&event) {
+            Some(change) => {
+                let _ = registration_changes.send(change);
+            }
+            // Not one this release can read, so it cannot be applied; the next one that can is out of
+            // order with it and reads the whole state again, which is what puts this right.
+            None => {
+                tracing::warn!(event = %event.frame.event, "a registration event could not be read")
+            }
+        },
+        _ => {}
+    }
+}
+
 /// Forward every reported dialog state to the phones watching that extension, until the connection ends.
 ///
 /// Each one is handled in order rather than spawned per event: they are the states of one deployment's
@@ -182,13 +226,13 @@ pub async fn supervise(
 /// Events this app did not subscribe to, and ones it has no use for, are ignored here rather than
 /// refused: `events` is what decides which arrive, and a release of siphon-sip may publish a class this
 /// one does not read.
-async fn watch_dialog_state(mut events: AppEventStream, presence: Presence) {
+async fn watch_dialog_state(mut events: mpsc::UnboundedReceiver<AppEvent>, presence: Presence) {
     if !presence.serves_lamps() {
         // Nothing can be pushed, so nothing is worth draining for. The subscriptions that would have
         // been told cannot be accepted on this deployment either.
         return;
     }
-    while let Some(event) = events.next().await {
+    while let Some(event) = events.recv().await {
         if let Some(payload) = event.dialog_state() {
             presence.dialog_state_changed(payload).await;
         }
@@ -332,6 +376,80 @@ mod tests {
             "a dropped call was counted as a response: {:?}",
             snapshot.responses
         );
+    }
+
+    /// An application-level event as the client hands it over: a frame with no channel, read by name.
+    fn app_event(name: &str, payload: serde_json::Value) -> AppEvent {
+        let mut frame = siphon_control_client::proto::EventFrame::new(
+            name, "unused", "pbx", "unused", "unused", payload,
+        );
+        frame.channel = None;
+        frame.call_id = None;
+        frame.sip_call_id = None;
+        AppEvent {
+            kind: frame.sip_kind(),
+            payload: frame.payload.clone(),
+            frame,
+        }
+    }
+
+    /// Each class reaches the task that follows it, read from the event names siphon-sip puts on the wire:
+    /// a phone's and a trunk's registration change to the registration task, typed, and a dialog state to
+    /// the lamps; a class nothing here follows reaches neither.
+    #[test]
+    fn each_application_event_reaches_the_task_that_follows_its_class() {
+        let (dialog_states, mut dialogs) = mpsc::unbounded_channel();
+        let (registration_changes, mut changes) = mpsc::unbounded_channel();
+        let route = |event| route_app_event(event, &dialog_states, &registration_changes);
+        route(app_event(
+            "RegistrationChanged",
+            serde_json::json!({
+                "seq": 4, "instance_epoch": "3c1f8a52-6e0d-4b7a-9f21-0d5e8c4b7a10",
+                "aor": "sip:201@office.test", "event": "registered",
+                "contacts": [{"uri": "sip:201@192.0.2.20", "expires": 600, "q": 1.0,
+                              "received": "sip:192.0.2.20:5061;transport=tls"}],
+            }),
+        ));
+        route(app_event(
+            "RegistrantChanged",
+            serde_json::json!({
+                "seq": 2, "instance_epoch": null, "aor": "sip:office@carrier.example.test",
+                "event": "failed", "registrar": "sip:carrier.example.test", "state": "failed",
+                "expires_in": 0, "failure_count": 1, "status_code": 403,
+            }),
+        ));
+        route(app_event(
+            "DialogStateChanged",
+            serde_json::json!({
+                "aor": "sip:201@office.test", "state": "confirmed", "direction": "recipient",
+                "leg_id": "leg-1", "call_id": "b1@host",
+            }),
+        ));
+        route(app_event("SomethingNew", serde_json::json!({})));
+
+        match changes.try_recv() {
+            Ok(Change::Phone(payload)) => {
+                assert_eq!(payload.seq, Some(4));
+                assert_eq!(
+                    payload.contacts[0].received.as_deref(),
+                    Some("sip:192.0.2.20:5061;transport=tls")
+                );
+            }
+            other => panic!("the phone's change did not reach the registration task: {other:?}"),
+        }
+        match changes.try_recv() {
+            Ok(Change::Trunk(payload)) => assert_eq!(payload.registration.status_code, Some(403)),
+            other => panic!("the trunk's change did not reach the registration task: {other:?}"),
+        }
+        assert!(
+            changes.try_recv().is_err(),
+            "only the two registration changes"
+        );
+        let dialog = dialogs
+            .try_recv()
+            .expect("the dialog state reaches the lamps");
+        assert!(dialog.dialog_state().is_some());
+        assert!(dialogs.try_recv().is_err(), "only the one dialog state");
     }
 
     #[test]

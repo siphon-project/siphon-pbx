@@ -1,32 +1,46 @@
 //! Live SIP registration state: which extensions' phones are registered right now, and whether each
 //! registering trunk's outbound registration to its carrier is up.
 //!
-//! siphon-sip's registrar is the authority. Its REGISTER script pushes every change here over the
-//! http extension (`deploy/siphon-sip/pbx_register.py` → the ingest routes in `siphon-pbx-api`),
-//! because the control plane does not surface registrations to a control app yet (upstream P5). What
-//! is stored is live, not configuration: an extension counts as registered only while one of its
-//! bindings has not lapsed (`expires_at > now()`), and the tables drain as bindings expire or
-//! deregister. Reads filter on expiry and [`prune`] removes what has lapsed.
+//! siphon-sip's registrar is the authority, and every node has a siphon-sip of its own. A node reads its
+//! siphon-sip's state over the control plane (siphon-pbx-control's `registration_sync`): the whole state
+//! whenever it connects, with [`replace_extensions`] and [`replace_trunks`], then each change as it is
+//! reported, with [`record_extension`] and [`record_trunk`]. So every row names the node that wrote it,
+//! and a node only ever replaces its own rows: two nodes on one database cannot overwrite each other.
+//!
+//! What is stored is live, not configuration. An extension counts as registered only while one of its
+//! bindings has not lapsed (`expires_at > now()`) and the node holding it is a member
+//! ([`crate::instances::live_nodes`]): a node that stopped beating stops counting at once, without
+//! anything having to delete what it wrote. [`prune`] removes what has lapsed and what a node that is gone
+//! for good left behind.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::db::Database;
 use crate::error::Result;
 use crate::hostnames::Hostname;
+use crate::instances::{self, NodeId};
 use crate::{TenantId, TrunkId, time};
 
-/// One contact binding a phone offered in its REGISTER, as siphon-sip's registrar holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One contact binding a phone holds at siphon-sip's registrar.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     /// The Contact URI the phone bound.
     pub contact: String,
-    /// Where the REGISTER really came from, as the registrar recorded it (a SIP URI), if known.
-    #[serde(default)]
+    /// Where the REGISTER really came from, as the registrar recorded it
+    /// (`sip:<ip>:<port>;transport=<proto>`), if known. This, not the Contact, is what an INVITE from the
+    /// same phone comes from.
     pub source: Option<String>,
     /// Seconds until the binding lapses unless the phone refreshes it.
     pub expires_secs: i64,
+}
+
+/// One address-of-record and every binding it holds now, as the registrar keys it (its port included,
+/// so a ring dials exactly what the registrar will match). No bindings means it has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AorBindings {
+    pub aor: String,
+    pub bindings: Vec<Binding>,
 }
 
 /// An extension whose phone is registered, with its live bindings.
@@ -44,6 +58,8 @@ pub struct RegisteredContact {
     pub contact: String,
     pub source: Option<String>,
     pub expires_at: jiff::Timestamp,
+    /// The node whose siphon-sip holds the binding.
+    pub node: String,
 }
 
 /// The state siphon-sip last reported for a trunk's outbound registration.
@@ -56,13 +72,28 @@ pub enum TrunkState {
 }
 
 impl TrunkState {
-    /// The state an outbound-registration event of this type leaves the trunk in. siphon-sip reports
-    /// `registered`, `refreshed`, `failed` and `deregistered`; a refresh keeps it registered.
-    pub fn from_event(event: &str) -> Option<Self> {
+    /// The state a reported change leaves the trunk in. siphon-sip reports `registered`, `refreshed`,
+    /// `failed` and `deregistered`, and a refresh keeps it registered. A `snapshot` names no change, only
+    /// that the state is being re-reported, so what it is comes from `state`, as [`Self::from_state`]
+    /// reads it. `None` when there is nothing settled to store.
+    pub fn from_event(event: &str, state: Option<&str>) -> Option<Self> {
         match event {
             "registered" | "refreshed" => Some(Self::Registered),
             "failed" => Some(Self::Failed),
             "deregistered" => Some(Self::Deregistered),
+            "snapshot" => state.and_then(Self::from_state),
+            _ => None,
+        }
+    }
+
+    /// The state an outbound registration's current state stands for. `registering` and `challenging`
+    /// are an attempt in flight, and an absent state an entry already removed: the change either ends in
+    /// is reported as a change of its own, so neither is read as anything now.
+    pub fn from_state(state: &str) -> Option<Self> {
+        match state {
+            "registered" => Some(Self::Registered),
+            "failed" => Some(Self::Failed),
+            "unregistered" => Some(Self::Deregistered),
             _ => None,
         }
     }
@@ -76,10 +107,26 @@ impl TrunkState {
     }
 }
 
-/// A trunk's outbound registration state.
+/// What siphon-sip reported about one outbound registration, by its AoR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrunkReport {
+    /// The registration's AoR, which names the trunk by its username and carrier host.
+    pub aor: String,
+    /// The settled state it is in, or `None` while an attempt is in flight.
+    pub state: Option<TrunkState>,
+    /// Seconds left on the binding the carrier granted.
+    pub expires_secs: i64,
+    pub failure_count: i32,
+    /// The last failed attempt's SIP status.
+    pub status_code: Option<i32>,
+}
+
+/// A trunk's outbound registration state, as one node's siphon-sip reported it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrunkRegistration {
     pub trunk_id: TrunkId,
+    /// The node whose siphon-sip registers the trunk.
+    pub node: String,
     pub state: TrunkState,
     /// When the registration lapses unless refreshed, while it is registered.
     pub expires_at: Option<jiff::Timestamp>,
@@ -110,106 +157,92 @@ pub fn parse_aor(aor: &str) -> Option<(String, Hostname)> {
     Some((user.to_owned(), domain))
 }
 
-/// Where a registration push stands in siphon-sip's order of events: a larger one was sent later.
+/// Store `bindings`' AoR as `node`'s registrar now holds it, replacing what that node held for it before,
+/// in one transaction. No bindings (a deregister or an expiry) leaves it with none, so its extension reads
+/// as offline unless another node holds a binding of it. An AoR for a SIP domain no organisation claims
+/// stores nothing, and nothing else is refused: the registrar holds what it holds.
 ///
-/// siphon-sip's script pushes each change as a separate HTTP request, so two can arrive out of order,
-/// and before 1.15.1 nothing siphon-sip handed the script said which came first. 1.15.1 hands it a
-/// `sequence`, but that restarts with every siphon-sip process, so it cannot order a push across a
-/// restart. So the script draws the order itself: the larger of the wall clock in nanoseconds and one past the last order it handed out.
-/// That is monotonic within one siphon-sip process whatever the clock does, and it orders across a
-/// restart without knowing one happened: a new process starts from the clock, which is past anything
-/// the previous one handed out, since it handed out at most one per event and events are microseconds
-/// apart at the least. So a push the old process sent, landing after the new one's, is refused as the
-/// stale push it is. A random process identity could not do that: it says two processes differ, not
-/// which is newer.
-///
-/// The one case it gets wrong is a clock stepped back across a restart by more than the restart took.
-/// Then the new process's pushes read as older than the old one's last, and are refused until the clock
-/// passes that point again: staleness bounded by the size of the step, never permanent.
-pub type Sequence = i64;
-
-/// What became of a push.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recorded {
-    /// It was stored.
-    Applied,
-    /// A push sent later has already been stored, so this one was left out rather than overwriting it.
-    Stale,
-}
-
-/// Replace the whole set of bindings an extension has, so the stored state matches what the registrar
-/// now holds. An event with no bindings (a deregister or an expiry) leaves the extension with none, so
-/// it reads as offline. Each binding's expiry is set on the database clock, the same clock reads
-/// compare against.
-///
-/// With a `sequence`, the push is stored only when it is newer than every push already applied for this
-/// extension, and that is decided and acted on in one transaction holding the extension's order row, so
-/// two pushes posted at once cannot both read the old order and both write. The order outlives the
-/// bindings, so a stale "registered" is refused after a deregister too. Without one (a script from
-/// before the order existed) the push is stored as it arrives, as it always was, and the order is left
-/// untouched.
+/// Each binding's expiry is set on the database clock, the same clock reads compare against.
 pub async fn record_extension(
     database: &Database,
-    tenant: &TenantId,
-    number: &str,
-    aor: &str,
-    bindings: &[Binding],
-    sequence: Option<Sequence>,
-) -> Result<Recorded> {
+    node: &NodeId,
+    bindings: &AorBindings,
+) -> Result<()> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    if let Some(sequence) = sequence {
-        // `ON CONFLICT ... DO UPDATE ... WHERE` locks the existing row and evaluates the condition against
-        // its newest committed version, so a concurrent push waits here for the other to commit and is
-        // then compared against what that one wrote. A first push for an extension that races another
-        // waits on the primary key the same way. No row back means a newer push is already stored.
-        let advanced = transaction
-            .query_opt(
-                "INSERT INTO extension_registration_order (tenant_id, number, sequence, updated_at)
-                 VALUES ($1::text::uuid, $2, $3, now())
-                 ON CONFLICT (tenant_id, number) DO UPDATE
-                    SET sequence = EXCLUDED.sequence, updated_at = now()
-                    WHERE extension_registration_order.sequence < EXCLUDED.sequence
-                 RETURNING 1",
-                &[&tenant.as_str(), &number, &sequence],
-            )
-            .await?;
-        if advanced.is_none() {
-            transaction.rollback().await?;
-            return Ok(Recorded::Stale);
-        }
-    }
     transaction
         .execute(
-            "DELETE FROM extension_registrations WHERE tenant_id = $1::text::uuid AND number = $2",
-            &[&tenant.as_str(), &number],
+            "DELETE FROM extension_registrations WHERE node_id = $1 AND aor = $2",
+            &[&node.as_str(), &bindings.aor],
         )
         .await?;
-    for binding in bindings {
+    insert_bindings(&transaction, node, bindings).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Replace everything `node` holds with `registrations`, the whole of what its registrar holds now, in
+/// one transaction: an AoR the registrar no longer lists has no binding any more. Every other node's
+/// rows are left alone.
+pub async fn replace_extensions(
+    database: &Database,
+    node: &NodeId,
+    registrations: &[AorBindings],
+) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    transaction
+        .execute(
+            "DELETE FROM extension_registrations WHERE node_id = $1",
+            &[&node.as_str()],
+        )
+        .await?;
+    for bindings in registrations {
+        insert_bindings(&transaction, node, bindings).await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Insert one AoR's bindings for `node`, under the organisation whose SIP domain the AoR names. One that
+/// names no organisation inserts nothing.
+async fn insert_bindings(
+    transaction: &tokio_postgres::Transaction<'_>,
+    node: &NodeId,
+    bindings: &AorBindings,
+) -> Result<()> {
+    let Some((number, domain)) = parse_aor(&bindings.aor) else {
+        tracing::debug!(aor = %bindings.aor, "a registered address-of-record is not one an extension can have");
+        return Ok(());
+    };
+    for binding in &bindings.bindings {
         transaction
             .execute(
                 "INSERT INTO extension_registrations
-                    (tenant_id, number, contact, source, expires_at, aor)
-                 VALUES ($1::text::uuid, $2, $3, $4, now() + ($5::bigint * interval '1 second'), $6)",
+                    (tenant_id, number, contact, source, expires_at, aor, node_id)
+                 SELECT tenants.id, $2, $3, $4, now() + ($5::bigint * interval '1 second'), $6, $7
+                 FROM tenants WHERE tenants.sip_domain = $1
+                 ON CONFLICT (node_id, aor, contact) DO UPDATE SET
+                    source = EXCLUDED.source, expires_at = EXCLUDED.expires_at, updated_at = now()",
                 &[
-                    &tenant.as_str(),
+                    &domain.as_str(),
                     &number,
                     &binding.contact,
                     &binding.source,
                     &binding.expires_secs,
-                    &aor,
+                    &bindings.aor,
+                    &node.as_str(),
                 ],
             )
             .await?;
     }
-    transaction.commit().await?;
-    Ok(Recorded::Applied)
+    Ok(())
 }
 
 /// The address-of-record to dial to reach `number`'s phone: the exact AoR the registrar keyed a live
-/// binding under, so a call reaches a phone that registered over TLS (whose AoR carries the transport
-/// port). `None` when the extension has no live binding, so the caller falls back to the built
-/// `sip:<number>@<sip domain>` — which a dial then reports as unreachable, the right outcome for an
+/// binding under, on any live node, so a call reaches a phone that registered over TLS (whose AoR carries
+/// the transport port). `None` when the extension has no live binding, so the caller falls back to the
+/// built `sip:<number>@<sip domain>` — which a dial then reports as unreachable, the right outcome for an
 /// extension whose phone is not registered.
 pub async fn dial_aor(
     database: &Database,
@@ -219,11 +252,14 @@ pub async fn dial_aor(
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT aor FROM extension_registrations
-             WHERE tenant_id = $1::text::uuid AND number = $2 AND aor IS NOT NULL
-                   AND expires_at > now()
-             ORDER BY updated_at DESC
-             LIMIT 1",
+            &format!(
+                "SELECT aor FROM extension_registrations
+                 WHERE tenant_id = $1::text::uuid AND number = $2 AND expires_at > now()
+                   AND node_id IN ({})
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                instances::live_nodes()
+            ),
             &[&tenant.as_str(), &number],
         )
         .await?;
@@ -231,12 +267,13 @@ pub async fn dial_aor(
 }
 
 /// Which extension holds the connection a request arrived on, from the source the registrar recorded
-/// for its binding (`sip:<ip>:<port>;transport=<proto>`).
+/// for its binding (`sip:<ip>:<port>;transport=<proto>`), on any live node.
 ///
-/// This is how an outbound call is tied to the phone that placed it. Over TCP and TLS the source port
-/// identifies the connection, so a match means the request came in on the one that registered; over
-/// UDP it does not, and the caller is asked for separately rather than trusted here. A binding that
-/// has lapsed matches nothing, so a phone that stopped registering stops being able to call out.
+/// This is how an outbound call is tied to the phone that placed it, and so who pays for it. Over TCP and
+/// TLS the source port identifies the connection, so a match means the request came in on the one that
+/// registered; over UDP it does not, and the caller is asked for separately rather than trusted here. A
+/// binding that has lapsed matches nothing, and neither does one a node that is no longer a member
+/// wrote, so a phone that stopped registering stops being able to call out.
 pub async fn extension_by_source(
     database: &Database,
     source: &str,
@@ -244,10 +281,13 @@ pub async fn extension_by_source(
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT tenant_id::text, number FROM extension_registrations
-             WHERE source = $1 AND expires_at > now()
-             ORDER BY updated_at DESC
-             LIMIT 1",
+            &format!(
+                "SELECT tenant_id::text, number FROM extension_registrations
+                 WHERE source = $1 AND expires_at > now() AND node_id IN ({})
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                instances::live_nodes()
+            ),
             &[&source],
         )
         .await?;
@@ -259,8 +299,8 @@ pub async fn extension_by_source(
     }))
 }
 
-/// Every extension of an organisation whose phone is registered right now, its live bindings gathered
-/// under it, by number.
+/// Every extension of an organisation whose phone is registered right now on any live node, its live
+/// bindings gathered under it, by number.
 pub async fn list_extensions(
     database: &Database,
     tenant: &TenantId,
@@ -268,10 +308,13 @@ pub async fn list_extensions(
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT number, contact, source, expires_at, updated_at
-             FROM extension_registrations
-             WHERE tenant_id = $1::text::uuid AND expires_at > now()
-             ORDER BY length(number), number, contact",
+            &format!(
+                "SELECT number, contact, source, expires_at, updated_at, node_id
+                 FROM extension_registrations
+                 WHERE tenant_id = $1::text::uuid AND expires_at > now() AND node_id IN ({})
+                 ORDER BY length(number), number, contact, node_id",
+                instances::live_nodes()
+            ),
             &[&tenant.as_str()],
         )
         .await?;
@@ -282,6 +325,7 @@ pub async fn list_extensions(
             contact: row.get(1),
             source: row.get(2),
             expires_at: time::timestamp(row.get::<_, std::time::SystemTime>(3))?,
+            node: row.get(5),
         };
         let last_seen = time::timestamp(row.get::<_, std::time::SystemTime>(4))?;
         match registrations.last_mut() {
@@ -329,66 +373,125 @@ pub async fn trunk_for(
     }))
 }
 
-/// Record the state siphon-sip reported for a trunk's outbound registration. `expires_secs` is set
-/// only while it is registered; `status_code` only when it failed.
-///
-/// With a `sequence`, the state is stored only when it is newer than the one already held, decided in
-/// the one upsert that writes it (the conflicting row is locked and compared against its newest
-/// committed version), so two pushes at once cannot both win. Without one (an older script) it is
-/// stored as it arrives and the stored order is kept, as [`record_extension`] does.
-#[allow(clippy::too_many_arguments)]
-pub async fn record_trunk(
+/// The trunk a report's AoR names, if a registering trunk matches it.
+async fn trunk_of(
     database: &Database,
-    tenant: &TenantId,
-    trunk_id: &TrunkId,
-    state: TrunkState,
-    expires_secs: Option<i64>,
-    failure_count: i32,
-    status_code: Option<i32>,
-    sequence: Option<Sequence>,
-) -> Result<Recorded> {
+    report: &TrunkReport,
+) -> Result<Option<(TenantId, TrunkId)>> {
+    let Some((username, host)) = parse_aor(&report.aor) else {
+        tracing::debug!(aor = %report.aor, "an outbound registration's AoR names no trunk");
+        return Ok(None);
+    };
+    let matched = trunk_for(database, &username, &host).await?;
+    if matched.is_none() {
+        tracing::debug!(aor = %report.aor, "an outbound registration matched no registering trunk");
+    }
+    Ok(matched)
+}
+
+/// Store the state `node`'s siphon-sip reported for a trunk's outbound registration, replacing what that
+/// node reported for it before. A report with no settled state, or one that matches no registering trunk,
+/// stores nothing.
+pub async fn record_trunk(database: &Database, node: &NodeId, report: &TrunkReport) -> Result<()> {
+    let Some(state) = report.state else {
+        return Ok(());
+    };
+    let Some((tenant, trunk)) = trunk_of(database, report).await? else {
+        return Ok(());
+    };
     let connection = database.get().await?;
-    let written = connection
+    upsert_trunk(&*connection, node, &tenant, &trunk, state, report).await
+}
+
+/// Replace every trunk state `node` holds with `reports`, the whole of what its siphon-sip registers now.
+/// A trunk whose report has no settled state (an attempt in flight) keeps what this node last stored for
+/// it, because the change it ends in is reported on its own; every other trunk this node no longer
+/// reports goes. Every other node's rows are left alone.
+pub async fn replace_trunks(
+    database: &Database,
+    node: &NodeId,
+    reports: &[TrunkReport],
+) -> Result<()> {
+    let mut settled = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    for report in reports {
+        let Some((tenant, trunk)) = trunk_of(database, report).await? else {
+            continue;
+        };
+        match report.state {
+            Some(state) => settled.push((tenant, trunk, state, report)),
+            None => kept.push(trunk.as_str().to_owned()),
+        }
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let reported: Vec<String> = settled
+        .iter()
+        .map(|(_, trunk, _, _)| trunk.as_str().to_owned())
+        .chain(kept.iter().cloned())
+        .collect();
+    transaction
+        .execute(
+            "DELETE FROM trunk_registrations
+             WHERE node_id = $1 AND NOT (trunk_id = ANY($2::text[]::uuid[]))",
+            &[&node.as_str(), &reported],
+        )
+        .await?;
+    for (tenant, trunk, state, report) in &settled {
+        upsert_trunk(&transaction, node, tenant, trunk, *state, report).await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn upsert_trunk(
+    client: &impl tokio_postgres::GenericClient,
+    node: &NodeId,
+    tenant: &TenantId,
+    trunk: &TrunkId,
+    state: TrunkState,
+    report: &TrunkReport,
+) -> Result<()> {
+    // The lapse is only meaningful while registered; the failure's status only once it failed.
+    let expires_secs = (state == TrunkState::Registered).then_some(report.expires_secs);
+    client
         .execute(
             "INSERT INTO trunk_registrations
-                (tenant_id, trunk_id, state, expires_at, failure_count, status_code, updated_at,
-                 sequence)
-             VALUES ($1::text::uuid, $2::text::uuid, $3,
-                CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + ($4 * interval '1 second') END,
-                $5, $6, now(), $7)
-             ON CONFLICT (tenant_id, trunk_id) DO UPDATE SET
+                (tenant_id, trunk_id, node_id, state, expires_at, failure_count, status_code, updated_at)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4,
+                CASE WHEN $5::bigint IS NULL THEN NULL ELSE now() + ($5 * interval '1 second') END,
+                $6, $7, now())
+             ON CONFLICT (tenant_id, trunk_id, node_id) DO UPDATE SET
                 state = EXCLUDED.state, expires_at = EXCLUDED.expires_at,
                 failure_count = EXCLUDED.failure_count, status_code = EXCLUDED.status_code,
-                updated_at = now(),
-                sequence = coalesce(EXCLUDED.sequence, trunk_registrations.sequence)
-             WHERE EXCLUDED.sequence IS NULL
-                OR trunk_registrations.sequence IS NULL
-                OR trunk_registrations.sequence < EXCLUDED.sequence",
+                updated_at = now()",
             &[
                 &tenant.as_str(),
-                &trunk_id.as_str(),
+                &trunk.as_str(),
+                &node.as_str(),
                 &state.as_str(),
                 &expires_secs,
-                &failure_count,
-                &status_code,
-                &sequence,
+                &report.failure_count,
+                &report.status_code,
             ],
         )
         .await?;
-    Ok(if written == 0 {
-        Recorded::Stale
-    } else {
-        Recorded::Applied
-    })
+    Ok(())
 }
 
-/// Every trunk registration state an organisation has, by trunk.
+/// Every trunk registration state an organisation has on a live node: one per trunk and node.
 pub async fn list_trunks(database: &Database, tenant: &TenantId) -> Result<Vec<TrunkRegistration>> {
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT trunk_id::text, state, expires_at, failure_count, status_code, updated_at
-             FROM trunk_registrations WHERE tenant_id = $1::text::uuid",
+            &format!(
+                "SELECT trunk_id::text, state, expires_at, failure_count, status_code, updated_at,
+                        node_id
+                 FROM trunk_registrations
+                 WHERE tenant_id = $1::text::uuid AND node_id IN ({})
+                 ORDER BY trunk_id, node_id",
+                instances::live_nodes()
+            ),
             &[&tenant.as_str()],
         )
         .await?;
@@ -407,6 +510,7 @@ pub async fn list_trunks(database: &Database, tenant: &TenantId) -> Result<Vec<T
             };
             Ok(TrunkRegistration {
                 trunk_id: TrunkId::new(row.get::<_, String>(0)),
+                node: row.get(6),
                 state,
                 expires_at: row
                     .get::<_, Option<std::time::SystemTime>>(2)
@@ -420,37 +524,27 @@ pub async fn list_trunks(database: &Database, tenant: &TenantId) -> Result<Vec<T
         .collect()
 }
 
-/// How long an extension's order is kept once it has no live binding. A push can only be overtaken
-/// while it is in flight, which is seconds (the script gives up on a push after three, siphon-sip on a
-/// handler after ten), so a day is far past any push that could still land and short enough that the
-/// table drains with the bindings.
-const ORDER_KEPT: &str = "1 day";
-
-/// Delete the extension bindings that have lapsed, and the order of every extension that has had no
-/// live binding and no push for a day. Called periodically so the tables drain rather than
-/// keeping a row for every phone that ever registered. Answers how many rows went, of both.
+/// Delete the extension bindings that have lapsed, and every row of a node the registry no longer holds
+/// at all (`instances` keeps a silent node's row for a day). A node that is merely not live is left
+/// alone: its rows already count for nothing, and it replaces them itself when it connects again. Called
+/// periodically so the tables drain. Answers how many rows went.
 pub async fn prune(database: &Database) -> Result<u64> {
     let connection = database.get().await?;
     let bindings = connection
         .execute(
-            "DELETE FROM extension_registrations WHERE expires_at <= now()",
+            "DELETE FROM extension_registrations
+             WHERE expires_at <= now()
+                OR node_id NOT IN (SELECT node_id FROM instances)",
             &[],
         )
         .await?;
-    let orders = connection
+    let trunks = connection
         .execute(
-            &format!(
-                "DELETE FROM extension_registration_order AS ordered
-                 WHERE ordered.updated_at <= now() - interval '{ORDER_KEPT}'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM extension_registrations AS bound
-                       WHERE bound.tenant_id = ordered.tenant_id AND bound.number = ordered.number
-                   )"
-            ),
+            "DELETE FROM trunk_registrations WHERE node_id NOT IN (SELECT node_id FROM instances)",
             &[],
         )
         .await?;
-    Ok(bindings + orders)
+    Ok(bindings + trunks)
 }
 
 #[cfg(test)]
@@ -495,18 +589,45 @@ mod tests {
     #[test]
     fn a_trunk_event_type_maps_to_a_state_and_a_refresh_keeps_it_registered() {
         assert_eq!(
-            TrunkState::from_event("registered"),
+            TrunkState::from_event("registered", None),
             Some(TrunkState::Registered)
         );
         assert_eq!(
-            TrunkState::from_event("refreshed"),
+            TrunkState::from_event("refreshed", Some("registered")),
             Some(TrunkState::Registered)
         );
-        assert_eq!(TrunkState::from_event("failed"), Some(TrunkState::Failed));
         assert_eq!(
-            TrunkState::from_event("deregistered"),
+            TrunkState::from_event("failed", Some("failed")),
+            Some(TrunkState::Failed)
+        );
+        // The event is the change: a deregister whose state already reads removed is a deregister.
+        assert_eq!(
+            TrunkState::from_event("deregistered", None),
             Some(TrunkState::Deregistered)
         );
-        assert_eq!(TrunkState::from_event("expired"), None);
+        assert_eq!(TrunkState::from_event("expired", Some("registered")), None);
+    }
+
+    #[test]
+    fn a_trunk_snapshot_is_what_its_state_says_and_nothing_while_an_attempt_is_in_flight() {
+        assert_eq!(
+            TrunkState::from_event("snapshot", Some("registered")),
+            Some(TrunkState::Registered)
+        );
+        assert_eq!(
+            TrunkState::from_event("snapshot", Some("failed")),
+            Some(TrunkState::Failed)
+        );
+        assert_eq!(
+            TrunkState::from_event("snapshot", Some("unregistered")),
+            Some(TrunkState::Deregistered)
+        );
+        for in_flight in [Some("registering"), Some("challenging"), None] {
+            assert_eq!(
+                TrunkState::from_event("snapshot", in_flight),
+                None,
+                "{in_flight:?}"
+            );
+        }
     }
 }

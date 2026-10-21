@@ -28,7 +28,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   again at its next heartbeat, so a new leader sweeps within a beat instead of hours later. Clearing
   abandoned engine recordings off the recordings volume, and creating capture partitions, stay on every
   node: each node has its own volume and writes its own captures. Running two nodes end to end is not yet
-  tested; registrations, calls, trunks and ringing are not yet node-aware.
+  tested, and a phone registered on another node cannot be rung yet.
 - **An operator can disable, enable and delete an organisation**, from its page in the operator console or
   through the operator API (`POST /operator/organisations/{id}/disable`, `/enable`, and
   `DELETE /operator/organisations/{id}`, all under the `organisations:write` scope). The list shows a
@@ -556,6 +556,24 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 
 ### Changed
+
+- **Phone and trunk registration state comes over siphon-sip's control plane, and every registration,
+  call and leg records its node.** The control app subscribes to `registration` and
+  `outbound_registration`; on every connection siphon-pbx reads the whole state (`registrations`,
+  `outbound_registrations`) and replaces its node's copy, then applies each change in siphon-sip's own
+  order (`instance_epoch` and `seq`), leaving an older one out and reading the whole state again on a
+  skipped number or a siphon-sip restart, and every five minutes as a backstop. The REGISTER script no
+  longer pushes anything: its `@registrar.on_change` and `@registration.on_change` handlers,
+  `/internal/registrations`, `/internal/trunk-registrations` and the `siphon-pbx-sequence` order header
+  are gone. The script stays for the REGISTER digest itself (siphon-sip 1.15.1 answers a REGISTER with no
+  script handler `405`), for SUBSCRIBE and for third-party REGISTERs from an S-CSCF. A binding is keyed by
+  node and AoR and a trunk's state by trunk and node, so two nodes on one database never overwrite each
+  other; listing, ringing and tying an outbound call to the phone that placed it count every live node's
+  rows and nothing else. The registrations and trunk-registrations APIs name the node of each binding and
+  each trunk state, and the Trunks page shows a failure on any node first. Migration 0067,
+  **contracting**: it deletes the registration rows an older release wrote (each node re-reads its own on
+  connecting, so phones read as offline only until then) and drops 0065's order table and column, and a
+  release before it cannot write either table any more, so rolling back below it is a dump restore.
 
 - **Teams is offered early, fails over without ringing anyone twice, and rings beside desk phones**
   (siphon-sip 1.15.1). A bridging dial (a ring after a prompt, a queue's offer, a divert after one) sends

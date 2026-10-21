@@ -15,8 +15,8 @@ use siphon_pbx_core::seal::KEY_LEN;
 /// siphon-sip's control plane, the secret siphon-sip presents to siphon-rtp (siphon-sip is configured
 /// with the same token and secret; see `telephony.rs`), the password of the login role siphon-sip's
 /// credential backend connects as (siphon-pbx sets it on the role at start), the token siphon-sip's
-/// REGISTER script presents when it pushes registration state back to siphon-pbx, and the token
-/// siphon-pbx presents to siphon-sip's admin API.
+/// script and provisioning polls present on siphon-pbx's internal routes, and the token siphon-pbx
+/// presents to siphon-sip's admin API.
 ///
 /// The admin token is not optional the way an unused secret would be: siphon-sip's `auth.protect_reads`
 /// gates every read on it, and its log tail refuses to start without a token at all, so the token is

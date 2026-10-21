@@ -373,25 +373,6 @@ impl App {
         self.send(request).await
     }
 
-    /// A registration push carrying its place in siphon-sip's order of events in the header the script
-    /// sends it in.
-    async fn push_in_order(
-        &mut self,
-        path: &str,
-        token: &str,
-        sequence: &str,
-        body: Value,
-    ) -> Reply {
-        let request = self
-            .builder("POST", path)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header("siphon-pbx-sequence", sequence)
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        self.send(request).await
-    }
-
     /// A read of an internal provisioning route, with an optional Bearer token and an optional browser
     /// Origin, as siphon-sip's own source would send it (minus the token or Origin under test).
     async fn fetch(&mut self, path: &str, token: Option<&str>, origin: bool) -> Reply {
@@ -3413,6 +3394,7 @@ async fn a_transcript_is_taken_only_from_the_organisations_own_transcriber() {
 
     siphon_pbx_core::calls::record(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
@@ -3610,6 +3592,7 @@ async fn a_transcript_comes_back_on_the_calls_own_route_and_only_for_its_organis
     let sip_call_id = "transcribed@example.invalid";
     siphon_pbx_core::calls::record(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
@@ -3722,6 +3705,7 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
     let at: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
     siphon_pbx_core::calls::record(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
             tenant: tenant_of(&test, "office.test").await,
             sip_call_id: "e2e-480-1@example.invalid".to_owned(),
@@ -3800,6 +3784,7 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
     };
     siphon_pbx_core::calls::record(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
             tenant: tenant_of(&test, "office.test").await,
             sip_call_id: "e2e-legs-1@example.invalid".to_owned(),
@@ -3889,6 +3874,7 @@ async fn the_call_log_lists_an_organisations_own_calls_over_a_window_of_hours() 
             .expect("in range");
         siphon_pbx_core::calls::record(
             &test.database,
+            &siphon_pbx_core::instances::NodeId::default(),
             &siphon_pbx_core::calls::CallRecord {
                 tenant: tenant.clone(),
                 sip_call_id: sip_call_id.to_owned(),
@@ -8523,44 +8509,38 @@ async fn ten_wrong_codes_in_a_row_answer_429_with_when_to_try_again_and_sign_nob
     test.finish().await.expect("cleanup");
 }
 
+/// Registration state no longer reaches siphon-pbx over HTTP: the routes siphon-sip's script used to push
+/// it to are gone, with the right token too, answered exactly as a path that never existed is. It comes
+/// over the control plane instead.
+///
+/// The provisioning route beside them, read with the same token, is the positive control: without it a
+/// stack that mounted no internal route at all would pass.
 #[tokio::test]
-async fn registration_ingest_needs_the_token_and_refuses_a_browser_origin() {
+async fn registration_state_has_no_http_route_any_more() {
     let test = TestDatabase::migrated().await.expect("test database");
     let mut server = App::new(&test).with_registration_token("t0ken");
     let body = json!({ "aor": "sip:201@office.test", "contacts": [] });
-
-    // No token, a wrong token, or a browser Origin: refused.
-    assert_eq!(
-        server
-            .push("/internal/registrations", None, false, body.clone())
-            .await
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        server
-            .push("/internal/registrations", Some("nope"), false, body.clone())
-            .await
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        server
-            .push("/internal/registrations", Some("t0ken"), true, body.clone())
-            .await
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-
-    // The right token, for a SIP domain no organisation has: accepted and ignored.
-    assert_eq!(
-        server
-            .push("/internal/registrations", Some("t0ken"), false, body)
-            .await
-            .status,
-        StatusCode::NO_CONTENT
-    );
-
+    let never = server
+        .push(
+            "/internal/never-a-route",
+            Some("t0ken"),
+            false,
+            body.clone(),
+        )
+        .await;
+    assert!(!never.status.is_success(), "{}", never.status);
+    for path in ["/internal/registrations", "/internal/trunk-registrations"] {
+        let pushed = server.push(path, Some("t0ken"), false, body.clone()).await;
+        assert_eq!(
+            (pushed.status, &pushed.body),
+            (never.status, &never.body),
+            "{path} is answered differently from a path that was never a route"
+        );
+    }
+    let served = server
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
     test.finish().await.expect("cleanup");
 }
 
@@ -8994,8 +8974,14 @@ async fn a_trunk_is_saved_even_though_siphon_sip_cannot_be_asked_to_read_it() {
     test.finish().await.expect("cleanup");
 }
 
+/// A binding a node's siphon-sip reported is shown to the organisation it belongs to, naming the node that
+/// holds it; a deregister takes it away again. The same for a trunk's outbound registration, one entry
+/// per node.
 #[tokio::test]
-async fn a_pushed_registration_becomes_visible_to_the_organisation() {
+async fn a_registration_a_node_holds_is_visible_to_the_organisation() {
+    use siphon_pbx_core::instances::{self, NodeId};
+    use siphon_pbx_core::registrations::{self, AorBindings, Binding, TrunkReport, TrunkState};
+
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
     let office_id = tenant_of(&test, "office.test").await;
@@ -9007,240 +8993,6 @@ async fn a_pushed_registration_becomes_visible_to_the_organisation() {
         )
         .await;
     assert_eq!(set.status, StatusCode::OK, "{}", set.body);
-
-    // Nothing is registered yet.
-    assert!(
-        office
-            .get("/api/v1/extensions/registrations")
-            .await
-            .body
-            .as_array()
-            .expect("array")
-            .is_empty()
-    );
-
-    // siphon-sip's script pushes a binding for extension 201.
-    let mut ingest = office.with_registration_token("t0ken");
-    let pushed = ingest
-        .push(
-            "/internal/registrations",
-            Some("t0ken"),
-            false,
-            json!({
-                "aor": "sip:201@office.test",
-                "event": "registered",
-                "contacts": [{
-                    "contact": "sip:201@192.0.2.50:5061;transport=tls",
-                    "source": "sip:192.0.2.50:5061;transport=tls",
-                    "expires_secs": 3600
-                }]
-            }),
-        )
-        .await;
-    assert_eq!(pushed.status, StatusCode::NO_CONTENT, "{}", pushed.body);
-
-    // The organisation now sees 201 registered, with its contact.
-    let listed = office.get("/api/v1/extensions/registrations").await;
-    assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.body[0]["number"], "201");
-    assert_eq!(
-        listed.body[0]["contacts"][0]["contact"],
-        "sip:201@192.0.2.50:5061;transport=tls"
-    );
-
-    // Deregistering (an event with no contacts) makes it offline again.
-    let gone = ingest
-        .push(
-            "/internal/registrations",
-            Some("t0ken"),
-            false,
-            json!({ "aor": "sip:201@office.test", "event": "deregistered", "contacts": [] }),
-        )
-        .await;
-    assert_eq!(gone.status, StatusCode::NO_CONTENT);
-    assert!(
-        office
-            .get("/api/v1/extensions/registrations")
-            .await
-            .body
-            .as_array()
-            .expect("array")
-            .is_empty()
-    );
-
-    test.finish().await.expect("cleanup");
-}
-
-/// A `snapshot` (siphon-sip 1.15.1, re-delivered for every held AoR after its event loop fell behind) is
-/// the AoR's whole current contact set, so it replaces what was held exactly as a `registered` does, and
-/// an empty one leaves the extension with no bindings. The replacing half is the positive control for the
-/// clearing half: a route that ignored snapshots would keep the first contact and fail both.
-#[tokio::test]
-async fn a_registration_snapshot_replaces_the_bindings_and_an_empty_one_clears_them() {
-    let test = TestDatabase::migrated().await.expect("test database");
-    let (mut operator, office) = onboard(&test).await;
-    let office_id = tenant_of(&test, "office.test").await;
-    let set = operator
-        .json(
-            "PUT",
-            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
-            json!({ "sip_domain": "office.test" }),
-        )
-        .await;
-    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
-    let mut ingest = office.with_registration_token("t0ken");
-    let path = "/internal/registrations";
-    let contact = |address: &str| {
-        json!({
-            "contact": format!("sip:201@{address}:5061;transport=tls"),
-            "source": format!("sip:{address}:5061;transport=tls"),
-            "expires_secs": 3600
-        })
-    };
-    let contacts = |listed: &Reply| -> Vec<String> {
-        listed
-            .body
-            .as_array()
-            .expect("array")
-            .iter()
-            .flat_map(|extension| {
-                extension["contacts"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .map(|binding| binding["contact"].as_str().unwrap_or_default().to_owned())
-            .collect()
-    };
-
-    let registered = ingest
-        .push_in_order(
-            path,
-            "t0ken",
-            "1790000000000000100",
-            json!({ "aor": "sip:201@office.test", "event": "registered", "contacts": [contact("192.0.2.50")] }),
-        )
-        .await;
-    assert_eq!(
-        registered.status,
-        StatusCode::NO_CONTENT,
-        "{}",
-        registered.body
-    );
-
-    let snapshot = ingest
-        .push_in_order(
-            path,
-            "t0ken",
-            "1790000000000000200",
-            json!({ "aor": "sip:201@office.test", "event": "snapshot", "contacts": [contact("192.0.2.51")] }),
-        )
-        .await;
-    assert_eq!(snapshot.status, StatusCode::NO_CONTENT, "{}", snapshot.body);
-    let listed = ingest.get("/api/v1/extensions/registrations").await;
-    assert_eq!(
-        contacts(&listed),
-        vec!["sip:201@192.0.2.51:5061;transport=tls".to_owned()],
-        "{}",
-        listed.body
-    );
-
-    let empty = ingest
-        .push_in_order(
-            path,
-            "t0ken",
-            "1790000000000000300",
-            json!({ "aor": "sip:201@office.test", "event": "snapshot", "contacts": [] }),
-        )
-        .await;
-    assert_eq!(empty.status, StatusCode::NO_CONTENT, "{}", empty.body);
-    let listed = ingest.get("/api/v1/extensions/registrations").await;
-    assert!(contacts(&listed).is_empty(), "{}", listed.body);
-    test.finish().await.expect("cleanup");
-}
-
-/// The order a push carries reaches the store through the route: a stale deregister posted after a newer
-/// register leaves the phone registered, through the very header the script sends. A header that is
-/// there but unreadable is refused rather than read as absent, because absent means "store as it
-/// arrives", which is the overwrite the order exists to stop.
-///
-/// The later deregister is the positive control: without it, a route that dropped every empty set would
-/// pass the first half.
-#[tokio::test]
-async fn a_stale_registration_push_through_the_route_leaves_the_newer_state() {
-    let test = TestDatabase::migrated().await.expect("test database");
-    let (mut operator, office) = onboard(&test).await;
-    let office_id = tenant_of(&test, "office.test").await;
-    let set = operator
-        .json(
-            "PUT",
-            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
-            json!({ "sip_domain": "office.test" }),
-        )
-        .await;
-    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
-    let mut ingest = office.with_registration_token("t0ken");
-    let registered = json!({
-        "aor": "sip:201@office.test",
-        "event": "registered",
-        "contacts": [{
-            "contact": "sip:201@192.0.2.50:5061;transport=tls",
-            "source": "sip:192.0.2.50:5061;transport=tls",
-            "expires_secs": 3600
-        }]
-    });
-    let deregistered =
-        json!({ "aor": "sip:201@office.test", "event": "deregistered", "contacts": [] });
-    let path = "/internal/registrations";
-
-    let unreadable = ingest
-        .push_in_order(path, "t0ken", "soon", registered.clone())
-        .await;
-    assert_eq!(unreadable.status, StatusCode::BAD_REQUEST);
-    assert!(
-        ingest
-            .get("/api/v1/extensions/registrations")
-            .await
-            .body
-            .as_array()
-            .expect("array")
-            .is_empty(),
-        "a push refused for its header was stored anyway"
-    );
-
-    let newer = ingest
-        .push_in_order(path, "t0ken", "1790000000000000200", registered)
-        .await;
-    assert_eq!(newer.status, StatusCode::NO_CONTENT, "{}", newer.body);
-    let stale = ingest
-        .push_in_order(path, "t0ken", "1790000000000000100", deregistered.clone())
-        .await;
-    assert_eq!(stale.status, StatusCode::NO_CONTENT, "{}", stale.body);
-    let listed = ingest.get("/api/v1/extensions/registrations").await;
-    assert_eq!(listed.body[0]["number"], "201", "{}", listed.body);
-
-    let later = ingest
-        .push_in_order(path, "t0ken", "1790000000000000300", deregistered)
-        .await;
-    assert_eq!(later.status, StatusCode::NO_CONTENT);
-    assert!(
-        ingest
-            .get("/api/v1/extensions/registrations")
-            .await
-            .body
-            .as_array()
-            .expect("array")
-            .is_empty()
-    );
-    test.finish().await.expect("cleanup");
-}
-
-/// A trunk's outbound-registration push is ordered through its route the same way, and a later state is
-/// the positive control for the stale one beside it.
-#[tokio::test]
-async fn a_stale_trunk_registration_push_through_the_route_leaves_the_newer_state() {
-    let test = TestDatabase::migrated().await.expect("test database");
-    let (_, mut office) = onboard(&test).await;
     let trunk = office
         .json(
             "POST",
@@ -9261,29 +9013,87 @@ async fn a_stale_trunk_registration_push_through_the_route_leaves_the_newer_stat
         )
         .await;
     assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
-    let mut ingest = office.with_registration_token("t0ken");
-    let path = "/internal/trunk-registrations";
-    let event = |event: &str| json!({ "aor": "sip:office-pbx@carrier.example", "event": event });
-    let state = |listed: &Reply| listed.body[0]["state"].clone();
+    let database = &test.database;
+    let node = NodeId::parse("pbx-node-a").expect("node id");
+    instances::register(
+        database,
+        &node,
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register the node");
 
-    for (order, kind) in [
-        ("1790000000000000200", "registered"),
-        ("1790000000000000100", "deregistered"),
-    ] {
-        let pushed = ingest
-            .push_in_order(path, "t0ken", order, event(kind))
-            .await;
-        assert_eq!(pushed.status, StatusCode::NO_CONTENT, "{}", pushed.body);
-    }
-    let listed = ingest.get("/api/v1/trunks/registrations").await;
-    assert_eq!(state(&listed), "registered", "{}", listed.body);
+    // Nothing is registered yet.
+    assert!(
+        office
+            .get("/api/v1/extensions/registrations")
+            .await
+            .body
+            .as_array()
+            .expect("array")
+            .is_empty()
+    );
 
-    let later = ingest
-        .push_in_order(path, "t0ken", "1790000000000000300", event("deregistered"))
-        .await;
-    assert_eq!(later.status, StatusCode::NO_CONTENT);
-    let listed = ingest.get("/api/v1/trunks/registrations").await;
-    assert_eq!(state(&listed), "deregistered", "{}", listed.body);
+    let bound = |bindings: Vec<Binding>| AorBindings {
+        aor: "sip:201@office.test".to_owned(),
+        bindings,
+    };
+    registrations::record_extension(
+        database,
+        &node,
+        &bound(vec![Binding {
+            contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
+            source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
+            expires_secs: 3600,
+        }]),
+    )
+    .await
+    .expect("record");
+    let listed = office.get("/api/v1/extensions/registrations").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.body[0]["number"], "201");
+    assert_eq!(
+        listed.body[0]["contacts"][0]["contact"],
+        "sip:201@192.0.2.50:5061;transport=tls"
+    );
+    assert_eq!(listed.body[0]["contacts"][0]["node"], "pbx-node-a");
+
+    registrations::record_extension(database, &node, &bound(Vec::new()))
+        .await
+        .expect("deregister");
+    assert!(
+        office
+            .get("/api/v1/extensions/registrations")
+            .await
+            .body
+            .as_array()
+            .expect("array")
+            .is_empty()
+    );
+
+    registrations::record_trunk(
+        database,
+        &node,
+        &TrunkReport {
+            aor: "sip:office-pbx@carrier.example".to_owned(),
+            state: Some(TrunkState::Registered),
+            expires_secs: 600,
+            failure_count: 0,
+            status_code: None,
+        },
+    )
+    .await
+    .expect("record trunk");
+    let listed = office.get("/api/v1/trunks/registrations").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(
+        listed.body[0]["trunk_id"], trunk.body["id"],
+        "{}",
+        listed.body
+    );
+    assert_eq!(listed.body[0]["state"], "registered");
+    assert_eq!(listed.body[0]["node"], "pbx-node-a");
     test.finish().await.expect("cleanup");
 }
 
@@ -10969,6 +10779,7 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
     let sip_call_id = "carve-out@example.invalid";
     siphon_pbx_core::calls::record(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
@@ -14791,6 +14602,7 @@ async fn transcribed_call(
     let ended = started + jiff::SignedDuration::from_secs(30);
     calls::record(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &CallRecord {
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
@@ -15793,6 +15605,7 @@ async fn the_runtimes_token_opens_only_a_hosted_transcription_and_a_secret_only_
     let at = jiff::Timestamp::now();
     siphon_pbx_core::calls::record(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
             tenant: office_id.clone(),
             sip_call_id: "b2b-ours@example.invalid".to_owned(),
@@ -20165,6 +19978,7 @@ async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_
     let now = jiff::Timestamp::now();
     siphon_pbx_core::calls::record_originated(
         &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
             tenant: request.tenant.clone(),
             sip_call_id: "placed-1@siphon".to_owned(),

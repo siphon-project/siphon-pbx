@@ -41,7 +41,7 @@ use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::passkeys::{self, Finished, PasskeyRefusal, RelyingParty};
 use siphon_pbx_core::provisioning;
 use siphon_pbx_core::references::{self, FlowUse};
-use siphon_pbx_core::registrations::{self, Binding, TrunkState};
+use siphon_pbx_core::registrations::{self, AorBindings, Binding, TrunkReport, TrunkState};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
 use siphon_pbx_core::seal::{self, Context, MasterKey};
 use siphon_pbx_core::second_factor::{
@@ -1714,13 +1714,15 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, the
     // language an invite was issued in, the token and trunk of a call placed through the API, the second
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
-    // organisation is disabled, the order registration pushes are kept in, and the Teams subdomain of an
-    // organisation with the extensions that ring a Teams user. No mailbox reads any of them.
+    // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
+    // organisation with the extensions that ring a Teams user, and the node each registration, call and
+    // leg was written by. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
+            67,
         ]
     );
     drop(connection);
@@ -3774,13 +3776,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
         // the language an invite was issued in, the token and trunk of a call placed through the API, the
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
-        // an organisation is disabled, the order registration pushes are kept in, and the Teams subdomain of
-        // an organisation with the extensions that ring a Teams user, none of which a capture reads.
+        // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
+        // organisation with the extensions that ring a Teams user, and the node each registration, call and
+        // leg was written by, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
             ]
         );
     }
@@ -5587,7 +5590,13 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
         trace: trace.clone(),
         legs: Vec::new(),
     };
-    calls::record(database, &record).await.expect("record");
+    calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &record,
+    )
+    .await
+    .expect("record");
 
     let found = calls::by_sip_call_id(
         database,
@@ -5641,7 +5650,15 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
         ended_at: started,
         ..record
     };
-    assert!(calls::record(database, &backwards).await.is_err());
+    assert!(
+        calls::record(
+            database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &backwards
+        )
+        .await
+        .is_err()
+    );
     test.finish().await.expect("cleanup");
 }
 
@@ -5690,7 +5707,13 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
             leg("203", None, 0),
         ],
     };
-    calls::record(database, &record).await.expect("record");
+    calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &record,
+    )
+    .await
+    .expect("record");
 
     let found = calls::by_sip_call_id(
         database,
@@ -5813,7 +5836,15 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
             }),
         }],
     };
-    assert!(calls::record(database, &record).await.is_err());
+    assert!(
+        calls::record(
+            database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &record
+        )
+        .await
+        .is_err()
+    );
     assert!(
         calls::by_sip_call_id(
             database,
@@ -5839,7 +5870,13 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
         }],
         ..record
     };
-    calls::record(database, &good).await.expect("record");
+    calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &good,
+    )
+    .await
+    .expect("record");
     assert_eq!(
         calls::by_sip_call_id(
             database,
@@ -5931,7 +5968,13 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
             "2026-09-16T15:28:00Z",
         ),
     ] {
-        calls::record(database, &record).await.expect("record");
+        calls::record(
+            database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &record,
+        )
+        .await
+        .expect("record");
     }
 
     let listed = |found: &[calls::Call]| -> Vec<String> {
@@ -14296,10 +14339,51 @@ async fn a_prompts_entity_tag_is_read_without_reading_its_audio() {
     test.finish().await.expect("cleanup");
 }
 
+/// The organisation's phones registering at this node: the organisation gets the SIP domain its phones
+/// register under (`sip.office.test`), which is how a registration is told whose it is, and this node is
+/// registered as a member, as a running process registers itself, since what a node writes counts only
+/// while the node is a member ([`instances::live_nodes`]).
+async fn registering(test: &TestDatabase, tenant: &TenantId) -> instances::NodeId {
+    let operator = the_operator(test).await;
+    tenants::set_sip_domain(
+        &test.database,
+        &operator,
+        tenant,
+        Some(&Hostname::parse("sip.office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    let node = instances::NodeId::default();
+    instances::register(&test.database, &node, "test", latest_version())
+        .await
+        .expect("register this node");
+    node
+}
+
+/// One AoR's bindings, each a contact with the source it registered from.
+fn aor_bindings(aor: &str, bindings: &[(&str, Option<&str>, i64)]) -> AorBindings {
+    AorBindings {
+        aor: aor.to_owned(),
+        bindings: bindings
+            .iter()
+            .map(|(contact, source, expires_secs)| Binding {
+                contact: (*contact).to_owned(),
+                source: source.map(str::to_owned),
+                expires_secs: *expires_secs,
+            })
+            .collect(),
+    }
+}
+
+const TLS_AOR: &str = "sip:201@sip.office.test:5061";
+const TLS_CONTACT: &str = "sip:201@192.0.2.50:5061;transport=tls";
+const TLS_SOURCE: &str = "sip:192.0.2.50:5061;transport=tls";
+
 #[tokio::test]
 async fn an_extension_registers_and_deregisters() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
+    let node = registering(&test, &tenant).await;
 
     assert!(
         registrations::list_extensions(database, &tenant)
@@ -14310,15 +14394,8 @@ async fn an_extension_registers_and_deregisters() {
 
     registrations::record_extension(
         database,
-        &tenant,
-        "201",
-        "sip:201@sip.office.test:5061",
-        &[Binding {
-            contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
-            source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
-            expires_secs: 3600,
-        }],
-        None,
+        &node,
+        &aor_bindings(TLS_AOR, &[(TLS_CONTACT, Some(TLS_SOURCE), 3600)]),
     )
     .await
     .expect("record");
@@ -14329,29 +14406,20 @@ async fn an_extension_registers_and_deregisters() {
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].number.as_str(), "201");
     assert_eq!(live[0].contacts.len(), 1);
-    assert_eq!(
-        live[0].contacts[0].source.as_deref(),
-        Some("sip:192.0.2.50:5061;transport=tls")
-    );
+    assert_eq!(live[0].contacts[0].source.as_deref(), Some(TLS_SOURCE));
+    assert_eq!(live[0].contacts[0].node, node.as_str());
     // A ring dials the exact AoR the registrar keyed, port included.
     assert_eq!(
         registrations::dial_aor(database, &tenant, "201")
             .await
             .expect("dial aor"),
-        Some("sip:201@sip.office.test:5061".to_owned())
+        Some(TLS_AOR.to_owned())
     );
 
     // A deregister (or an expiry) arrives as an event with no bindings, leaving it offline.
-    registrations::record_extension(
-        database,
-        &tenant,
-        "201",
-        "sip:201@sip.office.test:5061",
-        &[],
-        None,
-    )
-    .await
-    .expect("deregister");
+    registrations::record_extension(database, &node, &aor_bindings(TLS_AOR, &[]))
+        .await
+        .expect("deregister");
     assert!(
         registrations::list_extensions(database, &tenant)
             .await
@@ -14366,6 +14434,42 @@ async fn an_extension_registers_and_deregisters() {
         None
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+/// An AoR for a SIP domain no organisation has stores nothing, and the one beside it in the same read
+/// that does is stored: so the first is left out for what it names, not because the read stored nothing.
+#[tokio::test]
+async fn a_registration_for_a_domain_no_organisation_has_is_left_out() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node = registering(&test, &tenant).await;
+    registrations::replace_extensions(
+        database,
+        &node,
+        &[
+            aor_bindings(
+                "sip:201@nobody.example.test",
+                &[(TLS_CONTACT, Some(TLS_SOURCE), 3600)],
+            ),
+            aor_bindings(TLS_AOR, &[(TLS_CONTACT, Some(TLS_SOURCE), 3600)]),
+        ],
+    )
+    .await
+    .expect("replace");
+    let rows: i64 = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT count(*) FROM extension_registrations", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(rows, 1);
+    let live = registrations::list_extensions(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(live.len(), 1);
     test.finish().await.expect("cleanup");
 }
 
@@ -14439,17 +14543,11 @@ async fn a_registered_extension_is_available_in_the_directory_and_an_unregistere
         "nothing has registered, so nothing is available"
     );
 
+    let node = registering(&test, &tenant).await;
     registrations::record_extension(
         database,
-        &tenant,
-        "201",
-        "sip:201@sip.office.test:5061",
-        &[Binding {
-            contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
-            source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
-            expires_secs: 3600,
-        }],
-        None,
+        &node,
+        &aor_bindings(TLS_AOR, &[(TLS_CONTACT, Some(TLS_SOURCE), 3600)]),
     )
     .await
     .expect("record");
@@ -14469,16 +14567,9 @@ async fn a_registered_extension_is_available_in_the_directory_and_an_unregistere
         ExtensionState::Unavailable
     );
 
-    registrations::record_extension(
-        database,
-        &tenant,
-        "201",
-        "sip:201@sip.office.test:5061",
-        &[],
-        None,
-    )
-    .await
-    .expect("deregister");
+    registrations::record_extension(database, &node, &aor_bindings(TLS_AOR, &[]))
+        .await
+        .expect("deregister");
     let seen = directory::load(database, &tenant, now())
         .await
         .expect("directory");
@@ -14494,24 +14585,17 @@ async fn a_registered_extension_is_available_in_the_directory_and_an_unregistere
 async fn an_extensions_contacts_gather_under_one_number() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
+    let node = registering(&test, &tenant).await;
     registrations::record_extension(
         database,
-        &tenant,
-        "201",
-        "sip:201@sip.office.test",
-        &[
-            Binding {
-                contact: "sip:201@192.0.2.50:5061".to_owned(),
-                source: None,
-                expires_secs: 3600,
-            },
-            Binding {
-                contact: "sip:201@192.0.2.51:5061".to_owned(),
-                source: None,
-                expires_secs: 3600,
-            },
-        ],
-        None,
+        &node,
+        &aor_bindings(
+            "sip:201@sip.office.test",
+            &[
+                ("sip:201@192.0.2.50:5061", None, 3600),
+                ("sip:201@192.0.2.51:5061", None, 3600),
+            ],
+        ),
     )
     .await
     .expect("record");
@@ -14529,17 +14613,14 @@ async fn an_extensions_contacts_gather_under_one_number() {
 async fn a_lapsed_binding_is_not_listed_and_prunes_away() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
+    let node = registering(&test, &tenant).await;
     registrations::record_extension(
         database,
-        &tenant,
-        "201",
-        "sip:201@sip.office.test",
-        &[Binding {
-            contact: "sip:201@192.0.2.50".to_owned(),
-            source: None,
-            expires_secs: -1,
-        }],
-        None,
+        &node,
+        &aor_bindings(
+            "sip:201@sip.office.test",
+            &[("sip:201@192.0.2.50", None, -1)],
+        ),
     )
     .await
     .expect("record");
@@ -14597,15 +14678,18 @@ async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
     );
 
     // Registered, then failed: one row, updated in place.
+    let node = registering(&test, &tenant).await;
+    let report = |state, expires_secs, failure_count, status_code| TrunkReport {
+        aor: "sip:office@pbx.example.com@registrar.example.com".to_owned(),
+        state,
+        expires_secs,
+        failure_count,
+        status_code,
+    };
     registrations::record_trunk(
         database,
-        &tenant,
-        &trunk.id,
-        TrunkState::Registered,
-        Some(1800),
-        0,
-        None,
-        None,
+        &node,
+        &report(Some(TrunkState::Registered), 1800, 0, None),
     )
     .await
     .expect("record registered");
@@ -14614,18 +14698,14 @@ async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
         .expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].trunk_id, trunk.id);
+    assert_eq!(listed[0].node, node.as_str());
     assert_eq!(listed[0].state, TrunkState::Registered);
     assert!(listed[0].expires_at.is_some());
 
     registrations::record_trunk(
         database,
-        &tenant,
-        &trunk.id,
-        TrunkState::Failed,
-        None,
-        3,
-        Some(403),
-        None,
+        &node,
+        &report(Some(TrunkState::Failed), 0, 3, Some(403)),
     )
     .await
     .expect("record failed");
@@ -14637,6 +14717,15 @@ async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
     assert_eq!(listed[0].status_code, Some(403));
     assert_eq!(listed[0].failure_count, 3);
     assert_eq!(listed[0].expires_at, None);
+
+    // An attempt in flight changes nothing stored.
+    registrations::record_trunk(database, &node, &report(None, 0, 3, None))
+        .await
+        .expect("record in flight");
+    let listed = registrations::list_trunks(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(listed[0].state, TrunkState::Failed);
 
     test.finish().await.expect("cleanup");
 }
@@ -14999,20 +15088,20 @@ async fn an_outbound_call_is_tied_to_the_connection_its_phone_registered_on() {
         .expect("second organisation");
 
     let source = "sip:198.51.100.7:47676;transport=tls";
-    registrations::record_extension(
-        database,
-        &tenant,
-        "201",
-        "sip:201@office.test:5061",
-        &[Binding {
-            contact: "sip:201@198.51.100.7:47676;transport=tls".to_owned(),
-            source: Some(source.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
-    )
-    .await
-    .expect("record");
+    let node = registering(&test, &tenant).await;
+    let bound = |expires_secs| {
+        aor_bindings(
+            TLS_AOR,
+            &[(
+                "sip:201@198.51.100.7:47676;transport=tls",
+                Some(source),
+                expires_secs,
+            )],
+        )
+    };
+    registrations::record_extension(database, &node, &bound(120))
+        .await
+        .expect("record");
 
     // The connection names the extension that registered on it, and its organisation.
     assert_eq!(
@@ -15031,20 +15120,9 @@ async fn an_outbound_call_is_tied_to_the_connection_its_phone_registered_on() {
     );
     // A binding that has lapsed names nobody either, so a phone that stopped registering stops
     // being able to call out.
-    registrations::record_extension(
-        database,
-        &tenant,
-        "201",
-        "sip:201@office.test:5061",
-        &[Binding {
-            contact: "sip:201@198.51.100.7:47676;transport=tls".to_owned(),
-            source: Some(source.to_owned()),
-            expires_secs: -1,
-        }],
-        None,
-    )
-    .await
-    .expect("record");
+    registrations::record_extension(database, &node, &bound(-1))
+        .await
+        .expect("record");
     assert_eq!(
         registrations::extension_by_source(database, source)
             .await
@@ -16263,7 +16341,13 @@ async fn a_transcript_posted_against_a_session_reaches_the_call_after_it_has_end
         trace: Vec::new(),
         legs: Vec::new(),
     };
-    calls::record(database, &call).await.expect("record");
+    calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &call,
+    )
+    .await
+    .expect("record");
 
     // The session still names the call, which is the property an in-memory session would not have.
     let session = transcribers::session(database, &token, now)
@@ -16447,9 +16531,13 @@ async fn a_finished_call(
         trace: Vec::new(),
         legs: Vec::new(),
     };
-    calls::record(database, &call)
-        .await
-        .expect("record the call")
+    calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &call,
+    )
+    .await
+    .expect("record the call")
 }
 
 /// A recorded call's audio is kept in the parts the media engine wrote it as, measured from its samples,
@@ -16852,9 +16940,13 @@ async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone(
         // fixture for rather than a comment.
         legs: Vec::new(),
     };
-    calls::record(database, &call)
-        .await
-        .expect("record the call");
+    calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &call,
+    )
+    .await
+    .expect("record the call");
 
     // Out of order and untrimmed, as two separate recognitions merged by a service would be.
     let given = Transcript {
@@ -19963,9 +20055,13 @@ async fn transcribed_call(
             })
             .collect(),
     };
-    calls::record(&test.database, &record)
-        .await
-        .expect("record");
+    calls::record(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &record,
+    )
+    .await
+    .expect("record");
     transcripts::store(
         &test.database,
         tenant,
@@ -24916,6 +25012,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
     let id = originate::new_call_id().expect("id");
     let written = calls::record_originated(
         database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &placed_call(&tenant, "placed-1@siphon"),
         &Origination {
             id: id.clone(),
@@ -24952,9 +25049,13 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
         ));
     }
     // And an ordinary call says it arrived over SIP.
-    calls::record(database, &placed_call(&tenant, "inbound-1@siphon"))
-        .await
-        .expect("an ordinary call");
+    calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &placed_call(&tenant, "inbound-1@siphon"),
+    )
+    .await
+    .expect("an ordinary call");
     let listed = calls::by_sip_call_id(
         database,
         &Viewer::Everything(tenant.clone()),
@@ -24970,6 +25071,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
     let crossed = originate::new_call_id().expect("id");
     calls::record_originated(
         database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &placed_call(&tenant, "placed-2@siphon"),
         &Origination {
             id: crossed.clone(),
@@ -25020,6 +25122,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
     assert!(matches!(
         calls::record_originated(
             database,
+            &siphon_pbx_core::instances::NodeId::default(),
             &placed_call(&tenant, "placed-3@siphon"),
             &Origination {
                 id: "not-a-uuid".to_owned(),
@@ -25486,6 +25589,7 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
     let at: jiff::Timestamp = "2026-10-01T09:00:00Z".parse().expect("timestamp");
     calls::record(
         database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &CallRecord {
             tenant: tenant.clone(),
             sip_call_id: "doomed-1@example.invalid".to_owned(),
@@ -25704,6 +25808,7 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
     // the API placed, which claims nothing, still is: the count the caller passes in.
     calls::record(
         database,
+        &siphon_pbx_core::instances::NodeId::default(),
         &call_record(
             "busy-1@example.invalid",
             vec![calls::LegRecord {
@@ -25739,400 +25844,278 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
     test.finish().await.expect("cleanup");
 }
 
-/// A stale registration push must never overwrite newer state: siphon-sip's script pushes each change
-/// as its own HTTP request, so two can land out of order, and each push carries its place in siphon-sip's
-/// order of events (`registrations::Sequence`).
-mod registration_order {
+/// Every node keeps the registration state of its own siphon-sip, on one shared database: what one node
+/// writes it writes as itself, a node only ever replaces its own rows, and a node that stops being a
+/// member stops counting without anything having to delete what it wrote.
+mod registrations_per_node {
     use super::*;
     use siphon_pbx_core::db::Database;
-    use siphon_pbx_core::registrations::Recorded;
 
-    const AOR: &str = "sip:201@sip.office.test:5061";
+    const SOURCE_A: &str = "sip:192.0.2.50:5061;transport=tls";
+    const SOURCE_B: &str = "sip:192.0.2.60:5061;transport=tls";
 
-    fn bound() -> Vec<Binding> {
-        vec![Binding {
-            contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
-            source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
-            expires_secs: 3600,
-        }]
-    }
-
-    async fn push(
-        database: &Database,
-        tenant: &TenantId,
-        bindings: &[Binding],
-        sequence: Option<i64>,
-    ) -> Recorded {
-        registrations::record_extension(database, tenant, "201", AOR, bindings, sequence)
-            .await
-            .expect("record")
-    }
-
-    async fn registered(database: &Database, tenant: &TenantId) -> bool {
+    async fn sources(database: &Database, tenant: &TenantId) -> Vec<(String, Option<String>)> {
         registrations::list_extensions(database, tenant)
             .await
             .expect("list")
-            .iter()
-            .any(|registration| registration.number.as_str() == "201")
+            .into_iter()
+            .flat_map(|registration| registration.contacts)
+            .map(|contact| (contact.node, contact.source))
+            .collect()
     }
 
-    /// The live symptom: "registered" arrives, then a stale "no bindings" sent before it lands after it.
-    /// The newer state stays.
+    /// Two nodes, each holding a binding of extension 201 on its own siphon-sip: node A re-reading its
+    /// whole state (which no longer lists 201) takes A's binding away and leaves B's alone.
     ///
-    /// The deregister that follows is the positive control: without it this would pass identically
-    /// against an ingest that stopped storing empty sets at all, which would leave every phone online for
-    /// ever.
+    /// The read with B's binding still listed afterwards is what proves A's replace was scoped to A: a
+    /// replace that deleted every row would leave nothing, and one that deleted none would leave both.
     #[tokio::test]
-    async fn a_stale_deregister_landing_after_a_newer_register_is_left_out() {
+    async fn a_node_replacing_its_state_leaves_every_other_nodes_alone() {
         let (test, tenant, _) = set_up().await;
         let database = &test.database;
-
-        assert_eq!(
-            push(database, &tenant, &bound(), Some(200)).await,
-            Recorded::Applied
-        );
-        assert_eq!(
-            push(database, &tenant, &[], Some(100)).await,
-            Recorded::Stale
-        );
-        assert!(
-            registered(database, &tenant).await,
-            "the stale deregister wiped the newer registration"
-        );
-        // The same order again is the same push again (a retry), and changes nothing either.
-        assert_eq!(
-            push(database, &tenant, &[], Some(200)).await,
-            Recorded::Stale
-        );
-        assert!(registered(database, &tenant).await);
-
-        assert_eq!(
-            push(database, &tenant, &[], Some(300)).await,
-            Recorded::Applied
-        );
-        assert!(
-            !registered(database, &tenant).await,
-            "a deregister sent later than the registration must take the phone offline"
-        );
-        test.finish().await.expect("cleanup");
-    }
-
-    /// The tombstone: once an extension has deregistered, a stale "registered" sent before that cannot
-    /// bring it back, although no binding row is left to hold the order on.
-    ///
-    /// The later register is the positive control: a tombstone that refused everything would pass the
-    /// first half and keep the phone offline after it really registered again.
-    #[tokio::test]
-    async fn a_stale_register_cannot_bring_back_an_extension_that_has_deregistered() {
-        let (test, tenant, _) = set_up().await;
-        let database = &test.database;
-
-        push(database, &tenant, &bound(), Some(100)).await;
-        assert_eq!(
-            push(database, &tenant, &[], Some(200)).await,
-            Recorded::Applied
-        );
-        assert!(!registered(database, &tenant).await);
-
-        assert_eq!(
-            push(database, &tenant, &bound(), Some(150)).await,
-            Recorded::Stale
-        );
-        assert!(
-            !registered(database, &tenant).await,
-            "a register sent before the deregister brought the phone back"
-        );
-
-        assert_eq!(
-            push(database, &tenant, &bound(), Some(250)).await,
-            Recorded::Applied
-        );
-        assert!(registered(database, &tenant).await);
-        test.finish().await.expect("cleanup");
-    }
-
-    /// A siphon-sip restart. The script's order is drawn from the clock, so the new process's first push
-    /// is ordered after anything the old one sent; a push the old process sent before it went down,
-    /// landing after the new process's, is refused.
-    ///
-    /// The values are what each process's script would hand out: the old one started at `old_start` and
-    /// handed out a few hundred orders, the new one starts five seconds (in nanoseconds) later, from its
-    /// own clock. The new process's deregister at the end is the positive control.
-    #[tokio::test]
-    async fn after_a_siphon_sip_restart_a_late_push_from_the_old_process_is_refused() {
-        let (test, tenant, _) = set_up().await;
-        let database = &test.database;
-        let old_start: i64 = 1_790_000_000_000_000_000;
-        let old_last = old_start + 300;
-        let new_start = old_start + 5_000_000_000;
-
-        // The old process had registered the phone; siphon-sip restarted and the phone registered with
-        // the new process.
-        push(database, &tenant, &bound(), Some(old_last - 1)).await;
-        assert_eq!(
-            push(database, &tenant, &bound(), Some(new_start)).await,
-            Recorded::Applied
-        );
-        // Now the old process's last push, delayed in flight, lands.
-        assert_eq!(
-            push(database, &tenant, &[], Some(old_last)).await,
-            Recorded::Stale
-        );
-        assert!(
-            registered(database, &tenant).await,
-            "the old process's late push overwrote what the new process reported"
-        );
-
-        assert_eq!(
-            push(database, &tenant, &[], Some(new_start + 1)).await,
-            Recorded::Applied
-        );
-        assert!(!registered(database, &tenant).await);
-        test.finish().await.expect("cleanup");
-    }
-
-    /// A push from a script that predates the order (an older deployment during an upgrade) is stored as
-    /// it arrives, as it always was. It leaves the stored order alone, so an ordered push older than the
-    /// last ordered one is still refused afterwards.
-    ///
-    /// The unordered push being applied is the positive control for the ordered refusal beside it.
-    #[tokio::test]
-    async fn a_push_without_an_order_is_stored_as_it_arrives() {
-        let (test, tenant, _) = set_up().await;
-        let database = &test.database;
-
-        // With no order ever seen, unordered pushes replace each other as before.
-        assert_eq!(
-            push(database, &tenant, &bound(), None).await,
-            Recorded::Applied
-        );
-        assert!(registered(database, &tenant).await);
-        assert_eq!(push(database, &tenant, &[], None).await, Recorded::Applied);
-        assert!(!registered(database, &tenant).await);
-
-        // After an ordered push, an unordered one is still applied...
-        push(database, &tenant, &bound(), Some(200)).await;
-        assert_eq!(push(database, &tenant, &[], None).await, Recorded::Applied);
-        assert!(!registered(database, &tenant).await);
-        // ...and the order it did not carry is still the one an ordered push is compared against.
-        assert_eq!(
-            push(database, &tenant, &bound(), Some(150)).await,
-            Recorded::Stale
-        );
-        assert!(!registered(database, &tenant).await);
-        assert_eq!(
-            push(database, &tenant, &bound(), Some(201)).await,
-            Recorded::Applied
-        );
-        assert!(registered(database, &tenant).await);
-        test.finish().await.expect("cleanup");
-    }
-
-    /// Two pushes at once: the older one, arriving while the newer one's transaction is still open, waits
-    /// for it and is then compared against what it wrote. An ingest that read the order and wrote later
-    /// would read the old order (nothing yet), decide it was newer, and overwrite.
-    ///
-    /// The newer push is held open by hand, on a connection of its own, so the interleaving is the one
-    /// under test every time rather than whatever the scheduler picks.
-    #[tokio::test]
-    async fn an_older_push_racing_a_newer_one_waits_for_it_and_is_left_out() {
-        let (test, tenant, _) = set_up().await;
-        let database = &test.database;
-
-        let mut newer = database.get().await.expect("connection");
-        let open = newer.transaction().await.expect("transaction");
-        open.execute(
-            "INSERT INTO extension_registration_order (tenant_id, number, sequence)
-             VALUES ($1::text::uuid, '201', 500)",
-            &[&tenant.as_str()],
+        let node_a = registering(&test, &tenant).await;
+        let node_b = node(database, "pbx-node-b").await.node;
+        registrations::replace_extensions(
+            database,
+            &node_a,
+            &[aor_bindings(
+                TLS_AOR,
+                &[(TLS_CONTACT, Some(SOURCE_A), 3600)],
+            )],
         )
         .await
-        .expect("the newer push takes the order");
-
-        let racing = {
-            let database = database.clone();
-            let tenant = tenant.clone();
-            tokio::spawn(async move {
-                registrations::record_extension(&database, &tenant, "201", AOR, &bound(), Some(400))
-                    .await
-                    .expect("record")
-            })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(
-            !racing.is_finished(),
-            "the older push did not wait for the newer one's transaction"
-        );
-        open.commit().await.expect("commit");
-        assert_eq!(racing.await.expect("join"), Recorded::Stale);
-        assert!(!registered(database, &tenant).await);
-
-        // Positive control: a push newer than what is held is applied.
+        .expect("node A's state");
+        registrations::replace_extensions(
+            database,
+            &node_b,
+            &[aor_bindings(
+                TLS_AOR,
+                &[(TLS_CONTACT, Some(SOURCE_B), 3600)],
+            )],
+        )
+        .await
+        .expect("node B's state");
+        let mut both = sources(database, &tenant).await;
+        both.sort();
         assert_eq!(
-            push(database, &tenant, &bound(), Some(501)).await,
-            Recorded::Applied
+            both,
+            vec![
+                ("pbx-node-b".to_owned(), Some(SOURCE_B.to_owned())),
+                ("siphon-pbx".to_owned(), Some(SOURCE_A.to_owned())),
+            ],
+            "one AoR and one contact on two nodes is two bindings, neither overwriting the other"
         );
-        assert!(registered(database, &tenant).await);
-        drop(newer);
+
+        registrations::replace_extensions(database, &node_a, &[])
+            .await
+            .expect("node A's state now");
+        assert_eq!(
+            sources(database, &tenant).await,
+            vec![("pbx-node-b".to_owned(), Some(SOURCE_B.to_owned()))]
+        );
+        // One AoR's change on a node is that node's too.
+        registrations::record_extension(database, &node_b, &aor_bindings(TLS_AOR, &[]))
+            .await
+            .expect("node B's deregister");
+        assert!(sources(database, &tenant).await.is_empty());
         test.finish().await.expect("cleanup");
     }
 
-    /// Many pushes at once, posted newest first: whatever order they land in, the state left is the one
-    /// the newest push carried. Even orders register and odd ones deregister, and in each round the
-    /// oldest push (posted last, so the likeliest to land last) says the opposite of the newest, so an
-    /// ingest that let the last to land win would most likely be caught. Run twice, once with the newest
-    /// registering and once deregistering, so neither answer can pass by being the only one the ingest
-    /// ever gives. The interleaving itself is the scheduler's, so this is the broad check; the racing
-    /// test above is the one that pins the lock.
+    /// A binding a node holds counts while that node is a member and not once it stops beating: it is
+    /// neither listed nor rung, and an INVITE from its source is nobody's, so it cannot place a call that
+    /// somebody pays for.
+    ///
+    /// The live node's binding beside it is the positive control: the same reads find that one, so the
+    /// stale node's is left out for being stale, not because nothing is found.
     #[tokio::test]
-    async fn whatever_order_concurrent_pushes_land_in_the_newest_one_wins() {
+    async fn a_binding_on_a_node_that_stopped_beating_counts_for_nothing() {
         let (test, tenant, _) = set_up().await;
         let database = &test.database;
-        for (oldest, newest) in [(1_i64, 40_i64), (42, 79)] {
-            assert_ne!(oldest % 2, newest % 2);
-            let orders: Vec<i64> = (oldest..=newest).rev().collect();
-            let tasks: Vec<_> = orders
-                .into_iter()
-                .map(|order| {
-                    let database = database.clone();
-                    let tenant = tenant.clone();
-                    tokio::spawn(async move {
-                        let bindings = if order % 2 == 0 { bound() } else { Vec::new() };
-                        registrations::record_extension(
-                            &database,
-                            &tenant,
-                            "201",
-                            AOR,
-                            &bindings,
-                            Some(order),
-                        )
-                        .await
-                        .expect("record")
-                    })
-                })
-                .collect();
-            for task in tasks {
-                task.await.expect("join");
-            }
-            assert_eq!(
-                registered(database, &tenant).await,
-                newest % 2 == 0,
-                "the newest push (order {newest}) did not decide the state"
-            );
-        }
-        test.finish().await.expect("cleanup");
-    }
-
-    /// The order of an extension that has had no binding and no push for a day is swept, and nothing
-    /// fresher is: a tombstone dropped too soon would let a stale push through.
-    #[tokio::test]
-    async fn an_old_tombstone_is_swept_and_a_fresh_or_live_one_is_kept() {
-        let (test, tenant, _) = set_up().await;
-        let database = &test.database;
-        for (number, bindings) in [("201", Vec::new()), ("202", bound()), ("203", Vec::new())] {
-            registrations::record_extension(database, &tenant, number, AOR, &bindings, Some(10))
+        let live = registering(&test, &tenant).await;
+        let gone = node(database, "pbx-node-b").await;
+        registrations::record_extension(
+            database,
+            &live,
+            &aor_bindings(TLS_AOR, &[(TLS_CONTACT, Some(SOURCE_A), 3600)]),
+        )
+        .await
+        .expect("live node's binding");
+        registrations::record_extension(
+            database,
+            &gone.node,
+            &aor_bindings(
+                "sip:202@sip.office.test:5061",
+                &[("sip:202@192.0.2.60:5061", Some(SOURCE_B), 3600)],
+            ),
+        )
+        .await
+        .expect("the other node's binding");
+        let found = |source: &'static str| async move {
+            registrations::extension_by_source(database, source)
                 .await
-                .expect("record");
-        }
-        let connection = database.get().await.expect("connection");
-        connection
-            .execute(
-                "UPDATE extension_registration_order SET updated_at = now() - interval '2 days'
-                 WHERE tenant_id = $1::text::uuid AND number IN ('201', '202')",
-                &[&tenant.as_str()],
-            )
-            .await
-            .expect("age two of them");
+                .expect("lookup")
+        };
+        assert!(
+            found(SOURCE_B).await.is_some(),
+            "while both nodes beat, both count"
+        );
 
-        assert_eq!(registrations::prune(database).await.expect("prune"), 1);
-        let kept: Vec<String> = connection
-            .query(
-                "SELECT number FROM extension_registration_order
-                 WHERE tenant_id = $1::text::uuid ORDER BY number",
-                &[&tenant.as_str()],
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+                &[&gone.id],
             )
             .await
-            .expect("orders")
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        // 201 was old and unbound, so it went. 202 is as old but still has a live binding, and 203 is a
-        // tombstone from a moment ago.
-        assert_eq!(kept, vec!["202".to_owned(), "203".to_owned()]);
+            .expect("the node stops beating");
+
+        assert_eq!(
+            found(SOURCE_B).await,
+            None,
+            "a stale node's binding pays for no call"
+        );
+        assert_eq!(
+            found(SOURCE_A).await,
+            Some((tenant.clone(), ExtensionId::from("201")))
+        );
+        assert_eq!(
+            registrations::dial_aor(database, &tenant, "202")
+                .await
+                .expect("dial aor"),
+            None
+        );
+        assert_eq!(
+            registrations::dial_aor(database, &tenant, "201")
+                .await
+                .expect("dial aor"),
+            Some(TLS_AOR.to_owned())
+        );
+        assert_eq!(
+            sources(database, &tenant).await,
+            vec![("siphon-pbx".to_owned(), Some(SOURCE_A.to_owned()))]
+        );
+
+        // Once the registry has forgotten the node altogether, what it wrote is swept; the live node's
+        // binding stays.
+        instances::deregister(database, &gone)
+            .await
+            .expect("deregister");
+        assert_eq!(registrations::prune(database).await.expect("prune"), 1);
+        assert_eq!(
+            sources(database, &tenant).await,
+            vec![("siphon-pbx".to_owned(), Some(SOURCE_A.to_owned()))]
+        );
         test.finish().await.expect("cleanup");
     }
 
-    /// A trunk's outbound-registration state is ordered the same way, in the one upsert that writes it.
-    /// The later failure is the positive control: a guard that refused every update would pass the first
-    /// half and freeze the trunk at its first state.
+    /// A trunk's outbound registration is kept per node: each node registers it on its own siphon-sip.
+    /// Re-reading one node's whole state drops a trunk that node no longer registers and keeps one whose
+    /// attempt is in flight, and never touches another node's.
     #[tokio::test]
-    async fn a_stale_trunk_state_landing_after_a_newer_one_is_left_out() {
+    async fn trunk_states_are_kept_per_node_and_replaced_per_node() {
         let (test, tenant, _) = set_up().await;
         let database = &test.database;
         let administrator = the_administrator(&test, &tenant).await;
+        let by = Actor::User(&administrator);
         let key = master_key();
         let trunk = trunks::create(
             database,
-            Actor::User(&administrator),
+            by,
             &tenant,
             Some(&key),
             &digest_trunk("Carrier", Some("s3cret")),
         )
         .await
         .expect("trunk");
-        let record = |state: TrunkState, sequence: Option<i64>| {
-            registrations::record_trunk(
-                database,
-                &tenant,
-                &trunk.id,
-                state,
-                (state == TrunkState::Registered).then_some(1800),
-                0,
-                None,
-                sequence,
-            )
+        let node_a = registering(&test, &tenant).await;
+        let node_b = node(database, "pbx-node-b").await.node;
+        let report = |state| TrunkReport {
+            aor: "sip:office@pbx.example.com@registrar.example.com".to_owned(),
+            state,
+            expires_secs: 1800,
+            failure_count: 0,
+            status_code: None,
         };
-        let state = || async {
+        let states = || async {
             registrations::list_trunks(database, &tenant)
                 .await
-                .expect("list")[0]
-                .state
+                .expect("list")
+                .into_iter()
+                .map(|registration| {
+                    assert_eq!(registration.trunk_id, trunk.id);
+                    (registration.node, registration.state)
+                })
+                .collect::<Vec<_>>()
         };
+        registrations::replace_trunks(database, &node_a, &[report(Some(TrunkState::Registered))])
+            .await
+            .expect("node A");
+        registrations::replace_trunks(database, &node_b, &[report(Some(TrunkState::Failed))])
+            .await
+            .expect("node B");
+        assert_eq!(
+            states().await,
+            vec![
+                ("pbx-node-b".to_owned(), TrunkState::Failed),
+                ("siphon-pbx".to_owned(), TrunkState::Registered),
+            ]
+        );
+        // In flight on A: A's last state stays.
+        registrations::replace_trunks(database, &node_a, &[report(None)])
+            .await
+            .expect("node A in flight");
+        assert_eq!(states().await.len(), 2);
+        // No longer registered on A at all: A's row goes, B's stays.
+        registrations::replace_trunks(database, &node_a, &[])
+            .await
+            .expect("node A registers nothing");
+        assert_eq!(
+            states().await,
+            vec![("pbx-node-b".to_owned(), TrunkState::Failed)]
+        );
+        test.finish().await.expect("cleanup");
+    }
 
+    /// A call and every leg it placed name the node that wrote them.
+    #[tokio::test]
+    async fn a_call_and_its_legs_record_their_node() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let node = instances::NodeId::parse("pbx-node-b").expect("node id");
+        let mut call = placed_call(&tenant, "node-1@siphon");
+        call.legs = vec![calls::LegRecord {
+            leg_id: "leg-201".to_owned(),
+            sip_call_id: "b2b-node-1@example.invalid".to_owned(),
+            target: "sip:201@192.0.2.10:5060".to_owned(),
+            aor: None,
+            extension_number: None,
+            started_at: call.started_at,
+            ended: None,
+        }];
+        let id = calls::record(database, &node, &call).await.expect("record");
+        let rows = database
+            .get()
+            .await
+            .expect("connection")
+            .query(
+                "SELECT calls.node_id, call_legs.node_id FROM calls
+                 LEFT JOIN call_legs ON call_legs.call_id = calls.id
+                 WHERE calls.id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("read");
+        assert_eq!(rows.len(), 1, "the call and its one leg");
         assert_eq!(
-            record(TrunkState::Registered, Some(200))
-                .await
-                .expect("record"),
-            Recorded::Applied
+            rows[0].get::<_, Option<String>>(0).as_deref(),
+            Some("pbx-node-b")
         );
         assert_eq!(
-            record(TrunkState::Deregistered, Some(100))
-                .await
-                .expect("record"),
-            Recorded::Stale
+            rows[0].get::<_, Option<String>>(1).as_deref(),
+            Some("pbx-node-b")
         );
-        assert_eq!(state().await, TrunkState::Registered);
-
-        assert_eq!(
-            record(TrunkState::Failed, Some(300)).await.expect("record"),
-            Recorded::Applied
-        );
-        assert_eq!(state().await, TrunkState::Failed);
-
-        // An unordered push (an older script) is stored as it arrives and keeps the order it did not
-        // carry.
-        assert_eq!(
-            record(TrunkState::Registered, None).await.expect("record"),
-            Recorded::Applied
-        );
-        assert_eq!(state().await, TrunkState::Registered);
-        assert_eq!(
-            record(TrunkState::Deregistered, Some(250))
-                .await
-                .expect("record"),
-            Recorded::Stale
-        );
-        assert_eq!(state().await, TrunkState::Registered);
         test.finish().await.expect("cleanup");
     }
 }

@@ -509,7 +509,7 @@ const ENGINE_TIMEOUT_MS: u64 = 2_000;
 const CREDENTIAL_CACHE_TTL_SECS: u64 = 0;
 
 /// Where siphon-sip finds the http extension's config, which it must to inject the `http` namespace the
-/// REGISTER script pushes registration state through (`siphon-bin` gates the namespace on
+/// script asks siphon-pbx about subscriptions and third-party REGISTERs through (`siphon-bin` gates the namespace on
 /// `extensions.http` resolving to a loadable file). The compose stack mounts a minimal file there.
 const HTTP_EXTENSION_CONFIG: &str = "/etc/siphon/http.yaml";
 
@@ -809,8 +809,8 @@ const MIN_EXPIRES_SECS: u32 = 60;
 
 /// What siphon-sip does with a binding once liveness declares it dead.
 ///
-/// `local_only`: drop the binding and emit `@registrar.on_change`, which is what the REGISTER script
-/// pushes registration state to siphon-pbx from. The default, `network_dereg`, additionally synthesises
+/// `local_only`: drop the binding and report it, which siphon-pbx reads as a `RegistrationChanged` on the
+/// control plane. The default, `network_dereg`, additionally synthesises
 /// a de-REGISTER toward a registrar of record, which this box is, and whose routing siphon-sip's own
 /// readiness matrix records as needing a split P-CSCF/S-CSCF lab to validate. There is nothing upstream
 /// of us to tell, so there is nothing to gain from the path we cannot test.
@@ -844,8 +844,8 @@ struct Document<'a> {
     extensions: Extensions,
 }
 
-/// The addon extensions siphon-sip loads. Only `http`, whose namespace the REGISTER script uses to
-/// push registration state back to siphon-pbx; siphon-sip injects it only when this points at a
+/// The addon extensions siphon-sip loads. Only `http`, whose namespace the script uses to ask siphon-pbx
+/// about subscriptions and third-party REGISTERs; siphon-sip injects it only when this points at a
 /// loadable config file (`siphon-bin` `ext/http.rs`), so it is always rendered for the telephony stack.
 #[derive(Serialize)]
 struct Extensions {
@@ -1214,7 +1214,7 @@ struct Database<'a> {
 }
 
 /// The registrar. The store is in memory because siphon-pbx keeps the registration state it cares about
-/// itself, pushed over the http extension; everything else here is the hardening siphon-sip's own
+/// itself, read over the control plane; everything else here is the hardening siphon-sip's own
 /// defaults leave off for the benefit of IMS and single-device deployments, neither of which this is.
 ///
 /// See [`MAX_CONTACTS_PER_EXTENSION`], [`MIN_EXPIRES_SECS`] and [`RegistrarLiveness`].
@@ -1295,6 +1295,17 @@ struct Control<'a> {
 /// other. Nothing may be rendered here that siphon-sip does not publish — it refuses an unknown class at
 /// config load, so a typo is a stack that never takes a call.
 const DIALOG_EVENT_CLASS: &str = "dialog";
+
+/// The control-plane event class that carries the bindings siphon-sip's registrar holds
+/// (`RegistrationChanged`), and that entitles the app to read them all with the `registrations` verb.
+/// This is where siphon-pbx learns which phones are registered on this node, and from where: each
+/// binding's `received` source is what ties an outbound call to the phone that placed it.
+const REGISTRATION_EVENT_CLASS: &str = "registration";
+
+/// The control-plane event class that carries the state of the REGISTERs siphon-sip sends upstream
+/// (`RegistrantChanged`): whether each registering trunk is registered with its carrier. It entitles the
+/// app to the `outbound_registrations` verb.
+const OUTBOUND_REGISTRATION_EVENT_CLASS: &str = "outbound_registration";
 
 #[derive(Serialize)]
 struct ControlApp<'a> {
@@ -2096,10 +2107,14 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 token: &telephony.control_token,
                 per_call_connect: false,
                 on_lost: "hangup",
-                // Dialog state only. `registration` is published too and is deliberately not taken:
-                // its contact payload carries no `received` address, which is what decides who pays
-                // for an outbound call, so the script's own registration push stays the source of that.
-                events: vec![DIALOG_EVENT_CLASS],
+                // Dialog state for the busy lamp, and registration state both ways. From 1.15.1 a
+                // binding carries its `received` source, which is what decides who pays for an outbound
+                // call, so the rail is where registration state comes from.
+                events: vec![
+                    DIALOG_EVENT_CLASS,
+                    REGISTRATION_EVENT_CLASS,
+                    OUTBOUND_REGISTRATION_EVENT_CLASS,
+                ],
             }],
             inbound: Inbound {
                 app: &telephony.control_app,
@@ -2337,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn the_http_extension_is_configured_so_the_register_script_can_push_state() {
+    fn the_http_extension_is_configured_so_the_script_can_reach_siphon_pbx() {
         let config = rendered();
         assert_eq!(text(&config["extensions"]["http"]), "/etc/siphon/http.yaml");
     }
@@ -2607,16 +2622,19 @@ mod tests {
         assert_eq!(app["per_call_connect"].as_bool(), Some(false));
         assert_eq!(text(&app["on_lost"]), "hangup");
         // Calls reach the control app with no script: the inbound handoff, un-answered.
-        // The application-level events this app is pushed. `dialog` and nothing else: it is what the
-        // busy lamp is served from, and it is what makes siphon-sip Record-Route a tracked INVITE, so a
-        // class appearing here that nothing reads would be a change to the wire for no reason.
+        // The application-level events this app is pushed: `dialog`, which the busy lamp is served from
+        // (and which makes siphon-sip Record-Route a tracked INVITE), and the two registration classes,
+        // which are where this node's registration state comes from — subscribing to them is also what
+        // lets the app read the whole state with the `registrations` and `outbound_registrations` verbs,
+        // which siphon-sip refuses `forbidden` otherwise. Nothing else: a class nothing reads is a change
+        // to what siphon-sip does for no reason.
         let events = config["control"]["apps"][0]["events"]
             .as_array()
             .expect("the app's event classes are a list");
         assert_eq!(
             events.iter().map(text).collect::<Vec<_>>(),
-            vec!["dialog"],
-            "only the class this release consumes is subscribed to"
+            vec!["dialog", "registration", "outbound_registration"],
+            "exactly the classes this release consumes are subscribed to"
         );
         assert_eq!(text(&config["control"]["inbound"]["app"]), "pbx");
         assert_eq!(text(&config["control"]["inbound"]["mode"]), "deferred");

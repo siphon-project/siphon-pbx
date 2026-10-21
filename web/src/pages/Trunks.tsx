@@ -23,6 +23,7 @@ import {
   type TrunkForm,
   blankTrunkForm,
   defaultPort,
+  registrationByTrunk,
   renewedEvery,
   trunkAddress,
   removeTrunk,
@@ -51,7 +52,7 @@ export function Trunks() {
   useEffect(() => {
     const poll = () =>
       api.trunks.registrations().then(
-        (list) => setRegistrations(new Map(list.map((entry) => [entry.trunk_id, entry]))),
+        (list) => setRegistrations(registrationByTrunk(list)),
         () => {},
       );
     poll();
@@ -271,7 +272,9 @@ function TrunkDetail({
               {registration ? (
                 <>
                   <dt>Reported</dt>
-                  <dd className="faint">{ago(registration.updated_at)}</dd>
+                  <dd className="faint">
+                    {ago(registration.updated_at)} by node <span className="mono">{registration.node}</span>
+                  </dd>
                 </>
               ) : (
                 <>

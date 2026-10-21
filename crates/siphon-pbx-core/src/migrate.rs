@@ -613,6 +613,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 62,
         sql: include_str!("../migrations/0066_teams.sql"),
     },
+    Migration {
+        version: 67,
+        name: "registrations on the rail",
+        // **Contracting.** The trunk registration key gains the node, and the release before this one
+        // upserts it with `ON CONFLICT (tenant_id, trunk_id)`, which then names no unique key, and inserts
+        // a binding with no node, which is refused. So an older release could no longer record either.
+        compatible_from: 67,
+        sql: include_str!("../migrations/0067_registrations_on_the_rail.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

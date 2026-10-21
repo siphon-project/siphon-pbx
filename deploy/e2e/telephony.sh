@@ -2756,8 +2756,8 @@ rotate_registers "$rotate_third" "the password it was just reset to"
 rotate_refuses "$rotate_second" "the password it had before the reset"
 
 step "the phone's registration reaches siphon-pbx and shows for the organisation"
-# siphon-sip's REGISTER script pushes the binding to siphon-pbx over the http extension; the push is
-# asynchronous, so poll until the organisation's API shows extension 201 registered.
+# siphon-sip reports the binding over the control plane as a numbered RegistrationChanged, which
+# siphon-pbx applies asynchronously, so poll until the organisation's API shows extension 201 registered.
 registered=""
 for _ in $(seq 30); do
   registered="$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "201")')"
@@ -2771,40 +2771,53 @@ api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
 
-step "a registration push that lands after a newer one is left out, and the real script orders its pushes"
-# The real script's push for 201 carried its order: the row siphon-pbx keeps it in exists only when a
-# push arrived with a readable order header, and its value is the script's nanosecond clock. Without it,
-# everything below would prove the ingest and nothing about what siphon-sip actually sends.
-script_order="$(compose exec -T postgres psql -U siphon_pbx -d siphon_pbx -Atc \
-  "SELECT coalesce(max(sequence), 0) FROM extension_registration_order WHERE number = '201'")"
-[ "${script_order:-0}" -gt 1700000000000000000 ] ||
-  fail "the script's push for 201 reached siphon-pbx without an order (stored: '${script_order}')"
-# Two pushes posted straight at the ingest route, the newer first, for an address-of-record nothing else
-# in this run registers, so no real push can interleave with them and nothing later reads it. That is
-# the live symptom: a stale deregister landing after a newer register used to wipe it.
-order_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | tr -d '\r\n')"
-[ -n "$order_token" ] || fail "the stack has no registration token"
-order_probe() { # <order> <json body>: the HTTP status of one ordered push
-  curl --silent --output /dev/null --write-out '%{http_code}' \
-    --header "authorization: Bearer $order_token" --header 'content-type: application/json' \
-    --header "siphon-pbx-sequence: $1" --data "$2" \
-    "http://$stack_address:$port/internal/registrations"
+step "registration state comes over the control plane: each binding names its node, the whole state is read again on reconnecting, and the old push route is gone"
+# siphon-pbx read siphon-sip's whole registration state when it connected, which only an app subscribed to
+# the class may: siphon-sip answers `forbidden` otherwise, and this line is never written.
+[ "$(logged siphon-pbx "read every registration siphon-sip holds")" -ge 1 ] ||
+  fail "siphon-pbx never read siphon-sip's registrations over the control plane"
+psql_rows() {
+  compose exec -T postgres psql -U siphon_pbx -d siphon_pbx -Atc "$1"
 }
-probe_bound='{"aor":"sip:ordering-probe@office.test","event":"registered","contacts":[{"contact":"sip:ordering-probe@192.0.2.60:5061;transport=tls","expires_secs":120}]}'
-probe_empty='{"aor":"sip:ordering-probe@office.test","event":"deregistered","contacts":[]}'
-probe_order="$(date +%s%N)"
-probe_listed() {
-  api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "ordering-probe")'
+bound_nodes="$(psql_rows "SELECT DISTINCT node_id FROM extension_registrations WHERE number = '201'")"
+[ "$bound_nodes" = "$SIPHON_PBX_NODE_ID" ] ||
+  fail "extension 201's binding is not recorded as this node's ($SIPHON_PBX_NODE_ID): '$bound_nodes'"
+# The script pushes nothing any more, and the routes it pushed to are gone: answered, with the very token the
+# script holds, exactly as a path that was never a route is. The provisioning route beside them, read with
+# the same token, is the positive control, so that answer is the routes and not a token or a listener that is
+# not there.
+rail_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | tr -d '\r\n')"
+[ -n "$rail_token" ] || fail "the stack has no registration token"
+internal_status() { # <method> <path>: the status of one internal request carrying the token
+  curl --silent --output /dev/null --write-out '%{http_code}' --request "$1" \
+    --header "authorization: Bearer $rail_token" --header 'content-type: application/json' \
+    ${2:+--data '{"aor":"sip:201@office.test","contacts":[]}'} \
+    "http://$stack_address:$port$3"
 }
-[ "$(order_probe "$probe_order" "$probe_bound")" = 204 ] || fail "the newer push was not accepted"
-[ "$(order_probe "$((probe_order - 1000))" "$probe_empty")" = 204 ] ||
-  fail "the stale push was not answered as received"
-[ "$(probe_listed)" = true ] || fail "a stale deregister landing after a newer register wiped it"
-# The positive control: a deregister newer than the register does take it offline, so the refusal above
-# is the order at work and not an ingest that ignores empty sets.
-[ "$(order_probe "$((probe_order + 1000))" "$probe_empty")" = 204 ] ||
-  fail "the newer deregister was not accepted"
-[ "$(probe_listed)" = false ] || fail "a deregister newer than the register left it listed"
+never_status="$(internal_status POST body /internal/never-a-route)"
+for gone_route in /internal/registrations /internal/trunk-registrations; do
+  [ "$(internal_status POST body "$gone_route")" = "$never_status" ] ||
+    fail "$gone_route is answered differently from a path that was never a route: it is still served"
+done
+[ "$(internal_status GET "" /internal/gateways)" = 200 ] ||
+  fail "the internal provisioning route did not answer with the token, so the 404 above proves nothing"
+# Take this node's copy away behind its back and restart siphon-pbx while siphon-sip, and the phone's
+# binding in its registrar, carry on. Nothing re-registers, so 201 is listed again only if siphon-pbx read
+# the whole state over the control plane when it connected. Checked absent first, so the deletion is real.
+psql_rows "DELETE FROM extension_registrations" >/dev/null
+[ "$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "201")')" = false ] ||
+  fail "extension 201 was still listed after its rows were deleted"
+whole_reads="$(logged siphon-pbx "read every registration siphon-sip holds")"
+compose restart siphon-pbx >/dev/null
+wait_until_connected
+wait_for_logged siphon-pbx "read every registration siphon-sip holds" $((whole_reads + 1))
+reread=""
+for _ in $(seq 30); do
+  reread="$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "201")')"
+  [ "$reread" = true ] && break
+  sleep 0.5
+done
+[ "$reread" = true ] || fail "after reconnecting, siphon-pbx did not read 201's binding back from siphon-sip"
 
 step "the operator console's System view reads the rendered admin API, and it is the rendered file that says so"
 # Read the block back off the volume siphon-sip actually loads, rather than trusting the renderer's own
@@ -5924,7 +5937,7 @@ done
   fail "the trunk registered with a User-Agent other than the brand \"$brand_product\""
 }
 # And siphon-sip says so itself, and siphon-pbx knows: the registration state an administrator reads on
-# the Trunks page, which arrives the whole way round through the script's push.
+# the Trunks page, which arrives the whole way round as a RegistrantChanged on the control plane.
 wait_for_logged siphon-sip "registered successfully" $((registrations + 1))
 state=""
 for _ in $(seq 60); do

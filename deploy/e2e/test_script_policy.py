@@ -27,7 +27,6 @@ Run with: python3 -m unittest discover -s deploy/e2e -p 'test_*.py'
 import importlib.util
 import json
 import sys
-import threading
 import unittest
 import warnings
 from pathlib import Path
@@ -118,6 +117,8 @@ class Script:
 
     def __init__(self, token=TOKEN):
         self.registered = {}
+        # Every `on_change` handler the script registers, by namespace.
+        self.on_change = []
         self.routes = {}
         self.exchange = Exchange()
         module = ModuleType("siphon")
@@ -133,9 +134,9 @@ class Script:
         # returns False when the registrar refused the binding and answered the REGISTER itself, so the
         # stand-in is a plain Mock over a bool rather than an AsyncMock.
         module.registrar = SimpleNamespace(
-            on_change=lambda handler: handler, save=Mock(return_value=True)
+            on_change=self._on_change("registrar"), save=Mock(return_value=True)
         )
-        module.registration = SimpleNamespace(on_change=lambda handler: handler)
+        module.registration = SimpleNamespace(on_change=self._on_change("registration"))
         module.http = SimpleNamespace(
             route=self._route, Client=self.exchange.client, Response=Response
         )
@@ -156,6 +157,13 @@ class Script:
         ):
             specification.loader.exec_module(self.module)
         token_file.unlink(missing_ok=True)
+
+    def _on_change(self, namespace):
+        def register(handler):
+            self.on_change.append((namespace, handler))
+            return handler
+
+        return register
 
     def _on_request(self, method):
         def register(handler):
@@ -311,266 +319,22 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unauthenticated", self.logged("info"))
 
 
-class StatePushes(unittest.IsolatedAsyncioTestCase):
-    """The order each registration-state push carries, so siphon-pbx can refuse one that lands late.
+class RegistrationState(unittest.TestCase):
+    """Registration state is siphon-pbx's to read over the control plane, so the script pushes none.
 
-    siphon-pbx keeps only the newest push it has seen per address-of-record, so the property that matters
-    is that the order only ever goes up: within one load of the script whatever the clock does, and across
-    a siphon-sip restart (a fresh load) as long as the clock has not been stepped back by more than the
-    restart took.
+    A script that still registered an `on_change` handler would push every change to a route siphon-pbx no
+    longer serves, and log a refused push for every phone that registers. The REGISTER and SUBSCRIBE
+    handlers it does register are the positive control: a script that failed to load at all would register
+    no `on_change` handler either.
     """
 
-    ORDER = "siphon-pbx-sequence"
-
-    def setUp(self):
-        warnings.filterwarnings("error", message="coroutine .* was never awaited")
-        self.script = Script()
-        self.policy = self.script.module
-        self.script.exchange.answers["/internal/registrations"] = Answer(204)
-        self.script.exchange.answers["/internal/trunk-registrations"] = Answer(204)
-
-    def tearDown(self):
-        warnings.resetwarnings()
-
-    def clock(self, script, *readings):
-        """Make the script's clock read these nanoseconds, the last one for ever after."""
-        remaining = list(readings)
-
-        def time_ns():
-            return remaining.pop(0) if len(remaining) > 1 else remaining[0]
-
-        return patch.object(script.module, "time", SimpleNamespace(time_ns=time_ns))
-
-    def orders(self, script=None):
-        script = script or self.script
-        return [int(headers[self.ORDER]) for _path, _payload, headers in script.exchange.sent]
-
-    async def changed(self, script=None, contacts=()):
-        script = script or self.script
-        await script.module.registration_changed("sip:201@office.test", "registered", list(contacts))
-
-    async def test_a_phone_push_carries_its_order_in_a_header_and_its_body_is_unchanged(self):
-        contact = SimpleNamespace(
-            uri="sip:201@192.0.2.20:5061", received="sip:192.0.2.20:5061;transport=tls", expires=3600
-        )
-        with self.clock(self.script, 1_790_000_000_000_000_000):
-            await self.changed(contacts=[contact])
-        path, payload, headers = self.script.exchange.sent[0]
-        self.assertEqual(path, "/internal/registrations")
-        self.assertEqual(headers[self.ORDER], "1790000000000000000")
-        # In a header, not the body: an older siphon-pbx refuses a body field it does not know.
-        self.assertEqual(
-            payload,
-            {
-                "aor": "sip:201@office.test",
-                "event": "registered",
-                "contacts": [
-                    {
-                        "contact": "sip:201@192.0.2.20:5061",
-                        "source": "sip:192.0.2.20:5061;transport=tls",
-                        "expires_secs": 3600,
-                    }
-                ],
-            },
-        )
-
-    async def test_a_trunk_push_is_ordered_the_same_way(self):
-        with self.clock(self.script, 500, 500):
-            await self.changed()
-            await self.policy.trunk_registration_changed(
-                "sip:office@registrar.example.test", "registered", {"expires_in": 1800}
-            )
-        self.assertEqual(self.script.exchange.paths()[1], "/internal/trunk-registrations")
-        self.assertEqual(self.orders(), [500, 501])
-
-    async def test_the_order_goes_up_when_the_clock_stands_still_or_goes_back(self):
-        # The clock stands still for two pushes, then is stepped back a second, then catches up.
-        start = 1_790_000_000_000_000_000
-        with self.clock(self.script, start, start, start - 1_000_000_000, start + 10):
-            for _ in range(4):
-                await self.changed()
-        self.assertEqual(self.orders(), [start, start + 1, start + 2, start + 10])
-
-    async def test_a_new_process_orders_after_the_one_before_it(self):
-        # The old process handed out a thousand orders inside one clock reading; the new one starts five
-        # seconds later. A counter that restarted at zero would order every one of its pushes before the
-        # old process's last, and siphon-pbx would refuse them all as stale.
-        start = 1_790_000_000_000_000_000
-        with self.clock(self.script, start):
-            for _ in range(1000):
-                await self.changed()
-        old_last = self.orders()[-1]
-        self.assertEqual(old_last, start + 999)
-
-        restarted = Script()
-        restarted.exchange.answers["/internal/registrations"] = Answer(204)
-        with self.clock(restarted, start + 5_000_000_000):
-            await self.changed(restarted)
-        self.assertGreater(self.orders(restarted)[0], old_last)
-
-    async def test_a_clock_stepped_back_across_a_restart_delays_the_new_process_by_the_step(self):
-        # The one case the order gets wrong, pinned so it stays what the comment says: the new process's
-        # pushes read as older than the old one's last until its clock passes that point again, after
-        # which they are newer. Bounded by the step, never permanent.
-        start = 1_790_000_000_000_000_000
-        with self.clock(self.script, start):
-            await self.changed()
-        restarted = Script()
-        restarted.exchange.answers["/internal/registrations"] = Answer(204)
-        with self.clock(restarted, start - 2_000_000_000, start + 1):
-            await self.changed(restarted)
-            await self.changed(restarted)
-        stepped_back, caught_up = self.orders(restarted)
-        self.assertLess(stepped_back, start)
-        self.assertGreater(caught_up, start)
-
-    def test_orders_taken_on_many_threads_at_once_are_all_different(self):
-        # Handlers can run on more than one of siphon-sip's asyncio loops at once, each on its own thread.
-        with self.clock(self.script, 7):
-            seen = []
-            gate = threading.Barrier(8)
-
-            def take():
-                gate.wait()
-                seen.extend(self.policy._next_order() for _ in range(2000))
-
-            threads = [threading.Thread(target=take) for _ in range(8)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-        self.assertEqual(len(seen), 16000)
-        self.assertEqual(len(set(seen)), 16000)
-
-
-class Snapshots(unittest.IsolatedAsyncioTestCase):
-    """What a `snapshot` does, the event siphon-sip 1.15.1 re-delivers every held AoR under after its
-    registration event loop fell behind and lost events.
-
-    A phone's snapshot is the AoR's whole current contact set, read when it is delivered, exactly as a
-    `registered` or `refreshed` is. So it is pushed whole, under an order drawn when it is delivered, and
-    siphon-pbx replaces what it held. Each test pairs the snapshot with a positive control: the same
-    push carrying contacts, or carrying none, so a script that dropped snapshots fails one of the pair.
-
-    A trunk's snapshot names no change at all, only that the state is being re-reported, so on its own it
-    says nothing siphon-pbx can store. What it is is in `state["state"]` (new at 1.15.1), and the script
-    turns it into the event that state stands for.
-    """
-
-    ORDER = "siphon-pbx-sequence"
-
-    def setUp(self):
-        warnings.filterwarnings("error", message="coroutine .* was never awaited")
-        self.script = Script()
-        self.policy = self.script.module
-        self.script.exchange.answers["/internal/registrations"] = Answer(204)
-        self.script.exchange.answers["/internal/trunk-registrations"] = Answer(204)
-
-    def tearDown(self):
-        warnings.resetwarnings()
-
-    def orders(self):
-        return [int(headers[self.ORDER]) for _path, _payload, headers in self.script.exchange.sent]
-
-    async def test_a_phone_snapshot_with_contacts_is_pushed_whole_and_ordered_after_what_came_before(self):
-        earlier = SimpleNamespace(
-            uri="sip:201@192.0.2.20:5061", received="sip:192.0.2.20:5061;transport=tls", expires=3600
-        )
-        now = SimpleNamespace(
-            uri="sip:201@192.0.2.21:5061", received="sip:192.0.2.21:5061;transport=tls", expires=1800
-        )
-        await self.policy.registration_changed("sip:201@office.test", "registered", [earlier])
-        await self.policy.registration_changed("sip:201@office.test", "snapshot", [now])
-        payload = self.script.exchange.sent[1][1]
-        self.assertEqual(
-            payload,
-            {
-                "aor": "sip:201@office.test",
-                "event": "snapshot",
-                "contacts": [
-                    {
-                        "contact": "sip:201@192.0.2.21:5061",
-                        "source": "sip:192.0.2.21:5061;transport=tls",
-                        "expires_secs": 1800,
-                    }
-                ],
-            },
-        )
-        first, snapshot = self.orders()
-        self.assertGreater(snapshot, first, "a snapshot must win over the push before it")
-
-    async def test_an_empty_phone_snapshot_is_pushed_as_no_bindings(self):
-        await self.policy.registration_changed("sip:201@office.test", "snapshot", [])
-        self.assertEqual(
-            self.script.exchange.payload("/internal/registrations"),
-            {"aor": "sip:201@office.test", "event": "snapshot", "contacts": []},
-        )
-
-    async def trunk(self, event, state):
-        await self.policy.trunk_registration_changed("sip:office@registrar.example.test", event, state)
-        path, payload, _headers = self.script.exchange.sent[-1]
-        self.assertEqual(path, "/internal/trunk-registrations")
-        return payload
-
-    async def test_a_trunk_snapshot_of_a_registered_trunk_is_pushed_as_registered(self):
-        pushed = await self.trunk(
-            "snapshot",
-            {"expires_in": 1700, "failure_count": 0, "registrar": "sip:registrar.example.test",
-             "state": "registered", "sequence": 9},
-        )
-        self.assertEqual(
-            pushed,
-            {
-                "aor": "sip:office@registrar.example.test",
-                "event": "registered",
-                "expires_secs": 1700,
-                "failure_count": 0,
-                "status_code": None,
-            },
-        )
-
-    async def test_a_trunk_snapshot_of_a_failed_trunk_is_pushed_as_failed_with_its_last_status(self):
-        pushed = await self.trunk(
-            "snapshot",
-            {"expires_in": 0, "failure_count": 3, "registrar": "sip:registrar.example.test",
-             "state": "failed", "status_code": 403, "sequence": 9},
-        )
-        self.assertEqual(pushed["event"], "failed")
-        self.assertIsNone(pushed["expires_secs"])
-        self.assertEqual(pushed["failure_count"], 3)
-        self.assertEqual(pushed["status_code"], 403)
-
-    async def test_a_trunk_snapshot_of_an_unregistered_trunk_is_pushed_as_deregistered(self):
-        pushed = await self.trunk("snapshot", {"state": "unregistered", "failure_count": 0})
-        self.assertEqual(pushed["event"], "deregistered")
-
-    async def test_a_trunk_snapshot_mid_attempt_is_not_pushed(self):
-        # `registering` or `challenging` is an attempt in flight: the change it ends in is reported as a
-        # change of its own. Pushing it as anything now would be a guess.
-        for in_flight in ("registering", "challenging", None):
-            await self.policy.trunk_registration_changed(
-                "sip:office@registrar.example.test", "snapshot", {"state": in_flight}
-            )
-        self.assertEqual(self.script.exchange.sent, [])
-        # The positive control: the same call with a settled state is pushed.
-        await self.trunk("snapshot", {"state": "registered", "expires_in": 60})
-        self.assertEqual(len(self.script.exchange.sent), 1)
-
-    async def test_a_live_trunk_event_is_pushed_as_its_own_event_whatever_state_says(self):
-        # The event is the change; `state` is read only for a snapshot. A deregister whose state already
-        # reads None (the entry removed) is still a deregister.
-        pushed = await self.trunk("deregistered", {"state": None, "failure_count": 0})
-        self.assertEqual(pushed["event"], "deregistered")
-        pushed = await self.trunk("refreshed", {"state": "registered", "expires_in": 900})
-        self.assertEqual((pushed["event"], pushed["expires_secs"]), ("refreshed", 900))
-
-    async def test_a_state_dict_with_keys_the_script_does_not_know_still_pushes(self):
-        # siphon-sip adds keys to this dict between releases (`state`, `sequence` at 1.15.1); a key the
-        # script has not heard of must never break the push.
-        pushed = await self.trunk(
-            "registered", {"expires_in": 600, "a_key_from_a_later_release": object()}
-        )
-        self.assertEqual((pushed["event"], pushed["expires_secs"]), ("registered", 600))
+    def test_the_script_reports_no_registration_change_and_still_handles_register_and_subscribe(self):
+        script = Script()
+        self.assertEqual(script.on_change, [])
+        self.assertIn("REGISTER", script.registered)
+        self.assertIn("SUBSCRIBE", script.registered)
+        self.assertFalse(hasattr(script.module, "registration_changed"))
+        self.assertFalse(hasattr(script.module, "trunk_registration_changed"))
 
 
 THIRD_PARTY_BODY = (

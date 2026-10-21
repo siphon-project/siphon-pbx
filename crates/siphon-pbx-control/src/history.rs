@@ -12,6 +12,7 @@ use siphon_pbx_core::call_recordings as calls_recordings;
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture;
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::instances::NodeId;
 
 /// A write's result, once it is done: the id of the row the call was written as.
 ///
@@ -62,21 +63,22 @@ pub trait CallHistory: Send + Sync + 'static {
     ) -> ClaimFuture<'a>;
 }
 
-/// Writes to the database.
+/// Writes to the database, as the node this process runs as: every call and leg it writes names it.
 #[derive(Clone)]
 pub struct DatabaseHistory {
     database: Database,
+    node: NodeId,
 }
 
 impl DatabaseHistory {
-    pub fn new(database: Database) -> Self {
-        Self { database }
+    pub fn new(database: Database, node: NodeId) -> Self {
+        Self { database, node }
     }
 }
 
 impl CallHistory for DatabaseHistory {
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a> {
-        Box::pin(calls::record(&self.database, call))
+        Box::pin(calls::record(&self.database, &self.node, call))
     }
 
     fn record_originated<'a>(
@@ -84,7 +86,12 @@ impl CallHistory for DatabaseHistory {
         call: &'a CallRecord,
         origination: &'a calls::Origination,
     ) -> RecordFuture<'a> {
-        Box::pin(calls::record_originated(&self.database, call, origination))
+        Box::pin(calls::record_originated(
+            &self.database,
+            &self.node,
+            call,
+            origination,
+        ))
     }
 
     fn store_recording_part<'a>(

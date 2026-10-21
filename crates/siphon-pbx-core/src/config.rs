@@ -171,9 +171,10 @@ pub struct Config {
     /// needs it.
     #[serde(default)]
     pub sip_auth_password_file: Option<PathBuf>,
-    /// A file holding the shared token siphon-sip's REGISTER script presents when it pushes
-    /// registration state to the internal ingest routes; `init-secrets` creates one. When set, those
-    /// routes are served and require it. Only the telephony stack needs it.
+    /// A file holding the shared token siphon-sip presents on siphon-pbx's internal routes (its
+    /// provisioning polls, and its script's subscription and third-party REGISTER questions);
+    /// `init-secrets` creates one. When set, those routes are served and require it. Only the telephony
+    /// stack needs it.
     #[serde(default)]
     pub registration_token_file: Option<PathBuf>,
     /// Where siphon-sip's script serves the route that sends a NOTIFY, as `http://<ip>:<port>`. A

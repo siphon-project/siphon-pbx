@@ -10,10 +10,32 @@ import type {
   TrunkDirection,
   TrunkDiversionHeaders,
   TrunkMedia,
+  TrunkRegistration,
   TrunkSettings,
   TrunkTransport,
 } from "./api/types";
 import { refresh } from "./directory";
+
+/** The one outbound-registration state to show for each trunk, by trunk id, from every node's report.
+ *
+ *  Each node registers a trunk on its own siphon-sip, so a trunk may have a report per node. A failure
+ *  on any node is shown over everything else, since it is the one somebody has to act on; otherwise the
+ *  most recent report is. */
+export function registrationByTrunk(reports: TrunkRegistration[]): Map<string, TrunkRegistration> {
+  const shown = new Map<string, TrunkRegistration>();
+  for (const report of reports) {
+    const held = shown.get(report.trunk_id);
+    const failed = (entry: TrunkRegistration) => entry.state === "failed";
+    if (
+      !held ||
+      (failed(report) && !failed(held)) ||
+      (failed(report) === failed(held) && report.updated_at > held.updated_at)
+    ) {
+      shown.set(report.trunk_id, report);
+    }
+  }
+  return shown;
+}
 
 /** The port a trunk is reached on unless given one, and over TLS. */
 export const DEFAULT_PORT = 5060;

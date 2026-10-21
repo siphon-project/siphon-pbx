@@ -804,13 +804,11 @@ pub fn router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
 
-    // The registration-ingest routes siphon-sip's REGISTER script pushes to, authenticated by the
-    // shared token and refusing any Origin (like /mcp). They carry no site: the organisation is worked
-    // out from the address-of-record in the body. Mounted only when a token is configured.
+    // The routes siphon-sip reaches: its provisioning polls and its script's questions, authenticated by
+    // the shared token and refusing any Origin (like /mcp). They carry no site: the organisation is
+    // worked out from what each request names. Mounted only when a token is configured.
     let internal = state.registration_token.is_some().then(|| {
         Router::new()
-            .route("/internal/registrations", post(internal::extension))
-            .route("/internal/trunk-registrations", post(internal::trunk))
             .route("/internal/gateways", get(internal::gateways))
             .route("/internal/registrants", get(internal::registrants))
             // A lookup, but a POST: it carries SIP identities verbatim rather than URL-encoded into a

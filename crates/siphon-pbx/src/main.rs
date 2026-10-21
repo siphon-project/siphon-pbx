@@ -539,15 +539,16 @@ async fn serve(
             None
         }
     };
-    // The shared token siphon-sip's REGISTER script presents when it pushes registration state. A
-    // configured but unreadable or malformed file stops the process now, not at the first push. Only
-    // the telephony stack sets it; without it the ingest routes are not served.
+    // The shared token siphon-sip's script presents on siphon-pbx's internal routes (subscriptions, IMS
+    // registrations) and siphon-sip's provisioning polls present too. A configured but unreadable or
+    // malformed file stops the process now, not at the first request. Only the telephony stack sets it;
+    // without it the internal routes are not served.
     let registration_token: Option<Arc<str>> = config
         .registration_token()
         .map_err(|error| format!("cannot load the registration token: {error}"))?
         .map(Arc::from);
     if registration_token.is_some() {
-        tracing::info!("registration-state ingest is enabled");
+        tracing::info!("siphon-sip's internal routes are served");
     }
     // The deployment's own voice runtime, where every voice bot this PBX runs is reached. Set by the voice
     // overlay and by nothing else, so a stack that did not deploy it behaves exactly as it did: no bot of
@@ -622,8 +623,9 @@ async fn serve(
         database.clone(),
         Arc::clone(&trunk_hosts),
     ));
-    // A safety net so the registration table drains even if an expiry event is ever missed (a
-    // deregister or an expiry deletes the bindings on its own). Only when ingest is enabled.
+    // A safety net so the registration tables drain even if an expiry is ever missed (a deregister or an
+    // expiry siphon-sip reports deletes the bindings on its own), and lose what a node that is gone for
+    // good left behind. Only on the telephony stack.
     let pruning = registration_token
         .is_some()
         .then(|| tokio::spawn(prune_registrations(database.clone())));
@@ -743,7 +745,10 @@ async fn serve(
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(
                     database.clone(),
                 )),
-                history: Arc::new(DatabaseHistory::new(database.clone())),
+                history: Arc::new(DatabaseHistory::new(
+                    database.clone(),
+                    registration.node.clone(),
+                )),
                 prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
                 clock: Arc::new(SystemClock),
                 unroutable: Arc::new(siphon_pbx_control::unroutable::UnroutableCalls::default()),
@@ -789,6 +794,13 @@ async fn serve(
                 services,
                 Arc::clone(&live_calls),
                 supervisor::Placing { slot, originator },
+                // This node's phones and trunk registrations, as its siphon-sip reports them.
+                Arc::new(
+                    siphon_pbx_control::registration_sync::DatabaseRegistrations::new(
+                        database.clone(),
+                        registration.node.clone(),
+                    ),
+                ),
                 live_calls_stopping,
             )))
         }

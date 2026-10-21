@@ -1,10 +1,11 @@
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Trunk } from "./api/types";
+import type { Trunk, TrunkRegistration } from "./api/types";
 import { clearDirectory, emptyDirectory, refresh, useDirectory } from "./directory";
 import {
   blankTrunkForm,
+  registrationByTrunk,
   removeTrunk,
   renewedEvery,
   saveTrunk,
@@ -442,5 +443,37 @@ describe("the directory with nothing loaded", () => {
     for (const [kind, value] of Object.entries(empty)) {
       if (kind !== "loaded") expect(value, kind).toEqual([]);
     }
+  });
+});
+
+describe("one registration state per trunk, from every node's report", () => {
+  const report = (trunk: string, node: string, state: TrunkRegistration["state"], updated: string): TrunkRegistration => ({
+    trunk_id: trunk,
+    node,
+    state,
+    expires_at: state === "registered" ? "2030-01-01T00:00:00Z" : null,
+    failure_count: state === "failed" ? 2 : 0,
+    status_code: state === "failed" ? 403 : null,
+    updated_at: updated,
+  });
+
+  it("shows a failure on any node over a registration on another, whichever came last", () => {
+    const shown = registrationByTrunk([
+      report("t1", "node-a", "failed", "2026-10-21T08:00:00Z"),
+      report("t1", "node-b", "registered", "2026-10-21T09:00:00Z"),
+    ]);
+    expect(shown.get("t1")?.node).toBe("node-a");
+    expect(shown.get("t1")?.state).toBe("failed");
+  });
+
+  it("otherwise shows the most recent report, and keeps trunks apart", () => {
+    const shown = registrationByTrunk([
+      report("t1", "node-a", "registered", "2026-10-21T08:00:00Z"),
+      report("t1", "node-b", "deregistered", "2026-10-21T09:00:00Z"),
+      report("t2", "node-a", "registered", "2026-10-21T07:00:00Z"),
+    ]);
+    expect(shown.get("t1")?.node).toBe("node-b");
+    expect(shown.get("t2")?.state).toBe("registered");
+    expect(shown.size).toBe(2);
   });
 });

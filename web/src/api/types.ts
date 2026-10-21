@@ -751,6 +751,8 @@ export interface RegisteredContact {
   /** Where the REGISTER came from, as a SIP URI, if known. */
   source: string | null;
   expires_at: string;
+  /** The node whose siphon-sip holds the binding. */
+  node: string;
 }
 
 /** An extension whose phone is registered right now; absent from the list means offline. */
@@ -831,9 +833,12 @@ export interface Trunk {
 
 export type TrunkRegistrationState = "registered" | "failed" | "deregistered";
 
-/** A registering trunk's outbound-registration state, as siphon-sip last reported it. */
+/** A registering trunk's outbound-registration state, as one node's siphon-sip last reported it. */
 export interface TrunkRegistration {
   trunk_id: string;
+  /** The node whose siphon-sip registers the trunk: each node registers it on its own, so a trunk has one
+   *  of these per node. */
+  node: string;
   state: TrunkRegistrationState;
   /** When it lapses unless refreshed, while registered. */
   expires_at: string | null;

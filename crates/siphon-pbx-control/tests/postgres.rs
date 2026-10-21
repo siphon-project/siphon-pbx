@@ -24,7 +24,7 @@ use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::prompts;
-use siphon_pbx_core::registrations::{self, Binding};
+use siphon_pbx_core::registrations::{self, AorBindings, Binding};
 use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::sessions::SessionUser;
 use siphon_pbx_core::testing::TestDatabase;
@@ -35,7 +35,7 @@ use siphon_pbx_core::trunks::{
     TrunkMedia, TrunkSettings,
 };
 use siphon_pbx_core::users::Role;
-use siphon_pbx_core::{TenantId, UserId, flows, tenants};
+use siphon_pbx_core::{TenantId, UserId, flows, instances, tenants};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId};
 use siphon_pbx_flow::model::{
     Block, Edge, Flow, FlowDirection, Inbound, Node, Position, ToggleSetting, port,
@@ -231,6 +231,16 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
     )
     .await
     .expect("extension");
+    // This process's node, a member as a running process is: a phone's binding counts only while the
+    // node that holds it is one.
+    instances::register(
+        database,
+        &instances::NodeId::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register this node");
     (test, tenant, operator)
 }
 
@@ -305,15 +315,15 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
     let ours = "sip:198.51.100.7:47811;transport=tls";
     registrations::record_extension(
         database,
-        &tenant,
-        "202",
-        "sip:202@office.test:5061",
-        &[Binding {
-            contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
-            source: Some(ours.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
     )
     .await
     .expect("record");
@@ -369,6 +379,22 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
             .expect("resolve"),
     );
 
+    // ── A SOURCE ONE PORT OFF OUR PHONE'S: over TLS the port names the connection, so this is another
+    // connection from the same address, and nothing registered on it: a stranger, owed nothing.
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                "*72",
+                Some("office.test"),
+                arriving_from("sip:198.51.100.7:47812;transport=tls"),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+
     // ── AND THE OTHER REFUSAL: a registered phone, of a different organisation. It is a registered
     // phone to the media gate, and its extension number means nothing here.
     let other = tenants::create(
@@ -381,6 +407,14 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
     )
     .await
     .expect("second organisation");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &other,
+        Some(&Hostname::parse("other.test").unwrap()),
+    )
+    .await
+    .expect("their SIP domain");
     let theirs = "sip:198.51.100.8:47811;transport=tls";
     extensions::create(
         database,
@@ -396,18 +430,26 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
     .expect("their extension");
     registrations::record_extension(
         database,
-        &other,
-        "202",
-        "sip:202@other.test:5061",
-        &[Binding {
-            contact: "sip:202@198.51.100.8:47811;transport=tls".to_owned(),
-            source: Some(theirs.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@other.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.8:47811;transport=tls".to_owned(),
+                source: Some(theirs.to_owned()),
+                expires_secs: 120,
+            }],
+        },
     )
     .await
     .expect("record");
+    // Their phone really is registered, and named theirs, so the refusal below is about whose phone it
+    // is and not a binding that was never stored.
+    assert_eq!(
+        registrations::extension_by_source(database, theirs)
+            .await
+            .expect("lookup"),
+        Some((other.clone(), ExtensionId::from("202")))
+    );
     unknown_to_a_peer(
         &resolver
             .resolve(
@@ -432,21 +474,21 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
 /// something, or erroring — is what would make claiming codes dangerous.
 #[tokio::test]
 async fn a_code_the_organisation_has_not_claimed_reaches_nothing() {
-    let (test, tenant, _operator) = set_up().await;
+    let (test, _, _operator) = set_up().await;
     let database = &test.database;
     let resolver = resolver_for(database);
     let ours = "sip:198.51.100.7:47811;transport=tls";
     registrations::record_extension(
         database,
-        &tenant,
-        "202",
-        "sip:202@office.test:5061",
-        &[Binding {
-            contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
-            source: Some(ours.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
     )
     .await
     .expect("record");
@@ -508,15 +550,15 @@ async fn a_feature_codes_confirmation_is_played_only_where_the_override_was_set(
     let ours = "sip:198.51.100.7:47811;transport=tls";
     registrations::record_extension(
         database,
-        &tenant,
-        "202",
-        "sip:202@office.test:5061",
-        &[Binding {
-            contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
-            source: Some(ours.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
     )
     .await
     .expect("record");
@@ -912,15 +954,15 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     let source = "sip:198.51.100.7:47811;transport=tls";
     registrations::record_extension(
         database,
-        &tenant,
-        "203",
-        "sip:203@office.test:5061",
-        &[Binding {
-            contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
-            source: Some(source.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:203@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(source.to_owned()),
+                expires_secs: 120,
+            }],
+        },
     )
     .await
     .expect("record");
@@ -1109,6 +1151,14 @@ async fn a_phone_of_another_organisation_calling_one_of_this_ones_numbers_places
     )
     .await
     .expect("organisation");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &other,
+        Some(&Hostname::parse("other.test").unwrap()),
+    )
+    .await
+    .expect("their SIP domain");
     // The same number in both organisations: the collision this guards against.
     for organisation in [&tenant, &other] {
         extensions::create(
@@ -1126,18 +1176,20 @@ async fn a_phone_of_another_organisation_calling_one_of_this_ones_numbers_places
     }
     let ours = "sip:198.51.100.7:47811;transport=tls";
     let theirs = "sip:198.51.100.8:47811;transport=tls";
-    for (organisation, source) in [(&tenant, ours), (&other, theirs)] {
+    // Each phone registers under its own organisation's SIP domain, which is how its binding is told
+    // whose it is.
+    for (domain, source) in [("office.test", ours), ("other.test", theirs)] {
         registrations::record_extension(
             database,
-            organisation,
-            "203",
-            "sip:203@office.test:5061",
-            &[Binding {
-                contact: format!("sip:203@{}", source.trim_start_matches("sip:")),
-                source: Some(source.to_owned()),
-                expires_secs: 120,
-            }],
-            None,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &AorBindings {
+                aor: format!("sip:203@{domain}:5061"),
+                bindings: vec![Binding {
+                    contact: format!("sip:203@{}", source.trim_start_matches("sip:")),
+                    source: Some(source.to_owned()),
+                    expires_secs: 120,
+                }],
+            },
         )
         .await
         .expect("record");
@@ -1572,15 +1624,15 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     .expect("extension");
     registrations::record_extension(
         database,
-        &tenant,
-        "203",
-        "sip:203@office.test:5061",
-        &[Binding {
-            contact: "sip:203@203.0.113.20:47811;transport=tls".to_owned(),
-            source: Some(phone.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:203@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:203@203.0.113.20:47811;transport=tls".to_owned(),
+                source: Some(phone.to_owned()),
+                expires_secs: 120,
+            }],
+        },
     )
     .await
     .expect("record");
@@ -1692,11 +1744,11 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     // A lapsed binding is not a relationship: the phone that stops registering stops being owed one.
     registrations::record_extension(
         database,
-        &tenant,
-        "203",
-        "sip:203@office.test:5061",
-        &[],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:203@office.test:5061".to_owned(),
+            bindings: vec![],
+        },
     )
     .await
     .expect("deregister");
@@ -3490,15 +3542,15 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     let ours = "sip:198.51.100.7:47811;transport=tls";
     registrations::record_extension(
         database,
-        &tenant,
-        "203",
-        "sip:203@office.test:5061",
-        &[Binding {
-            contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
-            source: Some(ours.to_owned()),
-            expires_secs: 120,
-        }],
-        None,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:203@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
     )
     .await
     .expect("record");

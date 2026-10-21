@@ -19,6 +19,7 @@ use siphon_pbx_flow::ids::ExtensionId;
 use crate::access::{Viewer, missed_call, visible_call, visible_leg};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
+use crate::instances::NodeId;
 use crate::{ApiTokenId, FlowId, TenantId, is_uuid, time};
 
 /// A finished call, as the live adapter writes it.
@@ -245,14 +246,18 @@ fn select_calls(member: usize) -> String {
 /// wait for the end is the *claim* on each leg's captured traffic, which the adapter makes as the branch
 /// is created — a claim made at the end of a long call would leave the leg's early packets outside the
 /// window the claim opens.
-pub async fn record(database: &Database, call: &CallRecord) -> Result<String> {
-    insert(database, call, None).await
+///
+/// `node` is the node that took or placed the call, written on the call and on every leg, since each leg
+/// was placed through that node's siphon-sip.
+pub async fn record(database: &Database, node: &NodeId, call: &CallRecord) -> Result<String> {
+    insert(database, node, call, None).await
 }
 
 /// Write a finished call this PBX placed because an API token asked it to, under the id the request was
 /// answered with: [`record`], with what [`Origination`] keeps beside it.
 pub async fn record_originated(
     database: &Database,
+    node: &NodeId,
     call: &CallRecord,
     origination: &Origination,
 ) -> Result<String> {
@@ -262,11 +267,12 @@ pub async fn record_originated(
             call.sip_call_id
         )));
     }
-    insert(database, call, Some(origination)).await
+    insert(database, node, call, Some(origination)).await
 }
 
 async fn insert(
     database: &Database,
+    node: &NodeId,
     call: &CallRecord,
     origination: Option<&Origination>,
 ) -> Result<String> {
@@ -321,12 +327,13 @@ async fn insert(
         .query_one(
             "INSERT INTO calls (id, tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
                                 flow_id, flow_version, started_at, ended_at, final_code, outcome, trace,
-                                caller_extension, api_token_id, api_token_name, trunk_id)
+                                caller_extension, api_token_id, api_token_name, trunk_id, node_id)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
                      $16,
-                     (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid))
+                     (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
+                     $18)
              RETURNING id::text",
             &[
                 &call.tenant.as_str(),
@@ -346,6 +353,7 @@ async fn insert(
                 &token,
                 &token_name,
                 &trunk,
+                &node.as_str(),
             ],
         )
         .await?
@@ -367,8 +375,9 @@ async fn insert(
         transaction
             .execute(
                 "INSERT INTO call_legs (call_id, position, leg_id, sip_call_id, target, aor,
-                                        extension_number, outcome, code, reason, started_at, ended_at)
-                 VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                                        extension_number, outcome, code, reason, started_at, ended_at,
+                                        node_id)
+                 VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                 &[
                     &id,
                     &position,
@@ -382,6 +391,7 @@ async fn insert(
                     &reason,
                     &time::system_time(leg.started_at),
                     &ended_at,
+                    &node.as_str(),
                 ],
             )
             .await?;

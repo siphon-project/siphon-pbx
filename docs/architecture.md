@@ -46,14 +46,32 @@ One exception exists, and it is temporary. siphon-sip 1.9.0 takes INVITEs from c
 (`control.inbound`) with no script, but it has no scriptless path for REGISTER. So the telephony stack
 mounts a minimal `deploy/siphon-sip/pbx_register.py` that challenges each REGISTER against the
 credential view and saves the binding; it registers no INVITE handler, so calls still reach siphon-pbx
-from configuration. The same script pushes registration state (which phones are registered, and each
-registering trunk's outbound-registration state) back to siphon-pbx over the http extension, on
-loopback and authenticated with a shared token, because the control plane does not surface
-registrations to a control app yet. Each push is its own request, so two can land out of order; each
-carries an order the script draws from its clock (a `siphon-pbx-sequence` header), and siphon-pbx keeps
-only the newest per extension and per trunk, so a stale push never overwrites a newer one. The script is
-deleted when siphon-sip answers REGISTER from configuration and reports registrations over the control
-plane.
+from configuration. The REGISTER handler is the part siphon-sip cannot replace yet: at 1.15.1 a REGISTER
+with no script handler is answered `405`. The script is deleted when siphon-sip answers REGISTER from
+configuration.
+
+**Registration state comes over the control plane, not from the script.** The control app subscribes
+to `registration` (the bindings siphon-sip's registrar holds, each with the `received` source it
+registered from) and `outbound_registration` (whether each registering trunk is registered with its
+carrier). siphon-sip numbers every event of a class with a per-process `seq` and stamps its boot
+`instance_epoch`, and two verbs, `registrations` and `outbound_registrations`, answer with the whole
+state and the `seq` it is current to. So `registration_sync` in siphon-pbx-control keeps a node's copy
+whole by siphon-sip's own rule: read the whole state on connecting and replace the node's rows with it;
+apply an event only when it is the next number, leaving an older one out rather than letting it
+overwrite something newer; and on a skipped number or a changed epoch (events lost to a full queue, a
+lagging event task or a siphon-sip restart) read the whole state again and apply only what is newer.
+Because the control client reconnects on its own without saying so, the whole state is also read again
+every five minutes, as a backstop for a loss with no later event to reveal it. A `snapshot` event is the
+AoR's whole state, numbered like any other, and is applied like any other.
+
+**Every node keeps its own.** Each siphon-pbx node has a siphon-sip, and so a registrar, of its own.
+Every binding row names the node whose registrar holds it, keyed by that node and the AoR, and a trunk's
+outbound-registration state is kept per trunk and node; a node only ever replaces its own rows, so two
+nodes on one database cannot overwrite each other. A read that answers "is this extension registered,
+and where" (listing, ringing, and tying an outbound call to the phone that placed it, which decides who
+pays for it) counts the rows of every live node (`instances::live_nodes`) and nothing else: a node that
+stops beating stops counting at once, and what it wrote is swept once the registry forgets it. Calls and
+their legs record the node that wrote them too.
 
 The same script answers SUBSCRIBE, for the same reason and with the same split. A subscription is a SIP
 dialog, which siphon-sip holds (`proxy.subscribe_state`), while who may watch what and what a

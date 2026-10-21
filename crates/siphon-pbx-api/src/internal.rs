@@ -1,10 +1,11 @@
-//! The internal registration-ingest routes. siphon-sip's REGISTER script pushes here over the http
-//! extension whenever a phone's registration or a trunk's outbound registration changes, because the
-//! control plane does not surface registrations to a control app yet (upstream P5).
+//! The internal routes siphon-sip reaches: the carriers and trunk registrations it polls for, and, from its
+//! script over the http extension, what a SUBSCRIBE may watch and what its NOTIFY says and the third-party
+//! REGISTERs an S-CSCF sends. Registration state is not among them: it comes over the control plane
+//! (siphon-pbx-control's `registration_sync`).
 //!
 //! These are not part of the tenant API: siphon-sip serves every organisation, so the organisation a
-//! push belongs to is worked out from the address-of-record in the body (the SIP domain for a phone,
-//! the trunk's username and host for a trunk), not from the request's host. They authenticate with the
+//! request belongs to is worked out from what it names (a SIP domain, a served user), not from the
+//! request's host. They authenticate with the
 //! shared `registration_token` and refuse any request carrying an `Origin`, exactly as `/mcp` does, so
 //! only siphon-sip (which holds the token from the secrets volume) can reach them. They are mounted
 //! only when that token is configured.
@@ -16,180 +17,10 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::{
-    TenantId, extensions, ims_lines, ims_registrations, message_waiting, password, registrations,
-    tenants, trunks,
+    TenantId, extensions, ims_lines, ims_registrations, message_waiting, password, tenants, trunks,
 };
 
 use crate::AppState;
-
-/// A push of an extension's current bindings. The registrar hands its whole current contact set on
-/// every change, and on the `snapshot` siphon-sip 1.15.1 re-delivers every held AoR under after its
-/// event loop fell behind, so the bindings are authoritative and `event` is kept only for the log line.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExtensionPush {
-    aor: String,
-    #[serde(default)]
-    event: Option<String>,
-    contacts: Vec<registrations::Binding>,
-}
-
-/// A push of a trunk's outbound-registration state.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrunkPush {
-    aor: String,
-    event: String,
-    #[serde(default)]
-    expires_secs: Option<i64>,
-    #[serde(default)]
-    failure_count: i32,
-    #[serde(default)]
-    status_code: Option<i32>,
-}
-
-/// Store the bindings a phone now has, replacing what it had. An address-of-record for a SIP domain no
-/// organisation claims is accepted and ignored, so the script never has to know which domains are set
-/// up.
-pub async fn extension(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !authorised(&state, &headers) {
-        return unauthorized();
-    }
-    let Ok(sequence) = sequence(&headers) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Ok(push) = serde_json::from_slice::<ExtensionPush>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some((number, realm)) = registrations::parse_aor(&push.aor) else {
-        tracing::debug!(aor = %push.aor, "a registration push carried an unusable address-of-record");
-        return StatusCode::NO_CONTENT.into_response();
-    };
-    let tenant = match tenants::with_sip_domain(&state.database, &realm).await {
-        Ok(Some(tenant)) => tenant,
-        Ok(None) => {
-            tracing::debug!(realm = %realm.as_str(), "a registration push named a SIP domain no organisation has");
-            return StatusCode::NO_CONTENT.into_response();
-        }
-        Err(error) => {
-            tracing::warn!(%error, "finding a registration push's organisation failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    // The AoR is stored as the registrar keyed it (its port included), so a ring dials exactly what the
-    // registrar will match rather than a reconstruction that would miss a TLS phone's ported AoR.
-    let recorded = match registrations::record_extension(
-        &state.database,
-        &tenant,
-        &number,
-        &push.aor,
-        &push.contacts,
-        sequence,
-    )
-    .await
-    {
-        Ok(recorded) => recorded,
-        Err(error) => {
-            tracing::warn!(%error, organisation = %tenant, number, "storing an extension registration failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    // A stale push is answered like any other: it was received and dealt with, and the script has
-    // nothing to retry. Leaving it out is what keeps the newer state.
-    tracing::debug!(
-        organisation = %tenant,
-        number,
-        event = push.event.as_deref().unwrap_or("update"),
-        contacts = push.contacts.len(),
-        sequence,
-        stale = recorded == registrations::Recorded::Stale,
-        "extension registration"
-    );
-    StatusCode::NO_CONTENT.into_response()
-}
-
-/// Store the state siphon-sip reported for a trunk's outbound registration. A registration that no
-/// registering trunk matches, or an event type that leaves no state, is accepted and ignored.
-pub async fn trunk(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if !authorised(&state, &headers) {
-        return unauthorized();
-    }
-    let Ok(sequence) = sequence(&headers) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Ok(push) = serde_json::from_slice::<TrunkPush>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(state_kind) = registrations::TrunkState::from_event(&push.event) else {
-        tracing::debug!(event = %push.event, "a trunk registration push carried an unknown event type");
-        return StatusCode::NO_CONTENT.into_response();
-    };
-    let Some((username, host)) = registrations::parse_aor(&push.aor) else {
-        tracing::debug!(aor = %push.aor, "a trunk registration push carried an unusable address-of-record");
-        return StatusCode::NO_CONTENT.into_response();
-    };
-    let (tenant, trunk_id) = match registrations::trunk_for(&state.database, &username, &host).await
-    {
-        Ok(Some(matched)) => matched,
-        Ok(None) => {
-            tracing::debug!(aor = %push.aor, "a trunk registration push matched no registering trunk");
-            return StatusCode::NO_CONTENT.into_response();
-        }
-        Err(error) => {
-            tracing::warn!(%error, "finding a trunk registration push's trunk failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    let recorded = match registrations::record_trunk(
-        &state.database,
-        &tenant,
-        &trunk_id,
-        state_kind,
-        push.expires_secs,
-        push.failure_count,
-        push.status_code,
-        sequence,
-    )
-    .await
-    {
-        Ok(recorded) => recorded,
-        Err(error) => {
-            tracing::warn!(%error, organisation = %tenant, trunk = %trunk_id, "storing a trunk registration failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    tracing::debug!(
-        organisation = %tenant,
-        trunk = %trunk_id,
-        event = %push.event,
-        sequence,
-        stale = recorded == registrations::Recorded::Stale,
-        "trunk registration"
-    );
-    StatusCode::NO_CONTENT.into_response()
-}
-
-/// The header a registration push carries its place in siphon-sip's order of events in
-/// ([`registrations::Sequence`]). A header rather than a body field because both bodies refuse a field
-/// they do not know: an older siphon-pbx put back behind a newer script would answer every push `400`,
-/// and phones would drop out of its view one by one as their bindings lapsed. A header it does not know
-/// it simply ignores.
-pub const SEQUENCE_HEADER: &str = "siphon-pbx-sequence";
-
-/// The order a push carries, or `None` for a push from a script that predates it, which is stored as it
-/// arrives. A header that is there but is not a whole number is refused rather than read as absent:
-/// reading it as absent would store the push unordered, which is the very overwrite this exists to stop.
-fn sequence(headers: &HeaderMap) -> Result<Option<registrations::Sequence>, ()> {
-    let Some(value) = headers.get(SEQUENCE_HEADER) else {
-        return Ok(None);
-    };
-    value
-        .to_str()
-        .ok()
-        .and_then(|text| text.trim().parse::<registrations::Sequence>().ok())
-        .map(Some)
-        .ok_or(())
-}
 
 /// What siphon-sip's SUBSCRIBE handler asks about a phone that wants its mailbox's message summary
 /// (RFC 3842). The digest is siphon-sip's to verify and the subscription dialog is siphon-sip's to hold;

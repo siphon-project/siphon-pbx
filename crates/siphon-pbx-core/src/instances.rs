@@ -196,6 +196,26 @@ pub async fn deregister(database: &Database, registration: &Registration) -> Res
     Ok(())
 }
 
+/// The SQL condition that the `instances` row aliased `table` is a member: its heartbeat was seen within
+/// [`INSTANCE_LIVENESS`] by the database's clock. [`live`] reads membership through it, and so does
+/// [`live_nodes`], so a node is a member by one rule whichever asks.
+fn is_live(table: &str) -> String {
+    format!(
+        "{table}.last_seen > now() - interval '{} seconds'",
+        INSTANCE_LIVENESS.as_secs()
+    )
+}
+
+/// A subquery naming the node id of every member, for a query that keeps only what a live node wrote:
+/// `... WHERE node_id IN (<this>)`. A node that stopped beating stops counting the moment [`live`] stops
+/// listing it, without anything having to delete what it wrote.
+pub fn live_nodes() -> String {
+    format!(
+        "SELECT member.node_id FROM instances AS member WHERE {}",
+        is_live("member")
+    )
+}
+
 /// The members: every process whose heartbeat the database saw within [`INSTANCE_LIVENESS`], oldest
 /// schema first, each saying whether it holds the leader lease.
 ///
@@ -205,18 +225,20 @@ pub async fn deregister(database: &Database, registration: &Registration) -> Res
 /// disagree still agree on who is live and who leads.
 pub async fn live(database: &Database) -> Result<Vec<Instance>> {
     let connection = database.get().await?;
-    let liveness = i64::try_from(INSTANCE_LIVENESS.as_secs()).unwrap_or(i64::MAX);
     let rows = connection
         .query(
-            "SELECT instances.id::text, instances.node_id, instances.release,
-                    instances.schema_version, instances.started_at, instances.last_seen,
-                    cluster_leader.instance_id IS NOT NULL
-             FROM instances
-             LEFT JOIN cluster_leader
-               ON cluster_leader.instance_id = instances.id AND cluster_leader.expires_at > now()
-             WHERE instances.last_seen > now() - make_interval(secs => $1::bigint::double precision)
-             ORDER BY instances.schema_version, instances.started_at",
-            &[&liveness],
+            &format!(
+                "SELECT instances.id::text, instances.node_id, instances.release,
+                        instances.schema_version, instances.started_at, instances.last_seen,
+                        cluster_leader.instance_id IS NOT NULL
+                 FROM instances
+                 LEFT JOIN cluster_leader
+                   ON cluster_leader.instance_id = instances.id AND cluster_leader.expires_at > now()
+                 WHERE {}
+                 ORDER BY instances.schema_version, instances.started_at",
+                is_live("instances")
+            ),
+            &[],
         )
         .await?;
     rows.iter()
