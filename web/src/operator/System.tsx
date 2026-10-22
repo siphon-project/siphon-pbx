@@ -732,6 +732,11 @@ function PbxPanel({ pbx }: { pbx: PbxSystem | null }) {
                   <Icon name="server" size={15} />
                   <span className="mono">{instance.node_id}</span>
                   {instance.leader ? <span className="chip">leader</span> : null}
+                  {instance.cluster_address ? (
+                    <span className="mono faint" title="The address the other nodes reach it at">
+                      {instance.cluster_address}
+                    </span>
+                  ) : null}
                   <span className="mono faint">{instance.release}</span>
                   <span className="faint">schema {instance.schema_version}</span>
                   <span className="faint" style={{ marginLeft: "auto" }}>

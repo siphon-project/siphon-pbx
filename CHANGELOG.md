@@ -43,8 +43,20 @@ All notable changes to siphon-pbx are documented here. The format follows
   the lease cannot start one and a takeover waits for one in progress. A node that does not lead asks
   again at its next heartbeat, so a new leader sweeps within a beat instead of hours later. Clearing
   abandoned engine recordings off the recordings volume, and creating capture partitions, stay on every
-  node: each node has its own volume and writes its own captures. Running two nodes end to end is not yet
-  tested, and a phone registered on another node cannot be rung yet.
+  node: each node has its own volume and writes its own captures. A phone registered on another node cannot
+  be rung yet.
+- **With several siphon-pbx nodes on one database, each registering trunk is registered from exactly one
+  node.** Each trunk is owned by one node under a 30-second lease the node renews every heartbeat, and a node
+  serves its own siphon-sip only the trunks it owns. Trunks are split evenly; a node that stops or dies has
+  its trunks taken over within a lease, and a node that joins takes over one trunk per heartbeat, make
+  before break: the old node keeps a trunk registered until the new node's siphon-sip reports it
+  registered. A registering trunk can be pinned to a node (`preferred_node`); a pin to a node that is not
+  running leaves the trunk to the others. The Trunks page shows which node registers each trunk and lets
+  an administrator set the preferred node. `SIPHON_PBX_CLUSTER_ADDRESS` (an IP address) records where the
+  other nodes reach this one, shown in the System view. `/internal/registrants` now answers `503` until the
+  node has decided which trunks it owns, and the gateway route always carries each trunk's own credential.
+  A single-node deployment renders the same siphon-sip configuration as before and owns every trunk, so
+  nothing re-registers on upgrade. Every node needs the same master key. Migration 0069, expanding.
 - **An operator can disable, enable and delete an organisation**, from its page in the operator console or
   through the operator API (`POST /operator/organisations/{id}/disable`, `/enable`, and
   `DELETE /operator/organisations/{id}`, all under the `organisations:write` scope). The list shows a

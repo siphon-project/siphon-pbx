@@ -81,6 +81,7 @@ pub mod totp;
 pub mod transcribers;
 pub mod transcripts;
 pub mod trunk_hosts;
+pub mod trunk_ownership;
 pub mod trunks;
 pub mod users;
 pub mod views;

@@ -236,6 +236,11 @@ pub struct Config {
     /// [`crate::instances::NodeId`] for why a hostname is the wrong default in a container.
     #[serde(default)]
     pub node_id: crate::instances::NodeId,
+    /// The address the other nodes on this database reach this one at, when more than one runs. Recorded on
+    /// the process's registry row and shown in the System view beside its node id. An IP address, without a
+    /// port. Not configured, as it is by default, nothing reaches this node from another.
+    #[serde(default)]
+    pub cluster_address: Option<std::net::IpAddr>,
     /// The deployment as a Microsoft Teams Direct Routing SBC. Off, as it is by default, until an SBC FQDN
     /// is named; nothing about a deployment without one changes.
     #[serde(default)]
@@ -663,6 +668,7 @@ impl Default for Config {
             prometheus_url: None,
             isc: IscConfig::default(),
             node_id: crate::instances::NodeId::default(),
+            cluster_address: None,
             teams: TeamsConfig::default(),
         }
     }
@@ -737,6 +743,8 @@ pub mod environment {
     /// This process's node id. Blank is unset, so a compose variable passed through empty takes the
     /// default. See `Config::node_id`.
     pub const NODE_ID: &str = "SIPHON_PBX_NODE_ID";
+    /// The address the other nodes reach this one at. Blank is unset. See `Config::cluster_address`.
+    pub const CLUSTER_ADDRESS: &str = "SIPHON_PBX_CLUSTER_ADDRESS";
     /// The Teams SBC's base FQDN; set, the deployment is a Direct Routing SBC. See `TeamsConfig::sbc_fqdn`.
     pub const TEAMS_SBC_FQDN: &str = "SIPHON_PBX_TEAMS_SBC_FQDN";
     /// The Teams listener's port. See `TeamsConfig::port`.
@@ -898,6 +906,20 @@ impl Config {
                     reason: error.to_string(),
                 }
             })?;
+        }
+        if let Some(address) =
+            lookup(environment::CLUSTER_ADDRESS).filter(|address| !address.trim().is_empty())
+        {
+            config.cluster_address =
+                Some(
+                    address
+                        .trim()
+                        .parse()
+                        .map_err(|_| ConfigError::Environment {
+                            variable: environment::CLUSTER_ADDRESS,
+                            reason: format!("{address:?} is not an IP address"),
+                        })?,
+                );
         }
         // Blank is unset throughout: the compose layer passes each variable through, and an unset one
         // arrives as "". So a deployment without Teams, whose variables are all blank, keeps the defaults.
@@ -1301,6 +1323,32 @@ mod tests {
         let named = Config::load(None, environment(&[(environment::NODE_ID, "pbx-node-2")]))
             .expect("named");
         assert_eq!(named.node_id.as_str(), "pbx-node-2");
+    }
+
+    #[test]
+    fn a_cluster_address_is_an_ip_address_and_unset_when_blank() {
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(unset.cluster_address, None);
+        let blank =
+            Config::load(None, environment(&[(environment::CLUSTER_ADDRESS, " ")])).expect("blank");
+        assert_eq!(blank.cluster_address, None);
+        let set = Config::load(
+            None,
+            environment(&[(environment::CLUSTER_ADDRESS, "198.51.100.12")]),
+        )
+        .expect("an address");
+        assert_eq!(
+            set.cluster_address,
+            Some("198.51.100.12".parse().expect("address"))
+        );
+        let message = match Config::load(
+            None,
+            environment(&[(environment::CLUSTER_ADDRESS, "node-2.example.com")]),
+        ) {
+            Err(error @ ConfigError::Environment { .. }) => error.to_string(),
+            other => panic!("expected an environment error, got {other:?}"),
+        };
+        assert!(message.contains(environment::CLUSTER_ADDRESS), "{message}");
     }
 
     #[test]

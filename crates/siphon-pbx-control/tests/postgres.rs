@@ -248,6 +248,7 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
     instances::register(
         database,
         &instances::NodeId::default(),
+        &instances::Role::default(),
         "test",
         siphon_pbx_core::migrate::latest_version(),
     )
@@ -1273,6 +1274,7 @@ async fn carrier_on(
         tenant,
         Some(&MasterKey::new([7; 32])),
         &TrunkSettings {
+            preferred_node: None,
             name: name.to_owned(),
             direction: Direction::Both,
             host: host.to_owned(),
@@ -1569,6 +1571,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         &tenant,
         Some(&key),
         &TrunkSettings {
+            preferred_node: None,
             name: "Carrier by network".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.com".to_owned(),
@@ -1603,6 +1606,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         &tenant,
         Some(&key),
         &TrunkSettings {
+            preferred_node: None,
             name: "Carrier by address".to_owned(),
             direction: Direction::Both,
             host: "192.0.2.50".to_owned(),
@@ -1803,6 +1807,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
         &tenant,
         Some(&key),
         &TrunkSettings {
+            preferred_node: None,
             name: "Carrier by name".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.test".to_owned(),
@@ -1981,6 +1986,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     };
     let by = Actor::User(&administrator);
     let settings = |carrier_identifies_us_by| TrunkSettings {
+        preferred_node: None,
         name: "Registrar".to_owned(),
         direction: Direction::Outbound,
         host: "registrar.example.com".to_owned(),

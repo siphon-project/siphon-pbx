@@ -71,7 +71,7 @@ use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
     branding, hostnames, instances, leader, message_waiting, operators, password, sip_credentials,
-    siphon_sip_reload, system, trunk_hosts, trunks, voicemail_email,
+    siphon_sip_reload, system, trunk_hosts, trunk_ownership, trunks, voicemail_email,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -605,15 +605,54 @@ async fn serve(
         tracing::info!("siphon-sip's credential login role is ready");
     }
 
-    let registration = instances::register(&database, &config.node_id, RELEASE, latest_version())
-        .await
-        .map_err(|error| format!("cannot register this instance: {error}"))?;
-    tracing::info!(node = %registration.node, instance = %registration.id, "registered this node");
+    // A process serves a siphon-sip exactly when it holds the token siphon-sip polls it with, and only such a
+    // process takes part in deciding which node registers each trunk.
+    let role = instances::Role {
+        registers_trunks: registration_token.is_some(),
+        cluster_address: config.cluster_address,
+    };
+    let registration =
+        instances::register(&database, &config.node_id, &role, RELEASE, latest_version())
+            .await
+            .map_err(|error| format!("cannot register this instance: {error}"))?;
+    tracing::info!(
+        node = %registration.node,
+        instance = %registration.id,
+        cluster_address = ?registration.role.cluster_address,
+        "registered this node"
+    );
     // Claimed once now rather than at the first beat, so a node alone on its database leads from the
     // start. A lease a predecessor still holds (one that stopped without deregistering) is taken at the
     // first beat after it runs out; the sweeps wait for that rather than skipping a period.
     let leading = claim_lease(&database, &registration, false).await;
     let heartbeat = tokio::spawn(beat(database.clone(), registration.clone(), leading));
+    // Asked for by every trunk write and by every ownership beat that changed what this node serves,
+    // answered by a task of its own started once the admin API is known (below). A nudge raised before
+    // then is kept, so the first beat's is answered when that task starts.
+    let provisioning_refresh = Arc::new(system::refresh::ProvisioningRefresh::default());
+    // Which trunks this node registers, decided once before the internal routes are served, so siphon-sip's
+    // first poll is answered rather than refused, and then on every heartbeat and every trunk write. Only on
+    // a node that serves a siphon-sip.
+    let trunk_ownership = Arc::new(trunk_ownership::Ownership::default());
+    let owning_trunks = if registration_token.is_some() {
+        let first = trunk_ownership::turn(
+            &database,
+            &registration.node,
+            &trunk_ownership,
+            &provisioning_refresh,
+            None,
+        )
+        .await;
+        Some(tokio::spawn(trunk_ownership::keep_owned(
+            database.clone(),
+            registration.node.clone(),
+            Arc::clone(&trunk_ownership),
+            Arc::clone(&provisioning_refresh),
+            first,
+        )))
+    } else {
+        None
+    };
     // Which addresses the trunks whose host is a DNS name are at. A call that nothing can route reads
     // this to tell a carrier from a stranger, so it is resolved here, on a schedule and whenever an
     // operator changes a trunk, and never on a call's path. Until the first sweep finishes nothing is
@@ -830,10 +869,9 @@ async fn serve(
             None
         }
     };
-    // Asked for by every trunk write, answered by a task of its own. Without the admin API there is
-    // nothing to ask, so no task is started and the nudges are simply counted: siphon-sip's own poll
-    // still applies the change, a little later.
-    let provisioning_refresh = Arc::new(system::refresh::ProvisioningRefresh::default());
+    // The refresh nudges are answered by a task of its own. Without the admin API there is nothing to ask,
+    // so no task is started and the nudges are simply counted: siphon-sip's own poll still applies the
+    // change, a little later.
     let refreshing = sip_admin.clone().map(|admin| {
         tracing::info!(
             "a trunk change will be applied at once, by asking siphon-sip to re-read what siphon-pbx serves it"
@@ -919,6 +957,8 @@ async fn serve(
         isc_sources: config.isc.trusted_networks().into(),
         originate,
         teams: Arc::new(config.teams.clone()),
+        node: registration.node.clone(),
+        trunk_ownership,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
@@ -973,6 +1013,9 @@ async fn serve(
         metrics.abort();
     }
     heartbeat.abort();
+    if let Some(owning_trunks) = owning_trunks {
+        owning_trunks.abort();
+    }
     resolving_trunk_hosts.abort();
     if let Some(flushing) = flushing_credentials {
         flushing.abort();

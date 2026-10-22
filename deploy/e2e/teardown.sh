@@ -32,10 +32,12 @@ done
 stale="$(docker ps --all --quiet --filter "label=com.docker.compose.project" --filter "until=$stale_after" 2>/dev/null)"
 [ -n "$stale" ] || exit 0
 
-projects="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' $stale 2>/dev/null | sort -u)"
+# In reverse order, so a cluster run's second stack (`<project>-b`) goes before the first, whose secrets volume
+# it mounts: the other way round, that volume is still in use when the first is taken down and is left behind.
+projects="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' $stale 2>/dev/null | sort -ru)"
 for project in $projects; do
   case "$project" in
-    "$prefix"-e2e-* | "$prefix"-tls-e2e-* | "$prefix"-teams-e2e-* | "$prefix"-e2e | "$prefix"-tls-e2e | "$prefix"-teams-e2e)
+    "$prefix"-e2e-* | "$prefix"-tls-e2e-* | "$prefix"-teams-e2e-* | "$prefix"-cluster-e2e-* | "$prefix"-e2e | "$prefix"-tls-e2e | "$prefix"-teams-e2e | "$prefix"-cluster-e2e | "$prefix"-cluster-e2e-b)
       printf 'sweeping %s, left behind by an earlier run\n' "$project"
       down "$project"
       ;;

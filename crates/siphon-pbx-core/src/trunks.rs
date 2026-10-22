@@ -432,6 +432,13 @@ pub struct Trunk {
     pub source_networks: Vec<SourceNetwork>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
+    /// The node that registers it, when it registers and a node has taken it
+    /// ([`crate::trunk_ownership`]).
+    pub owner_node: Option<String>,
+    /// The node taking it over from its owner, while a handoff is under way.
+    pub handoff_node: Option<String>,
+    /// The node it is pinned to: that node registers it whenever it is running.
+    pub preferred_node: Option<String>,
 }
 
 /// A trunk as created or changed.
@@ -476,6 +483,10 @@ pub struct TrunkSettings {
     /// In CIDR form, or single addresses.
     #[serde(default)]
     pub source_networks: Vec<String>,
+    /// The node a registering trunk is registered from whenever that node is running; any node, if not
+    /// given. A node id ([`crate::instances::NodeId`]).
+    #[serde(default)]
+    pub preferred_node: Option<String>,
 }
 
 /// A host as typed: a DNS name or an IPv4 address, kept as [`Hostname`] keeps them, or an IPv6
@@ -652,6 +663,7 @@ struct Checked<'a> {
     registers: bool,
     registration_interval_secs: i32,
     source_networks: Vec<String>,
+    preferred_node: Option<String>,
 }
 
 /// Check every setting on its own, then that they fit together: a trunk by IP has no credentials and
@@ -668,6 +680,13 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
     let password = checked_password(settings.password.as_ref())?;
     let realm = checked_realm(settings.realm.as_deref())?;
     let source_networks = checked_source_networks(&settings.source_networks)?;
+    let preferred_node = checked_preferred_node(settings.preferred_node.as_deref())?;
+    if preferred_node.is_some() && !settings.registers {
+        return Err(Error::Invalid(
+            "only a trunk that registers is registered from a node, so only one that registers can prefer one"
+                .to_owned(),
+        ));
+    }
     match settings.authentication {
         Authentication::Ip if settings.registers => {
             return Err(Error::Invalid(
@@ -714,7 +733,18 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         registration_interval_secs: i32::try_from(registration_interval_secs)
             .map_err(|_| out_of_range())?,
         source_networks: source_networks.iter().map(ToString::to_string).collect(),
+        preferred_node,
     })
+}
+
+/// A preferred node as typed; none if left blank.
+fn checked_preferred_node(text: Option<&str>) -> Result<Option<String>> {
+    let Some(node) = filled(text) else {
+        return Ok(None);
+    };
+    crate::instances::NodeId::parse(node)
+        .map(|node| Some(node.as_str().to_owned()))
+        .map_err(|error| Error::Invalid(format!("{node:?} is not a node id: {error}")))
 }
 
 fn needs_password() -> Error {
@@ -767,7 +797,8 @@ const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.ho
           WHERE trunk_source_networks.tenant_id = trunks.tenant_id
             AND trunk_source_networks.trunk_id = trunks.id
           ORDER BY trunk_source_networks.network),
-    trunks.created_at, trunks.updated_at";
+    trunks.created_at, trunks.updated_at, trunks.owner_node, trunks.handoff_node,
+    trunks.preferred_node";
 
 fn from_row(row: &Row) -> Result<Trunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -800,6 +831,9 @@ fn from_row(row: &Row) -> Result<Trunk> {
             .collect::<Result<_>>()?,
         created_at: time::timestamp(row.get::<_, SystemTime>(17))?,
         updated_at: time::timestamp(row.get::<_, SystemTime>(18))?,
+        owner_node: row.get(19),
+        handoff_node: row.get(20),
+        preferred_node: row.get(21),
     })
 }
 
@@ -921,8 +955,7 @@ pub async fn get(database: &Database, tenant: &TenantId, id: &TrunkId) -> Result
 
 /// A registering trunk, with its password opened under the master key. Raw fields — forming the SIP
 /// URIs (registrar, contact) is the SIP side's job, except the address-of-record, which
-/// [`registration_aor`] forms so that the registration and the egress destination naming it cannot
-/// spell it two ways.
+/// [`registration_aor`] forms.
 ///
 /// Neither `Debug` nor `Serialize` is derived: this is the one struct in the crate that carries a
 /// trunk password in the clear, so a derived `Debug` would put it in any log line that formatted the
@@ -964,33 +997,51 @@ impl std::fmt::Debug for RegisteringTrunk {
 
 /// The address-of-record a registering trunk registers under.
 ///
-/// One function because two places need the same string and a difference between them is silent: the
-/// registration is keyed on it, and the egress destination served to siphon-sip's gateway source names
-/// it in `registers` to borrow that registration's credential and to know whether it is up. Spelled
-/// two ways, the destination would answer no challenge and never be held back while the registration
-/// was down, with nothing logged either way.
+/// The registration is keyed on it, and siphon-sip reports the registration's state back by it, which
+/// [`crate::registrations`] matches to the trunk by its username and host. One function, so the AoR
+/// served and the AoR matched cannot be spelled two ways.
+///
+/// The egress destination served to siphon-sip's gateway source no longer names it in `registers`: with
+/// several nodes the registration lives in one of them only, so each destination carries its own
+/// credential instead (`GatewayRow` in the API's internal routes).
 pub fn registration_aor(username: &str, host: &str) -> String {
     format!("sip:{username}@{host}")
 }
 
-/// Every organisation's trunks that register, with their passwords opened under the master key. Served
-/// to siphon-sip's registrant source over the internal route, so a trunk added, edited or deleted
-/// applies without re-rendering its configuration and restarting it. Never exposed to a tenant.
-pub async fn registering(database: &Database, key: &MasterKey) -> Result<Vec<RegisteringTrunk>> {
+/// The registering trunks `node` serves its siphon-sip: those it owns and those being handed to it
+/// ([`crate::trunk_ownership`]), with their passwords opened under the master key. What
+/// `/internal/registrants` answers on that node, so a trunk added, edited or deleted applies without
+/// re-rendering siphon-sip's configuration and restarting it. Never exposed to a tenant.
+///
+/// Whether the owner's lease is still good is deliberately not asked: a node whose beat is late keeps
+/// serving what it owns until another node has actually taken it, rather than de-registering it for the
+/// length of a slow beat and registering it again.
+pub async fn registering_served_by(
+    database: &Database,
+    key: &MasterKey,
+    node: &crate::instances::NodeId,
+) -> Result<Vec<RegisteringTrunk>> {
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
-                    registration_interval, contact_user, password
-             FROM trunks
-             WHERE registers = true AND authentication = 'digest'
-                   AND username IS NOT NULL AND password IS NOT NULL
-             ORDER BY tenant_id, name",
-            &[],
+            &format!(
+                "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
+                        registration_interval, contact_user, password
+                 FROM trunks
+                 WHERE {REGISTERING} AND (owner_node = $1 OR handoff_node = $1)
+                 ORDER BY tenant_id, name"
+            ),
+            &[&node.as_str()],
         )
         .await?;
     rows.iter().map(|row| opened(row, key)).collect()
 }
+
+/// The SQL condition that the `trunks` row is a registering trunk: one that registers, with digest
+/// credentials to register with. [`registering_served_by`] and [`crate::trunk_ownership`] both decide it
+/// by this one rule.
+pub(crate) const REGISTERING: &str = "trunks.registers = true AND trunks.authentication = 'digest'
+     AND trunks.username IS NOT NULL AND trunks.password IS NOT NULL";
 
 fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -1331,10 +1382,6 @@ pub struct OutboundTrunk {
     /// `None` for a trunk that authenticates by source address, which answers no challenge.
     pub username: Option<String>,
     pub password: Option<String>,
-    /// The address-of-record of this trunk's outbound registration, when it registers. A destination
-    /// linked to one answers a challenge with that registration's credential, so the secret is
-    /// defined once.
-    pub registers: Option<String>,
 }
 
 /// Every organisation's trunks that can place a call out, with their passwords opened under the master
@@ -1344,8 +1391,7 @@ pub async fn outbound(database: &Database, key: &MasterKey) -> Result<Vec<Outbou
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT id::text, tenant_id::text, name, host, port, transport, username, password,
-                    registers
+            "SELECT id::text, tenant_id::text, name, host, port, transport, username, password
              FROM trunks
              WHERE direction IN ('outbound', 'both')
              ORDER BY tenant_id, name",
@@ -1378,21 +1424,15 @@ fn opened_outbound(row: &Row, key: &MasterKey) -> Result<OutboundTrunk> {
         }
         None => None,
     };
-    let host: String = row.get(3);
-    let username_for_aor = username.clone();
     Ok(OutboundTrunk {
         tenant: TenantId::new(row.get::<_, String>(1)),
         name: row.get(2),
         port: u16::try_from(row.get::<_, i32>(4))
             .map_err(|_| corrupt("the port is out of range".to_owned()))?,
         transport: Transport::from_stored(row.get(5))?,
-        registers: row
-            .get::<_, bool>(8)
-            .then(|| username_for_aor.map(|user: String| registration_aor(&user, &host)))
-            .flatten(),
         username,
         password,
-        host,
+        host: row.get(3),
         id,
     })
 }
@@ -1429,9 +1469,10 @@ pub async fn create(
         .execute(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
                                  authentication, carrier_identifies_us_by, diversion_headers,
-                                 media, username, password, realm, registers, registration_interval)
+                                 media, username, password, realm, registers, registration_interval,
+                                 preferred_node)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14, $15, $16)",
+                     $14, $15, $16, $17)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1449,6 +1490,7 @@ pub async fn create(
                 &checked.realm,
                 &checked.registers,
                 &checked.registration_interval_secs,
+                &checked.preferred_node,
             ],
         )
         .await
@@ -1503,7 +1545,8 @@ pub async fn update(
                  authentication = $8, carrier_identifies_us_by = $9, diversion_headers = $10,
                  media = $11, username = $12,
                  password = CASE WHEN $13::boolean THEN password ELSE $14::bytea END,
-                 realm = $15, registers = $16, registration_interval = $17, updated_at = now()
+                 realm = $15, registers = $16, registration_interval = $17, preferred_node = $18,
+                 updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1523,6 +1566,7 @@ pub async fn update(
                 &checked.realm,
                 &checked.registers,
                 &checked.registration_interval_secs,
+                &checked.preferred_node,
             ],
         )
         .await
@@ -1654,6 +1698,7 @@ mod tests {
 
     fn settings(authentication: Authentication) -> TrunkSettings {
         TrunkSettings {
+            preferred_node: None,
             name: "Carrier".to_owned(),
             direction: Direction::Both,
             host: "sip.example.com".to_owned(),

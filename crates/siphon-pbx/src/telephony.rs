@@ -120,6 +120,20 @@ const CREDENTIALS_DATABASE_VARIABLE: &str = "SIPHON_PBX_SIP_CREDENTIALS_DATABASE
 const GATEWAY_PATH: &str = "/internal/gateways";
 /// The route siphon-sip polls for the trunks it registers to.
 const REGISTRANT_PATH: &str = "/internal/registrants";
+
+/// Where `node`'s siphon-sip polls for the trunks it registers to, on the siphon-pbx at `internal_url`.
+///
+/// It names the node, so a siphon-sip that reached another node's siphon-pbx is refused there rather than
+/// served that node's trunks (`internal::registrants` in the API). **Except the default node**, whose URL
+/// names none: a single-node deployment renders exactly the file it always did, so the upgrade does not
+/// restart its siphon-sip, which would drop every phone's binding until the phone registers again.
+fn registrant_url(internal_url: &str, node: &NodeId) -> String {
+    if node.as_str() == NodeId::DEFAULT {
+        format!("{internal_url}{REGISTRANT_PATH}")
+    } else {
+        format!("{internal_url}{REGISTRANT_PATH}?node={node}")
+    }
+}
 /// Where an operator (or a compose layer that knows the shape) names the networks the TLS proxy reaches
 /// siphon-sip's TLS listener from, comma-separated CIDRs. Unset means: read them off this container's own
 /// routing table.
@@ -221,7 +235,7 @@ pub fn init(
             .then(|| format!("{}{GATEWAY_PATH}", namespace.internal_url)),
         registrant_url: internal_token
             .is_some()
-            .then(|| format!("{}{REGISTRANT_PATH}", namespace.internal_url)),
+            .then(|| registrant_url(&namespace.internal_url, node_id)),
         internal_auth_header: internal_token
             .map(|token| format!("Bearer {token}"))
             .unwrap_or_default(),
@@ -660,6 +674,19 @@ mod tests {
         );
         let expected = render(&rendered_telephony()).expect("render");
         assert_eq!(scratch.written(), expected);
+    }
+
+    #[test]
+    fn a_named_node_polls_for_its_own_trunks_and_the_default_node_renders_what_it_always_did() {
+        let named = NodeId::parse("pbx-node-2").expect("valid");
+        assert_eq!(
+            registrant_url("http://127.0.0.1:8080", &named),
+            "http://127.0.0.1:8080/internal/registrants?node=pbx-node-2"
+        );
+        assert_eq!(
+            registrant_url("http://127.0.0.1:8080", &NodeId::default()),
+            "http://127.0.0.1:8080/internal/registrants"
+        );
     }
 
     #[test]

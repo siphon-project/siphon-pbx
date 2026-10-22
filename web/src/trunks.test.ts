@@ -61,6 +61,9 @@ const storedRegistrar: Trunk = {
   source_networks: ["203.0.113.0/24", "2001:db8:10::/48"],
   created_at: "2026-09-14T10:00:00Z",
   updated_at: "2026-09-14T10:00:00Z",
+  owner_node: "pbx-node-a",
+  handoff_node: null,
+  preferred_node: "pbx-node-a",
 };
 
 describe("a trunk form as settings", () => {
@@ -88,7 +91,21 @@ describe("a trunk form as settings", () => {
       registers: false,
       registration_interval_secs: 3600,
       source_networks: ["198.51.100.0/24"],
+      preferred_node: null,
     });
+  });
+
+  it("sends a preferred node only for a trunk that registers", () => {
+    expect(trunkSettings({ ...digestForm, preferredNode: " pbx-node-b " }).preferred_node).toBe("pbx-node-b");
+    expect(trunkSettings({ ...digestForm, preferredNode: "" }).preferred_node).toBeNull();
+    expect(trunkSettings({ ...digestForm, registers: false, preferredNode: "pbx-node-b" }).preferred_node).toBeNull();
+    expect(trunkForm(storedRegistrar).preferredNode).toBe("pbx-node-a");
+  });
+
+  it("refuses a preferred node the server would not take as a node id", () => {
+    expect(trunkProblems({ ...digestForm, preferredNode: "node ${HOME}" }, null)).toHaveLength(1);
+    // The control: a well-formed one is fine.
+    expect(trunkProblems({ ...digestForm, preferredNode: "pbx-node-b" }, null)).toEqual([]);
   });
 
   it("sends what the carrier recognises us by, and the number for a trunk with no account", () => {
@@ -156,6 +173,7 @@ describe("a stored trunk as a form", () => {
       registers: true,
       registrationInterval: "600",
       sourceNetworks: "203.0.113.0/24\n2001:db8:10::/48",
+      preferredNode: "pbx-node-a",
     });
   });
 
@@ -208,6 +226,7 @@ describe("a stored trunk as a form", () => {
       registers: true,
       registration_interval_secs: 600,
       source_networks: ["203.0.113.0/24", "2001:db8:10::/48"],
+      preferred_node: "pbx-node-a",
     });
   });
 
@@ -464,6 +483,25 @@ describe("one registration state per trunk, from every node's report", () => {
     ]);
     expect(shown.get("t1")?.node).toBe("node-a");
     expect(shown.get("t1")?.state).toBe("failed");
+  });
+
+  it("shows the owner's report over any other node's, even a newer failure", () => {
+    const owners = new Map([["t1", "node-b"]]);
+    const shown = registrationByTrunk(
+      [
+        report("t1", "node-a", "failed", "2026-10-21T10:00:00Z"),
+        report("t1", "node-b", "registered", "2026-10-21T09:00:00Z"),
+      ],
+      owners,
+    );
+    expect(shown.get("t1")?.node).toBe("node-b");
+    // The control: without knowing the owner, the failure wins as before.
+    expect(
+      registrationByTrunk([
+        report("t1", "node-a", "failed", "2026-10-21T10:00:00Z"),
+        report("t1", "node-b", "registered", "2026-10-21T09:00:00Z"),
+      ]).get("t1")?.node,
+    ).toBe("node-a");
   });
 
   it("otherwise shows the most recent report, and keeps trunks apart", () => {

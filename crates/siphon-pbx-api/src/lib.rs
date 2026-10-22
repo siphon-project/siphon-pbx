@@ -183,6 +183,12 @@ pub struct AppState {
     /// The deployment as a Microsoft Teams Direct Routing SBC, which is what makes the gateway route serve
     /// Microsoft's proxies as the `teams` group. Off unless an SBC FQDN is configured.
     pub teams: Arc<siphon_pbx_core::config::TeamsConfig>,
+    /// The node this process runs as. `/internal/registrants` serves its siphon-sip the trunks this node
+    /// owns and nothing else.
+    pub node: siphon_pbx_core::instances::NodeId,
+    /// Whether this node has decided which trunks it owns yet, and the way to ask it to decide again now.
+    /// Until the first beat, `/internal/registrants` answers `503` rather than an empty list.
+    pub trunk_ownership: Arc<siphon_pbx_core::trunk_ownership::Ownership>,
 }
 
 /// The whole application: API, UI and the middleware around them.

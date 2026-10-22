@@ -474,6 +474,10 @@ export interface Instance {
   schema_version: number;
   started_at: string;
   last_seen: string;
+  /** Whether it serves a siphon-sip, and so takes a share of the trunks to register. */
+  registers_trunks: boolean;
+  /** The address the other nodes reach it at, when configured. */
+  cluster_address: string | null;
 }
 
 /** Whether the process that answered takes live calls, and whether siphon-sip's control plane answered it. */
@@ -822,6 +826,8 @@ export interface TrunkSettings {
   registration_interval_secs: number | null;
   /** In CIDR form, or single addresses. */
   source_networks: string[];
+  /** The node a registering trunk is registered from whenever that node runs; any node when null. */
+  preferred_node: string | null;
 }
 
 /** A trunk as read back: whether it has a password, never the password. */
@@ -847,6 +853,12 @@ export interface Trunk {
   source_networks: string[];
   created_at: string;
   updated_at: string;
+  /** The node that registers it, once one has taken it. Only a trunk that registers has one. */
+  owner_node: string | null;
+  /** The node taking it over from its owner, while a handoff is under way. */
+  handoff_node: string | null;
+  /** The node it is pinned to. */
+  preferred_node: string | null;
 }
 
 export type TrunkRegistrationState = "registered" | "failed" | "deregistered";
@@ -854,8 +866,8 @@ export type TrunkRegistrationState = "registered" | "failed" | "deregistered";
 /** A registering trunk's outbound-registration state, as one node's siphon-sip last reported it. */
 export interface TrunkRegistration {
   trunk_id: string;
-  /** The node whose siphon-sip registers the trunk: each node registers it on its own, so a trunk has one
-   *  of these per node. */
+  /** The node whose siphon-sip reported it. One node registers a trunk at a time (its owner), so a trunk
+   *  has one of these, or two for the moment it moves from one node to another. */
   node: string;
   state: TrunkRegistrationState;
   /** When it lapses unless refreshed, while registered. */

@@ -6,6 +6,7 @@
 //! on one database, [`live`] is the membership every node reads, and each row names its node by
 //! [`NodeId`]; which one leads is [`crate::leader`]'s.
 
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -122,33 +123,59 @@ pub struct Instance {
     pub last_seen: jiff::Timestamp,
     /// Whether this process holds the leader lease now, by the database's clock.
     pub leader: bool,
+    /// Whether this process serves a siphon-sip, and so takes part in deciding which node registers each
+    /// trunk ([`crate::trunk_ownership`]).
+    pub registers_trunks: bool,
+    /// The address the other nodes reach this one at, when one is configured.
+    pub cluster_address: Option<String>,
 }
 
-/// This process's registration: its own row, and the node it registered as.
+/// What a process does among the nodes on its database, beyond being one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Role {
+    /// Whether it serves a siphon-sip the trunks to register to. Only such a process takes trunks in
+    /// [`crate::trunk_ownership`]: one without a siphon-sip would take its share and register none of it.
+    pub registers_trunks: bool,
+    /// The address the other nodes reach this one at (`SIPHON_PBX_CLUSTER_ADDRESS`), when configured.
+    pub cluster_address: Option<IpAddr>,
+}
+
+/// This process's registration: its own row, the node it registered as, and its role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     pub id: String,
     pub node: NodeId,
+    pub role: Role,
 }
 
-/// Register this process as `node`.
+/// Register this process as `node`, in `role`.
 pub async fn register(
     database: &Database,
     node: &NodeId,
+    role: &Role,
     release: &str,
     schema_version: i32,
 ) -> Result<Registration> {
     let connection = database.get().await?;
+    let cluster_address = role.cluster_address.map(|address| address.to_string());
     let row = connection
         .query_one(
-            "INSERT INTO instances (node_id, release, schema_version) VALUES ($1, $2, $3)
+            "INSERT INTO instances (node_id, release, schema_version, registers_trunks, cluster_address)
+             VALUES ($1, $2, $3, $4, $5)
              RETURNING id::text",
-            &[&node.as_str(), &release, &schema_version],
+            &[
+                &node.as_str(),
+                &release,
+                &schema_version,
+                &role.registers_trunks,
+                &cluster_address,
+            ],
         )
         .await?;
     Ok(Registration {
         id: row.get(0),
         node: node.clone(),
+        role: role.clone(),
     })
 }
 
@@ -161,16 +188,23 @@ pub async fn heartbeat(
     schema_version: i32,
 ) -> Result<()> {
     let connection = database.get().await?;
+    let cluster_address = registration
+        .role
+        .cluster_address
+        .map(|address| address.to_string());
     connection
         .execute(
-            "INSERT INTO instances (id, node_id, release, schema_version)
-             VALUES ($1::text::uuid, $2, $3, $4)
+            "INSERT INTO instances
+                 (id, node_id, release, schema_version, registers_trunks, cluster_address)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6)
              ON CONFLICT (id) DO UPDATE SET last_seen = now()",
             &[
                 &registration.id,
                 &registration.node.as_str(),
                 &release,
                 &schema_version,
+                &registration.role.registers_trunks,
+                &cluster_address,
             ],
         )
         .await?;
@@ -216,6 +250,15 @@ pub fn live_nodes() -> String {
     )
 }
 
+/// A subquery naming the node id of every member that serves a siphon-sip: the nodes that take part in
+/// [`crate::trunk_ownership`]. Membership by the same rule as [`live_nodes`].
+pub fn live_trunk_nodes() -> String {
+    format!(
+        "SELECT member.node_id FROM instances AS member WHERE {} AND member.registers_trunks",
+        is_live("member")
+    )
+}
+
 /// The members: every process whose heartbeat the database saw within [`INSTANCE_LIVENESS`], oldest
 /// schema first, each saying whether it holds the leader lease.
 ///
@@ -230,7 +273,8 @@ pub async fn live(database: &Database) -> Result<Vec<Instance>> {
             &format!(
                 "SELECT instances.id::text, instances.node_id, instances.release,
                         instances.schema_version, instances.started_at, instances.last_seen,
-                        cluster_leader.instance_id IS NOT NULL
+                        cluster_leader.instance_id IS NOT NULL,
+                        instances.registers_trunks, instances.cluster_address
                  FROM instances
                  LEFT JOIN cluster_leader
                    ON cluster_leader.instance_id = instances.id AND cluster_leader.expires_at > now()
@@ -251,6 +295,8 @@ pub async fn live(database: &Database) -> Result<Vec<Instance>> {
                 started_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
                 last_seen: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
                 leader: row.get(6),
+                registers_trunks: row.get(7),
+                cluster_address: row.get(8),
             })
         })
         .collect()

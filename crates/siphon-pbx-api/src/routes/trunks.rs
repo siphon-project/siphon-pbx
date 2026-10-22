@@ -4,7 +4,8 @@
 //! Creating, changing and deleting one all ask for the trunk hosts to be resolved again
 //! ([`siphon_pbx_core::trunk_hosts`]), and asks siphon-sip to re-read the trunks and carriers siphon-pbx
 //! serves it ([`siphon_pbx_core::system::refresh`]), so a saved trunk is live at once rather than on the
-//! next poll. Neither can fail the write.
+//! next poll, and asks this node to decide again which trunks it registers
+//! ([`siphon_pbx_core::trunk_ownership`]). None of them can fail the write.
 //! A trunk whose host is a DNS name is recognised as a configured
 //! peer only once that name's addresses are known, and editing the trunk is the first thing an operator
 //! reaches for, so making them wait out the interval is the one delay they would notice. It is a nudge,
@@ -80,6 +81,10 @@ pub async fn create(
     // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
     // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
     state.provisioning_refresh.refresh_soon();
+    // And this node decides again now which trunks it registers, so a trunk that started registering is
+    // taken at once rather than at the next heartbeat; that beat refreshes siphon-sip again if it changed
+    // what this node serves.
+    state.trunk_ownership.beat_soon();
     Ok((StatusCode::CREATED, no_store(), Json(created)))
 }
 
@@ -112,6 +117,10 @@ pub async fn update(
     // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
     // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
     state.provisioning_refresh.refresh_soon();
+    // And this node decides again now which trunks it registers, so a trunk that started registering is
+    // taken at once rather than at the next heartbeat; that beat refreshes siphon-sip again if it changed
+    // what this node serves.
+    state.trunk_ownership.beat_soon();
     Ok((no_store(), Json(updated)))
 }
 
@@ -132,5 +141,9 @@ pub async fn delete(
     // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
     // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
     state.provisioning_refresh.refresh_soon();
+    // And this node decides again now which trunks it registers, so a trunk that started registering is
+    // taken at once rather than at the next heartbeat; that beat refreshes siphon-sip again if it changed
+    // what this node serves.
+    state.trunk_ownership.beat_soon();
     Ok((StatusCode::NO_CONTENT, no_store()))
 }

@@ -18,24 +18,39 @@ import { refresh } from "./directory";
 
 /** The one outbound-registration state to show for each trunk, by trunk id, from every node's report.
  *
- *  Each node registers a trunk on its own siphon-sip, so a trunk may have a report per node. A failure
- *  on any node is shown over everything else, since it is the one somebody has to act on; otherwise the
- *  most recent report is. */
-export function registrationByTrunk(reports: TrunkRegistration[]): Map<string, TrunkRegistration> {
+ *  One node registers a trunk at a time, its owner, so the owner's report is the one shown whenever
+ *  `owners` names it and it has reported. A trunk can still have a report from another node: the one it
+ *  is moving to, or one it left. Without the owner's, a failure on any node is shown over everything
+ *  else, since it is the one somebody has to act on; otherwise the most recent report is. */
+export function registrationByTrunk(
+  reports: TrunkRegistration[],
+  owners: Map<string, string | null> = new Map(),
+): Map<string, TrunkRegistration> {
   const shown = new Map<string, TrunkRegistration>();
+  const byOwner = (entry: TrunkRegistration) => owners.get(entry.trunk_id) === entry.node;
   for (const report of reports) {
     const held = shown.get(report.trunk_id);
     const failed = (entry: TrunkRegistration) => entry.state === "failed";
     if (
       !held ||
-      (failed(report) && !failed(held)) ||
-      (failed(report) === failed(held) && report.updated_at > held.updated_at)
+      (byOwner(report) && !byOwner(held)) ||
+      (byOwner(report) === byOwner(held) &&
+        ((failed(report) && !failed(held)) ||
+          (failed(report) === failed(held) && report.updated_at > held.updated_at)))
     ) {
       shown.set(report.trunk_id, report);
     }
   }
   return shown;
 }
+
+/** Which node registers each trunk, by trunk id, for [`registrationByTrunk`]. */
+export function trunkOwners(trunks: Trunk[]): Map<string, string | null> {
+  return new Map(trunks.map((trunk) => [trunk.id, trunk.owner_node]));
+}
+
+/** What a node id may be: what the server takes for one (`instances::NodeId`). */
+const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 /** The port a trunk is reached on unless given one, and over TLS. */
 export const DEFAULT_PORT = 5060;
@@ -138,6 +153,8 @@ export interface TrunkForm {
   registrationInterval: string;
   /** One network per line. */
   sourceNetworks: string;
+  /** The node to register it from whenever that node runs; blank for any. */
+  preferredNode: string;
 }
 
 /** A host with a port after it: a name or an IPv4 address, or an IPv6 address in brackets. */
@@ -167,6 +184,7 @@ export function blankTrunkForm(): TrunkForm {
     registers: false,
     registrationInterval: String(DEFAULT_REGISTRATION_INTERVAL_SECS),
     sourceNetworks: "",
+    preferredNode: "",
   };
 }
 
@@ -189,6 +207,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     registers: trunk.registers,
     registrationInterval: String(trunk.registration_interval_secs),
     sourceNetworks: trunk.source_networks.join("\n"),
+    preferredNode: trunk.preferred_node ?? "",
   };
 }
 
@@ -254,6 +273,8 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     // range before the field was hidden is not sent.
     registration_interval_secs: registers || isRegistrationInterval(interval) ? interval : null,
     source_networks: sourceNetworkLines(form.sourceNetworks),
+    // Only a trunk that registers is registered from a node, and the server refuses a pin on any other.
+    preferred_node: registers ? filled(form.preferredNode) : null,
   };
 }
 
@@ -274,6 +295,12 @@ export function trunkProblems(form: TrunkForm, stored: Trunk | null): string[] {
     if (form.password === "" && !stored?.has_password) problems.push("A trunk with digest authentication needs a password.");
     if (form.registers && !isRegistrationInterval(wholeNumber(form.registrationInterval))) {
       problems.push(`A registration is renewed every ${MIN_REGISTRATION_INTERVAL_SECS} to ${MAX_REGISTRATION_INTERVAL_SECS} seconds.`);
+    }
+    const preferred = form.preferredNode.trim();
+    if (form.registers && preferred && !NODE_ID.test(preferred)) {
+      problems.push(
+        "A node id is letters, digits, dots, underscores and hyphens, starting with a letter or a digit, at most 63 characters.",
+      );
     }
   }
   for (const line of sourceNetworkLines(form.sourceNetworks)) {

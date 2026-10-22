@@ -616,6 +616,7 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     let old = instances::register(
         &test.database,
         &instances::NodeId::default(),
+        &instances::Role::default(),
         "0.1.0",
         current,
     )
@@ -692,6 +693,7 @@ async fn register_as_an_older_release(
     instances::Registration {
         id: row.get(0),
         node: instances::NodeId::default(),
+        role: instances::Role::default(),
     }
 }
 
@@ -700,6 +702,7 @@ async fn node(database: &siphon_pbx_core::db::Database, node: &str) -> instances
     instances::register(
         database,
         &instances::NodeId::parse(node).expect("node id"),
+        &instances::Role::default(),
         "test",
         latest_version(),
     )
@@ -1717,13 +1720,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, and which SIP credentials changed. No mailbox reads any of them.
+    // was written by, which SIP credentials changed, and which node registers each trunk. No mailbox
+    // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68,
+            67, 68, 69,
         ]
     );
     drop(connection);
@@ -3779,12 +3783,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, and which SIP credentials changed, none of which a capture reads.
+        // was written by, which SIP credentials changed, and which node registers each trunk, none of which
+        // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
+                69,
             ]
         );
     }
@@ -12650,6 +12656,7 @@ async fn an_existing_tls_trunk_keeps_the_plain_media_it_was_already_being_offere
 
 fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
     TrunkSettings {
+        preferred_node: None,
         name: name.to_owned(),
         direction: Direction::Both,
         host: "sip.example.com".to_owned(),
@@ -14381,9 +14388,15 @@ async fn registering(test: &TestDatabase, tenant: &TenantId) -> instances::NodeI
     .await
     .expect("SIP domain");
     let node = instances::NodeId::default();
-    instances::register(&test.database, &node, "test", latest_version())
-        .await
-        .expect("register this node");
+    instances::register(
+        &test.database,
+        &node,
+        &instances::Role::default(),
+        "test",
+        latest_version(),
+    )
+    .await
+    .expect("register this node");
     node
 }
 
@@ -27241,5 +27254,463 @@ async fn each_node_flushes_its_own_siphon_sip_of_every_credential_change_and_ret
     let (_, pass) = sync_once(database, &first, first_at).await;
     assert_eq!(pass, Pass::Flushed(vec![CachedCredentials::Everything]));
 
+    test.finish().await.expect("cleanup");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Which node registers each trunk (`trunk_ownership`).
+
+use siphon_pbx_core::trunk_ownership;
+
+/// A process registered as `node`, serving a siphon-sip, as the binary registers one on the telephony stack.
+async fn trunk_node(
+    database: &siphon_pbx_core::db::Database,
+    node: &str,
+) -> instances::Registration {
+    instances::register(
+        database,
+        &instances::NodeId::parse(node).expect("node id"),
+        &instances::Role {
+            registers_trunks: true,
+            cluster_address: None,
+        },
+        "test",
+        latest_version(),
+    )
+    .await
+    .expect("register")
+}
+
+/// A trunk that registers with account `username` at the shared test registrar.
+fn registering_as(name: &str, username: &str) -> TrunkSettings {
+    TrunkSettings {
+        username: Some(username.to_owned()),
+        ..digest_trunk(name, Some("the carrier's shared secret"))
+    }
+}
+
+/// Create `count` registering trunks, `account-1` up, and answer their ids in creation order.
+async fn registering_trunks(test: &TestDatabase, tenant: &TenantId, count: usize) -> Vec<TrunkId> {
+    let administrator = the_administrator(test, tenant).await;
+    let key = MasterKey::new([9; 32]);
+    let mut ids = Vec::new();
+    for number in 1..=count {
+        let trunk = trunks::create(
+            &test.database,
+            Actor::User(&administrator),
+            tenant,
+            Some(&key),
+            &registering_as(&format!("Carrier {number}"), &format!("account-{number}")),
+        )
+        .await
+        .expect("trunk");
+        ids.push(trunk.id);
+    }
+    ids
+}
+
+/// A beat of `node` with the real lease.
+async fn ownership_beat(
+    database: &siphon_pbx_core::db::Database,
+    node: &str,
+) -> trunk_ownership::Owned {
+    trunk_ownership::beat(
+        database,
+        &instances::NodeId::parse(node).expect("node id"),
+        trunk_ownership::LEASE,
+    )
+    .await
+    .expect("beat")
+}
+
+/// Each registering trunk's owner and the node it is being handed to, by trunk id.
+async fn trunk_owners(
+    database: &siphon_pbx_core::db::Database,
+) -> std::collections::BTreeMap<String, (Option<String>, Option<String>)> {
+    database
+        .get()
+        .await
+        .expect("connection")
+        .query(
+            "SELECT id::text, owner_node, handoff_node FROM trunks WHERE registers",
+            &[],
+        )
+        .await
+        .expect("owners")
+        .iter()
+        .map(|row| (row.get(0), (row.get(1), row.get(2))))
+        .collect()
+}
+
+/// `node`'s siphon-sip reports the trunk with account `username` registered.
+async fn reported_registered(database: &siphon_pbx_core::db::Database, node: &str, username: &str) {
+    registrations::record_trunk(
+        database,
+        &instances::NodeId::parse(node).expect("node id"),
+        &TrunkReport {
+            aor: format!("sip:{username}@registrar.example.com"),
+            state: Some(TrunkState::Registered),
+            expires_secs: 3600,
+            failure_count: 0,
+            status_code: None,
+        },
+    )
+    .await
+    .expect("record");
+}
+
+fn served_ids(owned: &trunk_ownership::Owned) -> Vec<String> {
+    owned
+        .served
+        .iter()
+        .map(|trunk| trunk.as_str().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_single_node_owns_every_registering_trunk_and_a_restart_moves_none() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let ids = registering_trunks(&test, &tenant, 3).await;
+    // The control: a trunk that does not register is nobody's.
+    let administrator = the_administrator(&test, &tenant).await;
+    let by_address = trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        None,
+        &ip_trunk("By address", &["198.51.100.0/24"]),
+    )
+    .await
+    .expect("trunk");
+    let first = trunk_node(database, instances::NodeId::DEFAULT).await;
+    let owned = ownership_beat(database, instances::NodeId::DEFAULT).await;
+    let mut every: Vec<String> = ids.iter().map(|id| id.as_str().to_owned()).collect();
+    every.sort();
+    assert_eq!(served_ids(&owned), every);
+    assert!(!owned.served.contains(&by_address.id));
+
+    // The node restarts under the same id: a new process, the old one gone. It owns exactly what it did,
+    // so its siphon-sip is served the same list and re-registers nothing.
+    instances::deregister(database, &first).await.expect("stop");
+    trunk_node(database, instances::NodeId::DEFAULT).await;
+    let again = ownership_beat(database, instances::NodeId::DEFAULT).await;
+    assert_eq!(again, owned);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn two_nodes_split_three_trunks_two_and_one_and_stay_split() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registering_trunks(&test, &tenant, 3).await;
+    trunk_node(database, "pbx-node-a").await;
+    trunk_node(database, "pbx-node-b").await;
+    let a = ownership_beat(database, "pbx-node-a").await;
+    let b = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!((a.served.len(), b.served.len()), (2, 1));
+    assert!(b.served.iter().all(|trunk| !a.served.contains(trunk)));
+    // More beats change nothing: the split is stable, so nothing re-registers.
+    for _ in 0..3 {
+        assert_eq!(ownership_beat(database, "pbx-node-a").await, a);
+        assert_eq!(ownership_beat(database, "pbx-node-b").await, b);
+    }
+    // A process that serves no siphon-sip is a member and takes no share: counting it would leave its
+    // share registered by nobody.
+    node(database, "pbx-console").await;
+    assert_eq!(ownership_beat(database, "pbx-node-a").await, a);
+    assert_eq!(ownership_beat(database, "pbx-node-b").await, b);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_stopped_has_its_trunks_taken_over_and_a_live_one_keeps_them() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registering_trunks(&test, &tenant, 3).await;
+    let a = trunk_node(database, "pbx-node-a").await;
+    assert_eq!(ownership_beat(database, "pbx-node-a").await.served.len(), 3);
+    trunk_node(database, "pbx-node-b").await;
+    // The control: while the owner beats, a second node takes nothing it holds; it only starts taking one
+    // over, which the owner keeps until it has registered.
+    let b = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(
+        b.served.len(),
+        1,
+        "one handoff toward the node short of its share"
+    );
+    assert!(
+        trunk_owners(database)
+            .await
+            .values()
+            .all(|(owner, _)| owner.as_deref() == Some("pbx-node-a"))
+    );
+    // The owner stops beating and drops out of the membership.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '31 seconds' WHERE id = $1::text::uuid",
+            &[&a.id],
+        )
+        .await
+        .expect("age the stopped node");
+    let b = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(b.served.len(), 3);
+    assert!(
+        trunk_owners(database)
+            .await
+            .values()
+            .all(|(owner, handoff)| owner.as_deref() == Some("pbx-node-b") && handoff.is_none())
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_owner_whose_lease_ran_out_loses_its_share_even_while_it_is_a_member() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registering_trunks(&test, &tenant, 2).await;
+    trunk_node(database, "pbx-node-a").await;
+    // Alone, the first node takes both, with a lease of a moment: it then misses every renewal.
+    let a = trunk_ownership::beat(
+        database,
+        &instances::NodeId::parse("pbx-node-a").expect("node id"),
+        std::time::Duration::from_millis(1),
+    )
+    .await
+    .expect("beat");
+    assert_eq!(a.served.len(), 2);
+    trunk_node(database, "pbx-node-b").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Both leases have run out, so both are free: the second node takes its share, one, outright rather
+    // than by handoff, and leaves the other.
+    let b = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(b.served.len(), 1);
+    let owners = trunk_owners(database).await;
+    assert_eq!(
+        owners[b.served[0].as_str()],
+        (Some("pbx-node-b".to_owned()), None)
+    );
+    // The first node, beating again, keeps the one still its own.
+    let a = ownership_beat(database, "pbx-node-a").await;
+    assert_eq!(a.served.len(), 1);
+    assert_ne!(a.served, b.served);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_joining_node_takes_one_trunk_per_beat_and_only_once_it_has_registered_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registering_trunks(&test, &tenant, 4).await;
+    trunk_node(database, "pbx-node-a").await;
+    let a = ownership_beat(database, "pbx-node-a").await;
+    assert_eq!(a.served.len(), 4);
+    trunk_node(database, "pbx-node-b").await;
+
+    // One handoff per beat, toward an even share of two.
+    let first = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(first.served.len(), 1);
+    let second = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(second.served.len(), 2);
+    let third = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(third, second, "at its share, it takes no more");
+
+    // Make before break: the owner still serves both while they are being handed over.
+    let a = ownership_beat(database, "pbx-node-a").await;
+    assert_eq!(a.served.len(), 4);
+    let handing: Vec<String> = trunk_owners(database)
+        .await
+        .into_iter()
+        .filter(|(_, (_, handoff))| handoff.is_some())
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(handing, served_ids(&second));
+
+    // The new node registers one of them: that one moves, and the other stays the owner's.
+    let usernames: std::collections::BTreeMap<String, String> = database
+        .get()
+        .await
+        .expect("connection")
+        .query("SELECT id::text, username FROM trunks", &[])
+        .await
+        .expect("usernames")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    reported_registered(database, "pbx-node-b", &usernames[&handing[0]]).await;
+    let a = ownership_beat(database, "pbx-node-a").await;
+    assert_eq!(a.served.len(), 3);
+    assert!(!served_ids(&a).contains(&handing[0]));
+    assert!(served_ids(&a).contains(&handing[1]));
+    let owners = trunk_owners(database).await;
+    assert_eq!(owners[&handing[0]], (Some("pbx-node-b".to_owned()), None));
+    assert_eq!(
+        owners[&handing[1]],
+        (Some("pbx-node-a".to_owned()), Some("pbx-node-b".to_owned()))
+    );
+
+    // The other is never registered: past its time the handoff is given up and the owner keeps it.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE trunks SET handoff_started_at = now() - interval '61 seconds'
+             WHERE id = $1::text::uuid",
+            &[&handing[1]],
+        )
+        .await
+        .expect("age the handoff");
+    let a = ownership_beat(database, "pbx-node-a").await;
+    assert!(served_ids(&a).contains(&handing[1]));
+    assert_eq!(
+        trunk_owners(database).await[&handing[1]],
+        (Some("pbx-node-a".to_owned()), None)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_registration_reported_before_the_handoff_began_does_not_complete_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registering_trunks(&test, &tenant, 2).await;
+    trunk_node(database, "pbx-node-a").await;
+    ownership_beat(database, "pbx-node-a").await;
+    // A stale report from the joining node, say from before it last restarted.
+    reported_registered(database, "pbx-node-b", "account-1").await;
+    reported_registered(database, "pbx-node-b", "account-2").await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    trunk_node(database, "pbx-node-b").await;
+    ownership_beat(database, "pbx-node-b").await;
+    ownership_beat(database, "pbx-node-a").await;
+    let owners = trunk_owners(database).await;
+    assert!(
+        owners
+            .values()
+            .all(|(owner, _)| owner.as_deref() == Some("pbx-node-a")),
+        "{owners:?}"
+    );
+    assert_eq!(
+        owners
+            .values()
+            .filter(|(_, handoff)| handoff.is_some())
+            .count(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_not_strand_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = MasterKey::new([9; 32]);
+    let pinned = trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            preferred_node: Some("pbx-node-b".to_owned()),
+            ..registering_as("Pinned", "account-pinned")
+        },
+    )
+    .await
+    .expect("trunk");
+    assert_eq!(pinned.preferred_node.as_deref(), Some("pbx-node-b"));
+    // Its node is not running: another registers it rather than nobody.
+    trunk_node(database, "pbx-node-a").await;
+    assert_eq!(
+        served_ids(&ownership_beat(database, "pbx-node-a").await),
+        [pinned.id.as_str()]
+    );
+    // Its node starts: it takes it over, make before break.
+    trunk_node(database, "pbx-node-b").await;
+    let b = ownership_beat(database, "pbx-node-b").await;
+    assert_eq!(served_ids(&b), [pinned.id.as_str()]);
+    assert_eq!(
+        trunk_owners(database).await[pinned.id.as_str()],
+        (Some("pbx-node-a".to_owned()), Some("pbx-node-b".to_owned()))
+    );
+    reported_registered(database, "pbx-node-b", "account-pinned").await;
+    let a = ownership_beat(database, "pbx-node-a").await;
+    assert!(a.served.is_empty());
+    assert_eq!(
+        trunk_owners(database).await[pinned.id.as_str()],
+        (Some("pbx-node-b".to_owned()), None)
+    );
+    // A free trunk pinned to a running node is left to it, even by a node with nothing.
+    let other = trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            preferred_node: Some("pbx-node-b".to_owned()),
+            ..registering_as("Also pinned", "account-also")
+        },
+    )
+    .await
+    .expect("trunk");
+    assert!(
+        ownership_beat(database, "pbx-node-a")
+            .await
+            .served
+            .is_empty()
+    );
+    assert!(
+        served_ids(&ownership_beat(database, "pbx-node-b").await)
+            .contains(&other.id.as_str().to_owned()),
+        "the control: its own node takes it"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn beats_of_several_nodes_at_once_never_give_one_trunk_two_owners() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let ids = registering_trunks(&test, &tenant, 9).await;
+    let nodes = ["pbx-node-a", "pbx-node-b", "pbx-node-c"];
+    for node in nodes {
+        trunk_node(database, node).await;
+    }
+    // Every node beats at the same moment, several times over, as three heartbeats can.
+    for _ in 0..3 {
+        let beats = nodes.map(|node| {
+            let database = database.clone();
+            tokio::spawn(async move { ownership_beat(&database, node).await })
+        });
+        let mut served: Vec<String> = Vec::new();
+        let mut handoffs = 0;
+        for beat in beats {
+            served.extend(served_ids(&beat.await.expect("beat task")));
+        }
+        for (_, (_, handoff)) in trunk_owners(database).await {
+            handoffs += usize::from(handoff.is_some());
+        }
+        // Only a trunk being handed over is served by two nodes at once.
+        served.sort();
+        let distinct = {
+            let mut distinct = served.clone();
+            distinct.dedup();
+            distinct
+        };
+        assert_eq!(served.len(), distinct.len() + handoffs, "{served:?}");
+    }
+    let owners = trunk_owners(database).await;
+    assert_eq!(owners.len(), ids.len());
+    let mut counts = std::collections::BTreeMap::new();
+    for (owner, _) in owners.values() {
+        *counts
+            .entry(owner.clone().expect("every trunk has an owner"))
+            .or_insert(0) += 1;
+    }
+    assert_eq!(counts.values().copied().collect::<Vec<_>>(), [3, 3, 3]);
     test.finish().await.expect("cleanup");
 }

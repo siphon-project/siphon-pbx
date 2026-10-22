@@ -25,6 +25,7 @@ import {
   defaultPort,
   registrationByTrunk,
   renewedEvery,
+  trunkOwners,
   trunkAddress,
   removeTrunk,
   saveTrunk,
@@ -36,7 +37,7 @@ import { useViewing, whyReadOnly } from "../view";
 
 export function Trunks() {
   const [trunks, setTrunks] = useState<Trunk[] | null>(null);
-  const [registrations, setRegistrations] = useState<Map<string, TrunkRegistration>>(new Map());
+  const [reports, setReports] = useState<TrunkRegistration[]>([]);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Trunk | null>(null);
   const [removing, setRemoving] = useState<Trunk | null>(null);
@@ -52,13 +53,16 @@ export function Trunks() {
   useEffect(() => {
     const poll = () =>
       api.trunks.registrations().then(
-        (list) => setRegistrations(registrationByTrunk(list)),
+        (list) => setReports(list),
         () => {},
       );
     poll();
     const timer = window.setInterval(poll, 30_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // The owner's report wins, so which node registers each trunk is read off the trunks themselves.
+  const registrations = registrationByTrunk(reports, trunkOwners(trunks ?? []));
 
   const remove = async (trunk: Trunk) => {
     try {
@@ -254,6 +258,28 @@ function TrunkDetail({
               </dd>
               <dt>Renews</dt>
               <dd>{renewedEvery(trunk.registration_interval_secs)}</dd>
+              <dt>Registered from</dt>
+              <dd>
+                {trunk.owner_node ? (
+                  <>
+                    node <span className="mono">{trunk.owner_node}</span>
+                    {trunk.handoff_node ? (
+                      <span className="faint">
+                        {" "}
+                        (moving to <span className="mono">{trunk.handoff_node}</span>)
+                      </span>
+                    ) : null}
+                  </>
+                ) : (
+                  <span className="faint">no node has taken it yet</span>
+                )}
+              </dd>
+              {trunk.preferred_node ? (
+                <>
+                  <dt>Preferred node</dt>
+                  <dd className="mono">{trunk.preferred_node}</dd>
+                </>
+              ) : null}
               {registration?.expires_at ? (
                 <>
                   <dt>Expires</dt>
@@ -565,6 +591,19 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
                       s
                     </span>
                   </span>
+                </Field>
+              ) : null}
+              {form.registers ? (
+                <Field
+                  label="Preferred node"
+                  hint="Where siphon-pbx runs as several nodes on one database: the node to register from whenever it runs. Blank lets any node take it."
+                >
+                  <input
+                    className="input mono"
+                    style={{ width: 240 }}
+                    value={form.preferredNode}
+                    onChange={(event) => update({ preferredNode: event.target.value })}
+                  />
                 </Field>
               ) : null}
             </>

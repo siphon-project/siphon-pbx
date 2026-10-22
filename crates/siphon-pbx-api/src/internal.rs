@@ -11,7 +11,7 @@
 //! only when that token is configured.
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -586,8 +586,15 @@ fn unauthorized() -> Response {
 }
 
 /// One carrier siphon-sip may place a call out through, in the shape its gateway source reads
-/// (`docs/reference/gateway-api.md`). A destination linked to an outbound registration answers the
-/// carrier's `401`/`407` with that registration's credential, so a trunk's secret is defined once.
+/// (`docs/reference/gateway-api.md`). A trunk with digest authentication carries its own credential, to
+/// answer the carrier's `401`/`407` with.
+///
+/// **Never `registers` in place of the credential.** siphon-sip answers a challenge for a destination
+/// without credentials of its own from the outbound registration it names, which it looks up in its own
+/// process (`gateway_credentials_for` in `src/dispatcher/b2bua/b_leg.rs`, read at v1.15.1). With several
+/// nodes, a trunk is registered from one of them ([`siphon_pbx_core::trunk_ownership`]), so on every other
+/// node that lookup finds nothing and a call out through the trunk could answer no challenge. Every node
+/// places calls out through every trunk, so every node is served every credential.
 ///
 /// The `priority` and `probe*` fields are written only where they are set, which is the Teams group alone,
 /// so a trunk's row is exactly what it was before they existed. siphon-sip takes each `probe*` field for the
@@ -609,8 +616,6 @@ struct GatewayRow {
     username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    registers: Option<String>,
     /// Whether siphon-sip verifies this destination's TLS certificate, for everything routed to it and for
     /// its OPTIONS probe (siphon-sip 1.15.1). Written only for Microsoft's proxies on an SBC that names the
     /// authority their certificates chain to; a trunk's row leaves it to siphon-sip's default.
@@ -649,7 +654,6 @@ fn teams_gateways(teams: &siphon_pbx_core::config::TeamsConfig) -> Vec<GatewayRo
             probe_from_domain: Some(fqdn.clone()),
             username: None,
             password: None,
-            registers: None,
             verify_server: teams.verifies_microsoft().then_some(true),
             enabled: true,
         })
@@ -694,19 +698,9 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
             probe: None,
             probe_interval_secs: None,
             probe_from_domain: None,
-            // A destination that registers takes its credential from that registration; one that does
-            // not carries its own. Both forms answer a challenge.
-            username: trunk
-                .registers
-                .is_none()
-                .then_some(trunk.username)
-                .flatten(),
-            password: trunk
-                .registers
-                .is_none()
-                .then_some(trunk.password)
-                .flatten(),
-            registers: trunk.registers,
+            // Its own credential, whether or not it registers: see `GatewayRow`.
+            username: trunk.username,
+            password: trunk.password,
             verify_server: None,
             enabled: true,
         })
@@ -771,19 +765,63 @@ struct RegistrantList {
     registrants: Vec<RegistrantRow>,
 }
 
+/// Which node siphon-sip believes it is asking for, as its rendered registrant URL names it.
+#[derive(Debug, Deserialize)]
+pub struct RegistrantsQuery {
+    node: Option<String>,
+}
+
+/// Whether a poll naming `asked` (or naming none) is this node's own: the rendered URL names the node its
+/// siphon-sip belongs to, unless that is the default node, whose URL names none so that a single-node
+/// deployment's rendered configuration is what it always was.
+fn asks_for(node: &siphon_pbx_core::instances::NodeId, asked: Option<&str>) -> bool {
+    match asked {
+        Some(asked) => asked == node.as_str(),
+        None => node.as_str() == siphon_pbx_core::instances::NodeId::DEFAULT,
+    }
+}
+
 /// The trunks siphon-sip registers to, polled by its registrant source. The complete desired state,
 /// not a delta: a trunk removed here is a registration siphon-sip de-registers with `Expires: 0`, and
 /// one whose credential changed is refreshed in place, keeping its Call-ID and CSeq.
 ///
-/// Every organisation's, because siphon-sip serves them all and a registration is not a tenant's to
-/// read. Nothing about this answer is scoped to a request's host: it is not a tenant route.
+/// **This node's trunks only.** With several nodes on one database each registering trunk is registered
+/// from the one node that owns it ([`siphon_pbx_core::trunk_ownership`]), so each node serves its own
+/// siphon-sip what it owns, and what is being handed to it. Every organisation's, because siphon-sip
+/// serves them all and a registration is not a tenant's to read. Nothing about this answer is scoped to a
+/// request's host: it is not a tenant route.
 ///
 /// **An outage must not read as "no trunks".** siphon-sip reconciles an empty `200` to "de-register
 /// everything", so a failure here answers `503` and leaves the estate registered, which is why the
-/// master key and the read are separate refusals rather than an empty list.
-pub async fn registrants(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// master key and the read are separate refusals rather than an empty list. **So does a node that has
+/// not yet decided what it owns**: before its first ownership beat, an empty answer would de-register
+/// every trunk on every upgrade.
+///
+/// A poll naming another node is refused `409`: a siphon-sip that reached the wrong siphon-pbx must keep
+/// what it holds rather than be told to register another node's trunks or drop its own.
+pub async fn registrants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RegistrantsQuery>,
+) -> Response {
     if !authorised(&state, &headers) {
         return unauthorized();
+    }
+    if !asks_for(&state.node, query.node.as_deref()) {
+        tracing::error!(
+            node = %state.node,
+            asked = query.node.as_deref().unwrap_or("the default node"),
+            "a siphon-sip asked this node for another node's trunks; it keeps what it holds until its \
+             configuration is rendered for this node"
+        );
+        return StatusCode::CONFLICT.into_response();
+    }
+    if !state.trunk_ownership.has_run() {
+        tracing::info!(
+            "siphon-sip asked for its trunks before this node decided which it owns; it keeps what it \
+             holds and asks again"
+        );
+        return unavailable();
     }
     let Some(key) = state.master_key.as_deref() else {
         // Without the master key no password opens, and a registration with no credential answers no
@@ -793,7 +831,7 @@ pub async fn registrants(State(state): State<AppState>, headers: HeaderMap) -> R
         );
         return unavailable();
     };
-    let trunks = match trunks::registering(&state.database, key).await {
+    let trunks = match trunks::registering_served_by(&state.database, key, &state.node).await {
         Ok(trunks) => trunks,
         Err(error) => {
             // The error names the trunk and why its password would not open, never the password.
@@ -814,8 +852,8 @@ pub async fn registrants(State(state): State<AppState>, headers: HeaderMap) -> R
             enabled: true,
             // No `contact`: siphon-sip fills it with its own advertised address, as it did when these
             // were written into its configuration file. No `gateway` either — at v1.11.1 a registrant
-            // row's `gateway` is parsed and then read by nothing, and the link that is really honoured
-            // runs the other way, from the gateway destination's `registers` to this row's `aor`.
+            // row's `gateway` is parsed and then read by nothing. The gateway destination does not link
+            // back to this row either: it carries its own credential (see `GatewayRow`).
         })
         .collect();
     written_as_json(&RegistrantList {

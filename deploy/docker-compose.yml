@@ -95,6 +95,10 @@ services:
       # several sets its own, the same on every restart. The telephony layer's init-telephony reads the
       # same variable, since it is also what this node's siphon-sip calls itself to the media engine.
       SIPHON_PBX_NODE_ID: ${SIPHON_PBX_NODE_ID:-}
+      # The address the other nodes reach this one at, when more than one runs on one database: an IP
+      # address. Unset is fine for a single node. Each node of several also takes a share of the trunks to
+      # register (see docs/architecture.md), and every node needs the same master key and database.
+      SIPHON_PBX_CLUSTER_ADDRESS: ${SIPHON_PBX_CLUSTER_ADDRESS:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${SIPHON_PBX_PORT:-8080}:8080"

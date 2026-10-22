@@ -141,5 +141,37 @@ class WhatItReadsOffTheWire(unittest.TestCase):
         self.assertEqual(fake_registrar.header(message, "Call-ID"), "registration-1@127.0.0.1")
 
 
+class BindingsTest(unittest.TestCase):
+    """The binding table the cluster test reads to say how many contacts a carrier holds for a trunk."""
+
+    def test_a_contact_is_held_until_cleared_or_until_it_lapses(self):
+        bindings = fake_registrar.Bindings()
+        bindings.apply("sip:trunk@127.0.1.1:5060", 60, "127.0.1.1", now=0.0)
+        bindings.apply("sip:trunk@127.0.2.1:5060", 600, "127.0.2.1", now=0.0)
+        self.assertEqual(
+            [entry["source"] for entry in bindings.live(now=10.0)], ["127.0.1.1", "127.0.2.1"]
+        )
+        # Cleared with Expires 0, the way a node lets go of a trunk.
+        bindings.apply("sip:trunk@127.0.2.1:5060", 0, "127.0.2.1", now=20.0)
+        self.assertEqual([entry["source"] for entry in bindings.live(now=20.0)], ["127.0.1.1"])
+        # Never refreshed, the way a node that died leaves it: gone once its lifetime is over.
+        self.assertEqual(bindings.live(now=61.0), [])
+
+    def test_a_refresh_from_the_same_contact_is_one_binding_not_two(self):
+        bindings = fake_registrar.Bindings()
+        bindings.apply("sip:trunk@127.0.1.1:5060", 60, "127.0.1.1", now=0.0)
+        bindings.apply("sip:trunk@127.0.1.1:5060", 60, "127.0.1.1", now=30.0)
+        self.assertEqual(len(bindings.live(now=70.0)), 1)
+
+    def test_the_contact_is_named_by_its_uri_without_parameters(self):
+        self.assertEqual(
+            fake_registrar.contact_uri(register()), "sip:office-pbx@127.0.0.1:5060"
+        )
+        bare = register().replace(
+            "Contact: <sip:office-pbx@127.0.0.1:5060>", "Contact: sip:other@127.0.0.1;expires=60"
+        )
+        self.assertEqual(fake_registrar.contact_uri(bare), "sip:other@127.0.0.1")
+
+
 if __name__ == "__main__":
     unittest.main()

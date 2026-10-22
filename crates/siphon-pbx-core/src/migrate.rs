@@ -630,6 +630,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0068_credential_changes.sql"),
     },
+    // Expanding: nullable ownership columns on `trunks` and two defaulted ones on `instances`, none of which
+    // an older release reads. Such a release keeps serving its siphon-sip every registering trunk, so beside
+    // a newer node a trunk may be registered from both until it stops. It carries 67, as 68 does, from the
+    // contracting migration 67.
+    Migration {
+        version: 69,
+        name: "trunk ownership",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0069_trunk_ownership.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

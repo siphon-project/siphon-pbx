@@ -180,6 +180,49 @@ Every other package is answered `489 Bad Event`, with `Allow-Events` naming the 
   additional data, so a sealed value moved to another row does not open, and a database dump alone
   opens nothing. Losing the key makes them unrecoverable, so it is backed up with the database.
 
+### Several nodes on one database: which node registers each trunk
+
+Every node has its own siphon-sip, and siphon-sip registers to whatever trunks its siphon-pbx serves it. So
+with several nodes on one database each registering trunk is **owned** by one node, and a node serves its
+own siphon-sip only what it owns (`trunk_ownership` in siphon-pbx-core); otherwise the carrier would hold a
+contact per node for one account and fork calls between them.
+
+- **A lease on the trunk's row.** `owner_node` holds the trunk until `owner_expires_at` (30 seconds) by the
+  database's clock, renewed on every 10-second beat of that node. Only processes that serve a siphon-sip take
+  part (`instances.registers_trunks`); a process without one would take a share and register none of it.
+- **One beat at a time.** Each beat is one transaction under a transaction-level advisory lock, so two nodes
+  can never both claim a trunk. It finishes handoffs, renews its own leases, claims the free trunks pinned
+  to it and then free trunks up to an even share (`ceil(trunks / nodes)`), and starts at most one handoff
+  toward itself: a trunk pinned to it that another node holds, or, when it holds fewer than
+  `floor(trunks / nodes)` and nothing is free, one of the busiest node's. A trunk is free when nobody owns
+  it, its lease ran out, or its owner is no longer a member, so a node that stops cleanly hands its trunks
+  over at the next beat of another, and one that dies within a lease.
+- **Make before break.** A trunk moves by handoff: both nodes serve it from the start, ownership changes
+  only once the new node's own siphon-sip has reported it registered (a report from after the handoff
+  began), and only then does the old node let go and its siphon-sip clear its own contact. A handoff not
+  confirmed within two leases is given up and the trunk stays put.
+- **A pin** (`preferred_node`, a node id, set per trunk) sends a trunk to that node whenever it runs. A
+  pin to a node that is not running leaves the trunk to the others rather than unregistered.
+- **`/internal/registrants` answers only this node's trunks**, and the URL siphon-sip is rendered with
+  names its node (`?node=<id>`); a poll naming another node is refused `409`, so a siphon-sip that reached
+  the wrong siphon-pbx keeps what it holds. The default node's URL names none, so a single-node
+  deployment's rendered file, and so its siphon-sip, are untouched by the upgrade. **Until a node's first
+  beat has run it answers `503`**, never an empty list, which would de-register every trunk on every
+  upgrade. The first beat runs before the HTTP listener opens.
+- **`/internal/gateways` answers every carrier on every node, each with its own credential.** It used to
+  name the outbound registration a destination borrows its credential from (`registers`), but siphon-sip
+  looks that registration up in its own process, and on a node that does not register the trunk there is
+  none to find.
+- **Telling siphon-sip.** A node asks its own siphon-sip to re-read both answers whenever a beat changed
+  what it serves or any trunk changed (a count and the latest `updated_at`, so an edit on another node
+  reaches this one within a beat), and a trunk saved through this node wakes a beat at once. A node never
+  asks another node's siphon-sip anything.
+- **Known limits.** A node that loses the database but keeps running keeps its siphon-sip registered while
+  another node takes the trunk over, so the carrier holds two contacts until the lost node is back or
+  stopped. A node that dies cannot clear what it registered; the carrier holds that contact until it
+  lapses. A release older than this one, running beside it during an upgrade, serves every trunk as it
+  always did. Every node needs the same master key, since a trunk's password is sealed under it.
+
 ### The telephony stack
 
 siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback:

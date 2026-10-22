@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
+import os
 import re
 import secrets
 import socket
@@ -135,6 +137,48 @@ def response(message: str, status: str, extra: list[str], expires: int | None) -
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
+def contact_uri(message: str) -> str:
+    """The Contact's URI, without its parameters, which is what names a binding (RFC 3261 section 10.3)."""
+    contact = header(message, "Contact") or ""
+    bracketed = re.search(r"<([^>]*)>", contact)
+    return (bracketed.group(1) if bracketed else contact.split(";", 1)[0]).strip()
+
+
+class Bindings:
+    """The contacts this registrar holds for its one address-of-record, each until it expires.
+
+    What a carrier holds is the thing the cluster test is about: a trunk registered from one node has one
+    contact here, and a trunk registered from two has two. A binding that nobody refreshes lapses, as a
+    real registrar's does, so a node that died without de-registering stops counting once its lifetime
+    is over instead of for ever.
+    """
+
+    def __init__(self) -> None:
+        self.held: dict[str, tuple[float, str]] = {}
+
+    def apply(self, contact: str, expires: int, source: str, now: float) -> None:
+        if expires == 0:
+            self.held.pop(contact, None)
+        else:
+            self.held[contact] = (now + expires, source)
+
+    def live(self, now: float) -> list[dict[str, object]]:
+        for contact in [contact for contact, (until, _) in self.held.items() if until <= now]:
+            del self.held[contact]
+        return [
+            {"contact": contact, "source": source, "expires_in": round(until - now)}
+            for contact, (until, source) in sorted(self.held.items())
+        ]
+
+
+def write_state(path: str, bindings: list[dict[str, object]]) -> None:
+    """The live bindings as JSON at `path`, replaced whole so a reader never sees half of it."""
+    partial = f"{path}.partial"
+    with open(partial, "w", encoding="utf-8") as state:
+        json.dump({"bindings": bindings}, state)
+    os.replace(partial, path)
+
+
 def say(*parts: str) -> None:
     """One line of what happened, for the shell to assert on through `docker logs`."""
     print(" ".join(parts), flush=True)
@@ -146,8 +190,11 @@ def serve(arguments: argparse.Namespace) -> None:
     listener.bind((arguments.host, arguments.port))
     listener.settimeout(0.5)
     say(f"the registrar is listening on {arguments.host}:{arguments.port}")
+    bindings = Bindings()
     deadline = time.monotonic() + arguments.seconds
     while time.monotonic() < deadline:
+        if arguments.state:
+            write_state(arguments.state, bindings.live(time.monotonic()))
         try:
             datagram, source = listener.recvfrom(65535)
         except socket.timeout:
@@ -183,7 +230,14 @@ def serve(arguments: argparse.Namespace) -> None:
         if state == "ok":
             # Accepted. One line per granted binding, so the shell can count them: two would mean the
             # trunk is registered twice, which is what a static entry left beside the polled source does.
-            say("accepted", f"aor={header(message, 'To') or ''}", f"expires={expires}")
+            # The source last: it is what says which node registered, which a cluster test reads.
+            say(
+                "accepted",
+                f"aor={header(message, 'To') or ''}",
+                f"expires={expires}",
+                f"source={source[0]}",
+            )
+            bindings.apply(contact_uri(message), expires, source[0], time.monotonic())
             listener.sendto(response(message, "200 OK", [], expires), source)
             continue
         if state in {"bad", "unsupported"}:
@@ -203,6 +257,10 @@ def main() -> int:
     parser.add_argument("--realm", required=True, help="the realm this registrar challenges with")
     parser.add_argument("--username", required=True, help="the digest username it expects")
     parser.add_argument("--password", required=True, help="the password it verifies the digest against")
+    parser.add_argument(
+        "--state",
+        help="keep the live bindings, as JSON, in this file: which contacts the carrier holds right now",
+    )
     parser.add_argument(
         "--seconds",
         type=float,

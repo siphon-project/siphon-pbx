@@ -117,6 +117,11 @@ impl App {
             originate: None,
             // Not a Teams SBC: the gateway route serves the trunks alone unless a test makes it one.
             teams: Arc::default(),
+            // The default node, as a single-node deployment runs. It has decided nothing about its trunks
+            // until a test beats for it (`beat_for_trunks`), exactly as the binary has not before its
+            // first beat.
+            node: siphon_pbx_core::instances::NodeId::default(),
+            trunk_ownership: Arc::default(),
         };
         Self {
             router: router(state.clone()),
@@ -182,6 +187,35 @@ impl App {
             host: self.host.clone(),
             cookie: self.cookie.clone(),
         }
+    }
+
+    /// This browser, at a server on the same database running as `node`, which has decided nothing
+    /// about its trunks yet.
+    fn as_node(&self, node: &str) -> Self {
+        let state = AppState {
+            node: siphon_pbx_core::instances::NodeId::parse(node).expect("node id"),
+            trunk_ownership: Arc::default(),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// One ownership beat of this server's node, as the binary runs on its heartbeat: it takes its share of
+    /// the registering trunks, and from then on `/internal/registrants` answers.
+    async fn beat_for_trunks(&self) -> siphon_pbx_core::trunk_ownership::Owned {
+        siphon_pbx_core::trunk_ownership::beat_once(
+            &self.state.database,
+            &self.state.node,
+            siphon_pbx_core::trunk_ownership::LEASE,
+            &self.state.trunk_ownership,
+        )
+        .await
+        .expect("an ownership beat")
     }
 
     /// This browser, at a server whose registration-ingest routes are enabled by `token`.
@@ -5293,6 +5327,7 @@ async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
     siphon_pbx_core::instances::register(
         database,
         &siphon_pbx_core::instances::NodeId::default(),
+        &siphon_pbx_core::instances::Role::default(),
         "test",
         siphon_pbx_core::migrate::latest_version(),
     )
@@ -8717,7 +8752,9 @@ async fn the_trunks_to_register_to_are_served_to_siphon_sip_and_to_nobody_else()
         );
     }
 
-    // The same request with the token: the trunk, once, in the shape the contract describes.
+    // The same request with the token, once this node has taken its trunks: the trunk, once, in the shape
+    // the contract describes.
+    server.beat_for_trunks().await;
     let served = server.fetch(path, Some("t0ken"), false).await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.body);
     assert_eq!(served.body["version"], "1");
@@ -8741,8 +8778,8 @@ async fn the_trunks_to_register_to_are_served_to_siphon_sip_and_to_nobody_else()
     assert!(row.get("contact").is_none(), "{row}");
     assert!(row.get("gateway").is_none(), "{row}");
 
-    // The egress destination borrows this registration's credential by naming its address-of-record,
-    // so the two must spell it identically. Asserted across the two endpoints rather than trusted.
+    // The egress destination carries the credential itself rather than naming this registration: on a
+    // node that does not register the trunk, siphon-sip would find no registration to borrow it from.
     let gateways = server
         .fetch("/internal/gateways", Some("t0ken"), false)
         .await;
@@ -8754,7 +8791,9 @@ async fn the_trunks_to_register_to_are_served_to_siphon_sip_and_to_nobody_else()
         .find(|entry| entry["group"] == json!(trunk_id))
         .expect("the trunk's own destination")
         .clone();
-    assert_eq!(destination["registers"], row["aor"]);
+    assert_eq!(destination["username"], "office-pbx");
+    assert_eq!(destination["password"], "the carrier's shared secret");
+    assert!(destination.get("registers").is_none(), "{destination}");
 
     // Turned off: the row leaves the list, which siphon-sip reconciles by de-registering it. Sending it
     // back with `enabled: false` would mean the same thing to siphon-sip, so an absent row is the one
@@ -8777,6 +8816,7 @@ async fn the_trunks_to_register_to_are_served_to_siphon_sip_and_to_nobody_else()
         )
         .await;
     assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    server.beat_for_trunks().await;
     let served = server.fetch(path, Some("t0ken"), false).await;
     assert_eq!(served.body["registrants"], json!([]), "{}", served.body);
 
@@ -8800,13 +8840,266 @@ async fn the_trunks_to_register_to_are_served_to_siphon_sip_and_to_nobody_else()
         )
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    server.beat_for_trunks().await;
     let served = server.fetch(path, Some("t0ken"), false).await;
     assert_eq!(served.body["registrants"].as_array().map(Vec::len), Some(1));
     let removed = office.delete(&format!("/api/v1/trunks/{trunk_id}")).await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    server.beat_for_trunks().await;
     let served = server.fetch(path, Some("t0ken"), false).await;
     assert_eq!(served.body["registrants"], json!([]), "{}", served.body);
 
+    test.finish().await.expect("cleanup");
+}
+
+/// A registering trunk, as the Trunks page creates one, named `name` with account `username`.
+fn registering_account(name: &str, username: &str) -> serde_json::Value {
+    json!({
+        "name": name,
+        "direction": "both",
+        "host": "carrier.example",
+        "transport": "udp",
+        "authentication": "digest",
+        "username": username,
+        "password": "the carrier's shared secret",
+        "registers": true,
+        "source_networks": []
+    })
+}
+
+/// The accounts a node's siphon-sip is served to register, sorted.
+async fn served_accounts(server: &mut App, path: &str) -> (StatusCode, Vec<String>) {
+    let served = server.fetch(path, Some("t0ken"), false).await;
+    let mut accounts: Vec<String> = served.body["registrants"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| row["username"].as_str().expect("username").to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    accounts.sort();
+    (served.status, accounts)
+}
+
+/// Until this node has decided which trunks it owns, siphon-sip is answered `503` and keeps what it
+/// registers, never an empty list: siphon-sip de-registers everything an empty answer leaves out, so the
+/// first poll after every upgrade would take every trunk down.
+///
+/// **Remove the `has_run` refusal from `internal::registrants` and this fails**: the first fetch then
+/// answers `200 []`.
+#[tokio::test]
+async fn a_node_that_has_not_decided_its_trunks_yet_refuses_rather_than_serving_none() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_account("Carrier", "office-pbx"),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    let mut server = office.with_registration_token("t0ken");
+    let early = server
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    assert_eq!(
+        early.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        early.body
+    );
+    // The positive control: the same server, once it has beaten, serves the trunk.
+    server.beat_for_trunks().await;
+    assert_eq!(
+        served_accounts(&mut server, "/internal/registrants").await,
+        (StatusCode::OK, vec!["office-pbx".to_owned()])
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A poll for another node's trunks is refused `409`, so a siphon-sip that reached the wrong siphon-pbx
+/// keeps what it holds. A default node's own poll names no node, because a single-node deployment's
+/// rendered URL is what it always was; a named node's must name it.
+#[tokio::test]
+async fn a_poll_naming_another_node_is_refused_and_one_naming_this_node_is_served() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_account("Carrier", "office-pbx"),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+
+    // The default node: served with no node named, or with its own name; refused another's.
+    let mut default = office.with_registration_token("t0ken");
+    default.beat_for_trunks().await;
+    for path in [
+        "/internal/registrants",
+        "/internal/registrants?node=siphon-pbx",
+    ] {
+        assert_eq!(
+            served_accounts(&mut default, path).await,
+            (StatusCode::OK, vec!["office-pbx".to_owned()]),
+            "{path}"
+        );
+    }
+    let refused = default
+        .fetch(
+            "/internal/registrants?node=pbx-node-b",
+            Some("t0ken"),
+            false,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(
+        !refused.body.to_string().contains("shared secret"),
+        "{}",
+        refused.body
+    );
+
+    // A named node: served when it is named, refused when another node or none is.
+    let mut named = office
+        .with_registration_token("t0ken")
+        .as_node("pbx-node-a");
+    named.beat_for_trunks().await;
+    assert_eq!(
+        served_accounts(&mut named, "/internal/registrants?node=pbx-node-a").await,
+        (StatusCode::OK, vec!["office-pbx".to_owned()])
+    );
+    for path in [
+        "/internal/registrants",
+        "/internal/registrants?node=siphon-pbx",
+    ] {
+        let refused = named.fetch(path, Some("t0ken"), false).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{path}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// Two nodes on one database each serve their own siphon-sip their own share of the registering trunks,
+/// and between them every trunk exactly once. Every node serves every carrier to call out through, each
+/// with its own credential, since a node that does not register a trunk has no registration to answer a
+/// carrier's challenge from.
+#[tokio::test]
+async fn two_nodes_each_serve_their_own_siphon_sip_their_own_trunks_and_every_carrier() {
+    use siphon_pbx_core::instances::{self, NodeId, Role};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    for (name, account) in [
+        ("One", "account-1"),
+        ("Two", "account-2"),
+        ("Three", "account-3"),
+    ] {
+        let trunk = office
+            .json("POST", "/api/v1/trunks", registering_account(name, account))
+            .await;
+        assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    }
+    // Both nodes are running and serve a siphon-sip, as the binary registers such a process.
+    let role = Role {
+        registers_trunks: true,
+        cluster_address: None,
+    };
+    for node in ["pbx-node-a", "pbx-node-b"] {
+        instances::register(
+            &test.database,
+            &NodeId::parse(node).expect("node id"),
+            &role,
+            "test",
+            siphon_pbx_core::migrate::latest_version(),
+        )
+        .await
+        .expect("register the node");
+    }
+    let mut first = office
+        .with_registration_token("t0ken")
+        .as_node("pbx-node-a");
+    let mut second = office
+        .with_registration_token("t0ken")
+        .as_node("pbx-node-b");
+    first.beat_for_trunks().await;
+    second.beat_for_trunks().await;
+    let (status, a) = served_accounts(&mut first, "/internal/registrants?node=pbx-node-a").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, b) = served_accounts(&mut second, "/internal/registrants?node=pbx-node-b").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((a.len(), b.len()), (2, 1), "{a:?} {b:?}");
+    let mut every: Vec<String> = a.iter().chain(&b).cloned().collect();
+    every.sort();
+    assert_eq!(every, ["account-1", "account-2", "account-3"]);
+
+    // The Trunks page says which node registers each.
+    let listed = office.get("/api/v1/trunks").await;
+    let mut owners: Vec<String> = listed
+        .body
+        .as_array()
+        .expect("trunks")
+        .iter()
+        .map(|trunk| trunk["owner_node"].as_str().expect("an owner").to_owned())
+        .collect();
+    owners.sort();
+    assert_eq!(owners, ["pbx-node-a", "pbx-node-a", "pbx-node-b"]);
+
+    // Every carrier on the node that registers only one of them, each with its credential.
+    let gateways = second
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(gateways.status, StatusCode::OK, "{}", gateways.body);
+    let rows = gateways.body["gateways"].as_array().expect("gateways");
+    assert_eq!(rows.len(), 3, "{}", gateways.body);
+    for row in rows {
+        assert_eq!(row["password"], "the carrier's shared secret", "{row}");
+        assert!(row["username"].is_string(), "{row}");
+        assert!(row.get("registers").is_none(), "{row}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// A registering trunk can be pinned to a node by its id, and the pin is checked like any other setting:
+/// a malformed node id, or a pin on a trunk that does not register, is refused.
+#[tokio::test]
+async fn a_registering_trunk_can_prefer_a_node_and_a_pin_that_means_nothing_is_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let mut pinned = registering_account("Carrier", "office-pbx");
+    pinned["preferred_node"] = json!("pbx-node-b");
+    let created = office.json("POST", "/api/v1/trunks", pinned.clone()).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["preferred_node"], "pbx-node-b");
+    assert_eq!(created.body["owner_node"], serde_json::Value::Null);
+
+    let mut malformed = pinned.clone();
+    malformed["name"] = json!("Malformed");
+    malformed["preferred_node"] = json!("node ${HOME}");
+    let refused = office.json("POST", "/api/v1/trunks", malformed).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
+    let mut not_registering = pinned;
+    not_registering["name"] = json!("Not registering");
+    not_registering["registers"] = json!(false);
+    let refused = office
+        .json("POST", "/api/v1/trunks", not_registering.clone())
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    // The control: the same trunk without the pin is fine.
+    not_registering["preferred_node"] = serde_json::Value::Null;
+    let created = office.json("POST", "/api/v1/trunks", not_registering).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     test.finish().await.expect("cleanup");
 }
 
@@ -8840,6 +9133,7 @@ async fn trunks_that_cannot_be_opened_are_refused_rather_than_served_as_none() {
     // holds the key. Without it a `503` would read the same whether the key was missing or the route
     // was never there.
     let mut keyed = office.with_registration_token("t0ken");
+    keyed.beat_for_trunks().await;
     let served = keyed
         .fetch("/internal/registrants", Some("t0ken"), false)
         .await;
@@ -8872,7 +9166,16 @@ async fn saving_or_deleting_a_trunk_asks_siphon_sip_to_read_it_now() {
     let (_operator, mut office) = onboard(&test).await;
     // Held as its own handle, so reading the count does not borrow the app the requests go through.
     let refresh = Arc::clone(&office.state.provisioning_refresh);
-    let asked = || refresh.raised();
+    let ownership = Arc::clone(&office.state.trunk_ownership);
+    // Every trunk write asks for both, a re-read and a new ownership beat, and nothing else asks for either.
+    let asked = || {
+        assert_eq!(
+            refresh.raised(),
+            ownership.asked(),
+            "a trunk write asked for a re-read and not for an ownership beat, or the other way round"
+        );
+        refresh.raised()
+    };
     assert_eq!(asked(), 0);
 
     let settings = json!({
@@ -9142,6 +9445,7 @@ async fn a_registration_a_node_holds_is_visible_to_the_organisation() {
     instances::register(
         database,
         &node,
+        &instances::Role::default(),
         "test",
         siphon_pbx_core::migrate::latest_version(),
     )
@@ -14322,6 +14626,7 @@ async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_ze
     let registration = siphon_pbx_core::instances::register(
         &test.database,
         &node,
+        &siphon_pbx_core::instances::Role::default(),
         "test",
         siphon_pbx_core::migrate::latest_version(),
     )
