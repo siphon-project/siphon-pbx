@@ -18,6 +18,7 @@
 //! without a docker socket is a logging driver shipping off the box, which is a decision for the operator
 //! and not something to arrange behind their back.
 
+pub mod credential_cache;
 pub mod engine;
 pub mod logs;
 pub mod prometheus;

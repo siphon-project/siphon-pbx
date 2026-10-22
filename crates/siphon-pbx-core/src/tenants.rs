@@ -251,6 +251,15 @@ async fn set_sip_domain_in(
                 next.unwrap_or_default()
             )
         }))?;
+    // Every credential of the realm it had stops being served, and any of the realm it has now may have
+    // been cached while another organisation held that domain.
+    for realm in [previous.as_deref(), next].into_iter().flatten() {
+        crate::credential_changes::record(
+            transaction,
+            crate::credential_changes::Change::Realm(realm),
+        )
+        .await?;
+    }
     let (action, subject) = match (next, previous.as_deref()) {
         (Some(domain), _) => ("sip_domain.set", domain),
         (None, Some(previous)) => ("sip_domain.cleared", previous),
@@ -856,7 +865,8 @@ pub async fn delete(
                                          AND calls.sip_call_id = capture_claims.call_id)
                        AND NOT EXISTS (SELECT 1 FROM call_legs JOIN calls ON calls.id = call_legs.call_id
                                        WHERE calls.tenant_id = tenants.id
-                                         AND call_legs.sip_call_id = capture_claims.call_id))
+                                         AND call_legs.sip_call_id = capture_claims.call_id)),
+                    sip_domain
              FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
             &[
                 &id.as_str(),
@@ -920,6 +930,14 @@ pub async fn delete(
             &[&id.as_str()],
         )
         .await?;
+    // Its credentials went with it, and siphon-sip may still hold any of them cached.
+    if let Some(realm) = row.get::<_, Option<String>>(9) {
+        crate::credential_changes::record(
+            &transaction,
+            crate::credential_changes::Change::Realm(&realm),
+        )
+        .await?;
+    }
     let subject = match &external_ref {
         Some(reference) => format!("{name} ({id}, external reference {reference})"),
         None => format!("{name} ({id})"),

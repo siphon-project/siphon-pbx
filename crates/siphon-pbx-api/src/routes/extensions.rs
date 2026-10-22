@@ -73,6 +73,8 @@ pub async fn delete(
         &ExtensionId::from(number),
     )
     .await?;
+    // Its credential went with it.
+    state.credential_cache.changed();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -146,6 +148,7 @@ pub async fn issue_credential(
         &ExtensionId::from(number),
     )
     .await?;
+    state.credential_cache.changed();
     tracing::info!(organisation = %user.tenant_id, extension = %issued.username, "SIP credential issued");
     Ok((
         StatusCode::CREATED,
@@ -168,6 +171,7 @@ pub async fn revoke_credential(
         &number,
     )
     .await?;
+    state.credential_cache.changed();
     tracing::info!(organisation = %user.tenant_id, extension = %number, "SIP credential revoked");
     Ok(StatusCode::NO_CONTENT)
 }

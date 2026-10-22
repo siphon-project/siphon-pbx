@@ -120,6 +120,11 @@ pub enum SipAdminError {
         "siphon-sip is not watching for repeated authentication failures, so it is blocking nothing and holding no list: {detail}"
     )]
     AutoBanOff { detail: String },
+    /// siphon-sip caches no credentials, so there was nothing to drop. Not a failure of the flush: nothing
+    /// it holds can be stale. But siphon-pbx renders a cache, so it means the running siphon-sip was started
+    /// with a configuration this siphon-pbx did not render (an older one, until it is restarted).
+    #[error("siphon-sip caches no credentials, so there is nothing to drop: {detail}")]
+    NoCredentialCache { detail: String },
     /// siphon-sip answered, and said no.
     #[error("siphon-sip answered {status} to {method} {path}: {message}")]
     Refused {
@@ -176,11 +181,13 @@ pub enum AdminRoute {
     RefreshRegistrants,
     /// The same for the gateway source. One trunk write changes both answers, so both are refreshed.
     RefreshGateways,
+    /// Drop cached credential lookups, so the next digest is checked against the `sip_credentials` view.
+    InvalidateCredentials,
 }
 
 impl AdminRoute {
     /// Every route, which is what a test walks to check nothing drain-shaped is among them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Health,
         Self::Ready,
         Self::MetricsJson,
@@ -193,6 +200,7 @@ impl AdminRoute {
         Self::HangUpCall,
         Self::RefreshRegistrants,
         Self::RefreshGateways,
+        Self::InvalidateCredentials,
     ];
 
     /// The HTTP method, as siphon-sip's router registers it. Anything else on the same path is a 405.
@@ -206,7 +214,10 @@ impl AdminRoute {
             | Self::Bans
             | Self::Calls => "GET",
             Self::DropRegistration | Self::Unban => "DELETE",
-            Self::HangUpCall | Self::RefreshRegistrants | Self::RefreshGateways => "POST",
+            Self::HangUpCall
+            | Self::RefreshRegistrants
+            | Self::RefreshGateways
+            | Self::InvalidateCredentials => "POST",
         }
     }
 
@@ -226,6 +237,7 @@ impl AdminRoute {
             Self::HangUpCall => "/admin/calls/{call_id}/hangup",
             Self::RefreshRegistrants => "/admin/registrants/refresh",
             Self::RefreshGateways => "/admin/gateways/refresh",
+            Self::InvalidateCredentials => "/admin/auth/cache/invalidate",
         }
     }
 
@@ -237,7 +249,8 @@ impl AdminRoute {
             | Self::Unban
             | Self::HangUpCall
             | Self::RefreshRegistrants
-            | Self::RefreshGateways => true,
+            | Self::RefreshGateways
+            | Self::InvalidateCredentials => true,
             Self::Health
             | Self::Ready
             | Self::MetricsJson
@@ -272,6 +285,7 @@ enum AdminRequest {
     HangUpCall(String),
     RefreshRegistrants,
     RefreshGateways,
+    InvalidateCredentials(CachedCredentials),
 }
 
 impl AdminRequest {
@@ -289,6 +303,15 @@ impl AdminRequest {
             Self::HangUpCall(_) => AdminRoute::HangUpCall,
             Self::RefreshRegistrants => AdminRoute::RefreshRegistrants,
             Self::RefreshGateways => AdminRoute::RefreshGateways,
+            Self::InvalidateCredentials(_) => AdminRoute::InvalidateCredentials,
+        }
+    }
+
+    /// The JSON body, for the one request that carries one. Every other admin action is its path.
+    fn body(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::InvalidateCredentials(scope) => Some(scope.body()),
+            _ => None,
         }
     }
 
@@ -328,7 +351,39 @@ impl AdminRequest {
             // No parameter, so nothing to encode.
             Self::RefreshRegistrants => "/admin/registrants/refresh".to_owned(),
             Self::RefreshGateways => "/admin/gateways/refresh".to_owned(),
+            // What to drop is in the body.
+            Self::InvalidateCredentials(_) => "/admin/auth/cache/invalidate".to_owned(),
         }
+    }
+}
+
+/// Which cached credential lookups to drop.
+///
+/// siphon-sip keys its cache by realm and username (and hash column), so the same extension number in two
+/// organisations is two entries, and a username is never sent without its realm: siphon-sip refuses that
+/// shape rather than guess which realm was meant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CachedCredentials {
+    /// Everything this siphon-sip has cached.
+    Everything,
+    /// Every user of one realm.
+    Realm(String),
+    /// One user of one realm, every hash column of it.
+    User { realm: String, username: String },
+}
+
+impl CachedCredentials {
+    /// The body siphon-sip's route reads: `{}`, `{"realm"}` or `{"realm","username"}`. It refuses an unknown
+    /// field rather than widen the flush, so nothing else is ever sent.
+    fn body(&self) -> Vec<u8> {
+        let value = match self {
+            Self::Everything => serde_json::json!({}),
+            Self::Realm(realm) => serde_json::json!({ "realm": realm }),
+            Self::User { realm, username } => {
+                serde_json::json!({ "realm": realm, "username": username })
+            }
+        };
+        value.to_string().into_bytes()
     }
 }
 
@@ -736,6 +791,28 @@ impl SipAdmin {
             .await
     }
 
+    /// Make siphon-sip drop the cached credential lookups `scope` names, so the next digest from those
+    /// phones is checked against the `sip_credentials` view as it is now.
+    ///
+    /// Like a refresh, this cannot introduce anything siphon-pbx did not author: dropping a cached copy only
+    /// makes siphon-sip read siphon-pbx's own view again.
+    pub async fn invalidate_credentials(
+        &self,
+        scope: &CachedCredentials,
+    ) -> Result<(), SipAdminError> {
+        let request = AdminRequest::InvalidateCredentials(scope.clone());
+        let response = self.send(request.clone()).await?;
+        match response.status {
+            204 | 200 => Ok(()),
+            // siphon-sip's own answer when it caches nothing, said as itself rather than as a missing route.
+            404 => Err(SipAdminError::NoCredentialCache {
+                detail: message_in(&response.body)
+                    .unwrap_or_else(|| "no credential cache".to_owned()),
+            }),
+            _ => Err(self.refusal(&request, &response)),
+        }
+    }
+
     /// One provisioning refresh, reading the two answers that are not simply success or failure.
     async fn refresh(
         &self,
@@ -840,9 +917,10 @@ impl SipAdmin {
         }
         let route = request.route();
         let url = format!("{}{}", self.base_url, request.path());
-        let built = match route.method() {
-            "DELETE" => Request::delete(&url),
-            "POST" => Request::post_empty(&url),
+        let built = match (route.method(), request.body()) {
+            ("DELETE", _) => Request::delete(&url),
+            ("POST", Some(body)) => Request::post(&url, "application/json", body),
+            ("POST", None) => Request::post_empty(&url),
             _ => Request::get(&url),
         }?
         // A bearer, per RFC 6750, which is the only form siphon-sip's middleware reads: exactly
@@ -989,7 +1067,8 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
-                // The head is all that is asserted on, and a refresh sends no body.
+                // The head, then the body its Content-Length announces (a refresh sends none, a flush of
+                // cached credentials sends the JSON naming what to drop), recorded as one string.
                 let mut head = Vec::new();
                 let mut byte = [0u8; 1];
                 while !head.ends_with(b"\r\n\r\n") {
@@ -998,6 +1077,18 @@ mod tests {
                         _ => break,
                     }
                 }
+                let length = String::from_utf8_lossy(&head)
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0u8; length];
+                let _ = stream.read_exact(&mut request_body);
+                head.extend_from_slice(&request_body);
                 recorded
                     .lock()
                     .expect("the recorded heads")
@@ -1058,6 +1149,77 @@ mod tests {
                 "{head}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_credential_flush_names_exactly_what_to_drop_in_the_body_siphon_sip_reads() {
+        // siphon-sip 1.15.1's route reads `{}`, `{"realm"}` or `{"realm","username"}`, refuses an unknown
+        // field and answers 204. The body is asserted byte for byte, because a misspelt key is refused
+        // there rather than widened, and a refused flush leaves a deleted phone's password working.
+        let (base_url, heads) = serving(vec![(204, ""), (204, ""), (204, "")]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        for scope in [
+            CachedCredentials::User {
+                realm: "office.example.com".to_owned(),
+                username: "201".to_owned(),
+            },
+            CachedCredentials::Realm("office.example.com".to_owned()),
+            CachedCredentials::Everything,
+        ] {
+            admin
+                .invalidate_credentials(&scope)
+                .await
+                .expect("the flush");
+        }
+        let heads = heads.lock().expect("the recorded heads").clone();
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        for (head, body) in heads.iter().zip([
+            r#"{"realm":"office.example.com","username":"201"}"#,
+            r#"{"realm":"office.example.com"}"#,
+            "{}",
+        ]) {
+            assert!(
+                head.starts_with("POST /admin/auth/cache/invalidate HTTP/1.1\r\n"),
+                "{head}"
+            );
+            let lowered = head.to_ascii_lowercase();
+            assert!(
+                lowered.contains("authorization: bearer s3cret\r\n"),
+                "{head}"
+            );
+            assert!(
+                lowered.contains("content-type: application/json\r\n"),
+                "{head}"
+            );
+            assert!(head.ends_with(&format!("\r\n\r\n{body}")), "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_siphon_sip_that_caches_nothing_is_told_apart_from_a_refused_flush() {
+        // 404 with siphon-sip's own words is a node running without a cache: nothing it holds is stale.
+        // Anything else non-2xx is a flush that did not happen, which the caller retries.
+        let (base_url, _) = serving(vec![
+            (404, r#"{"error":"no credential cache"}"#),
+            (400, r#"{"error":"invalid body"}"#),
+        ]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        let error = admin
+            .invalidate_credentials(&CachedCredentials::Everything)
+            .await
+            .expect_err("404");
+        assert!(
+            matches!(error, SipAdminError::NoCredentialCache { .. }),
+            "{error:?}"
+        );
+        let error = admin
+            .invalidate_credentials(&CachedCredentials::Everything)
+            .await
+            .expect_err("400");
+        assert!(
+            matches!(error, SipAdminError::Refused { status: 400, .. }),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -1154,6 +1316,7 @@ mod tests {
             AdminRoute::HangUpCall => 9,
             AdminRoute::RefreshRegistrants => 10,
             AdminRoute::RefreshGateways => 11,
+            AdminRoute::InvalidateCredentials => 12,
         }
     }
 
@@ -1161,7 +1324,7 @@ mod tests {
     fn all_holds_every_route_exactly_once() {
         let mut numbers: Vec<u8> = AdminRoute::ALL.iter().copied().map(number).collect();
         numbers.sort_unstable();
-        assert_eq!(numbers, (0..=11).collect::<Vec<u8>>());
+        assert_eq!(numbers, (0..=12).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1216,9 +1379,11 @@ mod tests {
         // fails until somebody writes it down here, which is the point: the substring bans above can only
         // catch a word that was thought of in advance, and this catches whatever was not.
         //
-        // Five, not three. The two provisioning refreshes were added deliberately: each one makes
+        // Six, not three. The two provisioning refreshes were added deliberately: each one makes
         // siphon-sip re-read an answer siphon-pbx itself serves, so neither can put siphon-sip into a
-        // state siphon-pbx did not ask for, which is the line the other three sit on the far side of.
+        // state siphon-pbx did not ask for, which is the line the other three sit on the far side of. The
+        // credential flush is on the same side of that line: dropping a cached lookup only makes
+        // siphon-sip read siphon-pbx's own `sip_credentials` view again.
         let mut changing: Vec<&str> = AdminRoute::ALL
             .iter()
             .filter(|route| route.changes_something())
@@ -1228,6 +1393,7 @@ mod tests {
         assert_eq!(
             changing,
             [
+                "/admin/auth/cache/invalidate",
                 "/admin/bans/{ip}",
                 "/admin/calls/{call_id}/hangup",
                 "/admin/gateways/refresh",
@@ -1264,6 +1430,7 @@ mod tests {
             (AdminRoute::Ready, "GET"),
             (AdminRoute::RefreshRegistrants, "POST"),
             (AdminRoute::RefreshGateways, "POST"),
+            (AdminRoute::InvalidateCredentials, "POST"),
         ] {
             assert_eq!(route.method(), method, "{route:?}");
         }

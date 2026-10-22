@@ -158,7 +158,22 @@ Every other package is answered `489 Bad Event`, with `Allow-Events` naming the 
 - **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a
   database view exposing only digest HA1 values (MD5 and SHA-256), so phones keep registering while
   siphon-pbx restarts, and nobody who can read the view can register as a phone. Plaintext SIP
-  passwords are shown once when generated and never stored.
+  passwords are shown once when generated and never stored. Where siphon-sip reaches that database is
+  `postgres:5432/siphon_pbx` unless `SIPHON_PBX_SIP_CREDENTIALS_DATABASE` names another `host:port/database`
+  (a replica, or a database server outside the compose stack); the role and password stay the stack's own.
+- **siphon-sip caches each credential lookup for five minutes, and siphon-pbx flushes it.** A digest that
+  fails against a cached hash makes siphon-sip re-read the view once, so a reset password works at once; a
+  digest that still *matches* a cached hash is never re-read, so the old password of a reset or deleted
+  extension would keep registering until the entry ran out. Every write that changes what the view returns
+  (issuing, resetting or revoking a credential, deleting an extension, changing or giving an organisation
+  its SIP domain, deleting an organisation) records which credentials it changed in `credential_changes`,
+  in its own transaction, under a generation that commits in order. Each node keeps its own place in that
+  sequence and asks its own siphon-sip (`POST /admin/auth/cache/invalidate`, on its loopback) to drop what
+  changed: at once for a write it took, within five seconds for one another node took. A flush that fails
+  leaves the place where it was and is sent again; a node that has never flushed, or that fell behind
+  changes old enough to be pruned (a day), drops the whole cache. The five minutes only bound a flush that
+  never arrives: a node without the admin API, a write by an older release during a rolling upgrade, or a
+  row changed by hand.
 - **Secrets siphon-pbx must read back** (a trunk's password, an authenticator app's secret) are sealed
   with AES-256-GCM under a master key that lives in a file on the secrets volume, readable by
   siphon-pbx alone, never in the database. The table, column and row a value is stored in are its

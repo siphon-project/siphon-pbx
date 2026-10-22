@@ -622,6 +622,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0067_registrations_on_the_rail.sql"),
     },
+    // Expanding: two tables recording which SIP credentials changed, which an older release neither reads
+    // nor writes. It carries 67 from the contracting migration before it.
+    Migration {
+        version: 68,
+        name: "credential changes",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0068_credential_changes.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

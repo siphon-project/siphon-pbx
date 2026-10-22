@@ -8,6 +8,22 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **siphon-sip caches SIP credential lookups again, for five minutes, and every credential change flushes
+  it.** Issuing, resetting or revoking a phone's password, deleting an extension, giving or changing an
+  organisation's SIP domain, and deleting an organisation each record which credentials they changed, in
+  the same transaction (migration 0068, expanding). Every node reads those records and asks its own
+  siphon-sip to drop the cached entries (`POST /admin/auth/cache/invalidate`, siphon-sip 1.15.1): at once
+  on the node that took the write, within five seconds on the others. So a reset or deleted password stops
+  registering at once while a REGISTER refresh no longer costs a database lookup each time. A flush that
+  cannot be delivered is logged as an error and retried; a node that has never flushed since it started,
+  or that missed changes old enough to be pruned (after a day), drops siphon-sip's whole cache. Rendering
+  the new cache length restarts siphon-sip once, on the deploy that brings it.
+- **`SIPHON_PBX_SIP_CREDENTIALS_DATABASE` points siphon-sip's credential lookups at another database**, as
+  `host:port/database` (a read replica, or a server outside the compose stack). Unset renders exactly what
+  it did, `postgres:5432/siphon_pbx`. Anything else (a user, connection options, a path, a missing port)
+  stops `init-telephony` with a message naming the variable. The connection is plaintext, as siphon-sip's
+  credential backend speaks it, so a managed database that requires TLS cannot be used this way yet.
+
 - **Groundwork for running more than one siphon-pbx node on one database: node identity, membership and
   one leader.** `SIPHON_PBX_NODE_ID` names the node (letters, digits, `.`, `_`, `-`, at most 63
   characters, starting with a letter or digit). It is stored on the process's registry row and rendered

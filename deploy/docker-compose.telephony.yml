@@ -121,6 +121,12 @@ services:
       # security.trusted_cidrs, and that list is applied inside the poller at insert. It is one key for
       # the whole machine, so it belongs in this file's .env and not in any per-organisation setting.
       SIPHON_PBX_APIBAN_KEY: ${SIPHON_PBX_APIBAN_KEY:-}
+      # Where siphon-sip reads the SIP credentials it checks a REGISTER against, as host:port/database.
+      # Unset renders postgres:5432/siphon_pbx, this file's own database. Set it to point a node's
+      # siphon-sip at a read replica or another database server; the role and its password stay this
+      # stack's own (siphon_sip, from the sip_auth_password secret), and the connection is plaintext,
+      # which is what siphon-sip's credential backend speaks.
+      SIPHON_PBX_SIP_CREDENTIALS_DATABASE: ${SIPHON_PBX_SIP_CREDENTIALS_DATABASE:-}
       # The S-CSCFs that hand calls over on ISC, when this PBX is an application server in an IMS core:
       # comma-separated addresses or networks. Rendered into the abuse controls' exemptions, for the
       # reason a carrier is: a peer that never presents a digest can never clear a ban score. Set, it also

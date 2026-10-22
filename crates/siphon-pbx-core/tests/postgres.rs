@@ -1716,14 +1716,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // language an invite was issued in, the token and trunk of a call placed through the API, the second
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
-    // organisation with the extensions that ring a Teams user, and the node each registration, call and
-    // leg was written by. No mailbox reads any of them.
+    // organisation with the extensions that ring a Teams user, the node each registration, call and leg
+    // was written by, and which SIP credentials changed. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67,
+            67, 68,
         ]
     );
     drop(connection);
@@ -3778,13 +3778,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // the language an invite was issued in, the token and trunk of a call placed through the API, the
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
-        // organisation with the extensions that ring a Teams user, and the node each registration, call and
-        // leg was written by, none of which a capture reads.
+        // organisation with the extensions that ring a Teams user, the node each registration, call and leg
+        // was written by, and which SIP credentials changed, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
             ]
         );
     }
@@ -25787,8 +25787,10 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
             "{table} still holds rows of the deleted organisation"
         );
         let (_, others_before) = refused.get(table).expect("the same tables");
-        // Nothing of anybody else's went, and the one row anybody else gained is the operator's entry.
-        let gained = i64::from(table == "audit_log");
+        // Nothing of anybody else's went. Two rows outside the organisation are gained: the operator's audit
+        // entry, and the deployment's record that its realm's credentials changed, which is what makes every
+        // node drop them from its siphon-sip's cache (it belongs to no organisation, and names a realm).
+        let gained = i64::from(table == "audit_log" || table == "credential_changes");
         assert_eq!(
             *others,
             others_before + gained,
@@ -26839,5 +26841,405 @@ async fn an_organisation_created_before_plans_were_required_is_listed_without_on
     };
     assert_eq!(plan_of(&legacy), None);
     assert_eq!(plan_of(planned.as_str()), Some(a_plan()));
+    test.finish().await.expect("cleanup");
+}
+
+/// Every row siphon-sip can read through the `sip_credentials` view, as it reads it.
+async fn the_credential_view(
+    test: &TestDatabase,
+) -> std::collections::BTreeMap<(String, String), String> {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .query(
+            "SELECT realm, username, ha1_md5 || ha1_sha256 FROM sip_credentials",
+            &[],
+        )
+        .await
+        .expect("the view")
+        .iter()
+        .map(|row| ((row.get(0), row.get(1)), row.get(2)))
+        .collect()
+}
+
+/// Assert that every credential whose row in the view appeared, went or changed between `before` and now
+/// is named by a change recorded after `generation`, and return the newest generation.
+async fn every_change_is_recorded(
+    test: &TestDatabase,
+    what: &str,
+    before: &std::collections::BTreeMap<(String, String), String>,
+    generation: i64,
+) -> i64 {
+    use siphon_pbx_core::credential_changes;
+    let after = the_credential_view(test).await;
+    let changed: std::collections::BTreeSet<&(String, String)> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .collect();
+    assert!(
+        !changed.is_empty(),
+        "{what} changed nothing siphon-sip reads"
+    );
+    let pending = credential_changes::since(&test.database, Some(generation))
+        .await
+        .expect("what changed");
+    assert!(pending.complete, "{what}");
+    for (realm, username) in changed {
+        assert!(
+            pending.changes.iter().any(|recorded| {
+                recorded.realm == *realm
+                    && recorded
+                        .username
+                        .as_ref()
+                        .is_none_or(|recorded| recorded == username)
+            }),
+            "{what} changed {username}@{realm} for siphon-sip and recorded only {:?}",
+            pending.changes
+        );
+    }
+    pending.generation
+}
+
+/// Where the credential changes stand now.
+async fn credential_generation(test: &TestDatabase) -> i64 {
+    siphon_pbx_core::credential_changes::since(&test.database, None)
+        .await
+        .expect("generation")
+        .generation
+}
+
+/// The guarantee every node's siphon-sip flush rests on: each write that changes what the credential view
+/// returns records which credentials it changed, in its own transaction, so a node that did not take the
+/// write still learns of it. Checked against the view itself (what appeared, went or changed), not against
+/// a list of what each write is believed to touch.
+///
+/// **Remove the `credential_changes::record` call from any of the writes and this fails, naming it.**
+#[tokio::test]
+async fn every_write_that_changes_what_siphon_sip_reads_records_which_credentials_it_changed() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let office = Hostname::parse("office.test").unwrap();
+
+    // The SIP domain, given while there is no credential: it records its realm all the same, because a
+    // realm can be cached from when another organisation held it.
+    let generation = credential_generation(&test).await;
+    tenants::set_sip_domain(database, &operator, &tenant, Some(&office))
+        .await
+        .expect("SIP domain");
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+        .await
+        .expect("changes");
+    assert_eq!(
+        pending.changes,
+        vec![siphon_pbx_core::credential_changes::Changed {
+            realm: "office.test".to_owned(),
+            username: None
+        }]
+    );
+    let generation = pending.generation;
+
+    // The control for everything below: a write that changes nothing siphon-sip reads records nothing.
+    for number in ["251", "252"] {
+        extensions::create(
+            database,
+            by,
+            &tenant,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Desk".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    extensions::update(
+        database,
+        by,
+        &tenant,
+        &ExtensionId::from("251"),
+        &ExtensionUpdate {
+            name: "Front desk".to_owned(),
+        },
+    )
+    .await
+    .expect("rename");
+    assert_eq!(credential_generation(&test).await, generation);
+
+    let before = the_credential_view(&test).await;
+    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
+        .await
+        .expect("issue");
+    let generation = every_change_is_recorded(&test, "issuing", &before, generation).await;
+
+    let before = the_credential_view(&test).await;
+    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
+        .await
+        .expect("reset");
+    every_change_is_recorded(&test, "a reset", &before, generation).await;
+
+    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("252"))
+        .await
+        .expect("issue");
+    let generation = credential_generation(&test).await;
+    let before = the_credential_view(&test).await;
+    sip_credentials::revoke(database, by, &tenant, &ExtensionId::from("252"))
+        .await
+        .expect("revoke");
+    let generation = every_change_is_recorded(&test, "revoking", &before, generation).await;
+    // A revoke that found nothing rolled back, and recorded nothing with it.
+    assert!(matches!(
+        sip_credentials::revoke(database, by, &tenant, &ExtensionId::from("252")).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(credential_generation(&test).await, generation);
+
+    let before = the_credential_view(&test).await;
+    extensions::delete(database, by, &tenant, &ExtensionId::from("251"))
+        .await
+        .expect("delete");
+    every_change_is_recorded(&test, "deleting an extension", &before, generation).await;
+
+    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("252"))
+        .await
+        .expect("issue");
+    let generation = credential_generation(&test).await;
+    let before = the_credential_view(&test).await;
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("phones.office.test").unwrap()),
+    )
+    .await
+    .expect("new SIP domain");
+    let generation = every_change_is_recorded(&test, "a new SIP domain", &before, generation).await;
+    tenants::set_sip_domain(database, &operator, &tenant, Some(&office))
+        .await
+        .expect("the SIP domain back");
+
+    // An organisation provisioned with a SIP domain, then disabled (which changes nothing siphon-sip
+    // reads) and deleted (which takes its credentials with it).
+    let operator_host = Hostname::parse("pbx.test").unwrap();
+    let tenants::Provisioned::Created { tenant: branch, .. } = tenants::provision(
+        database,
+        &operator,
+        &operator_host,
+        &tenants::Provision {
+            organisation: amsterdam("Branch"),
+            dialling_plan: a_plan(),
+            external_ref: None,
+            hostname: None,
+            sip_domain: Some(Hostname::parse("branch.test").unwrap()),
+            ims_domain: None,
+            invite: None,
+        },
+    )
+    .await
+    .expect("provisioned") else {
+        panic!("nothing was created");
+    };
+    let generation_before_provision = generation;
+    let pending =
+        siphon_pbx_core::credential_changes::since(database, Some(generation_before_provision))
+            .await
+            .expect("changes");
+    assert!(
+        pending
+            .changes
+            .iter()
+            .any(|changed| changed.realm == "branch.test"),
+        "provisioning with a SIP domain recorded {:?}",
+        pending.changes
+    );
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &branch,
+        &NewExtension {
+            number: ExtensionId::from("251"),
+            name: "Desk".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("extension");
+    sip_credentials::issue(
+        database,
+        Actor::Operator(&operator),
+        &branch,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("issue");
+    let generation = credential_generation(&test).await;
+    tenants::disable(database, &operator, &branch)
+        .await
+        .expect("disable");
+    assert_eq!(credential_generation(&test).await, generation, "disabling");
+    let before = the_credential_view(&test).await;
+    tenants::delete(database, &operator, &branch, 0)
+        .await
+        .expect("delete");
+    every_change_is_recorded(&test, "deleting an organisation", &before, generation).await;
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A stand-in for one node's siphon-sip admin API: answers `answers` in order, recording each request's
+/// path and body.
+fn a_siphon_sip_admin(
+    answers: Vec<u16>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let base_url = format!("http://{}", listener.local_addr().expect("its address"));
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
+    let recorded = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for status in answers {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; length];
+            let _ = stream.read_exact(&mut body);
+            let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+            recorded
+                .lock()
+                .unwrap()
+                .push(format!("{path} {}", String::from_utf8_lossy(&body)));
+            let _ = stream.write_all(
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let _ = stream.flush();
+        }
+    });
+    (base_url, seen)
+}
+
+/// What each node's flush loop does with the recorded changes, against a real database and a real socket:
+/// a node that has never flushed drops everything; a change is flushed as the one user it is, on every node
+/// that reads it, not just the one that took the write; a flush that fails is sent again rather than
+/// dropped; and a node that fell behind pruned changes drops everything rather than guess.
+#[tokio::test]
+async fn each_node_flushes_its_own_siphon_sip_of_every_credential_change_and_retries_a_failed_flush()
+ {
+    use siphon_pbx_core::system::credential_cache::{Flushed, Pass, sync_once};
+    use siphon_pbx_core::system::sip_admin::{CachedCredentials, SipAdmin};
+
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    extensions::create(
+        database,
+        by,
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("251"),
+            name: "Desk".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("extension");
+
+    // Two nodes, each with a siphon-sip of its own.
+    let (first_url, first_seen) = a_siphon_sip_admin(vec![204, 204, 204, 204]);
+    let (second_url, second_seen) = a_siphon_sip_admin(vec![204, 204, 204]);
+    let first = SipAdmin::new(&first_url, "s3cret").expect("a client");
+    let second = SipAdmin::new(&second_url, "s3cret").expect("a client");
+    let flush = "/admin/auth/cache/invalidate";
+
+    // A node that has never flushed cannot know what changed while it was not running.
+    let (first_at, pass) = sync_once(database, &first, Flushed::default()).await;
+    assert_eq!(pass, Pass::Flushed(vec![CachedCredentials::Everything]));
+    let (second_at, _) = sync_once(database, &second, Flushed::default()).await;
+    // And with nothing changed since, a pass asks nothing: the control for the counts below.
+    let (first_at, pass) = sync_once(database, &first, first_at).await;
+    assert_eq!(pass, Pass::Current);
+    assert_eq!(
+        first_seen.lock().unwrap().clone(),
+        vec![format!("{flush} {{}}")]
+    );
+
+    // A credential issued (on whichever node): both nodes flush that one user, and nothing else.
+    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
+        .await
+        .expect("issue");
+    let one_user = format!(r#"{flush} {{"realm":"office.test","username":"251"}}"#);
+    let (first_at, _) = sync_once(database, &first, first_at).await;
+    let (second_at, _) = sync_once(database, &second, second_at).await;
+    assert_eq!(first_seen.lock().unwrap().last(), Some(&one_user));
+    assert_eq!(second_seen.lock().unwrap().last(), Some(&one_user));
+
+    // A flush that cannot be delivered leaves the node where it was, and the next pass sends it.
+    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
+        .await
+        .expect("reset");
+    let nobody = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = listener.local_addr().expect("its address");
+        drop(listener);
+        SipAdmin::new(&format!("http://{address}"), "s3cret").expect("a client")
+    };
+    let (still_at, pass) = sync_once(database, &nobody, first_at).await;
+    assert!(matches!(pass, Pass::Failed { .. }), "{pass:?}");
+    assert_eq!(still_at, first_at, "a failed flush moved the node on");
+    let (first_at, pass) = sync_once(database, &first, still_at).await;
+    assert!(matches!(pass, Pass::Flushed(_)), "{pass:?}");
+    assert_eq!(first_seen.lock().unwrap().last(), Some(&one_user));
+    assert_eq!(first_seen.lock().unwrap().len(), 3);
+
+    // The second node fell behind changes that have since been pruned: it drops everything.
+    sip_credentials::revoke(database, by, &tenant, &ExtensionId::from("251"))
+        .await
+        .expect("revoke");
+    let deleted = siphon_pbx_core::credential_changes::prune(database, std::time::Duration::ZERO)
+        .await
+        .expect("prune");
+    assert!(deleted >= 2, "{deleted}");
+    let (_, pass) = sync_once(database, &second, second_at).await;
+    assert_eq!(pass, Pass::Flushed(vec![CachedCredentials::Everything]));
+    assert_eq!(
+        second_seen.lock().unwrap().last(),
+        Some(&format!("{flush} {{}}"))
+    );
+    // The first node had read everything up to the revoke, which was pruned with the rest: it cannot say
+    // what the revoke changed either, so it too drops everything.
+    let (_, pass) = sync_once(database, &first, first_at).await;
+    assert_eq!(pass, Pass::Flushed(vec![CachedCredentials::Everything]));
+
     test.finish().await.expect("cleanup");
 }

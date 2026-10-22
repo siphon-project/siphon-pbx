@@ -2711,12 +2711,16 @@ if register_phone office.test 201 "not-the-password" 5s; then
   fail "a wrong password registered extension 201"
 fi
 
-step "a changed credential is the one siphon-sip checks at once: a number deleted and created again, then a reset password"
-# Each change is followed straight away by a REGISTER with the new password, with no wait in between: the
-# credential backend used to cache the hash it looked up for five minutes, so the phone an administrator had
-# just given a new password was refused until the entry ran out. Every change comes after a REGISTER that
-# succeeded with the old password, because that success is what filled the cache; and each is followed by
-# the old password being refused, so a 200 cannot come from the old credential still being accepted.
+step "a changed credential is the one siphon-sip checks at once, with its cache on: a number deleted and created again, then a reset password"
+# Each change is followed straight away by a REGISTER with the new password, with no wait in between, and
+# then by the old password being refused. Every change comes after a REGISTER that succeeded with the old
+# password, because that success is what filled siphon-sip's credential cache.
+#
+# The cache is ON here (the rendered length is read back below, and must be above zero), so the two halves
+# prove different things. The new password registering is siphon-sip's re-read of a cached hash a digest
+# failed against. The old password being refused is siphon-pbx's flush: a digest that MATCHES the cached
+# hash is never re-read, so without the flush the old password would still register until the entry ran
+# out. Each refusal has its 200 beside it, so a refusal cannot come from the phone not registering at all.
 #
 # The number is derived and kept afterwards rather than deleted: registrations are shared state for the run,
 # and a later step that takes `max + 1` would otherwise inherit this one's binding.
@@ -2740,6 +2744,12 @@ rotate_refuses() {
     fail "extension $rotate_extension still registered with $2"
   fi
 }
+rotate_cache="$(compose run --rm --no-deps -T --entrypoint sh init-telephony \
+  -c 'sed -n "/^auth:/,/^[a-z]/p" /siphon-sip/siphon.yaml' | sed -n 's/^ *cache_ttl_secs: *//p')" ||
+  fail "siphon-sip's rendered configuration could not be read back"
+[ -n "$rotate_cache" ] && [ "$rotate_cache" -gt 0 ] ||
+  fail "siphon-sip's credential cache is not on (cache_ttl_secs '$rotate_cache'), so this step proves no flush"
+rotate_flushes_before="$(logged siphon-pbx "siphon-sip dropped the cached credentials that changed")"
 api_call POST /extensions "$(jq -cn --arg number "$rotate_extension" \
   '{number: $number, name: "Rotated", voicemail: false}')" >/dev/null
 rotate_first="$(rotate_issue)"
@@ -2754,6 +2764,32 @@ rotate_refuses "$rotate_first" "the password of the extension that was deleted"
 rotate_third="$(rotate_issue)"
 rotate_registers "$rotate_third" "the password it was just reset to"
 rotate_refuses "$rotate_second" "the password it had before the reset"
+# The two refusals above come AFTER the new password registered, so the cache already held the new hash and
+# siphon-sip's re-read alone refuses the old one. The two below come FIRST, while the cache still holds the
+# hash the old password matches: a matching digest is never re-read, so only the flush refuses them. Each has
+# its positive control after it.
+#
+# A reset: the third password registers (so it is what is cached), a fourth is issued, and the third is
+# refused at once while the fourth is taken.
+rotate_registers "$rotate_third" "the password it was reset to, once more, so the cache holds it"
+rotate_fourth="$(rotate_issue)"
+rotate_refuses "$rotate_third" "the password the cache held when it was reset"
+rotate_registers "$rotate_fourth" "the password it was reset to after that"
+# A delete: the fourth password is cached, the extension goes, and the fourth is refused at once. Created
+# again afterwards with a password of its own, which registers, so the number is left as it was.
+rotate_delete_status="$(office_status_for DELETE "/extensions/$rotate_extension")"
+[ "$rotate_delete_status" = 204 ] || fail "deleting extension $rotate_extension answered $rotate_delete_status"
+rotate_refuses "$rotate_fourth" "the password the cache held when the extension was deleted"
+api_call POST /extensions "$(jq -cn --arg number "$rotate_extension" \
+  '{number: $number, name: "Rotated", voicemail: false}')" >/dev/null
+rotate_fifth="$(rotate_issue)"
+rotate_registers "$rotate_fifth" "the password of the extension created again after that"
+# siphon-pbx says so for each flush it made of this node's siphon-sip, and none was answered "no cache".
+rotate_flushes="$(( $(logged siphon-pbx "siphon-sip dropped the cached credentials that changed") - rotate_flushes_before ))"
+[ "$rotate_flushes" -ge 1 ] ||
+  fail "siphon-pbx never flushed siphon-sip's credential cache while the credentials changed"
+[ "$(logged siphon-pbx "siphon-sip caches no credentials")" -eq 0 ] ||
+  fail "siphon-sip answered that it caches no credentials, so nothing above exercised a flush"
 
 step "the phone's registration reaches siphon-pbx and shows for the organisation"
 # siphon-sip reports the binding over the control plane as a numbered RegistrationChanged, which

@@ -482,31 +482,28 @@ const REATTACH_GRACE_SECS: u64 = 10;
 const HANDOFF_DEADLINE_MS: u64 = 3_000;
 /// How long siphon-sip waits for the media engine to answer a command.
 const ENGINE_TIMEOUT_MS: u64 = 2_000;
-/// How long the credential backend caches a successful lookup: not at all, so the next digest after a
-/// credential changes is checked against the row that is there now.
+/// How long the credential backend caches a successful lookup: five minutes, as a backstop.
 ///
-/// It was 300 s, and a credential an administrator changed was refused for up to that long: the cache
-/// holds the hash it looked up, not a verdict, so a phone given a reset password, or a number deleted and
-/// created again, had its new digest checked against the old hash and got 401 after 401, each of them
-/// scored toward the failed-authentication ban. Up to siphon-sip 1.15.0 nothing could drop an entry once
-/// it was cached, and the entry was keyed on the digest username and hash column but **not the realm**,
-/// while every organisation numbers its own extensions: two organisations' `201` shared one entry.
+/// It was zero, because up to siphon-sip 1.15.0 nothing could drop a cached entry and the entry was keyed
+/// without the realm, so an administrator's reset password was refused until the entry ran out, and two
+/// organisations' `201` shared one entry. siphon-sip 1.15.1 keys the cache by realm, re-reads the view once
+/// when a digest fails against a cached hash, and drops entries on `POST /admin/auth/cache/invalidate`.
 ///
-/// siphon-sip 1.15.1 fixes both of those (the cache is keyed by realm, a digest that fails against a
-/// cached hash re-reads the backend once, and `POST /admin/auth/cache/invalidate` drops an entry). The
-/// one reason that remains is enough to keep this at zero: a lookup that finds nothing is not cached but
-/// one that finds something is, and a digest that *matches* the cached hash is never re-read, so a
-/// deleted extension's old password keeps authenticating for the life of its entry. A cache length above
-/// zero is safe only once every credential write and delete invalidates its entry.
+/// What keeps a changed credential from being honoured is not this number. A reset password is covered by
+/// the re-read: the new digest fails against the old hash, siphon-sip reads the view again and accepts it,
+/// and only the final verdict is scored toward a ban. The case the re-read cannot see, a digest that still
+/// *matches* the cached hash (the old password of a deleted or reset extension), is covered by every node
+/// flushing its own siphon-sip of each credential that changes ([`crate::credential_changes`],
+/// [`crate::system::credential_cache`]): at once on the node that took the write, within a few seconds on
+/// the others.
 ///
-/// What it costs is one indexed lookup per digest checked (a REGISTER refresh, a SUBSCRIBE), on the
-/// unique SIP domain and the extension's primary key: 0.13 ms measured with pgbench against this view
-/// over 10,000 extensions in 200 organisations, one connection serially, as siphon-sip holds it (about
-/// 7,600 a second). Ten thousand phones refreshing at the registrar's 60 s floor would be some 170 a
-/// second, a few percent of that one connection. The cache never absorbed a registration storm in
-/// the first place: a storm is many phones, each its own entry, and each a miss on its first REGISTER
-/// whatever the TTL.
-const CREDENTIAL_CACHE_TTL_SECS: u64 = 0;
+/// So this length only bounds a flush that never arrives: a node whose admin API is not configured, a write
+/// made by an older release during a rolling upgrade (which records no change), or a row changed by hand.
+/// Five minutes is short enough that such a password stops working while someone is still looking at it,
+/// and long enough to take nearly every lookup off the database: a phone re-registers and re-subscribes at
+/// intervals of a minute up to an hour, each digest a lookup, and within five minutes all but the first is
+/// answered from the cache.
+const CREDENTIAL_CACHE_TTL_SECS: u64 = 300;
 
 /// Where siphon-sip finds the http extension's config, which it must to inject the `http` namespace the
 /// script asks siphon-pbx about subscriptions and third-party REGISTERs through (`siphon-bin` gates the namespace on
@@ -2552,18 +2549,19 @@ mod tests {
             .unwrap_or_else(|| panic!("{value:?} is not a string"))
     }
 
-    /// Written against a literal, and the key must be there: siphon-sip's own default is also no cache,
-    /// so an absent key would pass a `0` check by accident and leave the choice to whoever changes that
-    /// default.
+    /// Written against a literal, and the key must be there: siphon-sip's own default is no cache, so an
+    /// absent key would leave the choice to whoever changes that default. The cache is on because every
+    /// credential write flushes it ([`crate::system::credential_cache`]); five minutes bounds a flush that
+    /// never arrives.
     #[test]
-    fn a_changed_sip_credential_is_checked_on_the_next_digest_because_nothing_caches_it() {
+    fn a_credential_lookup_is_cached_for_five_minutes_as_the_backstop_to_flushing_it() {
         let config = rendered();
         let database = &config["auth"]["database"];
         assert!(
             database.get("cache_ttl_secs").is_some(),
             "the cache length is left to siphon-sip's default: {database:?}"
         );
-        assert_eq!(database["cache_ttl_secs"].as_u64(), Some(0));
+        assert_eq!(database["cache_ttl_secs"].as_u64(), Some(300));
     }
 
     #[test]

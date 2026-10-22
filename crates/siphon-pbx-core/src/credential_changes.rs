@@ -1,0 +1,187 @@
+//! Which SIP credentials changed, recorded with the write that changed them, so every node can drop what
+//! its own siphon-sip has cached of them.
+//!
+//! siphon-sip checks a phone's digest against the `sip_credentials` view (migration 0008) and caches what it
+//! looked up ([`crate::siphon_sip`] renders how long). A cached hash is re-read when a digest fails against
+//! it, so a reset password works at once; but a digest that *matches* the cached hash is never re-read, so
+//! without a flush the password of a deleted extension, or the one a phone had before a reset, keeps
+//! authenticating until its entry runs out.
+//!
+//! Each node has a siphon-sip of its own, whose admin API only that node can reach. So a write does not
+//! flush anything itself: it records here, in its own transaction, what it changed, and each node's
+//! [`crate::system::credential_cache`] reads what changed since it last looked and flushes its own
+//! siphon-sip. A write that rolls back records nothing, and one that commits cannot have its record lost.
+//!
+//! # Every write that changes what the view returns records a change
+//!
+//! The view joins `extension_credentials` to `tenants` on the organisation's SIP domain, so what it returns
+//! changes when, and only when:
+//!
+//! * a credential is issued or reset ([`crate::sip_credentials::issue`]): one user in the realm;
+//! * a credential is revoked ([`crate::sip_credentials::revoke`]): one user;
+//! * an extension is deleted, its credential with it ([`crate::extensions::delete`]): one user;
+//! * an organisation's SIP domain changes ([`crate::tenants::set_sip_domain`], and creating one with a SIP
+//!   domain through [`crate::tenants::provision`]): every user of the realm it had and of the one it has;
+//! * an organisation is deleted, its credentials with it ([`crate::tenants::delete`]): its whole realm.
+//!
+//! An extension's number never changes (there is no such write), and disabling an organisation leaves
+//! the view as it was, so neither records anything.
+
+use std::time::Duration;
+
+use tokio_postgres::GenericClient;
+
+use crate::TenantId;
+use crate::db::Database;
+use crate::error::Result;
+
+/// What a write changed, as it records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// One extension's credential, in the SIP domain its organisation has now. Nothing is recorded for
+    /// an organisation with no SIP domain, since the view returns nothing of it.
+    Extension {
+        tenant: &'a TenantId,
+        number: &'a str,
+    },
+    /// Every credential in one realm.
+    Realm(&'a str),
+}
+
+/// One recorded change: a user of a realm, or the whole realm.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Changed {
+    pub realm: String,
+    /// `None` for the whole realm.
+    pub username: Option<String>,
+}
+
+/// What changed after a generation a node has already flushed for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The newest generation. Every change at or below it is in [`Pending::changes`], unless
+    /// [`Pending::complete`] is false.
+    pub generation: i64,
+    /// Whether [`Pending::changes`] is every change since the generation asked about. False when the node
+    /// has never flushed, or when changes it had not yet seen have since been pruned: it must then drop
+    /// its whole cache.
+    pub complete: bool,
+    /// The changes after the generation asked about, oldest first.
+    pub changes: Vec<Changed>,
+}
+
+/// Record `change` in `transaction`, which the caller commits with the write it describes.
+///
+/// Bumps the generation, which holds that row's lock until the transaction ends: so it is called as the
+/// last thing before the audit record and the commit, after every other lock the write takes, and the
+/// order generations commit in is the order they were drawn.
+pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>) -> Result<()> {
+    match change {
+        Change::Extension { tenant, number } => {
+            transaction
+                .execute(
+                    "WITH bumped AS (
+                         UPDATE credential_generation SET generation = generation + 1
+                         RETURNING generation
+                     )
+                     INSERT INTO credential_changes (generation, realm, username)
+                     SELECT bumped.generation, tenants.sip_domain, $2
+                     FROM bumped
+                     JOIN tenants ON tenants.id = $1::text::uuid AND tenants.sip_domain IS NOT NULL",
+                    &[&tenant.as_str(), &number],
+                )
+                .await?;
+        }
+        Change::Realm(realm) => {
+            transaction
+                .execute(
+                    "WITH bumped AS (
+                         UPDATE credential_generation SET generation = generation + 1
+                         RETURNING generation
+                     )
+                     INSERT INTO credential_changes (generation, realm, username)
+                     SELECT bumped.generation, $1, NULL FROM bumped",
+                    &[&realm],
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// What changed after generation `after`, or with `None` (a node that has flushed nothing yet) only the
+/// newest generation, marked incomplete.
+///
+/// Read in one repeatable-read snapshot, so the generation, how far changes were pruned and the changes
+/// themselves agree with one another.
+pub async fn since(database: &Database, after: Option<i64>) -> Result<Pending> {
+    let mut connection = database.get().await?;
+    let transaction = connection
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await?;
+    let row = transaction
+        .query_one(
+            "SELECT generation, pruned_through FROM credential_generation",
+            &[],
+        )
+        .await?;
+    let generation: i64 = row.get(0);
+    let pruned_through: i64 = row.get(1);
+    let Some(after) = after else {
+        transaction.commit().await?;
+        return Ok(Pending {
+            generation,
+            complete: false,
+            changes: Vec::new(),
+        });
+    };
+    let changes = transaction
+        .query(
+            "SELECT realm, username FROM credential_changes
+             WHERE generation > $1 AND generation <= $2
+             ORDER BY generation, realm, username NULLS FIRST",
+            &[&after, &generation],
+        )
+        .await?
+        .iter()
+        .map(|row| Changed {
+            realm: row.get(0),
+            username: row.get(1),
+        })
+        .collect();
+    transaction.commit().await?;
+    Ok(Pending {
+        generation,
+        complete: after >= pruned_through,
+        changes,
+    })
+}
+
+/// Delete changes older than `older_than`, and say how far that went. Returns how many were deleted.
+///
+/// Any node may run it, and two at once only delete the same rows.
+pub async fn prune(database: &Database, older_than: Duration) -> Result<u64> {
+    let seconds = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
+    let connection = database.get().await?;
+    let row = connection
+        .query_one(
+            "WITH gone AS (
+                 DELETE FROM credential_changes
+                 WHERE changed_at < now() - make_interval(secs => $1::bigint::double precision)
+                 RETURNING generation
+             ),
+             reach AS (SELECT count(*) AS deleted, max(generation) AS through FROM gone),
+             noted AS (
+                 UPDATE credential_generation
+                 SET pruned_through = GREATEST(pruned_through, (SELECT through FROM reach))
+                 WHERE (SELECT through FROM reach) IS NOT NULL
+             )
+             SELECT deleted FROM reach",
+            &[&seconds],
+        )
+        .await?;
+    Ok(u64::try_from(row.get::<_, i64>(0)).unwrap_or(0))
+}

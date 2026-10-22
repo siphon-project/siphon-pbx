@@ -303,6 +303,10 @@ async fn provisioned(
                 .into_response())
         }
         tenants::Provisioned::Created { tenant, invite } => {
+            // A SIP domain given at creation is a realm another organisation may have held before.
+            if provision.sip_domain.is_some() {
+                state.credential_cache.changed();
+            }
             tracing::info!(organisation = %tenant, operator = %operator.operator_id, invited = invite.is_some(), "organisation created");
             let invitation = match invite {
                 Some(issued) => Some(invitation(state, operator, &tenant, issued).await?),
@@ -420,6 +424,8 @@ pub async fn delete(
         .as_ref()
         .map_or(0, |originate| originate.calls_in_progress(&tenant));
     tenants::delete(&state.database, &operator, &tenant, placed).await?;
+    // Its credentials went with it.
+    state.credential_cache.changed();
     tracing::warn!(organisation = %tenant, operator = %operator.operator_id, "organisation deleted with all of its data");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -489,6 +495,7 @@ pub async fn set_sip_domain(
         .map(Hostname::parse)
         .transpose()?;
     tenants::set_sip_domain(&state.database, &operator, &tenant, domain.as_ref()).await?;
+    state.credential_cache.changed();
     tracing::info!(organisation = %tenant, sip_domain = ?domain.as_ref().map(Hostname::as_str), operator = %operator.operator_id, "SIP domain set");
     Ok(Json(tenants::get(&state.database, &tenant).await?))
 }

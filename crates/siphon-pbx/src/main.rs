@@ -848,6 +848,27 @@ async fn serve(
             "siphon-sip's admin API is not configured, so a trunk change applies on siphon-sip's next poll"
         );
     }
+    // Every credential write records what it changed; this node flushes its own siphon-sip of it, at once
+    // for a write it took and within a few seconds for one another node took. Without the admin API nothing
+    // can be flushed, and siphon-sip's cache length is all that bounds a changed credential.
+    let credential_cache = Arc::new(system::credential_cache::CredentialCacheSync::default());
+    let flushing_credentials = match sip_admin.clone() {
+        Some(admin) => Some(tokio::spawn(system::credential_cache::keep_flushed(
+            database.clone(),
+            admin,
+            Arc::clone(&credential_cache),
+        ))),
+        None => {
+            if registration_token.is_some() {
+                tracing::warn!(
+                    "siphon-sip's admin API is not configured, so its cached credentials cannot be dropped \
+                     when they change: a deleted or replaced SIP password keeps registering until its \
+                     cache entry runs out"
+                );
+            }
+            None
+        }
+    };
     let media_engine = match &config.media_metrics_url {
         Some(url) => {
             let engine = siphon_pbx_core::system::engine::Engine::new(url)
@@ -891,6 +912,7 @@ async fn serve(
         voice_runtime,
         sip_admin,
         provisioning_refresh,
+        credential_cache,
         media_engine,
         prometheus,
         log_ring,
@@ -952,6 +974,9 @@ async fn serve(
     }
     heartbeat.abort();
     resolving_trunk_hosts.abort();
+    if let Some(flushing) = flushing_credentials {
+        flushing.abort();
+    }
     // A message it was sending stays in the outbox and is sent by the next process to start.
     emailing_voicemail.abort();
     if let Some(pruning) = pruning {

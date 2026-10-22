@@ -12,6 +12,7 @@ use serde::Serialize;
 use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::audit::{self, Actor};
+use crate::credential_changes::{self, Change};
 use crate::db::Database;
 use crate::error::{Error, Result, is_foreign_key_violation};
 use crate::password::{fill_random, to_hex};
@@ -179,6 +180,16 @@ pub async fn issue(
                 Error::Database(error)
             }
         })?;
+    // The phone's old hash may be cached by siphon-sip on every node; a digest that still matches it is
+    // never re-read, so the old password would keep working until the entry ran out.
+    credential_changes::record(
+        &transaction,
+        Change::Extension {
+            tenant,
+            number: username,
+        },
+    )
+    .await?;
     audit::record(
         &transaction,
         Some(tenant),
@@ -213,6 +224,14 @@ pub async fn revoke(
     if revoked == 0 {
         return Err(Error::NotFound("credential"));
     }
+    credential_changes::record(
+        &transaction,
+        Change::Extension {
+            tenant,
+            number: number.as_str(),
+        },
+    )
+    .await?;
     audit::record(
         &transaction,
         Some(tenant),

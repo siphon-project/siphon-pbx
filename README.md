@@ -190,6 +190,11 @@ catch a configured carrier: every trunk's network is exempt from the feed as wel
 one key for the machine rather than a per-organisation setting, and changing it rewrites siphon-sip's
 configuration, so siphon-sip restarts to read it.
 
+`SIPHON_PBX_SIP_CREDENTIALS_DATABASE` is optional and normally unset. It names where siphon-sip reads the
+SIP credentials it checks a REGISTER against, as `host:port/database` (default `postgres:5432/siphon_pbx`),
+so a node's siphon-sip can read a replica or another database server. The role and its password stay the
+stack's own, and the connection is plaintext, because that is what siphon-sip's credential backend speaks.
+
 `deploy/docker-compose.host.yml` is the other shape, and the one to deploy: every service binds the
 machine's own network namespace instead of publishing into it. There is no `docker-proxy` and no
 address translation in front of the media, so the window costs nothing and defaults to 1000 ports —

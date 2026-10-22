@@ -96,6 +96,7 @@ impl App {
             sip_notifier: None,
             trunk_hosts: Arc::default(),
             provisioning_refresh: Arc::default(),
+            credential_cache: Arc::default(),
             voice_sessions: Arc::default(),
             dialog_presence: Arc::default(),
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
@@ -8941,6 +8942,116 @@ async fn saving_or_deleting_a_trunk_asks_siphon_sip_to_read_it_now() {
         refused.body
     );
     assert_eq!(asked(), 3, "a refused trunk asked for a re-read");
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Every route that changes what siphon-sip's credential view returns asks this node to flush siphon-sip's
+/// cache of it once the write has committed, and nothing else asks.
+///
+/// **Delete the `credential_cache.changed()` call from any of these handlers and this fails by name.** The
+/// change is recorded in the database as well (the core tests prove that, for every node), so a missing
+/// nudge would only make this node wait out the next pass; this is what keeps "at once" true on the node
+/// that took the write.
+#[tokio::test]
+async fn every_write_that_changes_a_sip_credential_asks_for_siphon_sips_cache_of_it_to_be_dropped()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let sync = Arc::clone(&office.state.credential_cache);
+    let asked = || sync.raised();
+    assert_eq!(asked(), 0);
+    let office_id = tenant_of(&test, "office.test").await;
+
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(asked(), 1, "setting the SIP domain asked for nothing");
+
+    // The control that makes every count below mean something: creating an extension gives it no
+    // credential, so nothing siphon-sip reads changed and nothing is asked for.
+    let extension = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "204", "name": "Reception" }),
+        )
+        .await;
+    assert!(extension.status.is_success(), "{}", extension.body);
+    assert_eq!(asked(), 1, "creating an extension asked for a flush");
+
+    let issued = office.post("/api/v1/extensions/204/credential").await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert_eq!(asked(), 2, "issuing a credential asked for nothing");
+    let reset = office.post("/api/v1/extensions/204/credential").await;
+    assert_eq!(reset.status, StatusCode::CREATED, "{}", reset.body);
+    assert_eq!(asked(), 3, "resetting a credential asked for nothing");
+    let revoked = office.delete("/api/v1/extensions/204/credential").await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.body);
+    assert_eq!(asked(), 4, "revoking a credential asked for nothing");
+    // A revoke the server refused changed nothing.
+    let refused = office.delete("/api/v1/extensions/204/credential").await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert_eq!(asked(), 4, "a refused revoke asked for a flush");
+
+    office.post("/api/v1/extensions/204/credential").await;
+    assert_eq!(asked(), 5);
+    let deleted = office.delete("/api/v1/extensions/204").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(asked(), 6, "deleting an extension asked for nothing");
+
+    // An organisation created with a SIP domain takes a realm another one may have held; one created
+    // without asks for nothing.
+    let plain = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": "No Phones", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() }),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+    assert_eq!(
+        asked(),
+        6,
+        "an organisation with no SIP domain asked for a flush"
+    );
+    let branch = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": "Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan(),
+                    "sip_domain": "branch.test" }),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.body);
+    assert_eq!(
+        asked(),
+        7,
+        "an organisation created with a SIP domain asked for nothing"
+    );
+
+    // Disabling leaves the credential view as it was; deleting takes the realm's credentials with it.
+    let branch_path = format!(
+        "/api/v1/operator/organisations/{}",
+        branch.body["id"].as_str().expect("id")
+    );
+    let disabled = operator.post(&format!("{branch_path}/disable")).await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    assert_eq!(asked(), 7, "disabling an organisation asked for a flush");
+    let removed = operator.delete(&branch_path).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(asked(), 8, "deleting an organisation asked for nothing");
+
+    // The operator's server and the organisation's are one process here, sharing one nudge.
+    assert!(Arc::ptr_eq(
+        &operator.state.credential_cache,
+        &office.state.credential_cache
+    ));
 
     test.finish().await.expect("cleanup");
 }

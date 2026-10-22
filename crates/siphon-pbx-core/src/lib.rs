@@ -23,6 +23,7 @@ pub mod cbor;
 pub mod config;
 pub mod cose;
 pub mod counts;
+pub mod credential_changes;
 pub mod db;
 pub mod deployment_voice_bot;
 pub mod dialog_info;

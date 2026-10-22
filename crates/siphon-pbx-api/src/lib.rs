@@ -161,6 +161,10 @@ pub struct AppState {
     /// on its next poll. Always present: raising a nudge with nothing listening is what a deployment
     /// without the admin API does, and it costs an atomic increment.
     pub provisioning_refresh: Arc<siphon_pbx_core::system::refresh::ProvisioningRefresh>,
+    /// Raised by every write that changes a SIP credential, once it has committed, so this node's siphon-sip
+    /// drops what it cached of it now rather than at the next pass. The change itself is already recorded
+    /// in the database, which is how every other node learns of it. Always present, like the refresh above.
+    pub credential_cache: Arc<siphon_pbx_core::system::credential_cache::CredentialCacheSync>,
     /// siphon-rtp's metrics listener, which is the whole of the media engine's HTTP surface.
     pub media_engine: Option<Arc<siphon_pbx_core::system::engine::Engine>>,
     /// The stack's Prometheus, which is where every rate in the System view comes from: the three

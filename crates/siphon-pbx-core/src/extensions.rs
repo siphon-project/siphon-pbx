@@ -313,6 +313,15 @@ pub async fn delete(
     if deleted == 0 {
         return Err(Error::NotFound("extension"));
     }
+    // Its credential went with it, and siphon-sip may still hold it cached.
+    crate::credential_changes::record(
+        &transaction,
+        crate::credential_changes::Change::Extension {
+            tenant,
+            number: number.as_str(),
+        },
+    )
+    .await?;
     audit::record(
         &transaction,
         Some(tenant),
