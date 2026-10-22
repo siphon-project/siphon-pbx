@@ -15043,11 +15043,10 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
         premium_prefixes: vec!["90".to_owned()],
     };
     assert_eq!(
-        organisation::set_dialling_plan(database, by, &tenant, Some(&plan))
+        organisation::set_dialling_plan(database, by, &tenant, &plan)
             .await
-            .expect("set")
-            .as_ref(),
-        Some(&plan)
+            .expect("set"),
+        plan
     );
     assert_eq!(
         organisation::dialling_plan(database, &tenant)
@@ -15064,7 +15063,7 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
         ..plan.clone()
     };
     assert!(matches!(
-        organisation::set_dialling_plan(database, by, &tenant, Some(&unusable)).await,
+        organisation::set_dialling_plan(database, by, &tenant, &unusable).await,
         Err(Error::Invalid(_))
     ));
     assert_eq!(
@@ -15087,20 +15086,62 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
         Some(a_plan())
     );
 
-    // And it can be taken away again.
+    // It is replaced by another plan, never taken away: `set_dialling_plan` takes a plan, not an
+    // option, so there is no call that clears one (the API refuses a null on its way in).
+    let replacement = NumberPlan {
+        premium_prefixes: Vec::new(),
+        ..plan.clone()
+    };
     assert_eq!(
-        organisation::set_dialling_plan(database, by, &tenant, None)
+        organisation::set_dialling_plan(database, by, &tenant, &replacement)
             .await
-            .expect("clear"),
-        None
+            .expect("replaced"),
+        replacement
     );
     assert_eq!(
         organisation::dialling_plan(database, &tenant)
             .await
             .expect("read"),
-        None
+        Some(replacement)
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_created_before_plans_were_required_can_still_be_given_one() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    // Written the way an earlier release wrote it, with no plan.
+    let legacy: String = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Legacy Office', 'Europe/Amsterdam')
+             RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("legacy organisation")
+        .get(0);
+    let legacy = TenantId::new(legacy);
+    assert_eq!(
+        organisation::dialling_plan(database, &legacy)
+            .await
+            .expect("read"),
+        None
+    );
+    organisation::set_dialling_plan(database, Actor::Operator(&operator), &legacy, &a_plan())
+        .await
+        .expect("given one");
+    assert_eq!(
+        organisation::dialling_plan(database, &legacy)
+            .await
+            .expect("read"),
+        Some(a_plan())
+    );
     test.finish().await.expect("cleanup");
 }
 
@@ -24590,7 +24631,7 @@ async fn a_context_reads_the_calling_organisations_own_settings_and_never_anothe
         database,
         Actor::User(&administrator),
         &tenant,
-        Some(&plan),
+        &plan,
     )
     .await
     .expect("plan");

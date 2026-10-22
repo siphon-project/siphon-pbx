@@ -9601,6 +9601,44 @@ async fn an_organisation_sets_its_dialling_plan_and_keeps_it_to_itself() {
         "99"
     );
 
+    // Once it has one, a plan is replaced, never removed: a null is refused, naming the field, and the
+    // stored plan stays. (Replacing it is the control, above.)
+    let removed = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/dialling-plan",
+            json!({ "plan": null }),
+        )
+        .await;
+    assert_eq!(
+        removed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        removed.body
+    );
+    assert_eq!(removed.body["error"]["code"], "invalid", "{}", removed.body);
+    assert!(
+        removed.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("plan: ")),
+        "{}",
+        removed.body
+    );
+    // A body that leaves the plan out is the same request.
+    let left_out = office
+        .json("PUT", "/api/v1/organisation/dialling-plan", json!({}))
+        .await;
+    assert_eq!(
+        left_out.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        left_out.body
+    );
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body["plan"]["country_code"],
+        "99"
+    );
+
     // The other organisation has its own, and never sees this one's.
     assert_eq!(
         other.get("/api/v1/organisation/dialling-plan").await.body["plan"],

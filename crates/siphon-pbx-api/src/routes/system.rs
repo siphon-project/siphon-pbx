@@ -20,7 +20,7 @@ use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
 use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, VIEW_SESSION_LIFETIME};
-use siphon_pbx_core::{FlowId, TenantId, operators};
+use siphon_pbx_core::{Error, FlowId, TenantId, operators};
 use siphon_pbx_flow::countries::{COUNTRIES, Country};
 use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::numbers::NumberPlan;
@@ -470,20 +470,27 @@ pub async fn dialling_plan(
     Ok(Json(DiallingPlanState { plan }))
 }
 
-/// Set the organisation's dialling conventions, or clear them with a null plan.
+/// Set the organisation's dialling conventions, or replace them. A null plan is refused: once an organisation
+/// has a plan it keeps one, since without it a divert or a call out to a full number fails every call.
 pub async fn update_dialling_plan(
     State(state): State<AppState>,
     acting: Acting,
     ApiJson(body): ApiJson<DiallingPlanState>,
 ) -> ApiResult<Json<DiallingPlanState>> {
+    let Some(plan) = body.plan else {
+        return Err(Error::Invalid(
+            "plan: a dialling plan cannot be removed; send another plan to replace it".to_owned(),
+        )
+        .into());
+    };
     let plan = organisation::set_dialling_plan(
         &state.database,
         acting.audit_actor(),
         acting.organisation(),
-        body.plan.as_ref(),
+        &plan,
     )
     .await?;
-    Ok(Json(DiallingPlanState { plan }))
+    Ok(Json(DiallingPlanState { plan: Some(plan) }))
 }
 
 #[derive(Serialize)]

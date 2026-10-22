@@ -139,14 +139,15 @@ pub(crate) fn stored_plan(plan: &NumberPlan) -> Result<String> {
     to_stored("dialling plan", plan)
 }
 
-/// Set the organisation's dialling conventions, or clear them with `None`.
+/// Set the organisation's dialling conventions, or replace them. There is no way to clear them: an organisation
+/// is created with a plan and keeps one, and one created before that was required can be given one here.
 pub async fn set_dialling_plan(
     database: &Database,
     by: Actor<'_>,
     tenant: &TenantId,
-    plan: Option<&NumberPlan>,
-) -> Result<Option<NumberPlan>> {
-    let stored = plan.map(stored_plan).transpose()?;
+    plan: &NumberPlan,
+) -> Result<NumberPlan> {
+    let stored = stored_plan(plan)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let updated = transaction
@@ -163,11 +164,11 @@ pub async fn set_dialling_plan(
         Some(tenant),
         by,
         "organisation.dialling_plan_updated",
-        plan.map_or("cleared", |plan| plan.country_code.as_str()),
+        &plan.country_code,
     )
     .await?;
     transaction.commit().await?;
-    Ok(plan.cloned())
+    Ok(plan.clone())
 }
 
 /// Change the organisation's settings.

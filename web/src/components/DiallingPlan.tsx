@@ -166,21 +166,6 @@ export function DiallingPlan() {
     }
   };
 
-  const clear = async () => {
-    setBusy(true);
-    try {
-      await api.organisation.setDiallingPlan(null);
-      setStored(null);
-      setEditing(planForm(NO_PLAN));
-      setPicked(null);
-      toast("Dialling plan removed");
-    } catch (error) {
-      toastError(error);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="card panel stack" id="dialling-plan">
       <div className="panel-head">
@@ -211,11 +196,6 @@ export function DiallingPlan() {
         >
           {busy ? "Saving…" : changed ? "Save dialling plan" : "Saved"}
         </button>
-        {stored ? (
-          <button className="btn" type="button" disabled={busy} onClick={() => void clear()}>
-            Remove
-          </button>
-        ) : null}
       </div>
     </div>
   );

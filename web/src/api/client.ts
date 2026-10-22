@@ -306,7 +306,8 @@ export const api = {
     outboundFlow: () => get<OutboundFlowState>("/organisation/outbound-flow"),
     setOutboundFlow: (flow_id: string | null) =>
       put<OutboundFlowState>("/organisation/outbound-flow", { flow_id }),
-    setDiallingPlan: (plan: NumberPlan | null) =>
+    /** Set or replace the plan. There is no removing one: the server refuses a null. */
+    setDiallingPlan: (plan: NumberPlan) =>
       put<DiallingPlanState>("/organisation/dialling-plan", { plan }),
   },
   system: () => get<OrganisationSystem>("/system"),

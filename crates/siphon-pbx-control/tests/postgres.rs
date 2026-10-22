@@ -3000,13 +3000,13 @@ async fn an_originating_call_to_a_colleagues_number_rings_the_colleague() {
         database,
         Actor::Operator(&operator),
         &tenant,
-        Some(&siphon_pbx_flow::numbers::NumberPlan {
+        &siphon_pbx_flow::numbers::NumberPlan {
             country_code: "1".to_owned(),
             national_prefix: "1".to_owned(),
             international_prefix: "011".to_owned(),
             emergency_numbers: vec!["911".to_owned()],
             premium_prefixes: Vec::new(),
-        }),
+        },
     )
     .await
     .expect("dialling plan");

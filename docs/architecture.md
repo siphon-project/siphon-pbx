@@ -1056,6 +1056,12 @@ and its own hostnames.
   organisation, `GET /api/v1/organisation/dialling-plans` list a built-in plan per common country,
   `{ code, name, plan, time_zones }`, from one table in `siphon_pbx_flow::countries`; the console's create
   form starts from it and suggests the country from the time zone. Premium prefixes are left empty there.
+  **A plan is replaced, never removed.** `PUT /api/v1/organisation/dialling-plan` with `{ "plan": null }`, or
+  with no `plan`, is a 422 `invalid` whose message starts `plan:`, and the stored plan stays; another usable
+  plan replaces it. Core has no call that clears one (`organisation::set_dialling_plan` takes a plan, not an
+  option). An organisation created before a plan was required has none until it is given one this way. No
+  database constraint backs this: a CHECK cannot compare a row with its previous value, and `NOT NULL` would
+  refuse those older rows.
 - **Provisioning by reference.** `PUT /api/v1/operator/organisations/by-ref/{external_ref}` makes sure an
   organisation with that reference exists: it creates one (201) unless an organisation has it already, and
   then answers that organisation as it is (200) without reading the body any further than to check it. It
