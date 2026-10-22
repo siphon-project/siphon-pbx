@@ -6,10 +6,12 @@
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId};
 use siphon_pbx_flow::model::Reference;
+use siphon_pbx_flow::numbers::NumberPlan;
+use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
-use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::error::{Error, Result, conflict_on_duplicate, parse_stored};
 use crate::mailboxes;
 use crate::references::ensure_unused;
 use crate::{TenantId, UserId, clean_name, is_uuid};
@@ -68,6 +70,49 @@ pub fn check_number(number: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse any of `numbers` that is one of the organisation's emergency numbers, naming `field`.
+///
+/// Dialling an emergency number must reach the emergency services. An extension with that number would
+/// take the call instead: a phone's dialled number is matched against the organisation's extensions
+/// before it reaches the outbound flow, where the `emergency` port is. Reads the plan with the
+/// organisation's row locked `FOR SHARE`, so a plan being changed at the same moment
+/// ([`crate::organisation::set_dialling_plan`], which updates that row) is waited for and then read, and
+/// neither side can slip past the other's check.
+pub(crate) async fn refuse_emergency_numbers<'a>(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    field: &str,
+    numbers: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let stored: Option<String> = transaction
+        .query_opt(
+            "SELECT dialling_plan::text FROM tenants WHERE id = $1::text::uuid FOR SHARE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    // An organisation created before a plan was required may have none, and then has no emergency numbers
+    // to keep clear.
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let plan: NumberPlan = parse_stored("dialling plan", &stored)?;
+    for number in numbers {
+        if plan
+            .emergency_numbers
+            .iter()
+            .any(|emergency| emergency == number)
+        {
+            return Err(Error::Invalid(format!(
+                "{field}: {number} is one of the organisation's emergency numbers, and dialling it has to \
+                 reach the emergency services, not an extension; choose another number"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether an extension with this number exists in the organisation. Used to decide whether a dialled
 /// internal number should be rung directly (an internal call needs no flow).
 pub async fn exists(database: &Database, tenant: &TenantId, number: &str) -> Result<bool> {
@@ -117,6 +162,7 @@ pub async fn create(
     let name = clean_name("extension", &extension.name)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    refuse_emergency_numbers(&transaction, tenant, "number", [extension.number.as_str()]).await?;
     transaction
         .execute(
             "INSERT INTO extensions (tenant_id, number, name) VALUES ($1::text::uuid, $2, $3)",

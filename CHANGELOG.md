@@ -456,7 +456,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   again under a configuration hash of its own and so recreates siphon-sip after `up` already had, dropping
   every phone's registration once more. Both now pass `--no-deps`. The architecture doc also says what a
   release with a contracting migration waits for when another node still runs the older one.
-
+- **An extension can no longer be numbered like one of the organisation's emergency numbers.** A phone
+  dialling a number its organisation has as an extension rings that extension before the outbound flow (and
+  its `emergency` port) is consulted, so an extension 112 would have taken emergency calls. Creating such an
+  extension, or a setup range that runs over one, is refused with a 422 naming the field; a dialling plan
+  whose emergency numbers include an existing extension is refused naming that extension.
 - **A divert or dial out no longer fails every call in an organisation with no dialling plan.** Without
   a plan, the number was never written at all, whatever form the trunk asked for, so a Divert to an
   outside number ended every call as a flow error and a Dial out always took `no_route`. Now only the

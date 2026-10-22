@@ -265,6 +265,13 @@ pub async fn accept(
             )
             .await?;
     }
+    crate::extensions::refuse_emergency_numbers(
+        &transaction,
+        tenant,
+        "extensions",
+        extensions.iter().map(|(number, _)| number.as_str()),
+    )
+    .await?;
     for (number, name) in &extensions {
         transaction
             .execute(

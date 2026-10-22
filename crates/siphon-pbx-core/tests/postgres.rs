@@ -27866,7 +27866,114 @@ async fn each_node_flushes_its_own_siphon_sip_of_every_credential_change_and_ret
     // what the revoke changed either, so it too drops everything.
     let (_, pass) = sync_once(database, &first, first_at).await;
     assert_eq!(pass, Pass::Flushed(vec![CachedCredentials::Everything]));
+    test.finish().await.expect("cleanup");
+}
 
+fn an_extension(number: &str) -> NewExtension {
+    NewExtension {
+        number: ExtensionId::from(number),
+        name: "Front desk".to_owned(),
+        voicemail: false,
+    }
+}
+
+#[tokio::test]
+async fn an_extension_cannot_take_one_of_the_organisations_emergency_numbers() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // The organisation's plan names 112: dialling it has to reach the emergency services, never a desk.
+    match extensions::create(database, by, &tenant, &an_extension("112")).await {
+        Err(Error::Invalid(message)) => {
+            assert!(message.starts_with("number: 112 "), "{message}")
+        }
+        other => panic!("112 was taken as an extension: {other:?}"),
+    }
+    assert!(
+        !extensions::exists(database, &tenant, "112")
+            .await
+            .expect("read")
+    );
+
+    // The control: the number beside it, which is nobody's emergency number, is an extension like any.
+    extensions::create(database, by, &tenant, &an_extension("113"))
+        .await
+        .expect("an ordinary number");
+    assert!(
+        extensions::exists(database, &tenant, "113")
+            .await
+            .expect("read")
+    );
+
+    // It is this organisation's plan that decides: one whose emergency numbers are others takes 112.
+    let operator = the_operator(&test).await;
+    let elsewhere = tenants::create(
+        database,
+        &operator,
+        &amsterdam("Other Office"),
+        &NumberPlan {
+            emergency_numbers: vec!["911".to_owned()],
+            ..a_plan()
+        },
+    )
+    .await
+    .expect("another organisation");
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &elsewhere,
+        &an_extension("112"),
+    )
+    .await
+    .expect("not an emergency number there");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_dialling_plan_whose_emergency_number_is_an_extension_is_refused_naming_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    extensions::create(database, by, &tenant, &an_extension("911"))
+        .await
+        .expect("not an emergency number yet");
+
+    let colliding = NumberPlan {
+        emergency_numbers: vec!["112".to_owned(), "911".to_owned()],
+        ..a_plan()
+    };
+    match organisation::set_dialling_plan(database, by, &tenant, &colliding).await {
+        Err(Error::Invalid(message)) => {
+            assert!(message.starts_with("plan: "), "{message}");
+            assert!(message.contains("extension 911"), "{message}");
+        }
+        other => panic!("a plan making extension 911 an emergency number was stored: {other:?}"),
+    }
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read"),
+        Some(a_plan()),
+        "the refused plan replaced the stored one"
+    );
+
+    // The control: the same change with an emergency number no extension has is stored.
+    let clear = NumberPlan {
+        emergency_numbers: vec!["112".to_owned(), "999".to_owned()],
+        ..a_plan()
+    };
+    organisation::set_dialling_plan(database, by, &tenant, &clear)
+        .await
+        .expect("stored");
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read"),
+        Some(clear)
+    );
     test.finish().await.expect("cleanup");
 }
 

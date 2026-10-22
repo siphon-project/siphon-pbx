@@ -159,6 +159,24 @@ pub async fn set_dialling_plan(
     if updated == 0 {
         return Err(Error::NotFound("organisation"));
     }
+    // An emergency number that is already an extension would ring that extension instead of reaching the
+    // emergency services (see `extensions::refuse_emergency_numbers`, the check the other way round).
+    // Checked with the row updated above locked, so an extension being created at the same moment waits.
+    let taken: Option<String> = transaction
+        .query_opt(
+            "SELECT number FROM extensions
+             WHERE tenant_id = $1::text::uuid AND number = ANY($2)
+             ORDER BY length(number), number LIMIT 1",
+            &[&tenant.as_str(), &plan.emergency_numbers],
+        )
+        .await?
+        .map(|row| row.get(0));
+    if let Some(number) = taken {
+        return Err(Error::Invalid(format!(
+            "plan: emergency number {number} is extension {number} of this organisation, and dialling \
+             it would ring that extension; give the extension another number first"
+        )));
+    }
     audit::record(
         &transaction,
         Some(tenant),

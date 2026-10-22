@@ -21369,3 +21369,94 @@ async fn the_built_in_dialling_plans_are_read_by_an_operator_and_by_an_organisat
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn an_emergency_number_is_never_an_extension_however_it_is_made() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    // Made one at a time: refused naming the field, with the next number along as the control.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "112", "name": "Front desk", "voicemail": false }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("number: 112 ")),
+        "{}",
+        refused.body
+    );
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "113", "name": "Front desk", "voicemail": false }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // Made by the setup's range: a range running over 112 is refused, naming the field, and the invite is
+    // not used up; the same setup with a range clear of it then goes through.
+    let (_, link) = create_organisation(
+        &mut operator,
+        "Branch Office",
+        "branch.test",
+        "branch@example.com",
+    )
+    .await;
+    let mut branch = operator.at("branch.test");
+    let mut setup = organisation_setup(&invite_token(&link));
+    setup["setup"]["extensions"] = json!({ "first": "110", "count": 5, "names": [] });
+    let over_it = branch.json("POST", "/api/v1/setup", setup.clone()).await;
+    assert_eq!(
+        over_it.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        over_it.body
+    );
+    assert!(
+        over_it.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("extensions: 112 ")),
+        "{}",
+        over_it.body
+    );
+    setup["setup"]["extensions"] = json!({ "first": "201", "count": 5, "names": [] });
+    let clear = branch.json("POST", "/api/v1/setup", setup).await;
+    assert_eq!(clear.status, StatusCode::CREATED, "{}", clear.body);
+
+    // And the other way round: a plan that would make an existing extension an emergency number.
+    let mut plan = a_plan();
+    plan["emergency_numbers"] = json!(["112", "113"]);
+    let colliding = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/dialling-plan",
+            json!({ "plan": plan }),
+        )
+        .await;
+    assert_eq!(
+        colliding.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        colliding.body
+    );
+    assert!(
+        colliding.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("extension 113")),
+        "{}",
+        colliding.body
+    );
+    test.finish().await.expect("cleanup");
+}

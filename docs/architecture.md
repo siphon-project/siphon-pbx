@@ -1170,6 +1170,14 @@ and its own hostnames.
   option). An organisation created before a plan was required has none until it is given one this way. No
   database constraint backs this: a CHECK cannot compare a row with its previous value, and `NOT NULL` would
   refuse those older rows.
+- **An emergency number is never an extension.** A phone's dialled number is matched, in order, against
+  the organisation's feature codes, then a stored flow's number, then its own extensions (rung directly), and
+  only then handed to the outbound flow, whose `emergency` port is where `112` should go. So an extension
+  numbered like an emergency number would take that call. Creating an extension (`number`) or the setup's
+  range (`extensions`) is refused with a 422 when a number is one of the plan's `emergency_numbers`; setting
+  a plan whose emergency numbers include an existing extension is refused naming the extension. Both checks
+  run with the organisation's row locked, so a plan change and an extension created at the same moment cannot
+  pass each other. Feature codes cannot collide: they start with `*` or `#`.
 - **Provisioning by reference.** `PUT /api/v1/operator/organisations/by-ref/{external_ref}` makes sure an
   organisation with that reference exists: it creates one (201) unless an organisation has it already, and
   then answers that organisation as it is (200) without reading the body any further than to check it. It
