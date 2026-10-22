@@ -38,6 +38,7 @@ fn first_divert() -> Vec<(String, String)> {
             diverting: "sip:201@pbx.example.test",
             target: "sip:+15550188@carrier.example.test",
             reason: DivertReason::NoAnswer,
+            own_host: "pbx.example.test",
         },
         DiversionHeaders::Both,
     )
@@ -62,6 +63,7 @@ fn second_divert() -> Vec<(String, String)> {
             diverting: "sip:+15550177@pbx.example.test",
             target: "sip:+15550199@carrier.example.test",
             reason: DivertReason::UserBusy,
+            own_host: "pbx.example.test",
         },
         DiversionHeaders::Both,
     )
@@ -326,6 +328,7 @@ fn a_chain_a_peer_wrote_cannot_put_a_route_header_on_the_leg_we_send() {
             diverting: "sip:+15550100@pbx.example.test",
             target: "sip:+15550188@carrier.example.test",
             reason: DivertReason::Unconditional,
+            own_host: "pbx.example.test",
         },
         DiversionHeaders::Both,
     );
@@ -387,5 +390,73 @@ fn the_decoder_says_so_when_a_header_name_is_wrong_so_a_pass_on_the_right_one_me
     // And the header that is spelt correctly in the same message still reads back, so the control is
     // about the name and not about the message being unreadable.
     assert_eq!(dissected.field(1), value_of(&first_divert(), "Diversion"));
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn wireshark_reads_back_a_chain_whose_carried_hops_were_rewritten_to_name_us() {
+    // A chain the way a carrier writes one: its own switch's address and port, a display name,
+    // `user=phone`, a transport parameter, and a header smuggled into the URI. Rewriting it is string
+    // surgery on a peer's syntax, so the result is held to a decoder that does not share our parser.
+    let received = Received {
+        history_info: vec![
+            "\"Sales\" <sip:+15550100@198.51.100.21:5060;user=phone;transport=udp\
+             ?Route=%3Csip%3A198.51.100.22%3E&Reason=SIP%3Bcause%3D302>;index=1"
+                .to_owned(),
+        ],
+        diversion: vec![
+            "<sip:+15550100@[2001:db8::21]:5060;user=phone>;reason=unconditional;counter=1"
+                .to_owned(),
+        ],
+    };
+    let headers = diversion::headers(
+        &received,
+        &Hop {
+            original: "sip:+15550100@pbx.example.test",
+            diverting: "sip:201@pbx.example.test",
+            target: "sip:+15550188@carrier.example.test",
+            reason: DivertReason::NoAnswer,
+            own_host: "pbx.example.test",
+        },
+        DiversionHeaders::Both,
+    );
+    let history_info = value_of(&headers, "History-Info");
+    let diversion = value_of(&headers, "Diversion");
+    assert_eq!(
+        history_info,
+        "\"Sales\" <sip:+15550100@pbx.example.test;user=phone?Reason=SIP%3Bcause%3D302>;index=1, \
+         <sip:201@pbx.example.test?Reason=SIP%3Bcause%3D408>;index=2, \
+         <sip:+15550188@carrier.example.test>;index=3"
+    );
+    assert_eq!(
+        diversion,
+        "<sip:201@pbx.example.test>;reason=no-answer;counter=1, \
+         <sip:+15550100@pbx.example.test;user=phone>;reason=unconditional;counter=1"
+    );
+
+    wireshark::require_decoder();
+    let directory = work_directory("hidden");
+    let message = invite(&headers, "sip:+15550188@carrier.example.test");
+    let dissected = dissect(&directory, &message, &["sip.History-Info", "sip.Diversion"]);
+    assert_eq!(dissected.field(0), history_info);
+    assert_eq!(dissected.field(1), diversion);
+    for field in [dissected.field(0), dissected.field(1)] {
+        for upstream in ["198.51.100", "2001:db8", "transport=", "Route="] {
+            assert!(
+                !field.contains(upstream),
+                "{upstream} reached the wire: {field}"
+            );
+        }
+    }
+    assert!(
+        !dissected.verbose.contains("Malformed"),
+        "{}",
+        dissected.verbose
+    );
+    assert!(
+        !dissected.verbose.contains("Unrecognised SIP header"),
+        "{}",
+        dissected.verbose
+    );
     std::fs::remove_dir_all(&directory).ok();
 }

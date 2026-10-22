@@ -19,6 +19,16 @@
 //! history in its responses (RFC 7044 §12), which nothing here reads, and the B-leg's `Supported` is
 //! the framework's: setting it from the control plane replaces the whole value, which would take
 //! `timer` off a leg whose session timer we do render. Not worth a header nobody acts on.
+//!
+//! **Every entry that arrived goes out naming us, not the network it came through.** siphon-pbx is a
+//! back-to-back user agent, and a B2BUA hides topology: the leg it sends is a new request, so RFC 5806's
+//! "MUST NOT be removed or changed" (written for a proxy forwarding the same request) does not bind it.
+//! A carrier's chain names its own switches, its own upstream peers and their addresses, and a divert can
+//! leave through a different carrier, which has no business learning any of them. So each carried entry
+//! keeps what the far end acts on (the number, a display name, `user=phone`, the `Reason` and `Privacy`
+//! it carries, and the entry's own parameters: index, reason, counter) and its host becomes the one our
+//! own entries name. Port, password, URI parameters such as `maddr` and `transport`, and any other header
+//! smuggled into the URI are dropped.
 
 use siphon_pbx_core::trunks::DiversionHeaders;
 use siphon_pbx_flow::model::DivertReason;
@@ -83,6 +93,9 @@ pub struct Hop<'a> {
     /// number at two different hosts, and the history has to name the one it is being sent to.
     pub target: &'a str,
     pub reason: DivertReason,
+    /// The host every entry that arrived is rewritten to name: the one our own entries use, so the
+    /// chain reads as one network's, ours. See the module's note on topology.
+    pub own_host: &'a str,
 }
 
 /// The headers a diverted leg carries, ready to hand to `dial` as its target's `headers`.
@@ -127,6 +140,7 @@ pub fn history_info(received: &[String], hop: &Hop<'_>) -> String {
     let mut entries: Vec<Entry> = received
         .iter()
         .flat_map(|value| Entry::parse_list(value))
+        .map(|entry| entry.hiding_topology(hop.own_host))
         .collect();
     if entries.len() > MAX_CARRIED_ENTRIES {
         entries.drain(..entries.len() - MAX_CARRIED_ENTRIES);
@@ -158,11 +172,12 @@ pub fn history_info(received: &[String], hop: &Hop<'_>) -> String {
         .join(", ")
 }
 
-/// The `Diversion` value for a leg: this diversion first, then every one that arrived, unchanged.
+/// The `Diversion` value for a leg: this diversion first, then every one that arrived, each naming our
+/// host rather than the one it arrived with (see the module's note on topology).
 ///
 /// Newest first, which is the opposite of `History-Info`'s order and is RFC 5806 §4.1's: "the topmost
-/// header represents the most recent diversion", and "existing Diversion headers received in an
-/// incoming request MUST NOT be removed or changed in forwarded requests".
+/// header represents the most recent diversion". Nothing is removed and the order and parameters stay as
+/// they arrived, so a far end counting hops or reading reasons sees the same chain.
 pub fn diversion(received: &[String], hop: &Hop<'_>) -> String {
     let mine = format!(
         "<{}>;reason={};counter=1",
@@ -171,9 +186,9 @@ pub fn diversion(received: &[String], hop: &Hop<'_>) -> String {
     );
     let carried = received
         .iter()
-        .map(|value| sanitise(value))
-        .filter(|value| !value.is_empty())
-        .take(MAX_CARRIED_ENTRIES);
+        .flat_map(|value| Entry::parse_list(value))
+        .take(MAX_CARRIED_ENTRIES)
+        .map(|entry| entry.hiding_topology(hop.own_host).render());
     std::iter::once(mine)
         .chain(carried)
         .collect::<Vec<_>>()
@@ -234,6 +249,67 @@ impl Entry {
             addr: addr.trim().to_owned(),
             params,
         })
+    }
+
+    /// The entry with its address rewritten to name `own_host`, keeping only what the far end acts on.
+    ///
+    /// A `sip:` or `sips:` URI keeps its scheme, its user (without a password), a `user=` parameter and
+    /// the `Reason` and `Privacy` in its headers component; everything else in it is the sending network's
+    /// topology and is dropped. A URI of any other scheme (`tel:`) names no host, so it is left alone.
+    fn hiding_topology(mut self, own_host: &str) -> Self {
+        let (display, uri) = match self.addr.find('<') {
+            Some(open) => {
+                let inside = &self.addr[open + 1..];
+                let inside = inside.strip_suffix('>').unwrap_or(inside);
+                (self.addr[..open].trim_end(), inside)
+            }
+            None => ("", self.addr.as_str()),
+        };
+        let Some((scheme, rest)) = uri.split_once(':') else {
+            return self;
+        };
+        if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
+            return self;
+        }
+        let (before_headers, headers) = match rest.split_once('?') {
+            Some((before, headers)) => (before, Some(headers)),
+            None => (rest, None),
+        };
+        let (user, host_and_params) = match before_headers.split_once('@') {
+            Some((userinfo, after)) => (userinfo.split(':').next().unwrap_or_default(), after),
+            None => ("", before_headers),
+        };
+        let mut hidden = format!("{scheme}:");
+        if !user.is_empty() {
+            hidden.push_str(user);
+            hidden.push('@');
+        }
+        hidden.push_str(own_host);
+        for param in host_and_params.split(';').skip(1) {
+            let name = param.split('=').next().unwrap_or_default().trim();
+            if name.eq_ignore_ascii_case("user") {
+                hidden.push(';');
+                hidden.push_str(param.trim());
+            }
+        }
+        let kept: Vec<&str> = headers
+            .into_iter()
+            .flat_map(|headers| headers.split('&'))
+            .filter(|header| {
+                let name = header.split('=').next().unwrap_or_default();
+                name.eq_ignore_ascii_case("Reason") || name.eq_ignore_ascii_case("Privacy")
+            })
+            .collect();
+        if !kept.is_empty() {
+            hidden.push('?');
+            hidden.push_str(&kept.join("&"));
+        }
+        self.addr = if display.is_empty() {
+            format!("<{hidden}>")
+        } else {
+            format!("{display} <{hidden}>")
+        };
+        self
     }
 
     /// This entry's `index`, if it has one.
@@ -417,6 +493,7 @@ mod tests {
             diverting,
             target,
             reason,
+            own_host: "pbx.example.test",
         }
     }
 
@@ -755,7 +832,8 @@ mod tests {
                 .join(", "),
             published
         );
-        // Carried forward, the whole chain survives and only the tail changes.
+        // Carried forward, the whole chain survives with its numbers, reasons, privacy and indexes, each
+        // entry naming our host instead of the network it came through, and only the tail is new.
         let hop = hop(
             "sip:45432@192.0.2.3",
             "sip:+15550199@carrier.example.test",
@@ -763,11 +841,15 @@ mod tests {
         );
         let built = history_info(&[published.to_owned()], &hop);
         assert!(
-            built.starts_with("<sip:UserA@ims.example.com?Reason=SIP%3Bcause%3D302>;index=1.1"),
+            built.starts_with(
+                "<sip:UserA@pbx.example.test?Reason=SIP%3Bcause%3D302>;index=1.1, \
+                 <sip:UserB@pbx.example.test?Privacy=history&Reason=SIP%3Bcause%3D486>;index=1.2;mp=1.1"
+            ),
             "{built}"
         );
         assert!(
-            built.contains("<sip:45432@192.0.2.3?Reason=SIP%3Bcause%3D408>;index=1.3;rc=1.2"),
+            built
+                .contains("<sip:45432@pbx.example.test?Reason=SIP%3Bcause%3D408>;index=1.3;rc=1.2"),
             "{built}"
         );
         assert!(
@@ -814,5 +896,71 @@ mod tests {
             entry.render(),
             "<sip:+15550100@pbx.example.test?Reason=SIP%3Bcause%3D486>"
         );
+    }
+
+    #[test]
+    fn an_entry_that_arrived_names_our_host_not_the_network_it_came_through() {
+        // The live shape: a carrier forwards one of its numbers to us and says so from one of its own
+        // switches. A divert onward, perhaps through another carrier, must not hand that address on.
+        let received = Received {
+            history_info: vec![
+                "<sip:+15550100@198.51.100.21:5060?Reason=SIP%3Bcause%3D302>;index=1".to_owned(),
+            ],
+            diversion: vec!["<sip:+15550100@198.51.100.21>;reason=unconditional".to_owned()],
+        };
+        let hop = hop(
+            "sip:201@pbx.example.test",
+            "sip:+15550188@carrier.example.test",
+            DivertReason::NoAnswer,
+        );
+        let built = headers(&received, &hop, DiversionHeaders::Both);
+        for (name, value) in &built {
+            assert!(!value.contains("198.51.100"), "{name}: {value}");
+        }
+        assert_eq!(
+            diversion(&received.diversion, &hop),
+            "<sip:201@pbx.example.test>;reason=no-answer;counter=1, \
+             <sip:+15550100@pbx.example.test>;reason=unconditional"
+        );
+        assert!(
+            history_info(&received.history_info, &hop)
+                .starts_with("<sip:+15550100@pbx.example.test?Reason=SIP%3Bcause%3D302>;index=1, "),
+            "{}",
+            history_info(&received.history_info, &hop)
+        );
+    }
+
+    #[test]
+    fn hiding_an_entry_keeps_what_the_far_end_acts_on_and_drops_the_rest() {
+        let entry = Entry::parse(
+            "\"Sales\" <sips:+15550100:secret@[2001:db8::1]:5061;user=phone;transport=tls;maddr=192.0.2.9\
+             ?Route=%3Csip%3Ainternal.invalid%3E&Privacy=history&Reason=SIP%3Bcause%3D486>;index=2;counter=3",
+        )
+        .expect("an entry")
+        .hiding_topology("pbx.example.test");
+        assert_eq!(
+            entry.render(),
+            "\"Sales\" <sips:+15550100@pbx.example.test;user=phone?Privacy=history&Reason=SIP%3Bcause%3D486>\
+             ;index=2;counter=3"
+        );
+    }
+
+    #[test]
+    fn an_entry_with_no_host_to_hide_is_left_as_it_arrived() {
+        // A tel: URI names a number and no network, so there is nothing in it to rewrite.
+        let entry = Entry::parse("<tel:+15550100>;index=1")
+            .expect("an entry")
+            .hiding_topology("pbx.example.test");
+        assert_eq!(entry.render(), "<tel:+15550100>;index=1");
+    }
+
+    #[test]
+    fn an_entry_already_naming_our_host_is_unchanged_by_hiding() {
+        // The positive control for the rewrite: an entry that only ever named us comes out byte for byte.
+        let written = "<sip:+15550100@pbx.example.test?Reason=SIP%3Bcause%3D302>;index=1";
+        let entry = Entry::parse(written)
+            .expect("an entry")
+            .hiding_topology("pbx.example.test");
+        assert_eq!(entry.render(), written);
     }
 }

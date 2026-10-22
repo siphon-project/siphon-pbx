@@ -386,6 +386,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   at Settings, instead of blaming the trunk's number format. The editor warns (`no_dialling_plan`) on a
   Divert or Dial out that would need a plan the organisation lacks, and refuses a Divert whose number has
   no form like the one it is sent in.
+- **A diverted call no longer hands on the network it came through.** A call that arrived already
+  diverted carried its `History-Info` and `Diversion` entries onward byte for byte, so a divert out
+  through another carrier told that carrier the first one's switch addresses, ports and URI parameters.
+  As a B2BUA hides topology, every carried entry now names the organisation's own SIP domain (the
+  carrier's host where none is set, as our own entries already do). The number, display name,
+  `user=phone`, the `Reason` and `Privacy` in the URI, and each entry's index, reason and counter are
+  kept, so the chain still reads the same to a far end counting hops or greeting a caller. Anything
+  else in a carried URI, including a header smuggled into it, is dropped.
 - **A changed SIP password works at once.** A phone given a reset password, or a number deleted and
   created again, was refused for up to five minutes, each attempt counting toward the failed-login ban:
   siphon-sip cached the old hash and has no way to drop one. The cache is now off, so every digest is

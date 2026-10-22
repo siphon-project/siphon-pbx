@@ -3688,6 +3688,7 @@ impl Calling<'_> {
                             diverting: &diverting,
                             target: &built,
                             reason,
+                            own_host: &domain,
                         },
                         // No trunk has an opinion about a leg that never leaves the organisation, and a
                         // desk phone reads whichever of the two it understands.
@@ -3831,6 +3832,7 @@ impl Calling<'_> {
                                         diverting: &diverting,
                                         target: &leg.uri,
                                         reason,
+                                        own_host: at,
                                     },
                                     which,
                                 ));
@@ -7675,7 +7677,8 @@ mod tests {
     async fn a_call_already_diverted_once_goes_out_carrying_both_hops() {
         // The whole point of a chain: the first hop is still there, the second is appended with the next
         // index, and the reason lands on the party that is forwarding now. Losing the first hop is the
-        // failure this guards.
+        // failure this guards. The hop arrived naming the upstream network's host; it goes out naming the
+        // organisation's own domain, because a B2BUA does not hand one carrier's topology to another.
         let finished = run_call_with(
             FakeResolver::new(Lookup::Live(divert_out_flow(
                 siphon_pbx_flow::model::DivertReason::UserBusy,
@@ -7691,21 +7694,26 @@ mod tests {
         assert_eq!(
             leg_header(&finished, "History-Info").as_deref(),
             Some(
-                "<sip:+15550166@upstream.example.test?Reason=SIP%3Bcause%3D302>;index=1, \
+                "<sip:+15550166@office.test?Reason=SIP%3Bcause%3D302>;index=1, \
                  <sip:+15550100@office.test?Reason=SIP%3Bcause%3D486>;index=2, \
                  <sip:+15550188@carrier.test:5060>;index=3"
             ),
             "{:?}",
             finished.dials_out
         );
-        // Diversion runs newest first, and what arrived is passed on unchanged.
+        // Diversion runs newest first, and what arrived keeps its order and parameters.
         assert_eq!(
             leg_header(&finished, "Diversion").as_deref(),
             Some(
                 "<sip:+15550100@office.test>;reason=user-busy;counter=1, \
-                 <sip:+15550166@upstream.example.test>;reason=unconditional;counter=1"
+                 <sip:+15550166@office.test>;reason=unconditional;counter=1"
             )
         );
+        for leg in finished.dials_out.iter().flatten() {
+            for (name, value) in &leg.headers {
+                assert!(!value.contains("upstream"), "{name}: {value}");
+            }
+        }
     }
 
     #[tokio::test]
