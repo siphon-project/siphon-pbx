@@ -223,6 +223,8 @@ def serve(arguments: argparse.Namespace) -> None:
             f"username={parameters.get('username', '')}",
             f"call_id={header(message, 'Call-ID') or ''}",
             f"cseq={header(message, 'CSeq') or ''}",
+            # Which node sent it, in a cluster test.
+            f"source={source[0]}",
             # Last, because it is the one value with spaces in it: what the PBX called itself, which
             # is the deployment's brand.
             f"user_agent={header(message, 'User-Agent') or ''}",

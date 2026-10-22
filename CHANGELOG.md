@@ -57,6 +57,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   node has decided which trunks it owns, and the gateway route always carries each trunk's own credential.
   A single-node deployment renders the same siphon-sip configuration as before and owns every trunk, so
   nothing re-registers on upgrade. Every node needs the same master key. Migration 0069, expanding.
+  **Known limit:** a node that lets a trunk go leaves its contact at a carrier that challenges the
+  de-REGISTER, until it expires, because siphon-sip sends that de-REGISTER without credentials.
 - **An operator can disable, enable and delete an organisation**, from its page in the operator console or
   through the operator API (`POST /operator/organisations/{id}/disable`, `/enable`, and
   `DELETE /operator/organisations/{id}`, all under the `organisations:write` scope). The list shows a

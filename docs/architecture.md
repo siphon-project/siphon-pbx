@@ -220,7 +220,10 @@ contact per node for one account and fork calls between them.
 - **Known limits.** A node that loses the database but keeps running keeps its siphon-sip registered while
   another node takes the trunk over, so the carrier holds two contacts until the lost node is back or
   stopped. A node that dies cannot clear what it registered; the carrier holds that contact until it
-  lapses. A release older than this one, running beside it during an upgrade, serves every trunk as it
+  lapses. **And a node that lets a trunk go does not clear its contact at a carrier that challenges the
+  de-REGISTER either:** siphon-sip (v1.15.1) sends it fire-and-forget without credentials, so such a carrier
+  answers `401` and keeps the old contact until it expires, beside the new node's. That is siphon-sip's to
+  fix, and `deploy/e2e/cluster.sh` shows it. A release older than this one, running beside it during an upgrade, serves every trunk as it
   always did. Every node needs the same master key, since a trunk's password is sealed under it.
 
 ### The telephony stack
