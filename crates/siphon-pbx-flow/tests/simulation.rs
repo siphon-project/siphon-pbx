@@ -4050,6 +4050,115 @@ fn a_divert_to_a_number_outside_leaves_by_the_port_that_says_what_the_far_end_di
     }
 }
 
+/// A divert to `number` sent as `form`, through the carrier.
+fn divert_to(number: &str, form: NumberForm) -> Block {
+    Block::Divert(Divert {
+        target: DivertTarget::Number(DivertToNumber {
+            number: number.to_owned(),
+            trunks: vec![TrunkId::from("carrier")],
+            send_as: form,
+            caller_id: CallerId::Caller,
+        }),
+        reason: DivertReason::Unconditional,
+        ring_secs: 25,
+    })
+}
+
+#[test]
+fn without_a_dialling_plan_a_divert_still_sends_a_number_the_trunk_takes_as_dialled() {
+    // The organisation has no plan: nothing about sending the digits as written needs one, so the
+    // divert is placed rather than ending the call.
+    let answers = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 3_000 }),
+        ..scenario(WEDNESDAY_1728)
+    };
+    for (number, form) in [
+        ("15550188", NumberForm::AsDialled),
+        ("+15550188", NumberForm::E164),
+    ] {
+        let simulation = run_with(
+            diverting(divert_to(number, form.clone())),
+            &directory(),
+            &answers,
+        );
+        assert_eq!(
+            simulation.outcome,
+            Outcome::DialledOut {
+                number: number.to_owned()
+            },
+            "{number:?} as {form:?}"
+        );
+    }
+}
+
+#[test]
+fn without_a_dialling_plan_a_divert_that_needs_one_fails_naming_the_plan() {
+    // Written with the international prefix: only a plan says that is what "00" means.
+    let flow = diverting(divert_to("0015550188", NumberForm::E164));
+    let simulation = run_with(Arc::clone(&flow), &directory(), &scenario(WEDNESDAY_1728));
+    let Outcome::FlowError { node, message } = &simulation.outcome else {
+        panic!("expected a flow error, got {:?}", simulation.outcome);
+    };
+    assert_eq!(node.as_ref().map(NodeId::as_str), Some("fwd"));
+    assert!(
+        message.contains("dialling plan"),
+        "the message has to name what to change: {message}"
+    );
+    // The positive control: the same block, once the organisation has a plan, reaches the carrier.
+    match commanded_divert(&run_with(flow, &with_trunk(), &scenario(WEDNESDAY_1728))) {
+        Command::Divert {
+            target: DivertTo::Number { number, .. },
+            ..
+        } => assert_eq!(number, "+15550188"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn without_a_dialling_plan_a_dial_out_still_sends_a_number_the_trunk_takes_as_dialled() {
+    let flow = Build::outbound()
+        .node(
+            "out",
+            Block::DialOut(DialOut {
+                trunks: vec![TrunkId::from("carrier")],
+                number: NumberForm::AsDialled,
+                caller_id: CallerId::Trunk,
+                ring_secs: 30,
+            }),
+        )
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 3_000 }),
+        ..dialling("0015550100")
+    };
+    let simulation = run_with(flow, &directory(), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::DialledOut {
+            number: "0015550100".to_owned()
+        }
+    );
+}
+
+#[test]
+fn without_a_dialling_plan_a_dial_out_that_needs_one_says_so_on_its_no_route_port() {
+    let flow = Build::outbound()
+        .node("out", dial_out_block())
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let simulation = run_with(flow, &directory(), &dialling("0015550100"));
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ROUTE)
+    );
+    assert!(
+        format!("{:?}", simulation.trace).contains("dialling plan"),
+        "the path trace has to say the plan is missing: {:?}",
+        simulation.trace
+    );
+}
+
 #[test]
 fn every_reason_reaches_the_backend_as_the_reason_the_block_names() {
     // The reason is not decoration: it is what the far end's own mailbox and its own forwarding rules

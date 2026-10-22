@@ -264,14 +264,68 @@ pub fn send_as(plan: &NumberPlan, number: &DialledNumber, form: &NumberForm) -> 
         NumberForm::Digits {
             strip_prefix,
             prepend,
-        } => {
-            let rest = number
-                .dialled
-                .strip_prefix(strip_prefix.as_str())
-                .unwrap_or(&number.dialled);
-            Some(format!("{prepend}{rest}"))
-        }
+        } => Some(with_digits_replaced(&number.dialled, strip_prefix, prepend)),
     }
+}
+
+/// Why a number could not be written in the form a trunk asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unwritable {
+    /// The form depends on knowing the organisation's country, and it has no dialling plan.
+    NoDiallingPlan,
+    /// The number has no such form, even with the plan: a short code has no E.164 form, say.
+    NoSuchForm,
+}
+
+/// The number `dialled` as it goes on the wire in `form`, read against the organisation's plan when it
+/// has one.
+///
+/// Without a plan, the forms that never needed one still work: the digits as dialled, the digits with a
+/// prefix swapped, and E.164 for a number that was written with its `+`. Only a form that has to know the
+/// organisation's country is refused, and it says that is why.
+pub fn outgoing(
+    plan: Option<&NumberPlan>,
+    dialled: &str,
+    form: &NumberForm,
+) -> Result<String, Unwritable> {
+    if let Some(plan) = plan {
+        return send_as(plan, &read(plan, dialled), form).ok_or(Unwritable::NoSuchForm);
+    }
+    let number = read_without_a_plan(dialled);
+    match form {
+        NumberForm::E164 => number.e164.ok_or(Unwritable::NoDiallingPlan),
+        NumberForm::NationalDialling => Err(Unwritable::NoDiallingPlan),
+        NumberForm::AsDialled => Ok(number.dialled),
+        NumberForm::Digits {
+            strip_prefix,
+            prepend,
+        } => Ok(with_digits_replaced(&number.dialled, strip_prefix, prepend)),
+    }
+}
+
+/// What can be said about a dialled number with no plan to read it against: nothing places it in a
+/// country, so it reaches [`Destination::Other`], and it has an E.164 form only when it was written with
+/// its `+`.
+pub fn read_without_a_plan(dialled: &str) -> DialledNumber {
+    let cleaned: String = dialled
+        .chars()
+        .filter(|character| !SEPARATORS.contains(character))
+        .collect();
+    let e164 = cleaned
+        .strip_prefix('+')
+        .filter(|digits| E164_DIGITS.contains(&digits.len()) && is_digits(digits))
+        .map(|digits| format!("+{digits}"));
+    DialledNumber {
+        dialled: cleaned,
+        e164,
+        destination: Destination::Other,
+    }
+}
+
+/// `dialled` with `strip_prefix` removed, if it starts with it, and `prepend` put in front.
+fn with_digits_replaced(dialled: &str, strip_prefix: &str, prepend: &str) -> String {
+    let rest = dialled.strip_prefix(strip_prefix).unwrap_or(dialled);
+    format!("{prepend}{rest}")
 }
 
 /// A number **as a call delivered it** (a Request-URI's user part), in E.164 where that can be said
@@ -705,5 +759,80 @@ mod tests {
         assert_eq!(json, "\"international\"");
         let back: Destination = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, Destination::International);
+    }
+
+    #[test]
+    fn without_a_plan_the_forms_that_never_needed_one_still_write_the_number() {
+        let digits = NumberForm::Digits {
+            strip_prefix: "0".to_owned(),
+            prepend: "99".to_owned(),
+        };
+        for (dialled, form, expected) in [
+            ("15550188", NumberForm::AsDialled, "15550188"),
+            ("0555 010 188", NumberForm::AsDialled, "0555010188"),
+            ("0555010188", digits, "99555010188"),
+            ("+15550188", NumberForm::E164, "+15550188"),
+        ] {
+            assert_eq!(
+                outgoing(None, dialled, &form),
+                Ok(expected.to_owned()),
+                "{dialled:?} as {form:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_plan_a_form_that_needs_the_country_says_the_plan_is_what_is_missing() {
+        for (dialled, form) in [
+            ("15550188", NumberForm::E164),
+            ("0555010188", NumberForm::E164),
+            ("+15550188", NumberForm::NationalDialling),
+        ] {
+            assert_eq!(
+                outgoing(None, dialled, &form),
+                Err(Unwritable::NoDiallingPlan),
+                "{dialled:?} as {form:?}"
+            );
+        }
+        // The positive control: the same numbers in the same forms, once the plan is there.
+        assert_eq!(
+            outgoing(Some(&continental()), "0555010188", &NumberForm::E164),
+            Ok("+99555010188".to_owned())
+        );
+        assert_eq!(
+            outgoing(
+                Some(&continental()),
+                "+15550188",
+                &NumberForm::NationalDialling
+            ),
+            Ok("0015550188".to_owned())
+        );
+    }
+
+    #[test]
+    fn with_a_plan_a_number_that_has_no_such_form_is_not_blamed_on_the_plan() {
+        // An extension has no E.164 form whatever the plan says.
+        assert_eq!(
+            outgoing(Some(&continental()), "201", &NumberForm::E164),
+            Err(Unwritable::NoSuchForm)
+        );
+    }
+
+    #[test]
+    fn with_a_plan_outgoing_writes_what_send_as_writes() {
+        let plan = continental();
+        for dialled in ["0343555010", "0015550100", "+15550100", "201"] {
+            for form in [
+                NumberForm::E164,
+                NumberForm::NationalDialling,
+                NumberForm::AsDialled,
+            ] {
+                assert_eq!(
+                    outgoing(Some(&plan), dialled, &form).ok(),
+                    send_as(&plan, &read(&plan, dialled), &form),
+                    "{dialled:?} as {form:?}"
+                );
+            }
+        }
     }
 }

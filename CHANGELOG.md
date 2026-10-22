@@ -378,6 +378,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A divert or dial out no longer fails every call in an organisation with no dialling plan.** Without
+  a plan, the number was never written at all, whatever form the trunk asked for, so a Divert to an
+  outside number ended every call as a flow error and a Dial out always took `no_route`. Now only the
+  forms that need the organisation's country are refused: "as dialled", "digits" and E.164 for a number
+  written with its `+` are sent without one. When a plan is what is missing, the error says so and points
+  at Settings, instead of blaming the trunk's number format. The editor warns (`no_dialling_plan`) on a
+  Divert or Dial out that would need a plan the organisation lacks, and refuses a Divert whose number has
+  no form like the one it is sent in.
 - **A changed SIP password works at once.** A phone given a reset password, or a number deleted and
   created again, was refused for up to five minutes, each attempt counting toward the failed-login ban:
   siphon-sip cached the old hash and has no way to drop one. The cache is now off, so every digest is

@@ -14,6 +14,7 @@ use crate::model::{
     Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Node, NumberRange,
     NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
 };
+use crate::numbers::{self, NumberForm};
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
 pub const MAX_RING_SECS: u16 = 600;
@@ -874,6 +875,23 @@ fn check_block(
                     );
                 }
             }
+            // What the caller dials is not known until the call, so this can only warn: a number dialled
+            // with its + still goes out in E.164, anything else is refused when it is dialled.
+            if directory.number_plan().is_none()
+                && matches!(
+                    block.number,
+                    NumberForm::E164 | NumberForm::NationalDialling
+                )
+            {
+                validation.warning(
+                    IssueCode::NoDiallingPlan,
+                    here,
+                    "the organisation has no dialling plan, so only a number dialled with its + can be \
+                     sent the way this block asks; set the country and its prefixes in Settings, or \
+                     send numbers as dialled"
+                        .to_owned(),
+                );
+            }
             check_ring_timeout(node, block.ring_secs, validation);
         }
         Block::Divert(block) => {
@@ -893,6 +911,40 @@ fn check_block(
                                 target.number
                             ),
                         );
+                    } else {
+                        // The number is written on the block, so whether it can be sent the way the
+                        // trunk asks is known now rather than when a caller is waiting on it.
+                        match numbers::outgoing(
+                            directory.number_plan(),
+                            &target.number,
+                            &target.send_as,
+                        ) {
+                            Ok(_) => {}
+                            // A warning, like the destination block's: the plan is set on another page,
+                            // and setting it makes this divert work without touching the flow.
+                            Err(numbers::Unwritable::NoDiallingPlan) => validation.warning(
+                                IssueCode::NoDiallingPlan,
+                                here,
+                                format!(
+                                    "the organisation has no dialling plan, so {:?} cannot be sent \
+                                     the way this block asks and every call reaching it would fail; \
+                                     set the country and its prefixes in Settings, write the number \
+                                     with its +, or send it as dialled",
+                                    target.number
+                                ),
+                            ),
+                            Err(numbers::Unwritable::NoSuchForm) => validation.error(
+                                IssueCode::InvalidNumber,
+                                here,
+                                None,
+                                format!(
+                                    "{:?} has no form like the one this block sends it in, so every \
+                                     call reaching it would fail; send it as dialled or write it in \
+                                     full",
+                                    target.number
+                                ),
+                            ),
+                        }
                     }
                     if target.trunks.is_empty() {
                         validation.error(
@@ -1340,6 +1392,7 @@ mod tests {
         Override, Position, RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule,
         Voicemail, port,
     };
+    use crate::numbers::NumberPlan;
     use crate::schedule::{Schedule, ZoneName};
 
     fn directory() -> StaticDirectory {
@@ -2440,5 +2493,126 @@ mod tests {
         assert_eq!(issue["code"], "unconnected_port");
         assert_eq!(issue["node"], "hours");
         assert_eq!(issue["port"], "holiday");
+    }
+
+    /// A plan for a country that is no country: 99 is reserved.
+    fn plan() -> NumberPlan {
+        NumberPlan {
+            country_code: "99".to_owned(),
+            national_prefix: "0".to_owned(),
+            international_prefix: "00".to_owned(),
+            emergency_numbers: vec!["112".to_owned()],
+            premium_prefixes: vec![],
+        }
+    }
+
+    /// An inbound flow that diverts straight to `number`, sent as `form`.
+    fn divert_flow(number: &str, form: NumberForm) -> Flow {
+        Flow {
+            name: "Forwarded".to_owned(),
+            nodes: vec![
+                node("in", inbound()),
+                node(
+                    "fwd",
+                    Block::Divert(crate::model::Divert {
+                        target: DivertTarget::Number(crate::model::DivertToNumber {
+                            number: number.to_owned(),
+                            trunks: vec![crate::ids::TrunkId::from("carrier")],
+                            send_as: form,
+                            caller_id: crate::model::CallerId::Caller,
+                        }),
+                        reason: crate::model::DivertReason::Unconditional,
+                        ring_secs: 25,
+                    }),
+                ),
+                node(
+                    "vm",
+                    Block::Voicemail(Voicemail {
+                        mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
+                    }),
+                ),
+            ],
+            edges: vec![
+                edge("in", port::NEXT, "fwd"),
+                edge("fwd", port::NO_ANSWER, "vm"),
+                edge("fwd", port::BUSY, "vm"),
+                edge("fwd", port::UNAVAILABLE, "vm"),
+            ],
+        }
+    }
+
+    fn with_carrier() -> StaticDirectory {
+        directory().with_trunk("carrier")
+    }
+
+    #[test]
+    fn a_divert_that_needs_a_dialling_plan_the_organisation_lacks_is_warned_about() {
+        let flow = divert_flow("15550188", NumberForm::E164);
+        let validation = validate(&flow, &with_carrier());
+        assert!(codes(&validation).contains(&IssueCode::NoDiallingPlan));
+        assert!(validation.is_publishable(), "a warning, not a refusal");
+        // The positive control: with a plan, the same block has nothing to say.
+        let validation = validate(&flow, &with_carrier().with_number_plan(plan()));
+        assert!(
+            !codes(&validation).contains(&IssueCode::NoDiallingPlan),
+            "{:?}",
+            validation.issues
+        );
+    }
+
+    #[test]
+    fn a_divert_that_needs_no_plan_is_not_warned_about_without_one() {
+        for (number, form) in [
+            ("15550188", NumberForm::AsDialled),
+            ("+15550188", NumberForm::E164),
+        ] {
+            let validation = validate(&divert_flow(number, form.clone()), &with_carrier());
+            assert!(
+                validation.issues.is_empty(),
+                "{number:?} as {form:?}: {:?}",
+                validation.issues
+            );
+        }
+    }
+
+    #[test]
+    fn a_divert_to_a_number_with_no_such_form_is_refused() {
+        // An extension number has no E.164 form under any plan.
+        let directory = with_carrier().with_number_plan(plan());
+        let validation = validate(&divert_flow("201", NumberForm::E164), &directory);
+        assert!(codes(&validation).contains(&IssueCode::InvalidNumber));
+        assert!(!validation.is_publishable());
+        // The positive control: the same number sent as dialled publishes.
+        let validation = validate(&divert_flow("201", NumberForm::AsDialled), &directory);
+        assert!(validation.issues.is_empty(), "{:?}", validation.issues);
+    }
+
+    #[test]
+    fn a_dial_out_that_needs_a_dialling_plan_the_organisation_lacks_is_warned_about() {
+        let flow = |form: NumberForm| Flow {
+            name: "Out".to_owned(),
+            nodes: vec![
+                node("in", Block::Outbound),
+                node(
+                    "out",
+                    Block::DialOut(crate::model::DialOut {
+                        trunks: vec![crate::ids::TrunkId::from("carrier")],
+                        number: form,
+                        caller_id: crate::model::CallerId::Trunk,
+                        ring_secs: 30,
+                    }),
+                ),
+            ],
+            edges: vec![edge("in", port::NEXT, "out")],
+        };
+        let without = validate(&flow(NumberForm::E164), &with_carrier());
+        assert!(codes(&without).contains(&IssueCode::NoDiallingPlan));
+        let as_dialled = validate(&flow(NumberForm::AsDialled), &with_carrier());
+        assert!(!codes(&as_dialled).contains(&IssueCode::NoDiallingPlan));
+        let with_plan = validate(
+            &flow(NumberForm::E164),
+            &with_carrier().with_number_plan(plan()),
+        );
+        assert!(!codes(&with_plan).contains(&IssueCode::NoDiallingPlan));
     }
 }

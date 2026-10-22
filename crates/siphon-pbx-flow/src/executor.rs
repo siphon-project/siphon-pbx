@@ -727,6 +727,20 @@ fn said(option: &str) -> String {
     shown
 }
 
+/// Why `number` could not be sent, in words that point at what to change: the organisation's settings
+/// when it has no dialling plan, the number or the trunk's form otherwise.
+fn unwritable_reason(number: &str, unwritable: numbers::Unwritable) -> String {
+    match unwritable {
+        numbers::Unwritable::NoDiallingPlan => format!(
+            "{number:?} cannot be written the way this trunk asked for without a dialling plan; set \
+             the organisation's country and its prefixes in Settings"
+        ),
+        numbers::Unwritable::NoSuchForm => {
+            format!("{number:?} cannot be written the way this trunk asked for")
+        }
+    }
+}
+
 #[derive(Debug)]
 struct VoicemailState {
     node: NodeId,
@@ -1008,11 +1022,7 @@ impl CallExecutor {
                         Some(plan) => numbers::read(plan, &dialled),
                         // Without a plan nothing places the number in a country. Saying so beats
                         // guessing one, and the validator warns about it on the canvas.
-                        None => numbers::DialledNumber {
-                            dialled: dialled.clone(),
-                            e164: None,
-                            destination: numbers::Destination::Other,
-                        },
+                        None => numbers::read_without_a_plan(&dialled),
                     };
                     let reason = match &read.e164 {
                         Some(e164) => format!("{dialled} is {e164}, {}", read.destination),
@@ -1298,19 +1308,8 @@ impl CallExecutor {
                 }
                 Block::DialOut(block) => {
                     let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
-                    let read = match directory.number_plan() {
-                        Some(plan) => numbers::read(plan, &dialled),
-                        None => numbers::DialledNumber {
-                            dialled: dialled.clone(),
-                            e164: None,
-                            destination: numbers::Destination::Other,
-                        },
-                    };
-                    let number = directory
-                        .number_plan()
-                        .and_then(|plan| numbers::send_as(plan, &read, &block.number));
-                    match number {
-                        Some(number) => {
+                    match numbers::outgoing(directory.number_plan(), &dialled, &block.number) {
+                        Ok(number) => {
                             out.push(Command::DialOut {
                                 trunks: block.trunks.clone(),
                                 number: number.clone(),
@@ -1325,10 +1324,10 @@ impl CallExecutor {
                         }
                         // A number the carrier's chosen form cannot express is not a call we can
                         // place, and guessing another form would send it somewhere nobody asked for.
-                        None => self.follow(
+                        Err(unwritable) => self.follow(
                             &node.id,
                             port::NO_ROUTE,
-                            format!("{dialled:?} has no form this trunk asked for"),
+                            unwritable_reason(&dialled, unwritable),
                             now,
                             out,
                         ),
@@ -1353,33 +1352,29 @@ impl CallExecutor {
                             // The same reading a dial out does, against the organisation's own
                             // dialling plan: the author types a number, the carrier is sent the form
                             // it asked for.
-                            let read = match directory.number_plan() {
-                                Some(plan) => numbers::read(plan, &target.number),
-                                None => numbers::DialledNumber {
-                                    dialled: target.number.clone(),
-                                    e164: None,
-                                    destination: numbers::Destination::Other,
-                                },
-                            };
-                            let number = directory
-                                .number_plan()
-                                .and_then(|plan| numbers::send_as(plan, &read, &target.send_as));
+                            //
                             // Loudly, and not through a failure port: a number that cannot be written
                             // the way the trunk asked for is a flow nobody can fix by looking at the
                             // far end, and taking a port here would read as the destination refusing
                             // a call that was never placed.
-                            let Some(number) = number else {
-                                self.fail(
-                                    Some(node.id.clone()),
-                                    format!(
-                                        "{:?} cannot be written the way this trunk asked for, so the \
-                                         divert was never placed",
-                                        target.number
-                                    ),
-                                    now,
-                                    out,
-                                );
-                                return;
+                            let number = match numbers::outgoing(
+                                directory.number_plan(),
+                                &target.number,
+                                &target.send_as,
+                            ) {
+                                Ok(number) => number,
+                                Err(unwritable) => {
+                                    self.fail(
+                                        Some(node.id.clone()),
+                                        format!(
+                                            "{}, so the divert was never placed",
+                                            unwritable_reason(&target.number, unwritable)
+                                        ),
+                                        now,
+                                        out,
+                                    );
+                                    return;
+                                }
                             };
                             DivertTo::Number {
                                 number,
