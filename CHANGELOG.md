@@ -573,6 +573,25 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **An organisation is created with its dialling plan, which is now required.** An organisation created
+  without one could not tell a number at home from one abroad, so a Divert or a call out to an E.164 number
+  failed every call until somebody found the setting. `POST /api/v1/operator/organisations` and
+  `PUT /api/v1/operator/organisations/by-ref/{external_ref}` take a `dialling_plan` (the shape
+  `PUT /api/v1/organisation/dialling-plan` takes) and refuse a body without one, or with one the plan check
+  refuses, with a 422 naming `dialling_plan`; nothing is created. The plan is stored in the same transaction
+  and recorded in the organisation's audit log as `organisation.dialling_plan_updated` beside
+  `organisation.created`. **A provisioning client that creates organisations must now send a plan.** The
+  operator's view of an organisation carries `dialling_plan`, `null` for one created before this change.
+- **A built-in table of common countries' dialling conventions** (the EU and EEA, the UK, Switzerland, the
+  United States and Canada, Australia, New Zealand and Japan): calling code, national and international
+  prefix and emergency numbers, checked against the ITU-T E.164 assignments and the national numbering plans,
+  with premium prefixes deliberately left empty. Read through `GET /api/v1/operator/dialling-plans` (the
+  `organisations:read` scope for a token) and `GET /api/v1/organisation/dialling-plans`. The console's
+  create-organisation form has a required country picker beside the time zone: it suggests the country of the
+  zone until the operator picks one, fills in the plan, and leaves every field editable, with "another
+  country" for one the table lacks. The settings page's Dialling panel has the same picker.
+- **An organisation with no dialling plan says so.** Its console shows a warning on every page with a link to
+  Settings, and the operator's organisation list and page mark it. No migration guesses a country for it.
 - **Phone and trunk registration state comes over siphon-sip's control plane, and every registration,
   call and leg records its node.** The control app subscribes to `registration` and
   `outbound_registration`; on every connection siphon-pbx reads the whole state (`registrations`,

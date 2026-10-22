@@ -23,6 +23,8 @@ use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn;
 use siphon_pbx_core::tenants::{self, Tenant};
 use siphon_pbx_core::{Error, OperatorId, TenantId, invites, is_uuid, views};
+use siphon_pbx_flow::countries::{COUNTRIES, Country};
+use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::schedule::ZoneName;
 
 use crate::AppState;
@@ -222,14 +224,17 @@ pub async fn list(
     }
 }
 
-/// An organisation to create, and optionally what the operator would otherwise set on it one request at a
-/// time afterwards: its first hostname, its SIP domain, its IMS domain, and the invite for its first
-/// administrator. All of it or none of it is created.
+/// An organisation to create, with its dialling plan, which is required, and optionally what the operator
+/// would otherwise set on it one request at a time afterwards: its first hostname, its SIP domain, its IMS
+/// domain, and the invite for its first administrator. All of it or none of it is created. A body without a
+/// `dialling_plan` is refused as it is read, naming the field; one whose plan is unusable is refused before
+/// anything is written. `GET /operator/dialling-plans` has a plan for each common country to start from.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewOrganisation {
     name: String,
     time_zone: ZoneName,
+    dialling_plan: NumberPlan,
     #[serde(default)]
     hostname: Option<String>,
     #[serde(default)]
@@ -249,6 +254,7 @@ impl NewOrganisation {
                 name: self.name,
                 time_zone: self.time_zone,
             },
+            dialling_plan: self.dialling_plan,
             external_ref,
             hostname: hostname(self.hostname)?,
             sip_domain: hostname(self.sip_domain)?,
@@ -339,6 +345,13 @@ pub async fn provision_by_reference(
 ) -> ApiResult<Response> {
     let provision = body.provision(Some(external_ref))?;
     provisioned(&state, &operator, &provision).await
+}
+
+/// The dialling conventions of each country in the built-in table, by name: what the create form starts a
+/// new organisation's plan from. The same for every operator; the plan an organisation is created with is
+/// the one the request carries, which may differ from any of these.
+pub async fn dialling_plans(CurrentOperator(_): CurrentOperator) -> Json<&'static [Country]> {
+    Json(COUNTRIES)
 }
 
 /// One organisation.

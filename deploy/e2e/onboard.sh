@@ -50,7 +50,7 @@ onboard() {
   operator_call POST /operator/setup "$(jq -cn --arg code "$code" '{code: $code, operator:
     {name: "Robin Hale", email: "operator@example.com", password: "correct horse battery staple"}}')" >/dev/null
   organisation="$(operator_call POST /operator/organisations \
-    '{"name": "Example Office", "time_zone": "Europe/Amsterdam"}' | jq -r .id)"
+    '{"name": "Example Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
   operator_call POST "/operator/organisations/$organisation/hostnames" \
     "$(jq -cn --arg hostname "$office_host" '{hostname: $hostname}')" >/dev/null
   link="$(operator_call POST "/operator/organisations/$organisation/invite" \

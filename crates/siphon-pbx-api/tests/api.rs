@@ -1498,6 +1498,18 @@ async fn a_token_that_sends_too_many_requests_waits_and_other_tokens_do_not() {
     test.finish().await.expect("cleanup");
 }
 
+/// The dialling plan every organisation in these tests is created with. Country code 99 is assigned to no
+/// country.
+fn a_plan() -> Value {
+    json!({
+        "country_code": "99",
+        "national_prefix": "0",
+        "international_prefix": "00",
+        "emergency_numbers": ["112"],
+        "premium_prefixes": [],
+    })
+}
+
 fn organisation_setup(invite: &str) -> Value {
     json!({
         "invite": invite,
@@ -1529,7 +1541,7 @@ async fn create_organisation(
         .json(
             "POST",
             "/api/v1/operator/organisations",
-            json!({ "name": name, "time_zone": "Europe/Amsterdam" }),
+            json!({ "name": name, "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() }),
         )
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
@@ -1770,7 +1782,7 @@ async fn an_organisation_is_onboarded_on_its_own_hostname_through_an_invite() {
         .json(
             "POST",
             "/api/v1/operator/organisations",
-            json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam" }),
+            json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() }),
         )
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
@@ -5934,6 +5946,7 @@ async fn who_changed_what_is_in_the_audit_log_of_the_organisation_and_of_the_ope
             ("invite.accepted", "Alex Morgan"),
             ("invite.issued", "Robin Hale"),
             ("hostname.added", "Robin Hale"),
+            ("organisation.dialling_plan_updated", "Robin Hale"),
             ("organisation.created", "Robin Hale"),
         ]
     );
@@ -9542,10 +9555,10 @@ async fn an_organisation_sets_its_dialling_plan_and_keeps_it_to_itself() {
     let (mut operator, mut office) = onboard(&test).await;
     let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
 
-    // Nothing is assumed about where an organisation is.
+    // It starts with the plan the operator created it with.
     let before = office.get("/api/v1/organisation/dialling-plan").await;
     assert_eq!(before.status, StatusCode::OK, "{}", before.body);
-    assert_eq!(before.body["plan"], Value::Null);
+    assert_eq!(before.body["plan"], a_plan());
 
     let plan = json!({
         "country_code": "99",
@@ -9591,7 +9604,11 @@ async fn an_organisation_sets_its_dialling_plan_and_keeps_it_to_itself() {
     // The other organisation has its own, and never sees this one's.
     assert_eq!(
         other.get("/api/v1/organisation/dialling-plan").await.body["plan"],
-        Value::Null
+        a_plan()
+    );
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body["plan"]["premium_prefixes"],
+        json!(["90"])
     );
 
     // Signed out, it is nobody's business.
@@ -13680,7 +13697,7 @@ async fn an_invite_is_made_and_its_link_answered_whether_or_not_it_could_be_emai
         .json(
             "POST",
             "/api/v1/operator/organisations",
-            json!({ "name": "Third Office", "time_zone": "Europe/Amsterdam" }),
+            json!({ "name": "Third Office", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() }),
         )
         .await;
     let third = created.body["id"].as_str().expect("id").to_owned();
@@ -18687,7 +18704,7 @@ async fn an_operator_token_acts_as_its_operator_and_is_answered_as_the_console_i
             "POST",
             "/api/v1/operator/organisations",
             &token,
-            Some(json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam" })),
+            Some(json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() })),
         )
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
@@ -18751,7 +18768,7 @@ async fn an_operator_token_without_the_scope_a_route_needs_is_refused_and_the_re
     let (mut operator, _office) = onboard(&test).await;
     let (reader, _) = operator_token(&mut operator, "Reader", &["organisations:read"]).await;
     let (writer, _) = operator_token(&mut operator, "Writer", &["organisations:write"]).await;
-    let body = json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam" });
+    let body = json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() });
 
     let refused = operator
         .as_a_program(
@@ -19105,7 +19122,10 @@ async fn a_token_request_needs_no_requested_with_header_unless_a_cookie_or_an_or
     let (mut operator, _office) = onboard(&test).await;
     let (token, _) = operator_token(&mut operator, "Provisioning", &["organisations:write"]).await;
     let path = "/api/v1/operator/organisations";
-    let body = |name: &str| json!({ "name": name, "time_zone": "Europe/Amsterdam" }).to_string();
+    let body = |name: &str| {
+        json!({ "name": name, "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() })
+            .to_string()
+    };
     let request = |extra: &[(header::HeaderName, String)], requested_with: bool, name: &str| {
         let mut builder = Request::builder()
             .method("POST")
@@ -19202,7 +19222,7 @@ async fn a_token_request_needs_no_requested_with_header_unless_a_cookie_or_an_or
 fn branch_body(name: &str, hostname: &str) -> Value {
     json!({
         "name": name,
-        "time_zone": "Europe/Amsterdam",
+        "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan(),
         "hostname": hostname,
         "sip_domain": hostname,
         "ims_domain": "ims.example.com",
@@ -19364,25 +19384,25 @@ async fn a_part_of_a_one_request_create_that_fails_creates_nothing() {
         ),
         (
             "an invite with no hostname to accept it on",
-            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam",
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan(),
                     "invite": { "email": "branch@example.com" } }),
             StatusCode::CONFLICT,
         ),
         (
             "an invite to something that is no address",
-            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "hostname": "branch.test",
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan(), "hostname": "branch.test",
                     "invite": { "email": "nobody" } }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             "a SIP domain that is an address",
-            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "hostname": "branch.test",
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan(), "hostname": "branch.test",
                     "sip_domain": "192.0.2.10" }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             "a field nobody reads",
-            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "plan": "gold" }),
+            json!({ "name": "Example Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan(), "plan": "gold" }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
     ] {
@@ -19438,7 +19458,7 @@ async fn a_part_of_a_one_request_create_that_fails_creates_nothing() {
         .json(
             "POST",
             "/api/v1/operator/organisations",
-            json!({ "name": "Example Bare", "time_zone": "Europe/Amsterdam" }),
+            json!({ "name": "Example Bare", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() }),
         )
         .await;
     assert_eq!(bare.status, StatusCode::CREATED, "{}", bare.body);
@@ -19453,7 +19473,7 @@ async fn two_provisions_racing_with_one_reference_make_one_organisation() {
     let (mut operator, _office) = onboard(&test).await;
     let (token, _) = operator_token(&mut operator, "Provisioning", &["organisations:write"]).await;
     let before = organisation_count(&mut operator).await;
-    let body = json!({ "name": "Example Race", "time_zone": "Europe/Amsterdam" });
+    let body = json!({ "name": "Example Race", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan() });
     let mut first = operator.at("pbx.test");
     let mut second = operator.at("pbx.test");
     for round in 0..5 {
@@ -20298,11 +20318,193 @@ async fn an_organisation_is_deleted_only_once_disabled_and_free_of_numbers_and_i
             "PUT",
             "/api/v1/operator/organisations/by-ref/CUST-0700",
             &writer,
-            Some(json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam", "hostname": "office.test" })),
+            Some(json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam", "dialling_plan": a_plan(), "hostname": "office.test" })),
         )
         .await;
     assert_eq!(recreated.status, StatusCode::CREATED, "{}", recreated.body);
     assert_ne!(recreated.body["id"], id.as_str());
     assert_eq!(recreated.body["disabled_at"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_is_created_only_with_a_usable_dialling_plan_by_either_route() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let count = |list: &Value| list.as_array().expect("a list").len();
+    let before = count(&operator.get("/api/v1/operator/organisations").await.body);
+
+    for (method, path) in [
+        ("POST", "/api/v1/operator/organisations"),
+        ("PUT", "/api/v1/operator/organisations/by-ref/CUST-0800"),
+    ] {
+        // No plan at all: refused as the body is read, naming the field.
+        let without = operator
+            .json(
+                method,
+                path,
+                json!({ "name": "Planless Branch", "time_zone": "Europe/Amsterdam" }),
+            )
+            .await;
+        assert_eq!(
+            without.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {path}: {}",
+            without.body
+        );
+        assert!(
+            without.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("dialling_plan")),
+            "{method} {path}: {}",
+            without.body
+        );
+
+        // A plan nothing could be dialled under: refused before anything is written, naming the field.
+        let mut unusable = a_plan();
+        unusable["international_prefix"] = json!("");
+        let refused = operator
+            .json(
+                method,
+                path,
+                json!({ "name": "Planless Branch", "time_zone": "Europe/Amsterdam",
+                        "dialling_plan": unusable }),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {path}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"]["code"], "invalid", "{}", refused.body);
+        assert!(
+            refused.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("dialling_plan: ")),
+            "{method} {path}: {}",
+            refused.body
+        );
+        assert_eq!(
+            count(&operator.get("/api/v1/operator/organisations").await.body),
+            before,
+            "{method} {path} left an organisation behind"
+        );
+    }
+
+    // The control: the same two requests with a usable plan create the organisation, carrying it.
+    let mut created = Vec::new();
+    for (method, path) in [
+        ("POST", "/api/v1/operator/organisations"),
+        ("PUT", "/api/v1/operator/organisations/by-ref/CUST-0800"),
+    ] {
+        let answer = operator
+            .json(
+                method,
+                path,
+                json!({ "name": "Planned Branch", "time_zone": "Europe/Amsterdam",
+                        "dialling_plan": a_plan() }),
+            )
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::CREATED,
+            "{method} {path}: {}",
+            answer.body
+        );
+        assert_eq!(answer.body["dialling_plan"], a_plan());
+        created.push(answer.body["id"].as_str().expect("id").to_owned());
+    }
+    assert_eq!(
+        count(&operator.get("/api/v1/operator/organisations").await.body),
+        before + 2
+    );
+    for id in created {
+        assert_eq!(
+            operator
+                .get(&format!("/api/v1/operator/organisations/{id}"))
+                .await
+                .body["dialling_plan"],
+            a_plan()
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_built_in_dialling_plans_are_read_by_an_operator_and_by_an_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    let mut lists = Vec::new();
+    for (app, path) in [
+        (&mut operator, "/api/v1/operator/dialling-plans"),
+        (&mut office, "/api/v1/organisation/dialling-plans"),
+    ] {
+        let answer = app.get(path).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
+        lists.push(answer.body);
+    }
+    assert_eq!(lists[0], lists[1], "one table, read through two routes");
+    // Pinned to `web/src/api/dialling-plans.fixture.json`, which the web app's tests read, so the shape the
+    // create form is written against is the one this server emits. Regenerate with
+    // SIPHON_PBX_WRITE_FIXTURES=1.
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&lists[0]).expect("json")
+    );
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/dialling-plans.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&fixture, &expected).expect("write fixture");
+    }
+    assert!(
+        std::fs::read_to_string(&fixture).unwrap_or_default() == expected,
+        "web/src/api/dialling-plans.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1"
+    );
+    let netherlands = lists[0]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|country| country["code"] == "NL")
+        .expect("NL is listed");
+    assert_eq!(netherlands["plan"]["country_code"], "31");
+    assert!(
+        netherlands["time_zones"]
+            .as_array()
+            .expect("zones")
+            .contains(&json!("Europe/Amsterdam"))
+    );
+    // What the table hands out is what creating an organisation takes, as it is.
+    let created = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": "Dutch Branch", "time_zone": "Europe/Amsterdam",
+                    "dialling_plan": netherlands["plan"] }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // Signed out, neither answers.
+    assert_eq!(
+        office.delete("/api/v1/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/organisation/dialling-plans")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        operator.delete("/api/v1/operator/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/dialling-plans").await.status,
+        StatusCode::UNAUTHORIZED
+    );
     test.finish().await.expect("cleanup");
 }

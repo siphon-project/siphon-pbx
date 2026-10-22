@@ -1,0 +1,715 @@
+[
+  {
+    "code": "AU",
+    "name": "Australia",
+    "plan": {
+      "country_code": "61",
+      "emergency_numbers": [
+        "000",
+        "112",
+        "106"
+      ],
+      "international_prefix": "0011",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Australia/Sydney",
+      "Australia/Melbourne",
+      "Australia/Brisbane",
+      "Australia/Lindeman",
+      "Australia/Adelaide",
+      "Australia/Broken_Hill",
+      "Australia/Darwin",
+      "Australia/Perth",
+      "Australia/Eucla",
+      "Australia/Hobart",
+      "Australia/Lord_Howe",
+      "Antarctica/Macquarie"
+    ]
+  },
+  {
+    "code": "AT",
+    "name": "Austria",
+    "plan": {
+      "country_code": "43",
+      "emergency_numbers": [
+        "112",
+        "122",
+        "133",
+        "144"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Vienna"
+    ]
+  },
+  {
+    "code": "BE",
+    "name": "Belgium",
+    "plan": {
+      "country_code": "32",
+      "emergency_numbers": [
+        "112",
+        "101"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Brussels"
+    ]
+  },
+  {
+    "code": "BG",
+    "name": "Bulgaria",
+    "plan": {
+      "country_code": "359",
+      "emergency_numbers": [
+        "112",
+        "150",
+        "160",
+        "166"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Sofia"
+    ]
+  },
+  {
+    "code": "CA",
+    "name": "Canada",
+    "plan": {
+      "country_code": "1",
+      "emergency_numbers": [
+        "911"
+      ],
+      "international_prefix": "011",
+      "national_prefix": "1",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "America/St_Johns",
+      "America/Halifax",
+      "America/Glace_Bay",
+      "America/Moncton",
+      "America/Goose_Bay",
+      "America/Blanc-Sablon",
+      "America/Toronto",
+      "America/Iqaluit",
+      "America/Atikokan",
+      "America/Winnipeg",
+      "America/Resolute",
+      "America/Rankin_Inlet",
+      "America/Regina",
+      "America/Swift_Current",
+      "America/Edmonton",
+      "America/Cambridge_Bay",
+      "America/Inuvik",
+      "America/Creston",
+      "America/Dawson_Creek",
+      "America/Fort_Nelson",
+      "America/Whitehorse",
+      "America/Dawson",
+      "America/Vancouver"
+    ]
+  },
+  {
+    "code": "HR",
+    "name": "Croatia",
+    "plan": {
+      "country_code": "385",
+      "emergency_numbers": [
+        "112",
+        "192",
+        "193",
+        "194"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Zagreb"
+    ]
+  },
+  {
+    "code": "CY",
+    "name": "Cyprus",
+    "plan": {
+      "country_code": "357",
+      "emergency_numbers": [
+        "112",
+        "199"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Asia/Nicosia",
+      "Asia/Famagusta"
+    ]
+  },
+  {
+    "code": "CZ",
+    "name": "Czechia",
+    "plan": {
+      "country_code": "420",
+      "emergency_numbers": [
+        "112",
+        "150",
+        "155",
+        "158"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Prague"
+    ]
+  },
+  {
+    "code": "DK",
+    "name": "Denmark",
+    "plan": {
+      "country_code": "45",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Copenhagen"
+    ]
+  },
+  {
+    "code": "EE",
+    "name": "Estonia",
+    "plan": {
+      "country_code": "372",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Tallinn"
+    ]
+  },
+  {
+    "code": "FI",
+    "name": "Finland",
+    "plan": {
+      "country_code": "358",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Helsinki"
+    ]
+  },
+  {
+    "code": "FR",
+    "name": "France",
+    "plan": {
+      "country_code": "33",
+      "emergency_numbers": [
+        "112",
+        "15",
+        "17",
+        "18"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Paris"
+    ]
+  },
+  {
+    "code": "DE",
+    "name": "Germany",
+    "plan": {
+      "country_code": "49",
+      "emergency_numbers": [
+        "112",
+        "110"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Berlin",
+      "Europe/Busingen"
+    ]
+  },
+  {
+    "code": "GR",
+    "name": "Greece",
+    "plan": {
+      "country_code": "30",
+      "emergency_numbers": [
+        "112",
+        "100",
+        "166",
+        "199"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Athens"
+    ]
+  },
+  {
+    "code": "HU",
+    "name": "Hungary",
+    "plan": {
+      "country_code": "36",
+      "emergency_numbers": [
+        "112",
+        "104",
+        "105",
+        "107"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "06",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Budapest"
+    ]
+  },
+  {
+    "code": "IS",
+    "name": "Iceland",
+    "plan": {
+      "country_code": "354",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Atlantic/Reykjavik"
+    ]
+  },
+  {
+    "code": "IE",
+    "name": "Ireland",
+    "plan": {
+      "country_code": "353",
+      "emergency_numbers": [
+        "112",
+        "999"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Dublin"
+    ]
+  },
+  {
+    "code": "IT",
+    "name": "Italy",
+    "plan": {
+      "country_code": "39",
+      "emergency_numbers": [
+        "112",
+        "113",
+        "115",
+        "118"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Rome"
+    ]
+  },
+  {
+    "code": "JP",
+    "name": "Japan",
+    "plan": {
+      "country_code": "81",
+      "emergency_numbers": [
+        "110",
+        "118",
+        "119"
+      ],
+      "international_prefix": "010",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Asia/Tokyo"
+    ]
+  },
+  {
+    "code": "LV",
+    "name": "Latvia",
+    "plan": {
+      "country_code": "371",
+      "emergency_numbers": [
+        "112",
+        "110",
+        "113"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Riga"
+    ]
+  },
+  {
+    "code": "LI",
+    "name": "Liechtenstein",
+    "plan": {
+      "country_code": "423",
+      "emergency_numbers": [
+        "112",
+        "117",
+        "118",
+        "144"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Vaduz"
+    ]
+  },
+  {
+    "code": "LT",
+    "name": "Lithuania",
+    "plan": {
+      "country_code": "370",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Vilnius"
+    ]
+  },
+  {
+    "code": "LU",
+    "name": "Luxembourg",
+    "plan": {
+      "country_code": "352",
+      "emergency_numbers": [
+        "112",
+        "113"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Luxembourg"
+    ]
+  },
+  {
+    "code": "MT",
+    "name": "Malta",
+    "plan": {
+      "country_code": "356",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Malta"
+    ]
+  },
+  {
+    "code": "NL",
+    "name": "Netherlands",
+    "plan": {
+      "country_code": "31",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Amsterdam"
+    ]
+  },
+  {
+    "code": "NZ",
+    "name": "New Zealand",
+    "plan": {
+      "country_code": "64",
+      "emergency_numbers": [
+        "111"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Pacific/Auckland",
+      "Pacific/Chatham"
+    ]
+  },
+  {
+    "code": "NO",
+    "name": "Norway",
+    "plan": {
+      "country_code": "47",
+      "emergency_numbers": [
+        "112",
+        "110",
+        "113"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Oslo"
+    ]
+  },
+  {
+    "code": "PL",
+    "name": "Poland",
+    "plan": {
+      "country_code": "48",
+      "emergency_numbers": [
+        "112",
+        "997",
+        "998",
+        "999"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Warsaw"
+    ]
+  },
+  {
+    "code": "PT",
+    "name": "Portugal",
+    "plan": {
+      "country_code": "351",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Lisbon",
+      "Atlantic/Madeira",
+      "Atlantic/Azores"
+    ]
+  },
+  {
+    "code": "RO",
+    "name": "Romania",
+    "plan": {
+      "country_code": "40",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Bucharest"
+    ]
+  },
+  {
+    "code": "SK",
+    "name": "Slovakia",
+    "plan": {
+      "country_code": "421",
+      "emergency_numbers": [
+        "112",
+        "150",
+        "155",
+        "158"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Bratislava"
+    ]
+  },
+  {
+    "code": "SI",
+    "name": "Slovenia",
+    "plan": {
+      "country_code": "386",
+      "emergency_numbers": [
+        "112",
+        "113"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Ljubljana"
+    ]
+  },
+  {
+    "code": "ES",
+    "name": "Spain",
+    "plan": {
+      "country_code": "34",
+      "emergency_numbers": [
+        "112",
+        "091",
+        "062"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Madrid",
+      "Africa/Ceuta",
+      "Atlantic/Canary"
+    ]
+  },
+  {
+    "code": "SE",
+    "name": "Sweden",
+    "plan": {
+      "country_code": "46",
+      "emergency_numbers": [
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Stockholm"
+    ]
+  },
+  {
+    "code": "CH",
+    "name": "Switzerland",
+    "plan": {
+      "country_code": "41",
+      "emergency_numbers": [
+        "112",
+        "117",
+        "118",
+        "144"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/Zurich"
+    ]
+  },
+  {
+    "code": "GB",
+    "name": "United Kingdom",
+    "plan": {
+      "country_code": "44",
+      "emergency_numbers": [
+        "999",
+        "112"
+      ],
+      "international_prefix": "00",
+      "national_prefix": "0",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "Europe/London"
+    ]
+  },
+  {
+    "code": "US",
+    "name": "United States",
+    "plan": {
+      "country_code": "1",
+      "emergency_numbers": [
+        "911"
+      ],
+      "international_prefix": "011",
+      "national_prefix": "1",
+      "premium_prefixes": []
+    },
+    "time_zones": [
+      "America/New_York",
+      "America/Detroit",
+      "America/Kentucky/Louisville",
+      "America/Kentucky/Monticello",
+      "America/Indiana/Indianapolis",
+      "America/Indiana/Vincennes",
+      "America/Indiana/Winamac",
+      "America/Indiana/Marengo",
+      "America/Indiana/Petersburg",
+      "America/Indiana/Vevay",
+      "America/Chicago",
+      "America/Indiana/Tell_City",
+      "America/Indiana/Knox",
+      "America/Menominee",
+      "America/North_Dakota/Center",
+      "America/North_Dakota/New_Salem",
+      "America/North_Dakota/Beulah",
+      "America/Denver",
+      "America/Boise",
+      "America/Phoenix",
+      "America/Los_Angeles",
+      "America/Anchorage",
+      "America/Juneau",
+      "America/Sitka",
+      "America/Metlakatla",
+      "America/Yakutat",
+      "America/Nome",
+      "America/Adak",
+      "Pacific/Honolulu"
+    ]
+  }
+]

@@ -10,6 +10,8 @@ import type {
   AiProviderSettings,
   AiVoice,
   AiVoiceSettings,
+  CountryPlan,
+  NewOrganisation,
   ApiToken,
   AssertionCredentialJSON,
   Bans,
@@ -297,6 +299,8 @@ export const api = {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
     diallingPlan: () => get<DiallingPlanState>("/organisation/dialling-plan"),
+    /** The built-in plan of each common country, to start the organisation's own from. */
+    diallingPlans: () => get<CountryPlan[]>("/organisation/dialling-plans"),
     /** An administrator's: a member is refused with `admin_only`. */
     setDefaultLocale: (locale: Locale | null) => put<LocaleChoice>("/organisation/default-locale", { locale }),
     outboundFlow: () => get<OutboundFlowState>("/organisation/outbound-flow"),
@@ -371,10 +375,12 @@ export const api = {
       put<null>("/operator/session/password", { current_password: currentPassword, new_password: newPassword }),
     /** Choose the language the signed-in operator sees, or null to clear the choice. */
     setLocale: (locale: Locale | null) => put<LocaleChoice>("/operator/session/locale", { locale }),
+    /** The built-in plan of each common country, which a new organisation's plan starts from. */
+    diallingPlans: () => get<CountryPlan[]>("/operator/dialling-plans"),
     organisations: {
       list: () => get<OrganisationRecord[]>("/operator/organisations"),
       get: (id: string) => get<OrganisationRecord>(`/operator/organisations/${segment(id)}`),
-      create: (organisation: Organisation) => post<OrganisationRecord>("/operator/organisations", organisation),
+      create: (organisation: NewOrganisation) => post<OrganisationRecord>("/operator/organisations", organisation),
       update: (id: string, organisation: Organisation) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}`, organisation),
       /** Refuse its calls, sign-ins and tokens, keeping its data. Disabling a disabled one changes nothing. */

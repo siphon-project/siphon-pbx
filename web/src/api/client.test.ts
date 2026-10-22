@@ -117,3 +117,30 @@ describe("the Teams API", () => {
     });
   });
 });
+
+describe("creating an organisation", () => {
+  it("sends its dialling plan with it, and reads the built-in plans the form starts from", async () => {
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async () => new Response(JSON.stringify({}), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const dialling_plan = {
+      country_code: "31",
+      national_prefix: "0",
+      international_prefix: "00",
+      emergency_numbers: ["112"],
+      premium_prefixes: [],
+    };
+    await api.operator.organisations.create({ name: "Example Office", time_zone: "Europe/Amsterdam", dialling_plan });
+    expect(fetch).toHaveBeenCalledWith("/api/v1/operator/organisations", {
+      method: "POST",
+      headers: { "X-Requested-With": "siphon-pbx", "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Example Office", time_zone: "Europe/Amsterdam", dialling_plan }),
+      credentials: "same-origin",
+    });
+    await api.operator.diallingPlans();
+    expect(fetch.mock.calls[1]?.[0]).toBe("/api/v1/operator/dialling-plans");
+    await api.organisation.diallingPlans();
+    expect(fetch.mock.calls[2]?.[0]).toBe("/api/v1/organisation/dialling-plans");
+  });
+});

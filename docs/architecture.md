@@ -1043,6 +1043,19 @@ and its own hostnames.
   operator. **It is set once**: the same value again changes nothing, and any other value or `null` is a 409,
   because other systems find the organisation by it and a reference that moved would make that lookup name a
   different organisation. A voice bot set to be told whose call it is receives it.
+- **Creating an organisation takes its dialling plan.** The create body of `POST
+  /api/v1/operator/organisations` is `{ name, time_zone, dialling_plan }`, where `dialling_plan` is the plan
+  `PUT /api/v1/organisation/dialling-plan` takes (`country_code`, `national_prefix`, `international_prefix`,
+  `emergency_numbers`, `premium_prefixes`), and it is required: a body without one is a 422 naming
+  `dialling_plan`, and one the plan check refuses is a 422 `invalid` whose message starts `dialling_plan:`,
+  with nothing created. Without a plan an organisation cannot tell a number at home from one abroad, so a flow
+  that diverts to or dials an E.164 number fails every call. The plan is stored with the organisation and
+  recorded in its audit log beside the creation (`organisation.dialling_plan_updated`), and the organisation
+  as the operator reads it carries `dialling_plan`, which is `null` only for one created before this was
+  required. `GET /api/v1/operator/dialling-plans` (the `organisations:read` scope for a token) and, for an
+  organisation, `GET /api/v1/organisation/dialling-plans` list a built-in plan per common country,
+  `{ code, name, plan, time_zones }`, from one table in `siphon_pbx_flow::countries`; the console's create
+  form starts from it and suggests the country from the time zone. Premium prefixes are left empty there.
 - **Provisioning by reference.** `PUT /api/v1/operator/organisations/by-ref/{external_ref}` makes sure an
   organisation with that reference exists: it creates one (201) unless an organisation has it already, and
   then answers that organisation as it is (200) without reading the body any further than to check it. It
@@ -1177,7 +1190,7 @@ the table does not name, and a route missing from it is closed to tokens.
 
 | Scope | Routes |
 | --- | --- |
-| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines` |
+| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET /operator/dialling-plans` |
 | `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `invite` |
 | `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts` |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |

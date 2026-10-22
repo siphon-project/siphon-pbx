@@ -104,6 +104,7 @@ pub const ROUTES: &[Route] = &[
     route("DELETE", "/operator/tokens/{id}", SESSION),
     // The organisations, as the operator sets them up.
     route("GET", "/operator/organisations", READ),
+    route("GET", "/operator/dialling-plans", READ),
     route("POST", "/operator/organisations", WRITE),
     route(
         "PUT",

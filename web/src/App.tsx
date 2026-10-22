@@ -11,6 +11,7 @@ import { setBrand, useBrand } from "./brand";
 import { Brand } from "./components/Brand";
 import { Icon } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
+import { MissingDiallingPlan } from "./components/MissingDiallingPlan";
 import { HelpLinks } from "./components/HelpLinks";
 import { type Account, SignedIn, endSession } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
@@ -451,6 +452,7 @@ function Shell({
       </aside>
       <div className="content">
         {banner}
+        <MissingDiallingPlan role={role} path={path} />
         {page}
       </div>
     </div>

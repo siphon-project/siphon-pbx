@@ -111,6 +111,21 @@ export interface NumberPlan {
   premium_prefixes: string[];
 }
 
+/** One country of the built-in table (`GET /operator/dialling-plans`, `GET /organisation/dialling-plans`):
+ *  its conventions as a plan to start from, and its IANA zones. Mirrors `siphon_pbx_flow::countries::Country`. */
+export interface CountryPlan {
+  /** ISO 3166-1 alpha-2. */
+  code: string;
+  name: string;
+  plan: NumberPlan;
+  time_zones: string[];
+}
+
+/** What creating an organisation takes: its settings and its dialling plan, which is required. */
+export interface NewOrganisation extends Organisation {
+  dialling_plan: NumberPlan;
+}
+
 /** The flow outbound calls run, null until an administrator has chosen one. */
 export interface OutboundFlowState {
   flow_id: string | null;
@@ -357,6 +372,9 @@ export interface OrganisationRecord extends Organisation {
   external_ref: string | null;
   /** Its Microsoft Teams subdomain label: it is `<label>.<base>` to Teams. Unique across the deployment. */
   teams_label: string | null;
+  /** How its people dial. Null only for an organisation created before a plan was required, and not set
+   *  since: it cannot read a dialled number until it has one. */
+  dialling_plan: NumberPlan | null;
   has_administrator: boolean;
   open_invite: OpenInvite | null;
   /** When the operator disabled it, or null while it is enabled. A disabled organisation takes no new call

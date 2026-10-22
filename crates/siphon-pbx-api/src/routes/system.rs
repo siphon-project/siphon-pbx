@@ -21,6 +21,7 @@ use siphon_pbx_core::setup::TenantSetup;
 use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, VIEW_SESSION_LIFETIME};
 use siphon_pbx_core::{FlowId, TenantId, operators};
+use siphon_pbx_flow::countries::{COUNTRIES, Country};
 use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::numbers::NumberPlan;
 
@@ -452,6 +453,12 @@ pub async fn set_outbound_flow(
 pub struct DiallingPlanState {
     #[serde(default)]
     pub plan: Option<NumberPlan>,
+}
+
+/// The dialling conventions of each country in the built-in table, by name, to start the organisation's
+/// own plan from. The same for every organisation.
+pub async fn dialling_plans(_acting: Acting) -> Json<&'static [Country]> {
+    Json(COUNTRIES)
 }
 
 /// The organisation's dialling conventions.

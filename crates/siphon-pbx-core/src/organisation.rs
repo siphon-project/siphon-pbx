@@ -131,6 +131,14 @@ pub async fn set_outbound_flow(
     Ok(stored)
 }
 
+/// A plan as it is stored, once [`NumberPlan::check`] has accepted it. Refused as invalid, naming the field
+/// the API reads it from, so a request that carries an unusable plan is told which part of it to fix.
+pub(crate) fn stored_plan(plan: &NumberPlan) -> Result<String> {
+    plan.check()
+        .map_err(|error| Error::Invalid(format!("dialling_plan: {error}")))?;
+    to_stored("dialling plan", plan)
+}
+
 /// Set the organisation's dialling conventions, or clear them with `None`.
 pub async fn set_dialling_plan(
     database: &Database,
@@ -138,13 +146,7 @@ pub async fn set_dialling_plan(
     tenant: &TenantId,
     plan: Option<&NumberPlan>,
 ) -> Result<Option<NumberPlan>> {
-    if let Some(plan) = plan {
-        plan.check()
-            .map_err(|error| Error::Invalid(error.to_string()))?;
-    }
-    let stored = plan
-        .map(|plan| to_stored("dialling plan", plan))
-        .transpose()?;
+    let stored = plan.map(stored_plan).transpose()?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let updated = transaction

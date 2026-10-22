@@ -44,6 +44,17 @@ use siphon_pbx_flow::schedule::ZoneName;
 
 const PASSWORD: &str = "correct horse battery staple";
 
+/// A dialling plan every organisation is created with. Country code 99 is assigned to no country.
+fn a_plan() -> siphon_pbx_flow::numbers::NumberPlan {
+    siphon_pbx_flow::numbers::NumberPlan {
+        country_code: "99".to_owned(),
+        national_prefix: "0".to_owned(),
+        international_prefix: "00".to_owned(),
+        emergency_numbers: vec!["112".to_owned()],
+        premium_prefixes: Vec::new(),
+    }
+}
+
 fn now() -> jiff::Timestamp {
     "2026-09-17T09:00:00Z".parse().expect("timestamp")
 }
@@ -208,6 +219,7 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
             name: "Example Office".to_owned(),
             time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
         },
+        &a_plan(),
     )
     .await
     .expect("organisation");
@@ -404,6 +416,7 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
             name: "Other Office".to_owned(),
             time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
         },
+        &a_plan(),
     )
     .await
     .expect("second organisation");
@@ -1148,6 +1161,7 @@ async fn a_phone_of_another_organisation_calling_one_of_this_ones_numbers_places
             name: "Other Office".to_owned(),
             time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
         },
+        &a_plan(),
     )
     .await
     .expect("organisation");
@@ -1470,6 +1484,7 @@ async fn a_carrier_two_organisations_share_reaches_neither_catch_all() {
             name: "Other Office".to_owned(),
             time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
         },
+        &a_plan(),
     )
     .await
     .expect("second organisation");
@@ -2900,6 +2915,7 @@ async fn an_originating_call_to_a_colleagues_number_rings_the_colleague() {
             name: "Other Office".to_owned(),
             time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
         },
+        &a_plan(),
     )
     .await
     .expect("second organisation");
@@ -3129,6 +3145,7 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
             name: "Other Office".to_owned(),
             time_zone: ZoneName::new("Europe/London").expect("zone"),
         },
+        &a_plan(),
     )
     .await
     .expect("another organisation");
@@ -3612,6 +3629,7 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
             name: "Other Office".to_owned(),
             time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
         },
+        &a_plan(),
     )
     .await
     .expect("organisation");

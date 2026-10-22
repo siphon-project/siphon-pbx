@@ -150,7 +150,7 @@ async fn set_up_on(test: TestDatabase) -> (TestDatabase, TenantId, UserId) {
         .await
         .expect("version");
     let tenant = if schema >= 56 {
-        tenants::create(database, &issuer, &amsterdam("Example Office"))
+        tenants::create(database, &issuer, &amsterdam("Example Office"), &a_plan())
             .await
             .expect("organisation")
     } else {
@@ -1332,6 +1332,7 @@ async fn an_invited_administrator_signs_in_only_for_their_own_organisation() {
         database,
         &the_operator(&test).await,
         &amsterdam("Other Office"),
+        &a_plan(),
     )
     .await
     .expect("second organisation");
@@ -2560,7 +2561,7 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
 
     // Another organisation does not find the prompt, and an id that is not one is not found either.
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     assert!(matches!(
@@ -3315,7 +3316,7 @@ async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
 
     // Another organisation's draft names the same toggle.
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let stranger = flows::create(
@@ -4389,7 +4390,7 @@ async fn two_flows_may_not_claim_blocks_that_hold_the_same_number() {
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     // The second organisation was created outright rather than invited, so it has no administrator of its
@@ -4563,7 +4564,7 @@ async fn every_other_number_of_an_organisation_reaches_its_catch_all_flow_and_no
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let for_them = Actor::Operator(&operator);
@@ -4950,7 +4951,7 @@ async fn two_organisations_hold_the_same_feature_code_and_each_reaches_only_its_
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let by_other = Actor::Operator(&operator);
@@ -5265,7 +5266,7 @@ async fn a_feature_code_cannot_name_another_organisations_override() {
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let theirs = toggles::create(
@@ -5904,7 +5905,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
         .summary
         .id;
     let issuer = the_operator(&test).await;
-    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("organisation");
     let other_flow = flows::create(
@@ -6255,6 +6256,17 @@ fn amsterdam(name: &str) -> Organisation {
     }
 }
 
+/// A dialling plan every organisation is created with. Country code 99 is assigned to no country.
+fn a_plan() -> NumberPlan {
+    NumberPlan {
+        country_code: "99".to_owned(),
+        national_prefix: "0".to_owned(),
+        international_prefix: "00".to_owned(),
+        emergency_numbers: vec!["112".to_owned()],
+        premium_prefixes: Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn the_first_operator_is_created_once_even_when_two_arrive_together() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -6403,11 +6415,17 @@ async fn an_operator_token_acts_as_its_operator_until_it_is_revoked_expires_or_i
     assert_eq!(listed[0].created_by, "Sam Carter");
 
     // A change made with it names the token beside the operator; one made in Sam's session does not.
-    let tenant = tenants::create(database, &grant.operator, &amsterdam("Example Branch"))
-        .await
-        .expect("created");
+    let tenant = tenants::create(
+        database,
+        &grant.operator,
+        &amsterdam("Example Branch"),
+        &a_plan(),
+    )
+    .await
+    .expect("created");
+    // The last thing creating it records is the dialling plan it was created with.
     let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
-    assert_eq!(entry.action, "organisation.created");
+    assert_eq!(entry.action, "organisation.dialling_plan_updated");
     assert_eq!(entry.actor, "Sam Carter");
     assert_eq!(entry.token.as_deref(), Some("Provisioning"));
     tenants::set_external_ref(database, &sam, &tenant, Some("CUST-0001"))
@@ -6882,7 +6900,7 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let operator_host = Hostname::parse("pbx.test").unwrap();
@@ -6959,7 +6977,7 @@ async fn an_address_has_an_account_in_each_organisation_that_invites_it() {
     let (test, tenant, user) = set_up().await;
     let database = &test.database;
     let issuer = the_operator(&test).await;
-    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     hostnames::add(
@@ -7042,7 +7060,7 @@ async fn an_operator_lists_every_organisation_with_its_hostnames_administrator_a
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
     let issuer = the_operator(&test).await;
-    let other = tenants::create(database, &issuer, &amsterdam("Another Office"))
+    let other = tenants::create(database, &issuer, &amsterdam("Another Office"), &a_plan())
         .await
         .expect("second organisation");
     hostnames::add(
@@ -7112,10 +7130,10 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
         via_token: None,
     };
     let organisation = amsterdam("Example Office");
-    let tenant = tenants::create(database, &issuer, &organisation)
+    let tenant = tenants::create(database, &issuer, &organisation, &a_plan())
         .await
         .expect("organisation");
-    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let operator_host = Hostname::parse("pbx.test").unwrap();
@@ -7268,6 +7286,7 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
         database,
         &the_operator(&test).await,
         &amsterdam("Other Office"),
+        &a_plan(),
     )
     .await
     .expect("second organisation");
@@ -7490,7 +7509,7 @@ async fn captured_sip_is_attributed_to_the_peer_it_names_and_read_back_per_peer(
 
     // A second organisation, with a SIP domain of its own, an extension of its own and a carrier known
     // only by the network its calls come from.
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     tenants::set_sip_domain(
@@ -8089,7 +8108,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     );
 
     // Another organisation has a realm of its own, where the same extension number is another phone.
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     extensions::create(
@@ -8266,6 +8285,12 @@ async fn what_an_operator_changes_is_in_the_audit_log_under_their_name() {
                 "Example Office",
                 Some(&tenant)
             ),
+            (
+                "organisation.dialling_plan_updated",
+                "Robin Hale",
+                "99",
+                Some(&tenant)
+            ),
             ("hostname.added", "Robin Hale", "office.test", Some(&tenant)),
             (
                 "invite.issued",
@@ -8290,7 +8315,7 @@ async fn what_an_operator_changes_is_in_the_audit_log_under_their_name() {
 
     // A change that is refused leaves nothing behind: the entry is written with the change or not at
     // all.
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     assert!(matches!(
@@ -8307,8 +8332,9 @@ async fn what_an_operator_changes_is_in_the_audit_log_under_their_name() {
     let latest = audit::list(database, AuditScope::Everything, None, 1)
         .await
         .expect("audit log");
-    assert_eq!(latest[0].action, "organisation.created");
-    assert_eq!(latest[0].subject, "Other Office");
+    // The last entry is still the creation's own: its dialling plan, recorded with it.
+    assert_eq!(latest[0].action, "organisation.dialling_plan_updated");
+    assert_eq!(latest[0].organisation_id.as_ref(), Some(&other));
 
     tenants::set_sip_domain(
         database,
@@ -8340,6 +8366,7 @@ async fn what_an_operator_changes_is_in_the_audit_log_under_their_name() {
             "invite.accepted",
             "invite.issued",
             "hostname.added",
+            "organisation.dialling_plan_updated",
             "organisation.created"
         ]
     );
@@ -8460,7 +8487,7 @@ async fn an_api_token_is_shown_once_kept_as_a_hash_and_revoked_by_its_organisati
 
     // Another organisation sees none of them and cannot revoke one.
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("organisation");
     assert!(
@@ -8555,7 +8582,7 @@ async fn a_token_works_only_for_its_organisation_until_it_expires_or_is_revoked(
 
     // Another organisation does not accept it.
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("organisation");
     assert!(
@@ -8948,7 +8975,7 @@ async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
     let colleague = sessions::start(database, &UserId::new(colleague))
         .await
         .expect("session");
-    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     hostnames::add(
@@ -10493,7 +10520,7 @@ async fn another_organisations_account_and_its_sign_ins_are_untouched_by_a_secon
     let database = &test.database;
     let issuer = the_operator(&test).await;
     // The same address has an account with the same password in a second organisation.
-    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     hostnames::add(
@@ -11053,7 +11080,7 @@ async fn rows_in(test: &TestDatabase, table: &str) -> i64 {
 /// office's.
 async fn other_organisation(test: &TestDatabase, issuer: &SessionOperator) -> TenantId {
     let database = &test.database;
-    let other = tenants::create(database, issuer, &amsterdam("Other Office"))
+    let other = tenants::create(database, issuer, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     hostnames::add(
@@ -13622,7 +13649,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
     let by_operator = Actor::Operator(&operator);
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
 
@@ -13765,7 +13792,7 @@ async fn another_organisation_cannot_read_change_or_delete_a_trunk() {
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
     let by_operator = Actor::Operator(&operator);
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let key = MasterKey::new([7; 32]);
@@ -14083,7 +14110,7 @@ async fn a_prompt_keeps_the_sha_256_of_its_audio_through_upload_and_replace() {
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let others = prompts::create(
@@ -14790,7 +14817,7 @@ async fn a_provisioning_link_hands_a_phone_its_configuration_once_and_then_never
     assert!(!stored.contains(&link.token), "{stored}");
 
     // A wrong token, and another organisation's, are the same answer as no token at all.
-    let elsewhere = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let elsewhere = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("other organisation");
     assert!(matches!(
@@ -15000,13 +15027,12 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
 
-    // Until someone says, there is none: a flow that branches on where a number goes says so rather
-    // than guessing a country.
+    // It has the plan it was created with: an organisation is never created without one.
     assert_eq!(
         organisation::dialling_plan(database, &tenant)
             .await
             .expect("read"),
-        None
+        Some(a_plan())
     );
 
     let plan = NumberPlan {
@@ -15049,16 +15075,16 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
         Some(&plan)
     );
 
-    // Another organisation has none of this one's.
+    // Another organisation has its own plan and none of this one's.
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     assert_eq!(
         organisation::dialling_plan(database, &other)
             .await
             .expect("read"),
-        None
+        Some(a_plan())
     );
 
     // And it can be taken away again.
@@ -15083,7 +15109,7 @@ async fn an_outbound_call_is_tied_to_the_connection_its_phone_registered_on() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
 
@@ -17468,7 +17494,7 @@ async fn an_operator_enters_an_organisation_through_a_one_time_link() {
         .expect("signed in");
 
     // A link cannot be made for an organisation with no hostname to open it on.
-    let no_hostname = tenants::create(database, &issuer, &amsterdam("No Hostname"))
+    let no_hostname = tenants::create(database, &issuer, &amsterdam("No Hostname"), &a_plan())
         .await
         .expect("organisation");
     assert!(matches!(
@@ -18229,7 +18255,7 @@ async fn an_extension_is_held_only_by_a_user_of_its_own_organisation() {
     let alex = the_administrator(&test, &tenant).await;
     let by = Actor::User(&alex);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     let stranger: String = database
@@ -19011,7 +19037,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
     );
     // The control: names are the organisation's own space, so another organisation may use the same one.
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     voice_bots::create(
@@ -22688,7 +22714,7 @@ async fn an_ims_identity_binds_to_one_extension_of_one_organisation_and_is_found
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     for organisation in [&tenant, &other] {
@@ -23657,8 +23683,9 @@ async fn a_new_organisation_starts_with_no_flow_unless_the_operator_said_otherwi
     let operator = the_operator(&test).await;
     let key = MasterKey::new([0x5a; 32]);
 
-    // No bot at all: created exactly as it always was, one audit entry and nothing else.
-    let bare = tenants::create(database, &operator, &amsterdam("No Bot Office"))
+    // No bot at all: created exactly as it always was, its creation and its dialling plan recorded and
+    // nothing else.
+    let bare = tenants::create(database, &operator, &amsterdam("No Bot Office"), &a_plan())
         .await
         .expect("created");
     assert!(
@@ -23667,16 +23694,27 @@ async fn a_new_organisation_starts_with_no_flow_unless_the_operator_said_otherwi
             .expect("flows")
             .is_empty()
     );
-    assert_eq!(actions_of(database, &bare).await, ["organisation.created"]);
+    assert_eq!(
+        actions_of(database, &bare).await,
+        ["organisation.created", "organisation.dialling_plan_updated"]
+    );
 
     // A bot, with the setting left as it starts: off. Still nothing.
     let bot = set_operator_bot(database, &operator, &key, None).await;
     assert!(!bot.default_flow_for_new_organisations);
-    let off = tenants::create(database, &operator, &amsterdam("Setting Off Office"))
-        .await
-        .expect("created");
+    let off = tenants::create(
+        database,
+        &operator,
+        &amsterdam("Setting Off Office"),
+        &a_plan(),
+    )
+    .await
+    .expect("created");
     assert!(flows::list(database, &off).await.expect("flows").is_empty());
-    assert_eq!(actions_of(database, &off).await, ["organisation.created"]);
+    assert_eq!(
+        actions_of(database, &off).await,
+        ["organisation.created", "organisation.dialling_plan_updated"]
+    );
     assert!(
         flows::live_catch_all(database, &off)
             .await
@@ -23686,9 +23724,14 @@ async fn a_new_organisation_starts_with_no_flow_unless_the_operator_said_otherwi
 
     // The positive control, which is the feature: with the setting on, the next one starts with the flow.
     set_operator_bot(database, &operator, &key, Some(true)).await;
-    let on = tenants::create(database, &operator, &amsterdam("Setting On Office"))
-        .await
-        .expect("created");
+    let on = tenants::create(
+        database,
+        &operator,
+        &amsterdam("Setting On Office"),
+        &a_plan(),
+    )
+    .await
+    .expect("created");
     let listed = flows::list(database, &on).await.expect("flows");
     assert_eq!(listed.len(), 1, "{listed:#?}");
     let flow = &listed[0];
@@ -23711,7 +23754,12 @@ async fn a_new_organisation_starts_with_no_flow_unless_the_operator_said_otherwi
     // Made the way any flow is, so the organisation's own log says so, under the operator who created it.
     assert_eq!(
         actions_of(database, &on).await,
-        ["organisation.created", "flow.created", "flow.published"]
+        [
+            "organisation.created",
+            "organisation.dialling_plan_updated",
+            "flow.created",
+            "flow.published"
+        ]
     );
     test.finish().await.expect("cleanup");
 }
@@ -23722,9 +23770,10 @@ async fn turning_the_setting_on_touches_no_organisation_that_already_exists() {
     let database = &test.database;
     let operator = the_operator(&test).await;
     let key = MasterKey::new([0x5a; 32]);
-    let before_existing = tenants::create(database, &operator, &amsterdam("Earlier Office"))
-        .await
-        .expect("created");
+    let before_existing =
+        tenants::create(database, &operator, &amsterdam("Earlier Office"), &a_plan())
+            .await
+            .expect("created");
     let flows_before = flows::list(database, &existing).await.expect("flows");
     let actions_before = actions_of(database, &existing).await;
 
@@ -23751,7 +23800,7 @@ async fn turning_the_setting_on_touches_no_organisation_that_already_exists() {
     );
     assert_eq!(actions_of(database, &existing).await, actions_before);
     // The positive control: an organisation created after it does get the flow.
-    let after = tenants::create(database, &operator, &amsterdam("Later Office"))
+    let after = tenants::create(database, &operator, &amsterdam("Later Office"), &a_plan())
         .await
         .expect("created");
     assert!(
@@ -23784,7 +23833,7 @@ async fn an_organisation_and_its_starting_flow_are_created_together_or_not_at_al
     let organisations_before = tenants::list(database).await.expect("organisations").len();
     let audit_before = audit_entries(database).await.len();
     assert!(
-        tenants::create(database, &operator, &amsterdam("Half Office"))
+        tenants::create(database, &operator, &amsterdam("Half Office"), &a_plan())
             .await
             .is_err(),
         "the organisation was created although its flow could not be"
@@ -23805,7 +23854,7 @@ async fn an_organisation_and_its_starting_flow_are_created_together_or_not_at_al
         .await
         .expect("drop trigger");
     drop(connection);
-    let whole = tenants::create(database, &operator, &amsterdam("Half Office"))
+    let whole = tenants::create(database, &operator, &amsterdam("Half Office"), &a_plan())
         .await
         .expect("created");
     assert!(
@@ -23828,7 +23877,7 @@ async fn removing_the_operators_bot_takes_the_setting_with_it_and_its_flow_then_
     let key = MasterKey::new([0x5a; 32]);
     let bot = set_operator_bot(database, &operator, &key, Some(true)).await;
     assert!(bot.default_flow_for_new_organisations);
-    let served = tenants::create(database, &operator, &amsterdam("Served Office"))
+    let served = tenants::create(database, &operator, &amsterdam("Served Office"), &a_plan())
         .await
         .expect("created");
     let live = flows::live_catch_all(database, &served)
@@ -23886,7 +23935,7 @@ async fn removing_the_operators_bot_takes_the_setting_with_it_and_its_flow_then_
     // The setting went with the bot: set again, it starts off, and the next organisation has no flow.
     let again = set_operator_bot(database, &operator, &key, None).await;
     assert!(!again.default_flow_for_new_organisations);
-    let later = tenants::create(database, &operator, &amsterdam("Later Office"))
+    let later = tenants::create(database, &operator, &amsterdam("Later Office"), &a_plan())
         .await
         .expect("created");
     assert!(
@@ -23999,7 +24048,7 @@ async fn an_organisations_external_reference_is_set_once_unique_and_audited() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("another organisation");
 
@@ -24098,6 +24147,7 @@ async fn an_organisation_provisioned_by_reference_is_created_once_with_every_par
     let before = organisations().await;
     let provision = |reference: &str, hostname: &str, email: &str| tenants::Provision {
         organisation: amsterdam("Example Branch"),
+        dialling_plan: a_plan(),
         external_ref: Some(reference.to_owned()),
         hostname: Some(Hostname::parse(hostname).unwrap()),
         sip_domain: Some(Hostname::parse("sip.branch.test").unwrap()),
@@ -24203,6 +24253,7 @@ async fn an_organisation_provisioned_by_reference_is_created_once_with_every_par
     // Two at once with one reference make one organisation, and both are told which.
     let racing = |reference: &'static str| tenants::Provision {
         organisation: amsterdam("Example Race"),
+        dialling_plan: a_plan(),
         external_ref: Some(reference.to_owned()),
         hostname: None,
         sip_domain: None,
@@ -24504,7 +24555,14 @@ async fn a_context_reads_the_calling_organisations_own_settings_and_never_anothe
     let database = &test.database;
     let operator = the_operator(&test).await;
     let administrator = the_administrator(&test, &tenant).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let their_own = siphon_pbx_flow::numbers::NumberPlan {
+        country_code: "1".to_owned(),
+        national_prefix: "1".to_owned(),
+        international_prefix: "011".to_owned(),
+        emergency_numbers: vec!["911".to_owned()],
+        premium_prefixes: Vec::new(),
+    };
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &their_own)
         .await
         .expect("another organisation");
     tenants::set_external_ref(database, &operator, &tenant, Some("CUST-0042"))
@@ -24555,7 +24613,7 @@ async fn a_context_reads_the_calling_organisations_own_settings_and_never_anothe
     assert_eq!(theirs.name, "Other Office");
     assert_eq!(theirs.external_ref.as_deref(), Some("CUST-0099"));
     assert_eq!(theirs.locale, None);
-    assert_eq!(their_plan, None);
+    assert_eq!(their_plan, Some(their_own));
     assert!(matches!(
         call_context::organisation(&*connection, &TenantId::new("not-a-uuid")).await,
         Err(Error::NotFound(_))
@@ -24570,7 +24628,7 @@ async fn the_trunk_a_call_came_over_is_exactly_one_of_the_calling_organisations_
     let database = &test.database;
     let operator = the_operator(&test).await;
     let administrator = the_administrator(&test, &tenant).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("another organisation");
     let carrier: std::net::IpAddr = "203.0.113.9".parse().expect("address");
@@ -24877,7 +24935,7 @@ async fn an_ims_lines_devices_register_expire_and_deregister_as_the_s_cscf_repor
     );
 
     // Another organisation sees none of it.
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     assert!(
@@ -24962,7 +25020,7 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("organisation");
 
@@ -25236,7 +25294,7 @@ async fn a_scope_a_release_does_not_know_fails_its_organisations_whole_token_lis
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("organisation");
     let kept = api_tokens::issue(
@@ -25451,7 +25509,9 @@ async fn an_organisation_is_disabled_and_enabled_idempotently_and_its_data_is_ke
         .into_iter()
         .filter(|entry| entry.organisation_id.as_ref() == Some(&tenant))
         .filter(|entry| {
-            entry.action.starts_with("organisation.") && entry.action != "organisation.created"
+            entry.action.starts_with("organisation.")
+                && entry.action != "organisation.created"
+                && entry.action != "organisation.dialling_plan_updated"
         })
         .map(|entry| (entry.action, entry.subject))
         .collect();
@@ -25492,6 +25552,7 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
     // between its own tables that are left at no action.
     let provision = |name: &str| tenants::Provision {
         organisation: amsterdam(name),
+        dialling_plan: a_plan(),
         external_ref: Some("CUST-0900".to_owned()),
         hostname: Some(Hostname::parse("doomed.test").unwrap()),
         sip_domain: Some(Hostname::parse("sip.doomed.test").unwrap()),
@@ -25753,7 +25814,7 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
     let (test, _office, _) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
-    let tenant = tenants::create(database, &operator, &amsterdam("Busy Office"))
+    let tenant = tenants::create(database, &operator, &amsterdam("Busy Office"), &a_plan())
         .await
         .expect("organisation");
     tenants::disable(database, &operator, &tenant)
@@ -26131,7 +26192,7 @@ async fn a_teams_label_belongs_to_one_organisation_and_finds_it() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
 
@@ -26271,7 +26332,7 @@ async fn a_teams_number_binds_to_one_extension_per_organisation_and_is_found_by_
     let database = &test.database;
     let operator = the_operator(&test).await;
     let administrator = the_administrator(&test, &tenant).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     for (organisation, number) in [(&tenant, "251"), (&tenant, "252"), (&other, "251")] {
@@ -26512,7 +26573,7 @@ async fn the_directory_says_which_extensions_ring_a_teams_user() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
-    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
     for (organisation, number) in [(&tenant, "251"), (&tenant, "252"), (&other, "252")] {
@@ -26563,5 +26624,179 @@ async fn the_directory_says_which_extensions_ring_a_teams_user() {
         .expect("directory");
     assert!(theirs.rings_teams(&ExtensionId::from("252")));
     assert!(!theirs.rings_teams(&ExtensionId::from("251")));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_is_created_with_its_dialling_plan_and_never_without_a_usable_one() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let organisations = || async { tenants::list(database).await.expect("list").len() };
+    let before = organisations().await;
+
+    // Every way a plan can be unusable is refused, naming the field, and nothing is written.
+    for unusable in [
+        NumberPlan {
+            country_code: String::new(),
+            ..a_plan()
+        },
+        NumberPlan {
+            international_prefix: String::new(),
+            ..a_plan()
+        },
+        NumberPlan {
+            national_prefix: "00".to_owned(),
+            ..a_plan()
+        },
+        NumberPlan {
+            emergency_numbers: vec!["11x".to_owned()],
+            ..a_plan()
+        },
+    ] {
+        match tenants::create(database, &operator, &amsterdam("Refused Office"), &unusable).await {
+            Err(Error::Invalid(message)) => {
+                assert!(message.starts_with("dialling_plan: "), "{message}")
+            }
+            other => panic!("{unusable:?} was not refused as invalid: {other:?}"),
+        }
+        assert_eq!(
+            organisations().await,
+            before,
+            "{unusable:?} left one behind"
+        );
+    }
+
+    // The control: the same call with a usable plan creates the organisation, with that plan stored.
+    let plan = NumberPlan {
+        premium_prefixes: vec!["90".to_owned()],
+        ..a_plan()
+    };
+    let created = tenants::create(database, &operator, &amsterdam("Planned Office"), &plan)
+        .await
+        .expect("created with its plan");
+    assert_eq!(organisations().await, before + 1);
+    assert_eq!(
+        organisation::dialling_plan(database, &created)
+            .await
+            .expect("read"),
+        Some(plan.clone())
+    );
+    assert_eq!(
+        tenants::get(database, &created)
+            .await
+            .expect("get")
+            .dialling_plan,
+        Some(plan)
+    );
+    // And it is recorded beside the creation, as setting it later is.
+    let log = audit::list(database, AuditScope::Tenant(&created), None, 50)
+        .await
+        .expect("audit log");
+    let actions: Vec<(&str, &str)> = log
+        .iter()
+        .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+        .collect();
+    assert!(
+        actions.contains(&("organisation.created", "Planned Office")),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&("organisation.dialling_plan_updated", "99")),
+        "{actions:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_provisioned_in_one_request_carries_a_usable_dialling_plan_or_is_not_made()
+{
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let operator_host = Hostname::parse("pbx.test").unwrap();
+    let organisations = || async { tenants::list(database).await.expect("list").len() };
+    let before = organisations().await;
+    let provision = |plan: NumberPlan| tenants::Provision {
+        organisation: amsterdam("Example Branch"),
+        dialling_plan: plan,
+        external_ref: Some("CUST-0300".to_owned()),
+        hostname: Some(Hostname::parse("branch.test").unwrap()),
+        sip_domain: None,
+        ims_domain: None,
+        invite: None,
+    };
+
+    let unusable = provision(NumberPlan {
+        country_code: "1234".to_owned(),
+        ..a_plan()
+    });
+    match tenants::provision(database, &operator, &operator_host, &unusable).await {
+        Err(Error::Invalid(message)) => {
+            assert!(message.starts_with("dialling_plan: "), "{message}")
+        }
+        Ok(_) => panic!("an unusable plan was provisioned"),
+        Err(other) => panic!("refused for the wrong reason: {other:?}"),
+    }
+    assert_eq!(organisations().await, before);
+    assert!(
+        tenants::with_external_ref(database, "CUST-0300")
+            .await
+            .expect("look up")
+            .is_none(),
+        "the refused request took the external reference"
+    );
+
+    // The control: the same request with a usable plan is provisioned, plan and all.
+    let created =
+        match tenants::provision(database, &operator, &operator_host, &provision(a_plan()))
+            .await
+            .expect("provisioned")
+        {
+            tenants::Provisioned::Created { tenant, .. } => tenant,
+            tenants::Provisioned::Existing(_) => panic!("nothing had the reference yet"),
+        };
+    assert_eq!(organisations().await, before + 1);
+    assert_eq!(
+        organisation::dialling_plan(database, &created)
+            .await
+            .expect("read"),
+        Some(a_plan())
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_created_before_plans_were_required_is_listed_without_one() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    // Written the way an earlier release wrote it, with no plan.
+    let legacy: String = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Legacy Office', 'Europe/Amsterdam')
+             RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("legacy organisation")
+        .get(0);
+    let planned = tenants::create(database, &operator, &amsterdam("Planned Office"), &a_plan())
+        .await
+        .expect("created");
+    let listed = tenants::list(database).await.expect("list");
+    let plan_of = |id: &str| {
+        listed
+            .iter()
+            .find(|tenant| tenant.id.as_str() == id)
+            .expect("listed")
+            .dialling_plan
+            .clone()
+    };
+    assert_eq!(plan_of(&legacy), None);
+    assert_eq!(plan_of(planned.as_str()), Some(a_plan()));
     test.finish().await.expect("cleanup");
 }

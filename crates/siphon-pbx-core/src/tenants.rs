@@ -4,6 +4,7 @@
 use std::time::SystemTime;
 
 use serde::Serialize;
+use siphon_pbx_flow::numbers::NumberPlan;
 use tokio_postgres::{GenericClient, Row};
 
 use crate::audit::{self, Actor};
@@ -13,7 +14,7 @@ use crate::hostnames::Hostname;
 use crate::invites::IssuedInvite;
 use crate::locale::Locale;
 use crate::operators::SessionOperator;
-use crate::organisation::{Organisation, zone};
+use crate::organisation::{Organisation, stored_plan, zone};
 use crate::{TenantId, is_uuid, time};
 
 /// An organisation as the operator sees it.
@@ -38,6 +39,9 @@ pub struct Tenant {
     /// Its Microsoft Teams subdomain label, once the operator has given it one: it is the derived trunk
     /// `<label>.<base>` to Teams, where the base is the deployment's SBC FQDN. See `crate::teams`.
     pub teams_label: Option<String>,
+    /// How its people dial. Every organisation is created with one; `None` is an organisation created before
+    /// that was required, whose plan nobody has set since, and which therefore cannot read a dialled number.
+    pub dialling_plan: Option<NumberPlan>,
     /// Whether its first administrator has an account. Until then it takes an invite.
     pub has_administrator: bool,
     pub open_invite: Option<OpenInvite>,
@@ -61,13 +65,18 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
               ORDER BY tenant_hostnames.created_at, tenant_hostnames.hostname),
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
         tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain, tenants.ims_domain,
-        tenants.ims_pcscf, tenants.external_ref, tenants.disabled_at, tenants.teams_label
+        tenants.ims_pcscf, tenants.external_ref, tenants.disabled_at, tenants.teams_label,
+        tenants.dialling_plan::text
     FROM tenants
     LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
         AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
 
 /// Create an organisation with no administrator and no hostname yet. The operator gives it a
 /// hostname, then invites its first administrator.
+///
+/// **It is created with its dialling plan, which is required:** an organisation without one cannot tell a
+/// number at home from one abroad, so a flow that diverts to or dials out an E.164 number fails every call.
+/// A plan [`NumberPlan::check`] refuses is refused here, before anything is written.
 ///
 /// When the operator provides a voice bot and has said new organisations start with a flow to it, the
 /// organisation is created with that flow published, in this same transaction: both or neither
@@ -76,30 +85,35 @@ pub async fn create(
     database: &Database,
     by: &SessionOperator,
     organisation: &Organisation,
+    dialling_plan: &NumberPlan,
 ) -> Result<TenantId> {
     let organisation = organisation.cleaned()?;
+    let plan = stored_plan(dialling_plan)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let id: String = transaction
         .query_one(
-            "INSERT INTO tenants (name, time_zone) VALUES ($1, $2) RETURNING id::text",
-            &[&organisation.name, &organisation.time_zone.as_str()],
+            "INSERT INTO tenants (name, time_zone, dialling_plan) VALUES ($1, $2, $3::text::jsonb)
+             RETURNING id::text",
+            &[&organisation.name, &organisation.time_zone.as_str(), &plan],
         )
         .await?
         .get(0);
     let tenant = TenantId::new(id);
-    created_in(&transaction, by, &tenant, &organisation.name).await?;
+    created_in(&transaction, by, &tenant, &organisation.name, dialling_plan).await?;
     transaction.commit().await?;
     Ok(tenant)
 }
 
-/// What every way of creating an organisation does once its row is in: record it, and give it the flow to
-/// the operator's voice bot when the operator has said new organisations start with one.
+/// What every way of creating an organisation does once its row is in: record it and the dialling plan it
+/// was created with (as setting the plan later is recorded), and give it the flow to the operator's voice
+/// bot when the operator has said new organisations start with one.
 async fn created_in(
     transaction: &impl GenericClient,
     by: &SessionOperator,
     tenant: &TenantId,
     name: &str,
+    dialling_plan: &NumberPlan,
 ) -> Result<()> {
     audit::record(
         transaction,
@@ -107,6 +121,14 @@ async fn created_in(
         Actor::Operator(by),
         "organisation.created",
         name,
+    )
+    .await?;
+    audit::record(
+        transaction,
+        Some(tenant),
+        Actor::Operator(by),
+        "organisation.dialling_plan_updated",
+        &dialling_plan.country_code,
     )
     .await?;
     crate::new_organisation_flow::provision(transaction, by, tenant, name).await?;
@@ -560,6 +582,8 @@ pub struct NewInvite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provision {
     pub organisation: Organisation,
+    /// Required, as it is for [`create`].
+    pub dialling_plan: NumberPlan,
     /// When given, the organisation is created only if no organisation has it (see [`provision`]).
     pub external_ref: Option<String>,
     pub hostname: Option<Hostname>,
@@ -598,6 +622,7 @@ pub async fn provision(
     provision: &Provision,
 ) -> Result<Provisioned> {
     let organisation = provision.organisation.cleaned()?;
+    let plan = stored_plan(&provision.dialling_plan)?;
     let reference = provision
         .external_ref
         .as_deref()
@@ -612,11 +637,13 @@ pub async fn provision(
     let transaction = connection.transaction().await?;
     let inserted = transaction
         .query_one(
-            "INSERT INTO tenants (name, time_zone, external_ref) VALUES ($1, $2, $3) RETURNING id::text",
+            "INSERT INTO tenants (name, time_zone, external_ref, dialling_plan)
+             VALUES ($1, $2, $3, $4::text::jsonb) RETURNING id::text",
             &[
                 &organisation.name,
                 &organisation.time_zone.as_str(),
                 &reference,
+                &plan,
             ],
         )
         .await;
@@ -640,7 +667,14 @@ pub async fn provision(
         Err(error) => return Err(error.into()),
     };
     let tenant = TenantId::new(id);
-    created_in(&transaction, by, &tenant, &organisation.name).await?;
+    created_in(
+        &transaction,
+        by,
+        &tenant,
+        &organisation.name,
+        &provision.dialling_plan,
+    )
+    .await?;
     if let Some(reference) = &reference {
         audit::record(
             &transaction,
@@ -929,6 +963,10 @@ fn tenant(row: &Row) -> Result<Tenant> {
         ims_pcscf: row.get::<_, Option<String>>(9).map(Hostname::from_stored),
         external_ref: row.get(10),
         teams_label: row.get(12),
+        dialling_plan: row
+            .get::<_, Option<String>>(13)
+            .map(|json| crate::error::parse_stored("dialling plan", &json))
+            .transpose()?,
         has_administrator: row.get(4),
         open_invite,
         disabled_at: row

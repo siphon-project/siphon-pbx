@@ -18,6 +18,7 @@ const record: OrganisationRecord = {
   ims_pcscf: null,
   external_ref: null,
   teams_label: "office",
+  dialling_plan: null,
   has_administrator: true,
   open_invite: null,
   disabled_at: null,

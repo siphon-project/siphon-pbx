@@ -11,6 +11,7 @@
 //! clock, so schedules, timeouts and queue behaviour are deterministic under test.
 
 pub mod catalogue;
+pub mod countries;
 pub mod directory;
 pub mod executor;
 pub mod ids;

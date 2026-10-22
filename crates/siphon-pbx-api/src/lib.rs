@@ -323,6 +323,11 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations",
             get(routes::operator::list).post(routes::operator::create),
         )
+        // The built-in dialling conventions a new organisation's plan starts from.
+        .route(
+            "/operator/dialling-plans",
+            get(routes::operator::dialling_plans),
+        )
         // Create an organisation unless one already has this external reference: what a provisioning
         // system calls, as often as it likes, to make sure an organisation exists. It never updates one.
         .route(
@@ -501,6 +506,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/organisation/default-locale",
             put(routes::system::set_default_locale),
+        )
+        .route(
+            "/organisation/dialling-plans",
+            get(routes::system::dialling_plans),
         )
         .route(
             "/organisation/dialling-plan",

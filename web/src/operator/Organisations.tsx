@@ -2,7 +2,8 @@
 
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { OrganisationRecord } from "../api/types";
+import type { CountryPlan, OrganisationRecord } from "../api/types";
+import { DiallingPlanFields } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
@@ -11,7 +12,7 @@ import { toast, toastError } from "../components/Toasts";
 import { progress } from "../organisationState";
 import { Link, navigate } from "../router";
 import { browserZone, timeZones } from "../timezones";
-
+import { createPlan, editPlan, pickCountry, pickZone, planIsComplete } from "../dialling";
 
 export function Organisations() {
   const [organisations, setOrganisations] = useState<OrganisationRecord[] | null>(null);
@@ -78,7 +79,10 @@ export function Organisations() {
                         {more.length ? <span className="faint"> +{more.length}</span> : null}
                       </td>
                       <td>
-                        <span className={state.className}>{state.label}</span>
+                        <span className="stack-tight" style={{ gap: 4, alignItems: "flex-start" }}>
+                          <span className={state.className}>{state.label}</span>
+                          {organisation.dialling_plan ? null : <span className="pill warn">No dialling plan</span>}
+                        </span>
                       </td>
                     </tr>
                   );
@@ -95,15 +99,40 @@ export function Organisations() {
 
 function AddOrganisation({ onClose }: { onClose: () => void }) {
   const [organisation, setOrganisation] = useState({ name: "", time_zone: browserZone() });
+  const [countries, setCountries] = useState<CountryPlan[] | null>(null);
+  // The plan follows the time zone until the operator picks a country or types in a field (dialling.ts).
+  const [plan, setPlan] = useState(() => createPlan([], organisation.time_zone));
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api.operator.diallingPlans().then((loaded) => {
+      if (!active) return;
+      setCountries(loaded);
+      setPlan((current) => pickZone(current, loaded, organisation.time_zone));
+    }, toastError);
+    return () => {
+      active = false;
+    };
+    // The zone it opened on; later zones are followed by the zone picker itself.
+  }, []);
+
+  const chooseZone = (time_zone: string) => {
+    setOrganisation({ ...organisation, time_zone });
+    setPlan((current) => pickZone(current, countries ?? [], time_zone));
+  };
+
+  const ready = organisation.name.trim() !== "" && plan.country !== "" && planIsComplete(plan.form.plan);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!ready) return;
     setBusy(true);
     try {
       const created = await api.operator.organisations.create({
         name: organisation.name.trim(),
         time_zone: organisation.time_zone,
+        dialling_plan: plan.form.plan,
       });
       toast(`${created.name} created`);
       navigate(`/organisations/${created.id}`);
@@ -120,7 +149,7 @@ function AddOrganisation({ onClose }: { onClose: () => void }) {
           <input className="input" value={organisation.name} onChange={(event) => setOrganisation({ ...organisation, name: event.target.value })} autoFocus />
         </Field>
         <Field label="Time zone">
-          <select className="select" value={organisation.time_zone} onChange={(event) => setOrganisation({ ...organisation, time_zone: event.target.value })}>
+          <select className="select" value={organisation.time_zone} onChange={(event) => chooseZone(event.target.value)}>
             {timeZones(organisation.time_zone).map((zone) => (
               <option key={zone} value={zone}>
                 {zone}
@@ -128,11 +157,22 @@ function AddOrganisation({ onClose }: { onClose: () => void }) {
             ))}
           </select>
         </Field>
+        {countries ? (
+          <DiallingPlanFields
+            editing={plan.form}
+            onEdit={(form) => setPlan(editPlan(plan, form))}
+            countries={countries}
+            country={plan.country}
+            onCountry={(code) => setPlan(pickCountry(plan, countries, code))}
+          />
+        ) : (
+          <div className="loading">Loading countries…</div>
+        )}
         <div className="panel-foot" style={{ marginTop: 4 }}>
           <button className="btn" type="button" onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" type="submit" disabled={busy || !organisation.name.trim()}>
+          <button className="btn primary" type="submit" disabled={busy || !ready}>
             Add organisation
           </button>
         </div>

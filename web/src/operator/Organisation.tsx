@@ -237,6 +237,16 @@ export function OrganisationPage({ id }: { id: string }) {
     <>
       <Topbar title={record.name} note={<Link to="/organisations">All organisations</Link>} />
       <div className="page">
+        {record.dialling_plan ? null : (
+          <div className="notice warn" role="status" style={{ marginBottom: 16 }}>
+            <Icon name="warning" />
+            <span>
+              No dialling plan. It was created before one was required, and until it has one a flow cannot tell a
+              number at home from one abroad, so a divert or a call out to a full number fails. Its administrator
+              sets it under Settings, Dialling; you can too, by entering the organisation.
+            </span>
+          </div>
+        )}
         <div className="split">
           <div className="stack">
             <div className="card panel stack">

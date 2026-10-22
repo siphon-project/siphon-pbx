@@ -1,7 +1,7 @@
 // Reading and writing the organisation's dialling plan in a form: the lists are typed as text, and
 // the comparison decides whether Save has anything to do. Kept apart from the panel so both are tested.
 
-import type { NumberPlan } from "./api/types";
+import type { CountryPlan, NumberPlan, Role } from "./api/types";
 
 /** An empty plan, as the form starts when the organisation has none. */
 export const NO_PLAN: NumberPlan = {
@@ -75,4 +75,64 @@ export function planChanged(form: NumberPlan, stored: NumberPlan | null): boolea
 /** Whether the form says enough to be a plan at all. The server has the last word on the details. */
 export function planIsComplete(form: NumberPlan): boolean {
   return form.country_code.trim() !== "" && form.international_prefix.trim() !== "";
+}
+
+/** The country picker's choice for a plan typed by hand, for a country the built-in table does not have. */
+export const ANOTHER_COUNTRY = "other";
+
+/** The country of the table a time zone is in, or null when no country in it has the zone. */
+export function countryForZone(countries: CountryPlan[], zone: string): CountryPlan | null {
+  return countries.find((country) => country.time_zones.includes(zone)) ?? null;
+}
+
+/** The country of the table whose plan `plan` is exactly, or null once it differs from all of them. Where
+ *  countries share a plan (the North American Numbering Plan), the first by name is the answer. */
+export function countryOfPlan(countries: CountryPlan[], plan: NumberPlan): CountryPlan | null {
+  return countries.find((country) => !planChanged(plan, country.plan)) ?? null;
+}
+
+/**
+ * The plan part of the create-organisation form: the country picked (a table code, ANOTHER_COUNTRY, or
+ * empty while there is none), the plan form, and whether the operator has made it theirs. Until they have,
+ * the country follows the time zone; once they pick a country or type in a field, it no longer does.
+ */
+export interface CreatePlan {
+  country: string;
+  form: PlanForm;
+  chosen: boolean;
+}
+
+/** The form's country after the zone the organisation is in, while the operator has not chosen one. */
+function suggested(countries: CountryPlan[], zone: string): CreatePlan {
+  const country = countryForZone(countries, zone);
+  return { country: country?.code ?? "", form: planForm(country?.plan ?? NO_PLAN), chosen: false };
+}
+
+/** The form as it opens, on the zone the organisation starts in. */
+export function createPlan(countries: CountryPlan[], zone: string): CreatePlan {
+  return suggested(countries, zone);
+}
+
+/** The form after the operator picks a time zone. */
+export function pickZone(state: CreatePlan, countries: CountryPlan[], zone: string): CreatePlan {
+  return state.chosen ? state : suggested(countries, zone);
+}
+
+/** The form after the operator picks a country: one from the table fills the whole plan; another country
+ *  keeps what is there, to be typed over. */
+export function pickCountry(state: CreatePlan, countries: CountryPlan[], code: string): CreatePlan {
+  const country = countries.find((candidate) => candidate.code === code);
+  return { country: code, form: country ? planForm(country.plan) : state.form, chosen: true };
+}
+
+/** The form after the operator types in one of the plan's fields. */
+export function editPlan(state: CreatePlan, form: PlanForm): CreatePlan {
+  return { ...state, form, chosen: true };
+}
+
+/** Whether the organisation's console warns that it has no dialling plan: to an administrator (or an operator
+ *  acting as one), once the plan has been read and is missing, on every page but the settings page, which
+ *  says so itself beside the fields that fix it. */
+export function warnsOfMissingPlan(role: Role, path: string, plan: NumberPlan | null | undefined): boolean {
+  return role === "admin" && plan === null && !path.startsWith("/settings");
 }

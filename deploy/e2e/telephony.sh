@@ -879,7 +879,7 @@ done
 operator_call POST /operator/setup "$(jq -cn --arg code "$code" '{code: $code, operator:
   {name: "Robin Hale", email: "operator@example.com", password: "correct horse battery staple"}}')" >/dev/null
 organisation="$(operator_call POST /operator/organisations \
-  '{"name": "Example Office", "time_zone": "Europe/Amsterdam"}' | jq -r .id)"
+  '{"name": "Example Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
 operator_call POST "/operator/organisations/$organisation/hostnames" '{"hostname": "office.test"}' >/dev/null
 link="$(operator_call POST "/operator/organisations/$organisation/invite" \
   '{"email": "admin@example.com"}' | jq -r .link)"
@@ -2250,7 +2250,7 @@ operator_call GET /operator/voice-bot | jq -e '.default_flow_for_new_organisatio
 fresh_cookies="$work/fresh-cookies"
 fresh_call() { request fresh.test "$fresh_cookies" "$@"; }
 fresh="$(operator_call POST /operator/organisations \
-  '{"name": "Fresh Office", "time_zone": "Europe/Amsterdam"}' | jq -r .id)"
+  '{"name": "Fresh Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
 [ -n "$fresh" ] && [ "$fresh" != null ] || fail "the second organisation was not created"
 operator_call POST "/operator/organisations/$fresh/hostnames" '{"hostname": "fresh.test"}' >/dev/null
 link="$(operator_call POST "/operator/organisations/$fresh/invite" '{"email": "fresh@example.com"}' |
@@ -6872,7 +6872,7 @@ token_call() {
   fi
   curl "${arguments[@]}" "http://pbx.test:$port/api/v1$path"
 }
-created="$(token_call POST /operator/organisations '{"name": "Token Branch", "time_zone": "Europe/Amsterdam"}')"
+created="$(token_call POST /operator/organisations '{"name": "Token Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}')"
 [ "$(tail -n 1 <<<"$created")" = 201 ] || fail "the token could not create an organisation: $created"
 token_branch_id="$(head -n -1 <<<"$created" | jq -r .id)"
 # A link into an organisation opens on its first hostname, so it gets one, from the token too.
@@ -6898,7 +6898,7 @@ operator_call GET '/operator/audit?limit=50' |
 step "an organisation provisioned by reference is created once with its hostname, SIP domain and invite, then answered unchanged"
 provision_ref="E2E-PROVISION-$run"
 provision_path="/operator/organisations/by-ref/$(uri_encoded "$provision_ref")"
-provision_body='{"name": "Provisioned Branch", "time_zone": "Europe/Amsterdam", "hostname": "provisioned.test",
+provision_body='{"name": "Provisioned Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}, "hostname": "provisioned.test",
   "sip_domain": "provisioned.test", "invite": {"email": "provisioned@example.com", "locale": "nl"}}'
 first="$(token_call PUT "$provision_path" "$provision_body")"
 [ "$(tail -n 1 <<<"$first")" = 201 ] || fail "provisioning by reference did not create the organisation: $first"
