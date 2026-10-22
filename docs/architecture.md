@@ -1341,6 +1341,18 @@ and its own hostnames.
   a plan whose emergency numbers include an existing extension is refused naming the extension. Both checks
   run with the organisation's row locked, so a plan change and an extension created at the same moment cannot
   pass each other. Feature codes cannot collide: they start with `*` or `#`.
+- **An organisation's own emergency number goes out before any claim.** For a call from a registered phone,
+  an IMS line (originating) or a Teams user, a dialled number whose digits (a leading `+` ignored) are one of
+  the **caller's own** organisation's `emergency_numbers` is sent to that organisation's published outbound
+  flow straight after the feature codes, before `flows::live_for_number` and before its own extensions
+  (`DatabaseResolver::emergency_call_out`). A number a flow claims is matched for every organisation's
+  callers, so this is what stops a claim on 112 anywhere, including one published before publishing refused
+  it, from taking another organisation's emergency calls. With no plan, a number the plan does not list, or
+  no published outbound flow, the call routes as before (the last is logged as a warning). Publishing also
+  refuses, as `emergency_number_claimed`, an inbound number that is 112, 911 or one of the organisation's
+  own emergency numbers, and a block holding one of the latter; other countries' short numbers (100, 101,
+  110) stay claimable, since they are ordinary numbers for an organisation whose plan does not list them.
+  A version already live with such a claim keeps it, but cannot be made live again.
 - **Provisioning by reference.** `PUT /api/v1/operator/organisations/by-ref/{external_ref}` makes sure an
   organisation with that reference exists: it creates one (201) unless an organisation has it already, and
   then answers that organisation as it is (200) without reading the body any further than to check it. It

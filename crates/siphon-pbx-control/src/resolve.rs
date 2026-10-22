@@ -962,6 +962,16 @@ impl DatabaseResolver {
                 Some(extension),
             ));
         }
+        if let Some((flow_id, published)) = self.emergency_call_out(&tenant, number).await? {
+            return Ok(live(
+                Some(flow_id),
+                published.version,
+                published.document,
+                directory,
+                tenant,
+                Some(extension),
+            ));
+        }
         if let Some(claimed) = flows::live_for_number(&self.database, number).await? {
             let (directory, caller_extension) = if claimed.tenant == tenant {
                 (directory, Some(extension))
@@ -1135,6 +1145,15 @@ impl DatabaseResolver {
                 {
                     return Ok(live(None, 0, feature_code_flow(&dialled), directory));
                 }
+                if let Some((flow_id, published)) = self.emergency_call_out(&tenant, number).await?
+                {
+                    return Ok(live(
+                        Some(flow_id),
+                        published.version,
+                        published.document,
+                        directory,
+                    ));
+                }
                 if let Some(claimed) = flows::live_for_number(&self.database, number).await? {
                     let directory = if claimed.tenant == tenant {
                         directory
@@ -1205,6 +1224,61 @@ impl DatabaseResolver {
                 }
             }
         }
+    }
+
+    /// The calling organisation's published outbound flow, when `number` is one of its plan's emergency
+    /// numbers: where a call of one of its own callers to the emergency services goes, **before** any flow
+    /// claim and before its own extensions are looked at.
+    ///
+    /// Why first: a number a flow claims is matched for every organisation's phones (a number leads to one
+    /// flow on the whole system), so a claim on 112 anywhere, including one published before publishing
+    /// refused it, would otherwise take this organisation's emergency calls; and an extension numbered like
+    /// one would ring a desk. Sent out, the call reaches the outbound flow, whose Destination block reads
+    /// the same plan and takes its `emergency` port.
+    ///
+    /// `None`, and the call routes exactly as it did before this existed, when the organisation has no
+    /// plan (one created before plans were required: nothing says which numbers are emergency numbers), when
+    /// the number is not one of the plan's, or when it has no published outbound flow (nothing here can
+    /// place the call at all, so a claim or an extension is no worse than the refusal the caller would
+    /// otherwise get; it is logged as a warning, because an organisation in that state cannot reach the
+    /// emergency services from its phones).
+    async fn emergency_call_out(
+        &self,
+        tenant: &TenantId,
+        number: &str,
+    ) -> Result<Option<(FlowId, flows::LiveFlow)>, siphon_pbx_core::Error> {
+        let Some(plan) = organisation::dialling_plan(&self.database, tenant).await? else {
+            return Ok(None);
+        };
+        if !dials_an_emergency_number(&plan, number) {
+            return Ok(None);
+        }
+        let Some(flow_id) = organisation::outbound_flow(&self.database, tenant).await? else {
+            tracing::warn!(
+                organisation = %tenant,
+                number,
+                "one of the organisation's callers dialled an emergency number, and it has no outbound \
+                 flow to place the call through"
+            );
+            return Ok(None);
+        };
+        let Some(published) = flows::live_by_id(&self.database, tenant, &flow_id).await? else {
+            tracing::warn!(
+                organisation = %tenant,
+                number,
+                flow = flow_id.as_str(),
+                "one of the organisation's callers dialled an emergency number, and its outbound flow has \
+                 never been published"
+            );
+            return Ok(None);
+        };
+        tracing::info!(
+            organisation = %tenant,
+            number,
+            "an emergency number dialled by one of the organisation's own callers goes out through its \
+             outbound flow, whatever else claims it"
+        );
+        Ok(Some((flow_id, published)))
     }
 
     /// Who a source is, for a call nothing can route, once the registrar has already said no binding
@@ -1348,6 +1422,25 @@ impl DatabaseResolver {
                 flow_id: None,
                 version: 0,
                 flow: Arc::new(flow),
+                directory: Arc::new(directory),
+                caller: CallerOrigin::RegisteredPhone,
+                caller_extension: Some(extension.clone()),
+                ims: None,
+                teams: None,
+            });
+        }
+        // An emergency number of the calling phone's own organisation, before any claim: see
+        // `emergency_call_out`. Only for a registered phone, since only its organisation's plan says what
+        // the number means; a carrier delivering 112 to us is a call coming in, not one going out.
+        if let Some((tenant, extension)) = &caller
+            && let Some((flow_id, published)) = self.emergency_call_out(tenant, number).await?
+        {
+            let directory = directory::load(&self.database, tenant, now).await?;
+            return Ok(Resolution::Live {
+                tenant: tenant.clone(),
+                flow_id: Some(flow_id),
+                version: published.version,
+                flow: Arc::new(published.document),
                 directory: Arc::new(directory),
                 caller: CallerOrigin::RegisteredPhone,
                 caller_extension: Some(extension.clone()),
@@ -1786,6 +1879,16 @@ impl FlowResolver for DatabaseResolver {
 /// A phone of another organisation can dial a number this one's flow claims. It is a registered phone all
 /// the same, but its extension is a number in *its* organisation, and recording it here would make the call
 /// look placed by whoever holds that number in this one.
+/// Whether `number`, as dialled, is one of `plan`'s emergency numbers. Compared on digits: a leading `+`
+/// is ignored, so `+112` counts as `112` does, because the claim lookup matches a `+` spelling to a
+/// bare claim and the safer reading is the one that sends the call out.
+fn dials_an_emergency_number(plan: &siphon_pbx_flow::numbers::NumberPlan, number: &str) -> bool {
+    let digits = number.strip_prefix('+').unwrap_or(number);
+    plan.emergency_numbers
+        .iter()
+        .any(|emergency| emergency == digits)
+}
+
 fn own_extension(
     caller: Option<&(TenantId, ExtensionId)>,
     tenant: &TenantId,
@@ -2267,6 +2370,17 @@ mod tests {
             international_prefix: "00".to_owned(),
             emergency_numbers: vec!["112".to_owned()],
             premium_prefixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_emergency_number_is_one_of_the_plans_compared_on_digits() {
+        let plan = plan();
+        assert!(dials_an_emergency_number(&plan, "112"));
+        assert!(dials_an_emergency_number(&plan, "+112"));
+        // The control: numbers the plan does not name, including another country's emergency number.
+        for number in ["911", "110", "1120", "0112", "", "+15550100"] {
+            assert!(!dials_an_emergency_number(&plan, number), "{number}");
         }
     }
 

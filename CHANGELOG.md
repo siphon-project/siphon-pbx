@@ -589,7 +589,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   untouched until it finds a real echo, which makes the `engine_turns` and `bot_turns` presets usable
   again on those lines. It also takes the webpki, webpki-roots and tokio advisory fixes on the
   engine's own TLS paths.
-
+- **A caller's own emergency number always goes out through its organisation's outbound flow.** A number a
+  flow claims is matched for every organisation's callers before their extensions and outbound flow, so a
+  flow claiming 112 took every organisation's emergency calls. A registered phone, an IMS line or a Teams user
+  dialling one of its own organisation's plan's emergency numbers now reaches that organisation's outbound
+  flow first, whatever claims the number, including a claim already live. Publishing also refuses a flow
+  claiming 112, 911 or one of the organisation's own emergency numbers (`emergency_number_claimed`).
 - **rustls-webpki is 0.103.16**, which fixes RUSTSEC-2026-0382 (distrusted intermediates); it matters now
   that a database certificate is verified. A lockfile-only patch bump.
 - **siphon-sip no longer warns at start that the internal TLS certificate lacks the address it

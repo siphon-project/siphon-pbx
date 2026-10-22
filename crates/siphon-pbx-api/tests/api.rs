@@ -23489,3 +23489,57 @@ async fn an_organisation_cannot_read_or_change_the_deployments_address_rules() {
     assert_eq!(caddy.loads().len(), 1);
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn publishing_a_flow_that_claims_an_emergency_number_is_refused_with_the_reason() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    // 112 and 911, refused for everyone; 101, an ordinary number for this organisation; and the control.
+    for (number, expected) in [
+        ("112", "refused"),
+        ("911", "refused"),
+        ("101", "published"),
+        ("+15550100", "published"),
+    ] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/flows",
+                json!({ "name": format!("Line {number}") }),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        let id = created.body["id"].as_str().expect("id").to_owned();
+        let mut flow = closed_line();
+        flow["name"] = json!(format!("Line {number}"));
+        flow["nodes"][0]["block"]["numbers"] = json!([number]);
+        let saved = office
+            .json(
+                "PUT",
+                &format!("/api/v1/flows/{id}/draft"),
+                json!({ "revision": 1, "flow": flow }),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        // The draft already says so, which is what the editor shows.
+        let claimed = saved.body["validation"]["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .any(|issue| issue["code"] == "emergency_number_claimed");
+        assert_eq!(claimed, expected == "refused", "{number}: {}", saved.body);
+        let published = office
+            .json(
+                "POST",
+                &format!("/api/v1/flows/{id}/publish"),
+                json!({ "revision": 2 }),
+            )
+            .await;
+        assert_eq!(
+            published.body["result"], expected,
+            "{number}: {}",
+            published.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}

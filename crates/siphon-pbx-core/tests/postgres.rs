@@ -29248,6 +29248,116 @@ async fn the_database_refuses_a_rate_limit_below_the_floor_and_takes_the_floor()
     test.finish().await.expect("cleanup");
 }
 
+/// Create and draft a flow of `tenant` claiming `numbers`, then try to publish it.
+async fn try_claiming(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    by: Actor<'_>,
+    name: &str,
+    numbers: &[&str],
+) -> (FlowId, PublishOutcome) {
+    let database = &test.database;
+    let seen = directory::load(database, tenant, now())
+        .await
+        .expect("directory");
+    let created = flows::create(database, by, tenant, name, FlowDirection::Inbound)
+        .await
+        .expect("flow");
+    let id = created.summary.id.clone();
+    let claim = Inbound {
+        numbers: numbers.iter().map(|number| (*number).to_owned()).collect(),
+        ..Inbound::default()
+    };
+    flows::save_draft(database, tenant, &id, 1, &claiming_flow(name, claim))
+        .await
+        .expect("save");
+    let outcome = flows::publish(database, by, tenant, &id, 2, &seen)
+        .await
+        .expect("publish answered");
+    (id, outcome)
+}
+
+fn refused_for_an_emergency_number(outcome: &PublishOutcome) -> bool {
+    use siphon_pbx_flow::validate::IssueCode;
+    match outcome {
+        PublishOutcome::Refused { validation } => {
+            validation
+                .with_code(IssueCode::EmergencyNumberClaimed)
+                .count()
+                == 1
+        }
+        PublishOutcome::Published { .. } => false,
+    }
+}
+
+#[tokio::test]
+async fn a_flow_cannot_be_published_claiming_112_911_or_its_own_plans_emergency_number() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // 112 and 911 are refused for everyone: 911 is not this organisation's emergency number (its plan names
+    // 112), and still no flow may claim it.
+    for number in ["112", "911"] {
+        let (_, outcome) =
+            try_claiming(&test, &tenant, by, &format!("Line {number}"), &[number]).await;
+        assert!(refused_for_an_emergency_number(&outcome), "{number}");
+        assert!(
+            flows::live_for_number(database, number)
+                .await
+                .expect("look up")
+                .is_none(),
+            "{number}"
+        );
+    }
+
+    // A number only the organisation's own plan names.
+    organisation::set_dialling_plan(
+        database,
+        by,
+        &tenant,
+        &NumberPlan {
+            emergency_numbers: vec!["112".to_owned(), "1414".to_owned()],
+            ..a_plan()
+        },
+    )
+    .await
+    .expect("plan");
+    let (_, outcome) = try_claiming(&test, &tenant, by, "Own plan", &["1414"]).await;
+    assert!(refused_for_an_emergency_number(&outcome));
+
+    // Another country's short emergency number is an ordinary number for an organisation whose plan does
+    // not list it: 101 is claimed and reached.
+    let (short, outcome) = try_claiming(&test, &tenant, by, "Short line", &["101"]).await;
+    assert!(
+        matches!(outcome, PublishOutcome::Published { .. }),
+        "101 was refused"
+    );
+    assert_eq!(
+        flows::live_for_number(database, "101")
+            .await
+            .expect("look up")
+            .map(|live| live.flow_id),
+        Some(short)
+    );
+
+    // The control: the same flow claiming an ordinary number is published and reached.
+    let (ordinary, outcome) = try_claiming(&test, &tenant, by, "Main line", &["+15550100"]).await;
+    assert!(
+        matches!(outcome, PublishOutcome::Published { .. }),
+        "an ordinary number was refused"
+    );
+    assert_eq!(
+        flows::live_for_number(database, "15550100")
+            .await
+            .expect("look up")
+            .map(|live| live.flow_id),
+        Some(ordinary)
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_proxy_started_before_the_rate_limit_table_exists_still_renders_the_lists() {
     use siphon_pbx_core::proxy_rules;
@@ -29287,5 +29397,67 @@ async fn a_proxy_started_before_the_rate_limit_table_exists_still_renders_the_li
             .expect("rules"),
         lists
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_version_published_claiming_an_emergency_number_before_the_rule_keeps_routing_and_cannot_be_made_live_again()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let (id, outcome) = try_claiming(&test, &tenant, by, "Older release", &["4711"]).await;
+    assert!(matches!(outcome, PublishOutcome::Published { .. }));
+    // Rewritten the way an earlier release would have published it: claiming 112, which nothing refused then.
+    let document = serde_json::to_string(&claiming_flow(
+        "Older release",
+        Inbound {
+            numbers: vec!["112".to_owned()],
+            ..Inbound::default()
+        },
+    ))
+    .expect("json");
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE flow_versions SET document = $2::text::jsonb WHERE flow_id = $1::text::uuid",
+            &[&id.as_str(), &document],
+        )
+        .await
+        .expect("rewrite the version");
+    connection
+        .execute(
+            "UPDATE flow_numbers SET number = '112' WHERE flow_id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await
+        .expect("rewrite the claim");
+    drop(connection);
+
+    // A published version is immutable and the lookup does not validate, so the claim keeps routing.
+    assert_eq!(
+        flows::live_for_number(database, "112")
+            .await
+            .expect("look up")
+            .map(|live| live.flow_id),
+        Some(id.clone())
+    );
+    // But it cannot be made live again: making a version live validates it as publishing does.
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    match flows::make_live(database, by, &tenant, &id, 1, &seen)
+        .await
+        .expect("answered")
+    {
+        Err(validation) => assert_eq!(
+            validation
+                .with_code(siphon_pbx_flow::validate::IssueCode::EmergencyNumberClaimed)
+                .count(),
+            1
+        ),
+        Ok(_) => panic!("a version claiming 112 was made live"),
+    }
     test.finish().await.expect("cleanup");
 }

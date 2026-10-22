@@ -85,6 +85,10 @@ pub enum IssueCode {
     InstantCycle,
     NoNumbers,
     InvalidNumber,
+    /// An inbound number, or a block of numbers, that is an emergency number. A number a flow claims is
+    /// matched before an organisation's phones reach their outbound flow, for every organisation, so the
+    /// claim would take emergency calls.
+    EmergencyNumberClaimed,
     InvalidRange,
     OverlappingRanges,
     UnknownSchedule,
@@ -717,7 +721,7 @@ fn check_block(
 ) {
     let here = Some(node);
     match block {
-        Block::Inbound(inbound) => check_inbound(node, inbound, validation),
+        Block::Inbound(inbound) => check_inbound(node, inbound, directory, validation),
         Block::TimeSchedule(block) => {
             if directory.schedule(&block.schedule).is_none() {
                 validation.error(
@@ -1083,8 +1087,71 @@ fn check_block(
 /// Two blocks of one flow overlapping is refused here rather than left to the database, because the
 /// author is looking at both of them: the database refuses an overlap with *another* flow's block, which
 /// is the collision only it can see.
-fn check_inbound(node: &NodeId, inbound: &Inbound, validation: &mut Validation) {
+///
+/// **No claim may be an emergency number of the organisation's own plan, nor 112 or 911.** The protection
+/// for a caller is in the resolver, which sends a caller's own emergency number to its organisation's
+/// outbound flow before any claim is looked at; this refusal is what keeps an organisation from publishing
+/// a claim its own people could never reach, and keeps the two universal numbers out of the claims table
+/// altogether, since a claim is matched for every organisation's callers. Other countries' short numbers
+/// (100, 101, 110 and the like) stay claimable: they are ordinary numbers for an organisation whose plan
+/// does not list them. Compared on digits, so `+112` is refused as `112` is. A block holds only numbers of
+/// 7 to 15 digits, which neither universal number is, but an organisation's own plan may name a longer one.
+/// The emergency numbers no flow may claim whatever the organisation's plan says: 112 is the European and
+/// GSM number, answered on mobile networks nearly everywhere, and 911 the North American one.
+pub const UNIVERSAL_EMERGENCY_NUMBERS: [&str; 2] = ["112", "911"];
+
+fn check_inbound(
+    node: &NodeId,
+    inbound: &Inbound,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
     let here = Some(node);
+    let own = directory
+        .number_plan()
+        .map(|plan| plan.emergency_numbers.as_slice())
+        .unwrap_or_default();
+    let emergency: Vec<&str> = UNIVERSAL_EMERGENCY_NUMBERS
+        .into_iter()
+        .chain(own.iter().map(String::as_str))
+        .collect();
+    for number in &inbound.numbers {
+        let digits = number.strip_prefix('+').unwrap_or(number);
+        if emergency.contains(&digits) {
+            validation.error(
+                IssueCode::EmergencyNumberClaimed,
+                here,
+                None,
+                format!(
+                    "{number} is an emergency number, which a flow cannot claim: the organisation's own \
+                     callers' emergency calls go out through its outbound flow, and 112 and 911 are \
+                     emergency numbers for everyone"
+                ),
+            );
+        }
+    }
+    for range in &inbound.ranges {
+        let Ok((first, last)) = range.bounds() else {
+            continue;
+        };
+        if let Some(number) = emergency.iter().find(|number| {
+            NumericNumber::parse(number).is_some_and(|value| {
+                value.digit_count == first.digit_count
+                    && first.value <= value.value
+                    && value.value <= last.value
+            })
+        }) {
+            validation.error(
+                IssueCode::EmergencyNumberClaimed,
+                here,
+                None,
+                format!(
+                    "the block {}-{} holds the emergency number {number}, which a flow cannot claim",
+                    range.from, range.to
+                ),
+            );
+        }
+    }
     if inbound.numbers.is_empty() && inbound.ranges.is_empty() && !inbound.catch_all {
         validation.error(
             IssueCode::NoNumbers,
@@ -2012,6 +2079,118 @@ mod tests {
                 codes(&validate(&flow, &directory())),
                 vec![IssueCode::InvalidRange],
                 "{reason}"
+            );
+        }
+    }
+
+    /// A Dutch organisation's plan: 112 is its emergency number, and 911 is not.
+    fn dutch_plan() -> crate::numbers::NumberPlan {
+        crate::numbers::NumberPlan {
+            country_code: "31".to_owned(),
+            national_prefix: "0".to_owned(),
+            international_prefix: "00".to_owned(),
+            emergency_numbers: vec!["112".to_owned()],
+            premium_prefixes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_flow_may_not_claim_112_911_or_an_emergency_number_of_its_own_plan() {
+        // 112 and 911 are refused whatever the plan says: 911 for a Dutch organisation, and both for one
+        // with no plan at all.
+        let own_plan = |plan: crate::numbers::NumberPlan| directory().with_number_plan(plan);
+        for number in ["112", "911"] {
+            let flow = claiming(Inbound {
+                numbers: vec![number.to_owned()],
+                ..Inbound::default()
+            });
+            assert_eq!(
+                codes(&validate(&flow, &directory())),
+                vec![IssueCode::EmergencyNumberClaimed],
+                "{number} with no plan"
+            );
+        }
+        for (number, plan) in [
+            ("112", dutch_plan()),
+            ("911", dutch_plan()),
+            // The digits decide, not the spelling: a `+` in front changes nothing.
+            ("+911", dutch_plan()),
+            // A number only the organisation's own plan names as an emergency number.
+            (
+                "1414",
+                crate::numbers::NumberPlan {
+                    emergency_numbers: vec!["112".to_owned(), "1414".to_owned()],
+                    ..dutch_plan()
+                },
+            ),
+        ] {
+            let flow = claiming(Inbound {
+                numbers: vec![number.to_owned()],
+                ..Inbound::default()
+            });
+            let validation = validate(&flow, &own_plan(plan));
+            assert_eq!(
+                codes(&validation),
+                vec![IssueCode::EmergencyNumberClaimed],
+                "{number}"
+            );
+            assert!(!validation.is_publishable(), "{number}");
+        }
+
+        // The control: the same flow claiming an ordinary number publishes, and so do 1414 and another
+        // country's short emergency numbers (101, 110, 000) for an organisation whose plan does not name them.
+        for number in ["+15550100", "1414", "4711", "101", "110", "000"] {
+            let flow = claiming(Inbound {
+                numbers: vec![number.to_owned()],
+                ..Inbound::default()
+            });
+            let validation = validate(&flow, &own_plan(dutch_plan()));
+            assert!(
+                validation.is_publishable(),
+                "{number}: {:?}",
+                validation.issues
+            );
+            assert!(
+                codes(&validation).is_empty(),
+                "{number}: {:?}",
+                validation.issues
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_of_numbers_may_not_hold_an_emergency_number_of_its_own_plan() {
+        // No country's emergency number is long enough to be inside a block (7 to 15 digits), but an
+        // organisation's own plan may name a longer one.
+        let plan = crate::numbers::NumberPlan {
+            emergency_numbers: vec!["112".to_owned(), "15550145".to_owned()],
+            ..dutch_plan()
+        };
+        let flow = claiming(Inbound {
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        });
+        assert_eq!(
+            codes(&validate(
+                &flow,
+                &directory().with_number_plan(plan.clone())
+            )),
+            vec![IssueCode::EmergencyNumberClaimed]
+        );
+        // The control: the block beside it, which holds no emergency number, publishes.
+        let beside = claiming(Inbound {
+            ranges: vec![block_of("+15550150", "+15550159")],
+            ..Inbound::default()
+        });
+        assert!(codes(&validate(&beside, &directory().with_number_plan(plan))).is_empty());
+    }
+
+    #[test]
+    fn neither_universal_emergency_number_can_be_inside_a_block() {
+        for number in UNIVERSAL_EMERGENCY_NUMBERS {
+            assert!(
+                crate::model::NumericNumber::parse(number).is_none(),
+                "{number} reads as a number a block could hold"
             );
         }
     }

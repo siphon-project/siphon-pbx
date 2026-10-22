@@ -648,6 +648,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // none and the administrator claims them in the editor.
         | IssueCode::NoNumbers
         | IssueCode::InvalidNumber
+        // Which numbers are emergency numbers is partly the organisation's own plan.
+        | IssueCode::EmergencyNumberClaimed
         | IssueCode::InvalidRange
         // Whether a block of numbers overlaps another flow's needs every other flow of the
         // organisation, which no amount of the flow language supplies.
@@ -1521,6 +1523,7 @@ mod tests {
             IssueCode::AmbiguousVoiceBot,
             IssueCode::NoNumbers,
             IssueCode::InvalidNumber,
+            IssueCode::EmergencyNumberClaimed,
             IssueCode::InvalidRange,
             IssueCode::OverlappingRanges,
         ] {

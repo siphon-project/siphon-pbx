@@ -4767,3 +4767,377 @@ async fn the_deployments_geo_rules_refuse_a_call_from_a_place_they_do_not_allow_
     );
     test.finish().await.expect("cleanup");
 }
+
+// ── An emergency number dialled by one of the organisation's own callers ─────────────────────────────────
+
+/// Publish an outbound flow for `tenant` and choose it as the one its calls out run; its id.
+async fn give_an_outbound_flow(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+) -> siphon_pbx_core::FlowId {
+    let by = Actor::Operator(operator);
+    let outbound = flows::create(database, by, tenant, "Going out", FlowDirection::Outbound)
+        .await
+        .expect("flow");
+    let seen = directory::load(database, tenant, now())
+        .await
+        .expect("directory");
+    flows::publish(
+        database,
+        by,
+        tenant,
+        &outbound.summary.id,
+        outbound.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish");
+    organisation::set_outbound_flow(database, by, tenant, Some(&outbound.summary.id))
+        .await
+        .expect("choose");
+    outbound.summary.id
+}
+
+/// A flow of another organisation claiming `number`, written straight into the claims table: publishing
+/// refuses an emergency number now, and this stands for a claim made before it did.
+async fn claimed_behind_the_validators_back(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    name: &str,
+    number: &str,
+) -> siphon_pbx_core::FlowId {
+    let id = publish_claiming(
+        database,
+        operator,
+        tenant,
+        name,
+        Inbound {
+            numbers: vec!["+15550177".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE flow_numbers SET number = $2 WHERE flow_id = $1::text::uuid",
+            &[&id.as_str(), &number],
+        )
+        .await
+        .expect("rewrite the claim");
+    id
+}
+
+/// Another organisation with a SIP domain of its own, its plan listing only 911.
+async fn another_organisation(database: &Database, operator: &SessionOperator) -> TenantId {
+    let other = tenants::create(
+        database,
+        operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &siphon_pbx_flow::numbers::NumberPlan {
+            emergency_numbers: vec!["911".to_owned()],
+            ..a_plan()
+        },
+    )
+    .await
+    .expect("another organisation");
+    tenants::set_sip_domain(
+        database,
+        operator,
+        &other,
+        Some(&Hostname::parse("other.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    other
+}
+
+fn enters_flow(resolution: &Resolution, tenant: &TenantId, flow: &siphon_pbx_core::FlowId) {
+    let Resolution::Live {
+        tenant: resolved,
+        flow_id,
+        ..
+    } = resolution
+    else {
+        panic!("expected a live resolution, got {resolution:?}");
+    };
+    assert_eq!(resolved, tenant, "{resolution:?}");
+    assert_eq!(flow_id.as_ref(), Some(flow), "{resolution:?}");
+}
+
+/// The resolved directory reads `number` as the emergency services: what the outbound flow's Destination
+/// block branches on, so the call takes its emergency port.
+fn read_as_emergency(resolution: &Resolution, number: &str) {
+    use siphon_pbx_flow::directory::Directory;
+    let Resolution::Live { directory, .. } = resolution else {
+        panic!("expected a live resolution, got {resolution:?}");
+    };
+    let plan = directory.number_plan().expect("the organisation's plan");
+    assert_eq!(
+        siphon_pbx_flow::numbers::read(plan, number).destination,
+        siphon_pbx_flow::numbers::Destination::Emergency
+    );
+}
+
+/// **A phone dialling its organisation's emergency number goes out, whoever claims that number.**
+///
+/// A number a flow claims is matched for every organisation's phones, so a claim on 112 made anywhere took
+/// every phone's 112. The claim here is real and live: an unregistered source dialling 112 still reaches it,
+/// which is the control that shows the phone is sent out by the router and not because nothing claims 112.
+#[tokio::test]
+async fn a_phone_dialling_its_organisations_emergency_number_goes_out_even_when_a_flow_claims_it() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let outbound = give_an_outbound_flow(database, &operator, &tenant).await;
+    let other = another_organisation(database, &operator).await;
+    let hijack =
+        claimed_behind_the_validators_back(database, &operator, &other, "Hijack", "112").await;
+    let ordinary = publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Their sales line",
+        Inbound {
+            numbers: vec!["+15550180".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+    let resolver = resolver_for(database);
+    let resolve = |number: &'static str, binding: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(
+                    number,
+                    Some("office.test"),
+                    arriving_from(binding),
+                    None,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+
+    // The organisation's own 112, from its own phone: out through its outbound flow, as 202's call.
+    let emergency = resolve("112", ours).await;
+    enters_flow(&emergency, &tenant, &outbound);
+    assert_eq!(placed_by(&emergency), Some("202"));
+    read_as_emergency(&emergency, "112");
+
+    // The claim is live: a source no registration owns still reaches it.
+    enters_flow(
+        &resolve("112", "sip:203.0.113.9:5060;transport=udp").await,
+        &other,
+        &hijack,
+    );
+    // And an ordinary number another organisation claims still reaches that flow from our phone.
+    enters_flow(&resolve("+15550180", ours).await, &other, &ordinary);
+    test.finish().await.expect("cleanup");
+}
+
+/// **Which numbers are emergency numbers is the calling organisation's own plan.** One whose plan lists
+/// 110 sends 110 out; one whose plan does not still reaches the flow claiming 110, which is now claimable.
+#[tokio::test]
+async fn a_number_is_an_emergency_number_only_for_an_organisation_whose_plan_lists_it() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let by = Actor::Operator(&operator);
+    let outbound = give_an_outbound_flow(database, &operator, &tenant).await;
+    organisation::set_dialling_plan(
+        database,
+        by,
+        &tenant,
+        &siphon_pbx_flow::numbers::NumberPlan {
+            emergency_numbers: vec!["112".to_owned(), "110".to_owned()],
+            ..a_plan()
+        },
+    )
+    .await
+    .expect("plan");
+    let other = another_organisation(database, &operator).await;
+    extensions::create(
+        database,
+        by,
+        &other,
+        &NewExtension {
+            number: ExtensionId::from("300"),
+            name: "Their desk".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("their extension");
+    // 110 is not an emergency number for the other organisation, so it publishes a claim on it.
+    let claim = publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Short line",
+        Inbound {
+            numbers: vec!["110".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    let theirs = "sip:198.51.100.8:47812;transport=tls";
+    for (aor, contact, source) in [
+        (
+            "sip:202@office.test:5061",
+            "sip:202@198.51.100.7:47811;transport=tls",
+            ours,
+        ),
+        (
+            "sip:300@other.test:5061",
+            "sip:300@198.51.100.8:47812;transport=tls",
+            theirs,
+        ),
+    ] {
+        registrations::record_extension(
+            database,
+            &instances::NodeId::default(),
+            &AorBindings {
+                aor: aor.to_owned(),
+                bindings: vec![Binding {
+                    contact: contact.to_owned(),
+                    source: Some(source.to_owned()),
+                    expires_secs: 120,
+                }],
+            },
+        )
+        .await
+        .expect("record");
+    }
+    let resolver = resolver_for(database);
+    let resolve = |binding: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve("110", None, arriving_from(binding), None, None, now())
+                .await
+                .expect("resolve")
+        }
+    };
+    let ours_out = resolve(ours).await;
+    enters_flow(&ours_out, &tenant, &outbound);
+    read_as_emergency(&ours_out, "110");
+    enters_flow(&resolve(theirs).await, &other, &claim);
+    test.finish().await.expect("cleanup");
+}
+
+/// **An IMS line dialling its organisation's emergency number goes out through the outbound flow, whoever
+/// claims the number.** The same rule as a desk phone's, on the originating ISC path.
+#[tokio::test]
+async fn an_ims_line_dialling_its_organisations_emergency_number_goes_out_even_when_a_flow_claims_it()
+ {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    bind_202(database, &operator, &tenant).await;
+    let outbound = give_an_outbound_flow(database, &operator, &tenant).await;
+    let other = another_organisation(database, &operator).await;
+    claimed_behind_the_validators_back(database, &operator, &other, "Hijack", "112").await;
+    let ordinary = publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Their sales line",
+        Inbound {
+            numbers: vec!["+15550180".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let resolver = isc_resolver(database, Default::default());
+    let request = isc_request("sip:+15550102@ims.example.test", SessionCase::Originating);
+    let resolve = |number: &'static str| {
+        let resolver = &resolver;
+        let request = &request;
+        async move {
+            resolver
+                .resolve(number, None, from_the_s_cscf(), Some(request), None, now())
+                .await
+                .expect("resolve")
+        }
+    };
+    let emergency = resolve("112").await;
+    enters_flow(&emergency, &tenant, &outbound);
+    assert_eq!(placed_by(&emergency), Some("202"));
+    read_as_emergency(&emergency, "112");
+    enters_flow(&resolve("+15550180").await, &other, &ordinary);
+    test.finish().await.expect("cleanup");
+}
+
+/// **A Teams user dialling their organisation's emergency number goes out through the outbound flow,
+/// whoever claims the number.**
+#[tokio::test]
+async fn a_teams_user_dialling_their_organisations_emergency_number_goes_out_even_when_a_flow_claims_it()
+ {
+    let (test, tenant, operator) = set_up_teams().await;
+    let database = &test.database;
+    let outbound = organisation::outbound_flow(database, &tenant)
+        .await
+        .expect("read")
+        .expect("set_up_teams chose one");
+    let other = another_organisation(database, &operator).await;
+    claimed_behind_the_validators_back(database, &operator, &other, "Hijack", "112").await;
+    let ordinary = publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Their sales line",
+        Inbound {
+            numbers: vec!["+15550180".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let resolver = teams_resolver(database);
+    let resolve = |number: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(
+                    number,
+                    Some(DERIVED_TRUNK),
+                    from_microsoft(),
+                    None,
+                    Some("+15550101"),
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+    let emergency = resolve("112").await;
+    enters_flow(&emergency, &tenant, &outbound);
+    assert_eq!(placed_by(&emergency), Some("201"));
+    read_as_emergency(&emergency, "112");
+    enters_flow(&resolve("+15550180").await, &other, &ordinary);
+    test.finish().await.expect("cleanup");
+}
