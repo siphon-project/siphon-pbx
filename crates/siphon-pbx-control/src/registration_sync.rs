@@ -443,6 +443,16 @@ fn aor_bindings(aor: &str, contacts: &[RegistrationContact]) -> AorBindings {
 /// it in; a whole-state reply has none, so its state is read from what siphon-sip says it is now.
 fn trunk_report(registration: &OutboundRegistration, event: Option<&str>) -> TrunkReport {
     let current = registration.state.as_deref();
+    // A state a later siphon-sip added would otherwise read as an attempt in flight and store nothing,
+    // leaving the trunk showing whatever it last was. Say so, so the gap is seen rather than inferred.
+    if let Some(state) = current.filter(|state| !TrunkState::is_known_state(state)) {
+        tracing::warn!(
+            aor = registration.aor,
+            state,
+            "siphon-sip reported an outbound registration state this release does not know; the trunk \
+             keeps the state stored before it"
+        );
+    }
     TrunkReport {
         aor: registration.aor.clone(),
         state: match event {
@@ -854,6 +864,47 @@ mod tests {
         sync.apply(registrant(5, "snapshot", Some("registered")))
             .await;
         assert_eq!(state(), Some(Some(TrunkState::Registered)));
+    }
+
+    #[tokio::test]
+    async fn a_trunk_that_loses_its_address_stops_reading_as_registered() {
+        // siphon-sip 1.15.2's `awaiting_address`, reported both ways it can arrive: as the change an entry
+        // makes when it loses its address, and as the state a whole-state read finds it in.
+        let rail = Arc::new(FakeRail::default());
+        for _ in 0..2 {
+            rail.phones
+                .lock()
+                .expect("replies")
+                .push(registrations(500, &[]));
+        }
+        rail.trunks
+            .lock()
+            .expect("replies")
+            .push(Some(outbound(3, "registered")));
+        rail.trunks
+            .lock()
+            .expect("replies")
+            .push(Some(outbound(9, "awaiting_address")));
+        let store = Arc::new(FakeStore::default());
+        let mut sync = sync(&rail, &store);
+        let state = || {
+            store
+                .trunks
+                .lock()
+                .expect("trunks")
+                .get("sip:office@carrier.example.test")
+                .copied()
+        };
+        sync.read_all().await;
+        assert_eq!(state(), Some(Some(TrunkState::Registered)), "the control");
+        sync.apply(registrant(4, "awaiting_address", Some("awaiting_address")))
+            .await;
+        assert_eq!(state(), Some(Some(TrunkState::Deregistered)));
+        sync.apply(registrant(5, "registered", Some("registered")))
+            .await;
+        assert_eq!(state(), Some(Some(TrunkState::Registered)));
+        sync.read_all().await;
+        assert_eq!(state(), Some(Some(TrunkState::Deregistered)));
     }
 
     #[test]

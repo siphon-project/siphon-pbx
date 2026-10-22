@@ -778,6 +778,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   plan still replaces it, and an organisation created before plans were required can still be given one. The
   Remove button is gone from the Dialling panel in Settings. A plan that could be cleared after creation would
   bring back the outbound failures that requiring it at creation fixed.
+- **siphon-sip 1.15.3.** Trunk registrations now wait out a provisional answer to a REGISTER rather than
+  failing on it, and a re-registration is reported as `refreshed` (read as registered, as before). A trunk
+  whose outbound registration reports the `awaiting_address` state added in 1.15.2 reads as not
+  registered rather than keeping what it showed before, and a state this release does not know is logged
+  instead of passing unnoticed. No trunk siphon-pbx renders asks for an address of its own, so neither is
+  a path in use today.
 - **An organisation is created with its dialling plan, which is now required.** An organisation created
   without one could not tell a number at home from one abroad, so a Divert or a call out to an E.164 number
   failed every call until somebody found the setting. `POST /api/v1/operator/organisations` and

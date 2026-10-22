@@ -80,7 +80,9 @@ impl TrunkState {
         match event {
             "registered" | "refreshed" => Some(Self::Registered),
             "failed" => Some(Self::Failed),
-            "deregistered" => Some(Self::Deregistered),
+            // An entry that needs an address of its own and has none (siphon-sip 1.15.2) is not
+            // registered and will not be until it is given one; see `from_state`.
+            "deregistered" | "awaiting_address" => Some(Self::Deregistered),
             "snapshot" => state.and_then(Self::from_state),
             _ => None,
         }
@@ -89,13 +91,33 @@ impl TrunkState {
     /// The state an outbound registration's current state stands for. `registering` and `challenging`
     /// are an attempt in flight, and an absent state an entry already removed: the change either ends in
     /// is reported as a change of its own, so neither is read as anything now.
+    ///
+    /// `awaiting_address` (siphon-sip 1.15.2) is an entry that must register from an address of its own
+    /// and has none. It is never due, so unlike an attempt in flight nothing will follow it: it reads as
+    /// not registered. No trunk siphon-pbx renders asks for an address of its own, so this is defence
+    /// rather than a path in use, and it is not given a stored state of its own for that reason.
     pub fn from_state(state: &str) -> Option<Self> {
         match state {
             "registered" => Some(Self::Registered),
             "failed" => Some(Self::Failed),
-            "unregistered" => Some(Self::Deregistered),
+            "unregistered" | "awaiting_address" => Some(Self::Deregistered),
             _ => None,
         }
+    }
+
+    /// Whether `state` is one siphon-sip is known to report, settled or not. A state outside this list is
+    /// one a later siphon-sip added, and reading it as an attempt in flight would hide it: the caller says
+    /// so rather than storing nothing in silence.
+    pub fn is_known_state(state: &str) -> bool {
+        matches!(
+            state,
+            "unregistered"
+                | "registering"
+                | "challenging"
+                | "registered"
+                | "failed"
+                | "awaiting_address"
+        )
     }
 
     fn as_str(self) -> &'static str {
@@ -682,6 +704,45 @@ mod tests {
                 None,
                 "{in_flight:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_trunk_waiting_for_an_address_reads_as_not_registered_whether_reported_as_a_change_or_a_state()
+     {
+        // siphon-sip 1.15.2: an entry that must register from an address of its own and has none waits,
+        // never due. That is settled, not an attempt in flight, so it cannot keep what was stored before
+        // (a trunk that lost its address would otherwise go on reading registered).
+        assert_eq!(
+            TrunkState::from_event("awaiting_address", Some("awaiting_address")),
+            Some(TrunkState::Deregistered)
+        );
+        assert_eq!(
+            TrunkState::from_event("snapshot", Some("awaiting_address")),
+            Some(TrunkState::Deregistered)
+        );
+        assert_eq!(
+            TrunkState::from_state("awaiting_address"),
+            Some(TrunkState::Deregistered)
+        );
+        // The positive control: an attempt in flight still reads as nothing to store.
+        assert_eq!(TrunkState::from_state("registering"), None);
+    }
+
+    #[test]
+    fn a_trunk_state_this_release_does_not_know_is_recognised_as_unknown() {
+        for unknown in ["parked", "expired", ""] {
+            assert!(!TrunkState::is_known_state(unknown), "{unknown:?}");
+        }
+        for known in [
+            "unregistered",
+            "registering",
+            "challenging",
+            "registered",
+            "failed",
+            "awaiting_address",
+        ] {
+            assert!(TrunkState::is_known_state(known), "{known:?}");
         }
     }
 }
