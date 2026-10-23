@@ -1177,6 +1177,60 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   states, and the fan-out of events to connected UI sessions.
 - Migrations are numbered SQL files embedded in the binary and applied in a transaction at start.
 
+### The database
+
+siphon-pbx runs on one Postgres server in the compose stack, and on a highly available one (a primary
+and hot standbys, failover by promotion, often a managed service) with nothing but configuration.
+
+**Who sets up the roles.** Two roles belong to the whole server rather than to siphon-pbx's database:
+`siphon_sip_auth`, which may read the `sip_credentials` view and nothing else, and `siphon_sip`, the login
+role siphon-sip's credential backend connects as, a member of it. Making or changing either takes
+`CREATEROLE`. On a single box siphon-pbx's role is the database's superuser and siphon-pbx does all of it
+at every start, as it always has. On a managed Postgres siphon-pbx's role is an ordinary one, so the
+one-shot `siphon-pbx init-database` does it, connected with `SIPHON_PBX_DATABASE_ADMIN_URL` (compose runs
+it before siphon-pbx when the `init-database` profile is active). siphon-pbx tells the two apart from the
+server, not from a setting: it tries what it always did, and when the server refuses for want of
+privilege it checks the roles are in place and carries on, or stops naming `init-database` when they are
+not. It checks the same before migrating, so a missing role is never a bare "permission denied" out of
+migration 8.
+
+| Role | Needs | Granted by |
+|---|---|---|
+| The admin role (`SIPHON_PBX_DATABASE_ADMIN_URL`) | `CREATEROLE`; `GRANT` on siphon-pbx's database and its `public` schema (its owner, or the managed service's administrator) | the deployment |
+| siphon-pbx's role (`SIPHON_PBX_DATABASE_URL`) | `LOGIN`; `CONNECT`, `CREATE`, `TEMPORARY` on the database; `USAGE`, `CREATE` on `public` (Postgres 15 stopped giving every role `CREATE` there). Not `CREATEROLE`, not superuser: it owns what it migrates, which is how it grants `SELECT` on the view | init-database (the role itself is the deployment's to create) |
+| `siphon_sip_auth` | `NOLOGIN`; `CONNECT` on the database, `USAGE` on `public`; `SELECT` on `sip_credentials` | init-database; the `SELECT` by migration 8 |
+| `siphon_sip` | `LOGIN` with the `sip_auth_password` secret; member of `siphon_sip_auth` | init-database |
+
+Where init-database sets the roles up, it also sets `siphon_sip`'s password, so a rotated
+`sip_auth_password` takes effect when it next runs (compose runs it on every `up`), not when siphon-pbx
+restarts. Migration 8 creates `siphon_sip_auth` only when it is missing, so it runs as the ordinary role
+once init-database has made it.
+
+**Failover.** `SIPHON_PBX_DATABASE_URL` names every server and asks for the primary,
+`postgresql://siphon_pbx@db-1:5432,db-2:5432/siphon_pbx?target_session_attrs=read-write`, so every new
+connection finds the primary at connect time. What a failover leaves behind is the connections already
+pooled: to a primary that is gone, or one that is now a standby and refuses every write with SQLSTATE
+25006 while staying open. The pool (`db.rs`) handles both in one place, beneath every query siphon-pbx
+makes:
+
+- a statement refused with 25006 runs again, once, on a fresh connection: the server refused it before it
+  did anything, so nothing can happen twice;
+- a statement that lost its connection runs again only when it is a read (a `SELECT`, `WITH`, `SHOW` or
+  `VALUES` naming nothing that writes or locks). A write that lost its connection may have committed, so
+  it fails, and the request with it;
+- a transaction begins `READ WRITE`, which a standby refuses at once, so a pooled connection to a demoted
+  primary is found before any of the transaction's writes and the transaction begins on a fresh connection
+  instead. A transaction that loses its connection part-way fails: only the code that wrote it could run
+  it again.
+
+A connection that met a failover is never pooled again, and once one has, every other connection the pool
+made before it is retired too. The operator console's System view shows which server siphon-pbx writes to
+(as that server sees itself, `inet_server_addr()`) and how many statements it has retried. The one-shots,
+init-telephony and init-proxy read the same `SIPHON_PBX_DATABASE_URL`, so they find the primary the same way.
+siphon-sip's credential lookup is separate: it reads `SIPHON_PBX_SIP_CREDENTIALS_DATABASE`, one
+`host:port/database`, which can be a standby, since it only reads. The connections are plain TCP; TLS to
+Postgres is not supported yet.
+
 ## Organisations
 
 One siphon-pbx serves several organisations, each with its own configuration, flows, calls and people,

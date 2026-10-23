@@ -37,6 +37,7 @@
 mod brand;
 mod capture;
 mod geo;
+mod init_database;
 mod log_ring;
 mod one_shot;
 mod operator_token;
@@ -77,7 +78,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
-    branding, hostnames, instances, leader, message_waiting, operators, password, sip_credentials,
+    branding, database_roles, hostnames, instances, leader, message_waiting, operators, password,
     siphon_sip_reload, system, trunk_hosts, trunk_ownership, trunks, voicemail_email,
 };
 use tokio::sync::watch;
@@ -97,6 +98,10 @@ usage:
                                              create the compose stack's secrets in <dir> if missing,
                                              the master key owned by <uid> (default 10001)
   siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's siphon.yaml into <dir>
+  siphon-pbx init-database                   as SIPHON_PBX_DATABASE_ADMIN_URL's role, set up the roles
+                                             and grants siphon-pbx needs, so it can start as the
+                                             SIPHON_PBX_DATABASE_URL role without CREATEROLE; reads the
+                                             server's configuration and SIPHON_PBX_SIP_AUTH_PASSWORD_FILE
   siphon-pbx apply-telephony <dir>           if the siphon-sip in this process namespace started
                                              before <dir>/siphon.yaml was written, ask it to reload
                                              the file, and restart it (waiting until one that has
@@ -158,6 +163,7 @@ enum Command {
     Serve { config: Option<PathBuf> },
     InitSecrets { directory: PathBuf, key_owner: u32 },
     InitTelephony { secrets: PathBuf, config: PathBuf },
+    InitDatabase,
     ApplyTelephony { config: PathBuf },
     InitProxy { directory: PathBuf },
     ProxyApply { directory: PathBuf },
@@ -196,6 +202,7 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
             secrets: PathBuf::from(secrets),
             config: PathBuf::from(config),
         }),
+        [command] if command == "init-database" => Ok(Command::InitDatabase),
         [command, config] if command == "apply-telephony" && !config.starts_with('-') => {
             Ok(Command::ApplyTelephony {
                 config: PathBuf::from(config),
@@ -503,6 +510,7 @@ fn main() -> ExitCode {
         Command::InitProxy { directory } => print_lines(proxy::run_init(&directory)),
         Command::ProxyApply { directory } => print_lines(proxy::apply(&directory)),
         Command::ProxyReset { operator } => print_lines(proxy::run_reset(&operator)),
+        Command::InitDatabase => print_lines(init_database::run()),
         Command::Probe { wait, urls } => match probe::wait(&urls, wait) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -672,21 +680,36 @@ async fn serve(
         .wait_until_reachable(DATABASE_ATTEMPTS)
         .await
         .map_err(|error| format!("cannot reach the database: {error}"))?;
+    // On a Postgres where siphon-pbx's role cannot create roles, say what to run rather than letting a
+    // migration fail on "permission denied".
+    database_roles::check_before_migrating(&database, &database_roles::Roles::SHIPPED)
+        .await
+        .map_err(|error| format!("cannot migrate the database: {error}"))?;
     migrate_when_safe(&database).await?;
 
     // The telephony stack's credential backend (siphon-sip authenticating REGISTERs against the
     // sip_credentials view) connects as a least-privilege login role. When its password is configured,
-    // ensure the role exists with it. Only the telephony stack sets it.
+    // ensure the role exists with it. Only the telephony stack sets it. Where siphon-pbx's role may not
+    // manage roles, `init-database` has set it up, and sets its password.
     if let Some(password) = config
         .sip_auth_password()
         .map_err(|error| error.to_string())?
     {
-        sip_credentials::ensure_backend_login(&database, &password)
-            .await
-            .map_err(|error| {
-                format!("cannot prepare siphon-sip's credential login role: {error}")
-            })?;
-        tracing::info!("siphon-sip's credential login role is ready");
+        let ready = database_roles::ensure_backend_login(
+            &database,
+            &database_roles::Roles::SHIPPED,
+            &password,
+        )
+        .await
+        .map_err(|error| format!("cannot prepare siphon-sip's credential login role: {error}"))?;
+        match ready {
+            database_roles::BackendLogin::Set => {
+                tracing::info!("siphon-sip's credential login role is ready");
+            }
+            database_roles::BackendLogin::SetUpByInitDatabase => tracing::info!(
+                "siphon-sip's credential login role is ready, set up by init-database: this role may not manage roles, so a rotated SIP auth password takes effect when init-database next runs"
+            ),
+        }
     }
 
     // A process serves a siphon-sip exactly when it holds the token siphon-sip polls it with, and only such a
@@ -1496,6 +1519,11 @@ mod tests {
             Ok(Command::InitTelephony { .. })
         ));
         assert!(parse(&arguments(&["init-telephony", "/secrets"])).is_err());
+        assert!(matches!(
+            parse(&arguments(&["init-database"])),
+            Ok(Command::InitDatabase)
+        ));
+        assert!(parse(&arguments(&["init-database", "--now"])).is_err());
         assert!(matches!(
             parse(&arguments(&["apply-telephony", "/siphon-sip"])),
             Ok(Command::ApplyTelephony { .. })

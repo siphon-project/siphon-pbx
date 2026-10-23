@@ -36,7 +36,7 @@ use siphon_pbx_core::system::prometheus::{Range, Series};
 use siphon_pbx_core::system::sip_admin::{
     ADMIN_LOG_NOTE, Bans, Binding, Done, Health, LiveCall, RetainedLog, SipAdminError,
 };
-use siphon_pbx_core::{counts, siphon_sip};
+use siphon_pbx_core::{counts, db, siphon_sip};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -149,6 +149,13 @@ pub struct PbxSystem {
     pub counts: Reading<counts::Counts>,
     /// What the live adapter is doing. Always present: it is this process's own memory.
     pub live_calls: LiveCallsSnapshot,
+    /// The Postgres server this process's connections are on, which is where its writes go, as that server
+    /// sees itself. With a host list and `target_session_attrs=read-write` it is the primary of the moment,
+    /// so after a failover it names the promoted one. Unavailable when the server could not be asked.
+    pub database: Reading<db::Server>,
+    /// How many times this process has retried a statement on a fresh connection since it started: each a
+    /// failover it met (a server refusing writes) or a connection it lost.
+    pub database_retries: u64,
 }
 
 /// A log, and what kind of log it is.
@@ -264,6 +271,8 @@ pub async fn pbx(
         instances: Reading::from(instances::live(&state.database).await),
         counts: Reading::from(counts::system(&state.database).await),
         live_calls: state.live_calls.snapshot(),
+        database: Reading::from(state.database.server().await),
+        database_retries: state.database.retries(),
     }))
 }
 

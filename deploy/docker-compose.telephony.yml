@@ -105,8 +105,8 @@ services:
       # nothing sealed has to be opened to render this file. It reads the brand's SIP product the same
       # way, which is what siphon-sip calls itself in Server and User-Agent; none stored, or no table yet,
       # renders the stock product.
-      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
-      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      SIPHON_PBX_DATABASE_URL: ${SIPHON_PBX_DATABASE_URL:-postgresql://siphon_pbx@postgres:5432/siphon_pbx}
+      SIPHON_PBX_DATABASE_PASSWORD_FILE: ${SIPHON_PBX_DATABASE_PASSWORD_FILE:-/secrets/postgres_password}
       # Which networks the TLS proxy reaches siphon-sip from, as CIDRs: the only addresses siphon-sip
       # exempts from its abuse controls, because every phone's SIP arrives through that one address.
       # Left empty it reads the networks this container is attached to, which here is the project's own
@@ -152,6 +152,12 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+
+  # Where the init-database profile is active, it sets the password of the siphon_sip login role siphon-sip
+  # reads credentials as, which siphon-pbx's role there may not do itself.
+  init-database:
+    environment:
+      SIPHON_PBX_SIP_AUTH_PASSWORD_FILE: /secrets/sip_auth_password
 
   # One-shot: generates the self-signed certificate for the internal Caddy->siphon-sip TLS hop into a
   # volume siphon-sip mounts. It is kept while it covers the address siphon-sip advertises on that

@@ -27,6 +27,7 @@ pub mod config;
 pub mod cose;
 pub mod counts;
 pub mod credential_changes;
+pub mod database_roles;
 pub mod db;
 pub mod deployment_voice_bot;
 pub mod dialog_info;

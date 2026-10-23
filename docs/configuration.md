@@ -176,16 +176,34 @@ How long captured SIP and RTCP are kept, in days, 1 to 366. A day is one partiti
 
 ### `SIPHON_PBX_DATABASE_URL`
 The `postgresql://` URL siphon-pbx connects with. It may carry the password, but
-`SIPHON_PBX_DATABASE_PASSWORD_FILE` is preferred.
+`SIPHON_PBX_DATABASE_PASSWORD_FILE` is preferred (and wins when both are given). For a highly available
+Postgres, name every server and ask for the primary:
+`postgresql://siphon_pbx@db-1:5432,db-2:5432/siphon_pbx?target_session_attrs=read-write`. Each new
+connection then finds the primary, and siphon-pbx retries what a failover interrupts on one
+(docs/architecture.md, The database).
 - Default: `postgresql://siphon_pbx@localhost:5432/siphon_pbx` in the binary;
-  `postgresql://siphon_pbx@postgres:5432/siphon_pbx` in every compose service. Layers: base, telephony.
-  Read by: siphon-pbx, init-telephony and the one-shots (brand-apply, voice-bot-apply, operator-token).
-  On change: siphon-pbx restarts.
+  `postgresql://siphon_pbx@postgres:5432/siphon_pbx` in compose, one variable for every compose service
+  that reads the database. Layers: base, telephony, tls. Read by: siphon-pbx, init-telephony, init-proxy,
+  init-database and the one-shots (brand-apply, voice-bot-apply, operator-token). On change: siphon-pbx
+  restarts.
 
 ### `SIPHON_PBX_DATABASE_PASSWORD_FILE`
 A file holding the database password, as the secrets volume provides it.
-- Default: unset in the binary; `/secrets/postgres_password` in compose. Layers: base, telephony. Read by:
-  the same services as `SIPHON_PBX_DATABASE_URL`. On change: siphon-pbx restarts.
+- Default: unset in the binary; `/secrets/postgres_password` in compose. Layers: base, telephony, tls. Read
+  by: the same services as `SIPHON_PBX_DATABASE_URL`. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_DATABASE_ADMIN_URL`
+The `postgresql://` URL `siphon-pbx init-database` connects with: a role that can create roles and grant
+on siphon-pbx's database, for a Postgres where siphon-pbx's own role cannot (a managed one). It may be a
+host list like `SIPHON_PBX_DATABASE_URL`, and names that URL's database or none; init-database connects to
+that database either way. The server never reads it. Blank is unset.
+- Default: unset (siphon-pbx sets the roles up itself, as its role is the superuser on a single box).
+  Layers: base. Read by: init-database. On change: re-run init-database.
+
+### `SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE`
+A file holding the password of the role `SIPHON_PBX_DATABASE_ADMIN_URL` names: in compose, a path inside
+the init-database container, so put the file in the secrets volume. Blank is unset.
+- Default: unset. Layers: base. Read by: init-database. On change: re-run init-database.
 
 ### `SIPHON_PBX_SIP_CREDENTIALS_DATABASE`
 Where siphon-sip reads the SIP credentials it checks a REGISTER against, as `host:port/database`: a read
@@ -207,8 +225,9 @@ hexadecimal characters. Back it up with the database: nothing sealed can be read
 
 ### `SIPHON_PBX_SIP_AUTH_PASSWORD_FILE`
 The password siphon-pbx sets on the `siphon_sip` login role, which siphon-sip's credential backend uses.
-- Default: unset; `/secrets/sip_auth_password` in telephony. Layers: telephony. Read by: siphon-pbx. On
-  change: siphon-pbx restarts.
+Where siphon-pbx's role cannot manage roles, init-database sets it instead.
+- Default: unset; `/secrets/sip_auth_password` in telephony. Layers: telephony. Read by: siphon-pbx and
+  init-database. On change: siphon-pbx restarts (and init-database re-runs, where it is used).
 
 ### `SIPHON_PBX_REGISTRATION_TOKEN_FILE`
 The token siphon-sip's REGISTER script presents on siphon-pbx's internal routes, and siphon-pbx presents

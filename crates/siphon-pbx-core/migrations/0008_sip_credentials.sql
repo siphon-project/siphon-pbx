@@ -8,6 +8,9 @@
 -- as the siphon_sip_auth role, which can read that view and nothing else. Creating the role needs the
 -- CREATEROLE privilege. A role belongs to the whole Postgres server, so it is created only if missing.
 --
+-- Edited after it shipped, and only in how it creates the role (below): a database that applied it
+-- already is unaffected, and on one that applies it now the effect is the same.
+--
 -- Expanding: it only adds a column, a table, a view and a role.
 
 -- The realm of an organisation's phones: one organisation per SIP domain, in the same normalised form
@@ -43,10 +46,14 @@ CREATE VIEW sip_credentials AS
     WHERE extension_credentials.realm = tenants.sip_domain;
 
 -- Two databases on one server migrating at once can both find the role missing; the second to create
--- it is told it exists, which is what was wanted.
+-- it is told it exists, which is what was wanted. A role that exists already is not created again, so a
+-- runtime role without CREATEROLE migrates once `siphon-pbx init-database` has made it: Postgres checks
+-- the privilege before it checks whether the role exists, so a bare CREATE would be refused regardless.
 DO $$
 BEGIN
-    CREATE ROLE siphon_sip_auth NOLOGIN;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'siphon_sip_auth') THEN
+        CREATE ROLE siphon_sip_auth NOLOGIN;
+    END IF;
 EXCEPTION
     WHEN duplicate_object OR unique_violation THEN NULL;
 END

@@ -672,6 +672,14 @@ pub struct DatabaseConfig {
     pub password_file: Option<PathBuf>,
     #[serde(default = "default_pool_size")]
     pub pool_size: usize,
+    /// A `postgresql://` URL for a role that can create roles and grant on the database, which only
+    /// `siphon-pbx init-database` reads (`crate::database_roles`): the server never connects with it. It
+    /// names the same database as `url`, or none.
+    #[serde(default)]
+    pub admin_url: Option<String>,
+    /// A file holding that role's password.
+    #[serde(default)]
+    pub admin_password_file: Option<PathBuf>,
 }
 
 /// Where siphon-sip's control plane is, and how this process authenticates to it.
@@ -693,6 +701,8 @@ impl Default for DatabaseConfig {
             url: default_database_url(),
             password_file: None,
             pool_size: DEFAULT_POOL_SIZE,
+            admin_url: None,
+            admin_password_file: None,
         }
     }
 }
@@ -781,6 +791,10 @@ pub mod environment {
     pub const ORIGINATE_CALLS_PER_MINUTE: &str = "SIPHON_PBX_ORIGINATE_CALLS_PER_MINUTE";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
+    /// See `DatabaseConfig::admin_url`. Blank is unset.
+    pub const DATABASE_ADMIN_URL: &str = "SIPHON_PBX_DATABASE_ADMIN_URL";
+    /// See `DatabaseConfig::admin_password_file`. Blank is unset.
+    pub const DATABASE_ADMIN_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE";
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
     pub const SIP_AUTH_PASSWORD_FILE: &str = "SIPHON_PBX_SIP_AUTH_PASSWORD_FILE";
     pub const REGISTRATION_TOKEN_FILE: &str = "SIPHON_PBX_REGISTRATION_TOKEN_FILE";
@@ -923,6 +937,17 @@ impl Config {
         }
         if let Some(path) = lookup(environment::DATABASE_PASSWORD_FILE) {
             config.database.password_file = Some(PathBuf::from(path));
+        }
+        // Blank is unset: the compose layer passes both through, empty when a deployment sets neither.
+        if let Some(url) =
+            lookup(environment::DATABASE_ADMIN_URL).filter(|url| !url.trim().is_empty())
+        {
+            config.database.admin_url = Some(url);
+        }
+        if let Some(path) =
+            lookup(environment::DATABASE_ADMIN_PASSWORD_FILE).filter(|path| !path.trim().is_empty())
+        {
+            config.database.admin_password_file = Some(PathBuf::from(path));
         }
         if let Some(path) = lookup(environment::MASTER_KEY_FILE) {
             config.master_key_file = Some(PathBuf::from(path));
@@ -1614,6 +1639,42 @@ mod tests {
             other => panic!("expected an environment error, got {other:?}"),
         };
         assert!(message.contains(environment::NODE_ID), "{message}");
+    }
+
+    #[test]
+    fn the_admin_url_is_read_only_when_set_and_blank_is_unset() {
+        let config = Config::load(
+            None,
+            environment(&[
+                (
+                    environment::DATABASE_ADMIN_URL,
+                    "postgresql://admin@db-1,db-2/siphon_pbx?target_session_attrs=read-write",
+                ),
+                (
+                    environment::DATABASE_ADMIN_PASSWORD_FILE,
+                    "/run/secrets/admin",
+                ),
+            ]),
+        )
+        .expect("config");
+        assert_eq!(
+            config.database.admin_url.as_deref(),
+            Some("postgresql://admin@db-1,db-2/siphon_pbx?target_session_attrs=read-write")
+        );
+        assert_eq!(
+            config.database.admin_password_file,
+            Some(PathBuf::from("/run/secrets/admin"))
+        );
+        let blank = Config::load(
+            None,
+            environment(&[
+                (environment::DATABASE_ADMIN_URL, " "),
+                (environment::DATABASE_ADMIN_PASSWORD_FILE, ""),
+            ]),
+        )
+        .expect("config");
+        assert_eq!(blank.database.admin_url, None);
+        assert_eq!(blank.database.admin_password_file, None);
     }
 
     #[test]

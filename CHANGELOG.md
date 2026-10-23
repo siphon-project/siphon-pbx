@@ -22,6 +22,23 @@ All notable changes to siphon-pbx are documented here. The format follows
   /operator/security/addresses` and `POST /operator/security/addresses/apply`, console sessions only.
   `SIPHON_PBX_PROXY_DIR` (set by the TLS layer) is where siphon-pbx finds the proxy. With no rules the
   proxy's configuration is exactly what it was. Migration 0076, expanding.
+- **siphon-pbx runs on a highly available or managed Postgres.** `SIPHON_PBX_DATABASE_URL` may name a host
+  list with `target_session_attrs=read-write`, and the pool now survives a failover without a restart: a
+  statement a standby refuses (SQLSTATE 25006) runs again once on a fresh connection, which finds the
+  promoted primary; a read that lost its connection runs again too, a write never does (it may have
+  committed); and a transaction begins `READ WRITE`, so a pooled connection to a demoted primary is found
+  before any of its writes. A connection that met a failover is never pooled again. The System view shows
+  which server siphon-pbx writes to and how many statements it retried. A new one-shot,
+  `siphon-pbx init-database`, does the privileged setup with `SIPHON_PBX_DATABASE_ADMIN_URL` (and
+  `SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE`): the `siphon_sip_auth` and `siphon_sip` roles, the latter's
+  password, and the grants siphon-pbx's own role needs to migrate. After it siphon-pbx starts without
+  `CREATEROLE`; without it, a role that cannot create roles stops at start with a message naming
+  init-database. Compose runs it before siphon-pbx when the `init-database` profile is active. A single box
+  is unchanged: siphon-pbx's role there is the superuser and still does it all itself. Every compose
+  service that reads the database (init-telephony, init-proxy and the one-shots included) now takes
+  `SIPHON_PBX_DATABASE_URL` and `SIPHON_PBX_DATABASE_PASSWORD_FILE` from the environment, defaulting to
+  the compose database as before. Migration 0008 now creates `siphon_sip_auth` only when it is missing; a
+  database that applied it already is unaffected. No new migration.
 - **The operator can allow and deny countries and networks for the whole deployment.** A new Security
   section in the console holds country (ISO 3166 alpha-2) and network (ASN) allow and deny lists, with `UNK`
   for an address the database cannot place. They apply to every organisation's web interface, the console,

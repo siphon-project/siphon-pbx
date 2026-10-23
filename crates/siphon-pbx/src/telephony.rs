@@ -110,7 +110,7 @@ const TLS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_LISTEN";
 const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 /// The login role siphon-sip's credential backend connects as: a member of `siphon_sip_auth`, which can
 /// read only the `sip_credentials` view. Its password is generated into the `sip_auth_password` secret.
-const CREDENTIALS_ROLE: &str = "siphon_sip";
+const CREDENTIALS_ROLE: &str = siphon_pbx_core::database_roles::Roles::SHIPPED.login;
 /// Where siphon-sip reaches Postgres: the compose service, on the shared default network.
 const CREDENTIALS_DATABASE: &str = "postgres:5432/siphon_pbx";
 /// What overrides it, as `host:port/database`: a node can point its siphon-sip at a read replica, or at a

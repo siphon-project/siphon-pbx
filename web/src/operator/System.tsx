@@ -704,6 +704,25 @@ function PbxPanel({ pbx }: { pbx: PbxSystem | null }) {
           note="to siphon-sip's control plane"
         />
       </Metrics>
+      <Reads reading={pbx.database} notConfigured={null}>
+        {(server) => (
+          <div className="list-row">
+            <Icon name="server" size={15} />
+            <span className="metric-label">Database</span>
+            <span className="mono" title="The server this process writes to, as it sees itself">
+              {server.address ? `${server.address}:${server.port ?? ""}` : "local socket"}
+            </span>
+            {server.in_recovery ? (
+              <State tone="crit">a standby: writes are refused</State>
+            ) : (
+              <State tone="ok">primary</State>
+            )}
+            <span className="faint" style={{ marginLeft: "auto" }}>
+              {count(pbx.database_retries)} retried on a fresh connection since this start
+            </span>
+          </div>
+        )}
+      </Reads>
       <div className="split">
         <div className="stack-tight">
           <span className="metric-label">How calls ended</span>

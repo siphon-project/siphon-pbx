@@ -23,6 +23,19 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
+# How every service that reads the database reaches it: siphon-pbx, init-telephony, init-proxy,
+# init-database and the one-shots, one variable each, so they cannot disagree. Unset, the compose service below. A highly
+# available Postgres is named here as a host list, the same for all of them:
+#
+#   SIPHON_PBX_DATABASE_URL=postgresql://siphon_pbx@db-1.example.com:5432,db-2.example.com:5432/siphon_pbx?target_session_attrs=read-write
+#
+# target_session_attrs=read-write is what makes every connection, a one-shot's included, find the primary
+# rather than a standby; siphon-pbx retries what a failover interrupts on a fresh connection, which finds
+# the promoted one the same way. docs/architecture.md (The database) has the rest.
+x-database: &database
+  SIPHON_PBX_DATABASE_URL: ${SIPHON_PBX_DATABASE_URL:-postgresql://siphon_pbx@postgres:5432/siphon_pbx}
+  SIPHON_PBX_DATABASE_PASSWORD_FILE: ${SIPHON_PBX_DATABASE_PASSWORD_FILE:-/secrets/postgres_password}
+
 services:
   # One-shot: creates the stack's secrets (the database password, the control token and engine secret
   # the telephony stack uses, and the master key siphon-pbx seals stored secrets under) if they do not
@@ -71,8 +84,7 @@ services:
     image: siphon-pbx:local
     environment:
       SIPHON_PBX_LISTEN: 0.0.0.0:8080
-      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
-      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      <<: *database
       # What secrets kept in the database are sealed under; init creates it. Back it up with the
       # database: without it, nothing sealed can be read back.
       SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
@@ -123,7 +135,46 @@ services:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      # Only where the init-database profile is active; otherwise siphon-pbx sets the roles up itself.
+      init-database:
+        condition: service_completed_successfully
+        required: false
     restart: unless-stopped
+
+  # One-shot, optional: the privileged database setup for a Postgres where siphon-pbx's role cannot
+  # create roles (a managed or highly available one). It runs only where its profile is active, and then
+  # before siphon-pbx on every `up`:
+  #
+  #   COMPOSE_PROFILES=init-database
+  #   SIPHON_PBX_DATABASE_ADMIN_URL=postgresql://admin@db-1.example.com:5432,db-2.example.com:5432?target_session_attrs=read-write
+  #   SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE=/secrets/postgres_admin_password
+  #
+  # It connects as that role, to the database SIPHON_PBX_DATABASE_URL names, and creates the two roles
+  # siphon-sip's credential lookup uses, sets the login role's password (under the telephony layer) and
+  # grants siphon-pbx's own role what it needs to migrate; after it, siphon-pbx starts without CREATEROLE.
+  # Idempotent. The admin password file is a path in this container: put the file in the secrets volume.
+  # A single box needs none of this: siphon-pbx's role there is the database's superuser, and it does all
+  # of it itself, as it always has. docs/architecture.md (The database) lists each grant and why.
+  init-database:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    profiles: ["init-database"]
+    command: ["init-database"]
+    environment:
+      <<: *database
+      SIPHON_PBX_DATABASE_ADMIN_URL: ${SIPHON_PBX_DATABASE_ADMIN_URL:-}
+      SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE: ${SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE:-}
+    volumes:
+      - secrets:/secrets:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
   # One-shot, and never part of `up` (its profile is never activated): applies the deployment's brand
   # from a directory, for configuration management. Run it by name:
@@ -154,8 +205,7 @@ services:
     profiles: ["brand"]
     command: ["brand", "apply", "/brand", "--as", "${SIPHON_PBX_BRAND_OPERATOR:-}"]
     environment:
-      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
-      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      <<: *database
     volumes:
       - secrets:/secrets:ro
       - ${SIPHON_PBX_BRAND_DIR:-./brand}:/brand:ro
@@ -190,8 +240,7 @@ services:
     profiles: ["voice-bot"]
     command: ["voice-bot", "apply", "/voice-bot", "--as", "${SIPHON_PBX_VOICE_BOT_OPERATOR:-}"]
     environment:
-      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
-      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      <<: *database
       SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
       # The same private networks siphon-pbx reads, so this checks a bot's address exactly as the console.
       SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS: ${SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS:-}
@@ -239,8 +288,7 @@ services:
       - --out
       - /out/${SIPHON_PBX_OPERATOR_TOKEN_FILE:-operator-token}
     environment:
-      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
-      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      <<: *database
     volumes:
       - secrets:/secrets:ro
       - ${SIPHON_PBX_OPERATOR_TOKEN_DIR:-./operator-token}:/out

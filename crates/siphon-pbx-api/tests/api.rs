@@ -15090,6 +15090,16 @@ async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_ze
         pbx.body["counts"]["value"]["schema_version"],
         pbx.body["schema_version"]
     );
+    // The database server is read, not assumed: the test server is the primary of a pool of one server.
+    assert_eq!(pbx.body["database"]["configured"], json!(true));
+    assert_eq!(pbx.body["database"]["unavailable"], Value::Null);
+    assert_eq!(pbx.body["database"]["value"]["in_recovery"], json!(false));
+    assert!(
+        pbx.body["database"]["value"]["port"].is_i64(),
+        "{}",
+        pbx.body["database"]
+    );
+    assert_eq!(pbx.body["database_retries"], json!(0));
     // And this process takes no live calls in a test, which it says rather than omitting.
     assert_eq!(pbx.body["live_calls"]["configured"], json!(false));
     assert_eq!(pbx.body["live_calls"]["connected"], json!(false));

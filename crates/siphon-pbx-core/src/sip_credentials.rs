@@ -22,37 +22,8 @@ use crate::{TenantId, time};
 pub const PASSWORD_CHARS: usize = 24;
 
 /// The login role siphon-sip's credential backend connects as: a member of `siphon_sip_auth`
-/// (migration 0008), which can read only the `sip_credentials` view.
-const BACKEND_ROLE: &str = "siphon_sip";
-
-/// Ensure the login role siphon-sip's credential backend connects as exists with `password`, a member
-/// of `siphon_sip_auth`, so it can read the `sip_credentials` view and nothing else. Idempotent, and
-/// run at every start: the role is created if missing and its password set each time, so a rotated
-/// secret takes effect on the next start. `password` must be hexadecimal (the caller reads it through
-/// `Config::sip_auth_password`), so it goes into the role's password with no quoting question.
-pub async fn ensure_backend_login(database: &Database, password: &str) -> Result<()> {
-    if !password.bytes().all(|byte| byte.is_ascii_hexdigit()) || password.is_empty() {
-        return Err(Error::Invalid(
-            "the SIP auth password must be hexadecimal".to_owned(),
-        ));
-    }
-    let connection = database.get().await?;
-    // The role belongs to the whole server, so two databases migrating at once can both find it
-    // missing; the second CREATE is a no-op inside the guard. The password is hexadecimal, so it
-    // cannot break out of the literal.
-    connection
-        .batch_execute(&format!(
-            "DO $$ BEGIN
-                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{BACKEND_ROLE}') THEN
-                     CREATE ROLE {BACKEND_ROLE} LOGIN;
-                 END IF;
-             END $$;
-             ALTER ROLE {BACKEND_ROLE} WITH LOGIN PASSWORD '{password}';
-             GRANT siphon_sip_auth TO {BACKEND_ROLE};"
-        ))
-        .await?;
-    Ok(())
-}
+/// (migration 0008), which can read only the `sip_credentials` view. `crate::database_roles` sets it up.
+pub const BACKEND_ROLE: &str = "siphon_sip";
 
 /// The characters a password is drawn from: letters and digits nobody mistakes for one another when
 /// typing a password into a phone (no 0, O, 1, I or l). There are 57, so 24 of them carry about

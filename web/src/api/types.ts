@@ -610,6 +610,18 @@ export interface PbxSystem {
   instances: Reading<Instance[]>;
   counts: Reading<SystemCounts>;
   live_calls: LiveCallCounters;
+  /** The Postgres server this process writes to now, as that server sees itself. */
+  database: Reading<DatabaseServer>;
+  /** Statements retried on a fresh connection since this process started: failovers met, connections lost. */
+  database_retries: number;
+}
+
+/** A Postgres server as it sees itself: `address` is null over a Unix socket. */
+export interface DatabaseServer {
+  address: string | null;
+  port: number | null;
+  /** True when it is a standby, so the writes sent to it are being refused. */
+  in_recovery: boolean;
 }
 
 /** One line of a log, from siphon-sip's ring or from siphon-pbx's own.
