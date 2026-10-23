@@ -133,6 +133,10 @@ pub struct AppState {
     /// (`Config::trusted_proxies`). A request from anywhere else is from the address that connected, so a
     /// client reaching the HTTP port directly cannot name an address of its choosing.
     pub trusted_proxies: Arc<[siphon_pbx_core::trunks::SourceNetwork]>,
+    /// This process's copy of each organisation's own address rules, which the site middleware decides every
+    /// request to an organisation's hostname by. A change through this process forgets that organisation's
+    /// copy at once; one through another node is seen here within `access_rules::CACHE_LIFETIME`.
+    pub access_rules: Arc<siphon_pbx_core::access_rules::AccessRules>,
     /// The key authenticator apps' secrets and trunk passwords are sealed under, when one is
     /// configured. Without it no second factor is turned on, an account that has one cannot finish
     /// signing in, and a trunk password is refused rather than stored.
@@ -425,6 +429,12 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/teams-label",
             put(routes::teams::set_label).delete(routes::teams::clear_label),
         )
+        // An organisation's own access rules: the operator reads them and can clear them, which is the way
+        // back for an organisation that has shut itself out. Adding one is the organisation's.
+        .route(
+            "/operator/organisations/{id}/access",
+            get(routes::access::operator_list).delete(routes::access::operator_clear),
+        )
         .route(
             "/operator/organisations/{id}/invite",
             post(routes::operator::invite),
@@ -541,6 +551,13 @@ pub fn router(state: AppState) -> Router {
             "/organisation/dialling-plan",
             get(routes::system::dialling_plan).put(routes::system::update_dialling_plan),
         )
+        // The organisation's own rules about which addresses may use its web interface, enforced on its own
+        // hostnames by the site middleware and nowhere else.
+        .route(
+            "/settings/access",
+            get(routes::access::list).post(routes::access::add),
+        )
+        .route("/settings/access/{id}", delete(routes::access::remove))
         .route(
             "/organisation/outbound-flow",
             get(routes::system::outbound_flow).put(routes::system::set_outbound_flow),

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
+import { describeRules, ordered, warningFor, wouldRefuseYou } from "../access";
 import { api } from "../api/client";
-import type { Me, Organisation, OrganisationMail, OrganisationSystem } from "../api/types";
+import type { AccessRule, Me, NewAccessRule, Organisation, OrganisationMail, OrganisationSystem } from "../api/types";
 import { useBrand } from "../brand";
 import { ChangePassword } from "../components/ChangePassword";
+import { Confirm } from "../components/Modal";
 import { DiallingPlan } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
@@ -15,7 +17,7 @@ import { avatarTint, initials } from "../format";
 import { type Locale, LOCALES, isLocale, t } from "../i18n";
 import { describeInstanceDefault } from "../mail";
 import { timeZones } from "../timezones";
-import { useViewing, whyReadOnly } from "../view";
+import { unavailable, useViewing, whyReadOnly } from "../view";
 
 export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (locale: Locale | null) => void }) {
   const [organisation, setOrganisation] = useState<Organisation>(me.organisation);
@@ -81,6 +83,8 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
             <DiallingPlan />
 
             <MailCard />
+
+            <AccessCard />
 
             <div className="card panel stack">
               <div className="panel-head">
@@ -260,6 +264,156 @@ function MailCard() {
           />
         </>
       )}
+    </div>
+  );
+}
+
+/** The organisation's own access rules: which addresses may use this web interface. */
+function AccessCard() {
+  const [rules, setRules] = useState<AccessRule[] | null>(null);
+  const [draft, setDraft] = useState<NewAccessRule>({ action: "allow", network: "", note: "" });
+  const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState<AccessRule | null>(null);
+  const viewing = useViewing();
+
+  const load = useCallback(async () => {
+    try {
+      setRules(ordered(await api.access.list()));
+    } catch (error) {
+      toastError(error);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const add = async () => {
+    setBusy(true);
+    try {
+      await api.access.add({ ...draft, network: draft.network.trim(), note: draft.note.trim() });
+      setDraft({ ...draft, network: "", note: "" });
+      toast("Rule added");
+      await load();
+    } catch (error) {
+      if (wouldRefuseYou(error)) toast("Not added: it would refuse the address you are using now. Allow that address first.", { error: true });
+      else toastError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeRule = async (rule: AccessRule) => {
+    try {
+      await api.access.remove(rule.id);
+      toast("Rule removed");
+      await load();
+    } catch (error) {
+      if (wouldRefuseYou(error)) toast("Not removed: without it the address you are using now would be refused.", { error: true });
+      else toastError(error);
+    }
+  };
+
+  const warning = rules ? warningFor(rules, draft.action) : null;
+  return (
+    <div className="card panel stack">
+      <div className="panel-head">
+        <h2>Access</h2>
+      </div>
+      <p className="muted" style={{ margin: 0 }}>
+        Which addresses may use this organisation's web interface. A deny rule always wins. Once there is an allow
+        rule, only the networks allowed may sign in or use the app. These rules apply to this organisation alone.
+      </p>
+      {!rules ? (
+        <div className="loading">Loading…</div>
+      ) : (
+        <>
+          <div className="notice">
+            <Icon name="shield" />
+            <span>{describeRules(rules)}</span>
+          </div>
+          {rules.length > 0 ? (
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Network</th>
+                  <th>Note</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {rules.map((rule) => (
+                  <tr key={rule.id}>
+                    <td>{rule.action === "allow" ? "Allow" : "Deny"}</td>
+                    <td className="mono">{rule.network}</td>
+                    <td className="muted">{rule.note}</td>
+                    <td style={{ textAlign: "right" }}>
+                      <button
+                        className="btn small"
+                        type="button"
+                        aria-label={`Remove the rule for ${rule.network}`}
+                        title="Remove"
+                        onClick={() => setRemoving(rule)}
+                        {...unavailable(viewing, "destructive")}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : null}
+          <div className="row" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
+            <Field label="Rule">
+              <select
+                className="select"
+                value={draft.action}
+                onChange={(event) => setDraft({ ...draft, action: event.target.value === "deny" ? "deny" : "allow" })}
+              >
+                <option value="allow">Allow</option>
+                <option value="deny">Deny</option>
+              </select>
+            </Field>
+            <Field label="Network" hint="An address, or a network such as 192.0.2.0/24.">
+              <input
+                className="input mono"
+                value={draft.network}
+                placeholder="192.0.2.0/24"
+                onChange={(event) => setDraft({ ...draft, network: event.target.value })}
+              />
+            </Field>
+            <Field label="Note">
+              <input className="input" value={draft.note} onChange={(event) => setDraft({ ...draft, note: event.target.value })} />
+            </Field>
+          </div>
+          {warning ? (
+            <div className="notice warn">
+              <Icon name="warning" />
+              <span>{warning}</span>
+            </div>
+          ) : null}
+          <div className="panel-foot">
+            <button className="btn primary" type="button" disabled={busy || draft.network.trim() === ""} onClick={() => void add()}>
+              {busy ? "Adding…" : "Add rule"}
+            </button>
+          </div>
+        </>
+      )}
+      {removing ? (
+        <Confirm
+          title={`Remove the rule for ${removing.network}?`}
+          message={
+            removing.action === "allow"
+              ? "Addresses in it are refused once no allow rule names them, unless this was the last allow rule."
+              : "Addresses in it may use this organisation again."
+          }
+          confirm="Remove"
+          onConfirm={() => void removeRule(removing)}
+          onClose={() => setRemoving(null)}
+        />
+      ) : null}
     </div>
   );
 }

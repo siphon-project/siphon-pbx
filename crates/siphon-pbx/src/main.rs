@@ -983,6 +983,7 @@ async fn serve(
         )),
         sign_in_throttle: Arc::default(),
         trusted_proxies: config.trusted_proxy_networks().into(),
+        access_rules: Arc::default(),
         master_key,
         invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
         registration_token,

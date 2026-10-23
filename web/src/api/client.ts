@@ -3,6 +3,7 @@
 import type { Flow } from "../flow/model";
 import type { Locale } from "../i18n";
 import type {
+  AccessRule,
   AiModel,
   AiModelSettings,
   AiProvider,
@@ -55,6 +56,7 @@ import type {
   MailTransport,
   LocaleChoice,
   MailTransportSettings,
+  NewAccessRule,
   MakeLiveOutcome,
   Me,
   MediaSystem,
@@ -295,6 +297,13 @@ export const api = {
     put<null>("/session/password", { current_password: currentPassword, new_password: newPassword }),
   /** Choose the language the signed-in user sees, or null to clear the choice. */
   setLocale: (locale: Locale | null) => put<LocaleChoice>("/session/locale", { locale }),
+  /** The organisation's own access rules. An administrator's; a change that would refuse the address it is
+   *  made from is a 409 `access_would_refuse_you`. */
+  access: {
+    list: () => get<AccessRule[]>("/settings/access"),
+    add: (rule: NewAccessRule) => post<AccessRule>("/settings/access", rule),
+    remove: (id: string) => remove(`/settings/access/${segment(id)}`),
+  },
   organisation: {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
@@ -389,6 +398,10 @@ export const api = {
       enable: (id: string) => post<OrganisationRecord>(`/operator/organisations/${segment(id)}/enable`, {}),
       /** Delete a disabled organisation and all of its data; a 409 says what is in the way. */
       delete: (id: string) => remove(`/operator/organisations/${segment(id)}`),
+      /** The organisation's own access rules, read-only here: adding one is the organisation's. */
+      accessRules: (id: string) => get<AccessRule[]>(`/operator/organisations/${segment(id)}/access`),
+      /** Remove every one of its access rules, which opens it to every address again. */
+      clearAccessRules: (id: string) => remove(`/operator/organisations/${segment(id)}/access`),
       addHostname: (id: string, hostname: string) =>
         post<OrganisationRecord>(`/operator/organisations/${segment(id)}/hostnames`, { hostname }),
       removeHostname: (id: string, hostname: string) =>

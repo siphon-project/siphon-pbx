@@ -48,6 +48,12 @@ pub enum Error {
         "the operator lets organisations use only the voice bot it provides (the operator setting \u{201c}organisations may add their own voice bot\u{201d} is off), so this organisation cannot add one"
     )]
     OrganisationBotsNotAllowed,
+    /// A change to an organisation's access rules would refuse the address the change was asked from, so
+    /// whoever asked could not reach the organisation to undo it.
+    #[error(
+        "these access rules would refuse {0}, the address this change was made from, so nobody here could undo it: allow that address first, or make the change from an address the rules still allow"
+    )]
+    WouldRefuseTheRequester(std::net::IpAddr),
 }
 
 /// A core result.

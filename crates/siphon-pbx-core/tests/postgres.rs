@@ -1720,14 +1720,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, and whether organisations may add bots. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, and an organisation's own address rules. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71,
+            67, 68, 69, 70, 71, 72,
         ]
     );
     drop(connection);
@@ -3783,14 +3783,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, and whether organisations may add bots, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, and an organisation's own address rules, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71,
+                69, 70, 71, 72,
             ]
         );
     }
@@ -26172,6 +26172,19 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
     )
     .await
     .expect("call");
+    siphon_pbx_core::access_rules::add(
+        database,
+        by,
+        &tenant,
+        &siphon_pbx_core::access_rules::NewAccessRule {
+            action: siphon_pbx_core::access_rules::RuleAction::Deny,
+            network: "198.51.100.0/24".to_owned(),
+            note: "the guest network".to_owned(),
+        },
+        "192.0.2.10".parse().expect("address"),
+    )
+    .await
+    .expect("access rule");
     let before = rows_by_table(database, &tenant).await;
     let held: Vec<&String> = before
         .iter()
@@ -26196,6 +26209,7 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
         "calls",
         "audit_log",
         "tenant_hostnames",
+        "tenant_access_rules",
     ] {
         assert!(
             held.iter().any(|held| held.as_str() == table),

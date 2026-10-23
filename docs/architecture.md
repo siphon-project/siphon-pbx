@@ -1312,8 +1312,8 @@ the table does not name, and a route missing from it is closed to tokens.
 
 | Scope | Routes |
 | --- | --- |
-| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET /operator/dialling-plans` |
-| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `invite` |
+| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET …/{id}/access`, `GET /operator/dialling-plans` |
+| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `DELETE …/{id}/access`, `invite` |
 | `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts` |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |
 
@@ -1656,6 +1656,30 @@ organisation uses:
   Every number in it is the whole machine's — one registrar, one engine session table, one control connection
   for every organisation — so there is nothing to narrow to one tenant, and a route that belongs to the
   operator address answers 404 anywhere else.
+
+### Address rules, in two layers
+
+Which addresses may reach the deployment is decided in two places, and the split is what keeps one
+organisation from shutting out another.
+
+- **The operator's rules apply to every site** and belong in the reverse proxy, rendered from the console.
+  They are not built yet.
+- **An organisation's own rules** (`access_rules`, migration 0072) are set by its administrator under
+  Settings, and decided in `site::resolve` only after the hostname has resolved the request to that
+  organisation. So they can refuse that organisation's own traffic and nobody else's. Deny wins; once there is
+  an allow rule only allowed networks are served; with no rules everyone is. A refusal is `403
+  access_refused`, logged at `info` with the organisation and the address. The status and the brand's files
+  stay open so the page can say why.
+- An organisation's rules are **never** rendered into the proxy, into siphon-sip's `security` block or into
+  any other state the organisations share: that is how a trunk's address once reached `trusted_cidrs` for the
+  whole machine.
+- The client address is the one `ClientAddress` decides (`X-Forwarded-For` only from a trusted proxy). An
+  IPv4 address written as IPv6 is compared as IPv4.
+- A change that would refuse the address it was made from is refused with `409 access_would_refuse_you`. An
+  operator can clear any organisation's rules from the console. An operator acting as the organisation is
+  held to its rules like anyone else.
+- Each process keeps a copy of an organisation's rules for five seconds and drops it on its own writes. There
+  is no notification between nodes, so a change made on one node reaches another within those five seconds.
 
 ## Crates
 

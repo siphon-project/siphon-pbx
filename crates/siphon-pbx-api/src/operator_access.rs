@@ -126,6 +126,10 @@ pub const ROUTES: &[Route] = &[
     ),
     route("PUT", "/operator/organisations/{id}/sip-domain", WRITE),
     route("PUT", "/operator/organisations/{id}/external-ref", WRITE),
+    // An organisation's own access rules: reading them, and clearing them for an organisation that has shut
+    // itself out.
+    route("GET", "/operator/organisations/{id}/access", READ),
+    route("DELETE", "/operator/organisations/{id}/access", WRITE),
     route("PUT", "/operator/organisations/{id}/ims-domain", WRITE),
     route("PUT", "/operator/organisations/{id}/ims-pcscf", WRITE),
     route("GET", "/operator/organisations/{id}/ims-lines", READ),

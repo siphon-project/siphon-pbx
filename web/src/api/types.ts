@@ -39,8 +39,17 @@ export type BrandDefaultTheme = "system" | "light" | "dark";
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
   | { site: "operator"; setup_required: boolean; release: string; schema_version: number; brand: StatusBrand }
-  /** `disabled`: the operator has disabled the organisation, and nothing else here answers it. */
-  | { site: "organisation"; release: string; schema_version: number; brand: StatusBrand; disabled: boolean }
+  /** `disabled`: the operator has disabled the organisation, and nothing else here answers it.
+   *  `access_refused`: the organisation's own access rules refuse this address, and nothing else here answers
+   *  it. */
+  | {
+      site: "organisation";
+      release: string;
+      schema_version: number;
+      brand: StatusBrand;
+      disabled: boolean;
+      access_refused: boolean;
+    }
   | { site: "unknown" };
 
 /** What an operator sets of the brand: everything but its mark. */
@@ -1948,4 +1957,25 @@ export interface ExchangeView {
   packets: PacketView[];
   quality: Quality | null;
   truncated: boolean;
+}
+
+/** What one of an organisation's access rules does with the addresses in its network. */
+export type RuleAction = "allow" | "deny";
+
+/** One of an organisation's own rules about which addresses may use its web interface. Deny wins; with any
+ *  allow rule, only allowed networks may; with none, every address may. */
+export interface AccessRule {
+  id: string;
+  action: RuleAction;
+  /** CIDR, a single address written as a /32 or /128. */
+  network: string;
+  note: string;
+  created_at: string;
+}
+
+/** A rule as an administrator adds it. `network` may be one address. */
+export interface NewAccessRule {
+  action: RuleAction;
+  network: string;
+  note: string;
 }

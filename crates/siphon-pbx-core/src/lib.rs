@@ -7,6 +7,7 @@
 //! each.
 
 pub mod access;
+pub mod access_rules;
 pub mod accounts;
 pub mod ai;
 pub mod api_tokens;
@@ -170,6 +171,10 @@ uuid_id!(
 uuid_id!(
     /// A voice an organisation has set up on one of its AI providers.
     AiVoiceId
+);
+uuid_id!(
+    /// One of an organisation's own rules about which addresses may use its web interface.
+    AccessRuleId
 );
 uuid_id!(
     /// A model an organisation has set up on one of its AI providers, for recognising speech or for

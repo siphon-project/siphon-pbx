@@ -62,6 +62,7 @@
     "site": "operator"
   },
   "organisation_status": {
+    "access_refused": false,
     "brand": {
       "accent": "#0f766e",
       "accent_dark": "#5eead4",

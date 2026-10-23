@@ -20,7 +20,9 @@ export type Start =
   /** An organisation's hostname: the user's session decides between signing in and the app. */
   | { kind: "organisation" }
   /** A disabled organisation's hostname, whatever the link: nothing here can be used, and the page says so. */
-  | { kind: "organisation-disabled" };
+  | { kind: "organisation-disabled" }
+  /** An organisation's hostname whose own access rules refuse this address: nothing here answers it. */
+  | { kind: "access-refused" };
 
 export function startFor(status: Status, location: URL): Start {
   switch (status.site) {
@@ -36,6 +38,7 @@ export function startFor(status: Status, location: URL): Start {
     case "organisation": {
       // Before any link is read: an invite, a join or an operator's way in would all be refused.
       if (status.disabled) return { kind: "organisation-disabled" };
+      if (status.access_refused) return { kind: "access-refused" };
       // Three links land on an organisation's hostname with a token in the query. They are told apart by
       // the path, so none can be mistaken for another: /setup?invite= onboards its first administrator,
       // /join?invite= adds somebody an administrator invited, and /view?token= lets an operator in to act as

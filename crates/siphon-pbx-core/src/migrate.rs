@@ -658,6 +658,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0071_organisations_may_add_bots.sql"),
     },
+    // Expanding: a new table of an organisation's own address rules, which an older release neither reads
+    // nor writes, so it enforces none of them. It carries 67 from the contracting migration 67.
+    Migration {
+        version: 72,
+        name: "tenant access rules",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0072_tenant_access_rules.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

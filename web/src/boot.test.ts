@@ -11,7 +11,7 @@ const operator = (setup_required: boolean): Status => ({
   schema_version: 6,
   brand,
 });
-const organisation: Status = { site: "organisation", release: "test", schema_version: 6, brand, disabled: false };
+const organisation: Status = { site: "organisation", release: "test", schema_version: 6, brand, disabled: false, access_refused: false };
 const at = (path: string) => new URL(path, "http://pbx.test");
 
 describe("what the UI starts with", () => {
@@ -23,6 +23,18 @@ describe("what the UI starts with", () => {
     // The control: the same links on the same organisation enabled open as they always did.
     expect(startFor(organisation, at("/flows"))).toEqual({ kind: "organisation" });
     expect(startFor(organisation, at("/view?token=0f3a"))).toEqual({ kind: "view", token: "0f3a" });
+  });
+
+  it("says an address the organisation's own rules refuse is refused, whatever link opened it", () => {
+    const refused: Status = { ...organisation, access_refused: true };
+    for (const path of ["/", "/flows", "/setup?invite=0f3a", "/join?invite=0f3a", "/view?token=0f3a"]) {
+      expect(startFor(refused, at(path))).toEqual({ kind: "access-refused" });
+    }
+    // The control: the same links, with the address allowed, open as they always did.
+    expect(startFor(organisation, at("/flows"))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/join?invite=0f3a"))).toEqual({ kind: "join", token: "0f3a" });
+    // A disabled organisation says it is disabled first, which is the more useful thing to know.
+    expect(startFor({ ...refused, disabled: true }, at("/"))).toEqual({ kind: "organisation-disabled" });
   });
 
   it("tells a host siphon-pbx does not serve so, whatever the link", () => {

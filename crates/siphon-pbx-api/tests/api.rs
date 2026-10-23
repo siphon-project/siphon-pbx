@@ -102,6 +102,7 @@ impl App {
             trusted_proxies: siphon_pbx_core::config::Config::default()
                 .trusted_proxy_networks()
                 .into(),
+            access_rules: Arc::default(),
             master_key,
             invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
             registration_token: None,
@@ -293,6 +294,24 @@ impl App {
         }
     }
 
+    /// This browser, at another server on the same database that keeps no copy of any organisation's access
+    /// rules, so every request is decided by the rules as stored. What this server's copy holds cannot then
+    /// stand in for a decision a test is about.
+    fn deciding_access_from_the_database(&self) -> Self {
+        let state = AppState {
+            access_rules: Arc::new(siphon_pbx_core::access_rules::AccessRules::with_lifetime(
+                std::time::Duration::ZERO,
+            )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
     /// Another browser, holding no cookie, at `host` of the same server.
     fn at(&self, host: &str) -> Self {
         Self {
@@ -303,19 +322,11 @@ impl App {
         }
     }
 
-    async fn send(&mut self, mut request: Request<Body>) -> Reply {
-        // The connecting address the binary's server attaches to every request, unless a test chose one.
-        if request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_none()
-        {
-            request.extensions_mut().insert(ConnectInfo(PEER));
-        }
+    async fn send(&mut self, request: Request<Body>) -> Reply {
         let response = self
             .router
             .clone()
-            .oneshot(request)
+            .oneshot(connected(request))
             .await
             .expect("response");
         let status = response.status();
@@ -488,6 +499,19 @@ impl App {
         self.cookie = cookie;
         reply
     }
+}
+
+/// `request` with the connecting address the binary's server attaches to every request, unless a test chose
+/// one. Every request a test sends the router directly goes through this, as the server's would.
+fn connected(mut request: Request<Body>) -> Request<Body> {
+    if request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_none()
+    {
+        request.extensions_mut().insert(ConnectInfo(PEER));
+    }
+    request
 }
 
 /// The master key of the servers in these tests.
@@ -2411,7 +2435,12 @@ async fn a_mu_law_prompt_is_uploaded_and_played_back_as_16_bit_pcm() {
         .builder("GET", &format!("/api/v1/prompts/{prompt_id}/audio"))
         .body(Body::empty())
         .unwrap();
-    let response = app.router.clone().oneshot(request).await.expect("response");
+    let response = app
+        .router
+        .clone()
+        .oneshot(connected(request))
+        .await
+        .expect("response");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
     let audio = to_bytes(response.into_body(), 1024 * 1024)
@@ -2444,7 +2473,7 @@ async fn prompt_audio(
     let response = app
         .router
         .clone()
-        .oneshot(builder.body(Body::empty()).unwrap())
+        .oneshot(connected(builder.body(Body::empty()).unwrap()))
         .await
         .expect("response");
     let status = response.status();
@@ -5129,12 +5158,12 @@ async fn voicemail_audio_and_deletion_require_the_mailbox_owners_session() {
     let audio = office
         .router
         .clone()
-        .oneshot(
+        .oneshot(connected(
             office
                 .builder("GET", &audio_path)
                 .body(Body::empty())
                 .unwrap(),
-        )
+        ))
         .await
         .unwrap();
     assert_eq!(audio.status(), StatusCode::OK);
@@ -5161,12 +5190,12 @@ async fn voicemail_audio_and_deletion_require_the_mailbox_owners_session() {
     let reply = anonymous
         .router
         .clone()
-        .oneshot(
+        .oneshot(connected(
             anonymous
                 .builder("GET", &audio_path)
                 .body(Body::empty())
                 .unwrap(),
-        )
+        ))
         .await
         .unwrap();
     assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
@@ -21458,5 +21487,335 @@ async fn an_emergency_number_is_never_an_extension_however_it_is_made() {
         "{}",
         colliding.body
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// `request`, sent by this browser as though it connected from `address`.
+async fn from_address(app: &mut App, mut request: Request<Body>, address: &str) -> Reply {
+    let address: std::net::IpAddr = address.parse().expect("address");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(address, 40002)));
+    app.send(request).await
+}
+
+async fn get_from(app: &mut App, path: &str, address: &str) -> Reply {
+    let request = app.builder("GET", path).body(Body::empty()).unwrap();
+    from_address(app, request, address).await
+}
+
+async fn json_from(app: &mut App, method: &str, path: &str, body: Value, address: &str) -> Reply {
+    let request = app
+        .builder(method, path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    from_address(app, request, address).await
+}
+
+async fn delete_from(app: &mut App, path: &str, address: &str) -> Reply {
+    let request = app.builder("DELETE", path).body(Body::empty()).unwrap();
+    from_address(app, request, address).await
+}
+
+fn access_rule(action: &str, network: &str, note: &str) -> Value {
+    json!({ "action": action, "network": network, "note": note })
+}
+
+#[tokio::test]
+async fn an_organisations_deny_rule_refuses_an_address_on_its_own_hostnames_and_no_other_organisations()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "admin@other.test").await;
+    let guest = "198.51.100.7";
+
+    // Before any rule, the address is served on both organisations' hostnames: what follows is the rule's.
+    let before = get_from(&mut office, "/api/v1/organisation", guest).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+
+    let added = json_from(
+        &mut office,
+        "POST",
+        "/api/v1/settings/access",
+        access_rule("deny", "198.51.100.0/24", "guest network"),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    assert_eq!(added.body["network"], "198.51.100.0/24");
+
+    // Refused on the organisation's own hostname at once, signed in or not, with its own code.
+    let refused = get_from(&mut office, "/api/v1/organisation", guest).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "access_refused");
+    let signing_in = sign_in_from(
+        &mut office.at("office.test"),
+        "/api/v1/session",
+        guest,
+        None,
+        "admin@example.com",
+        PASSWORD,
+    )
+    .await;
+    assert_eq!(signing_in.status, StatusCode::FORBIDDEN);
+    assert_eq!(signing_in.body["error"]["code"], "access_refused");
+    // A trusted proxy naming the address is refused the same way: the rule is about the client.
+    let mut proxied = office
+        .builder("GET", "/api/v1/organisation")
+        .header(siphon_pbx_api::FORWARDED_FOR, guest)
+        .body(Body::empty())
+        .unwrap();
+    proxied
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new([127, 0, 0, 2].into(), 40003)));
+    assert_eq!(office.send(proxied).await.status, StatusCode::FORBIDDEN);
+    // The status stays open and says why, so the page can.
+    let status = get_from(&mut office, "/api/v1/status", guest).await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(status.body["access_refused"], true);
+
+    // The positive controls, through the same router: another address on the same hostname is served...
+    let served = get_from(&mut office, "/api/v1/organisation", "203.0.113.5").await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let open = get_from(&mut office, "/api/v1/status", "203.0.113.5").await;
+    assert_eq!(open.body["access_refused"], false);
+    // ...and the denied address is served on the other organisation's hostname and at the operator address.
+    // Asked of a server that reads the rules afresh for every request: the other organisation was just set
+    // up, so this server's own copy of its (empty) rules is still fresh, and would answer the same whether or
+    // not the office's rule reached it.
+    let mut uncached_office = office.deciding_access_from_the_database();
+    let mut uncached_other = other.deciding_access_from_the_database();
+    let refused_there = get_from(&mut uncached_office, "/api/v1/organisation", guest).await;
+    assert_eq!(
+        refused_there.status,
+        StatusCode::FORBIDDEN,
+        "the uncached server enforces at all"
+    );
+    for app in [&mut other, &mut uncached_other] {
+        let elsewhere = get_from(app, "/api/v1/organisation", guest).await;
+        assert_eq!(elsewhere.status, StatusCode::OK, "{}", elsewhere.body);
+        assert_eq!(elsewhere.body["name"], "Other Office");
+        let elsewhere_status = get_from(app, "/api/v1/status", guest).await;
+        assert_eq!(elsewhere_status.body["access_refused"], false);
+    }
+    let console = get_from(&mut operator, "/api/v1/operator/organisations", guest).await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_allow_list_serves_only_its_networks_and_never_one_that_shuts_out_the_writer() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let desk = "192.0.2.10";
+
+    // A first allow rule that does not hold the writer's own address is refused, saying why...
+    let lockout = json_from(
+        &mut office,
+        "POST",
+        "/api/v1/settings/access",
+        access_rule("allow", "203.0.113.0/24", ""),
+        desk,
+    )
+    .await;
+    assert_eq!(lockout.status, StatusCode::CONFLICT, "{}", lockout.body);
+    assert_eq!(lockout.body["error"]["code"], "access_would_refuse_you");
+    assert!(
+        lockout.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(desk)),
+        "{}",
+        lockout.body
+    );
+    // ...and so is a deny rule over it.
+    let deny_self = json_from(
+        &mut office,
+        "POST",
+        "/api/v1/settings/access",
+        access_rule("deny", "192.0.2.0/24", ""),
+        desk,
+    )
+    .await;
+    assert_eq!(deny_self.body["error"]["code"], "access_would_refuse_you");
+    let listed = office.get("/api/v1/settings/access").await;
+    assert_eq!(listed.body, json!([]), "a refused write stores nothing");
+
+    // The positive control beside it: the allow rule that holds the writer is taken, and then the other one.
+    for (network, note) in [("192.0.2.0/24", "office"), ("2001:db8::/32", "office v6")] {
+        let added = json_from(
+            &mut office,
+            "POST",
+            "/api/v1/settings/access",
+            access_rule("allow", network, note),
+            desk,
+        )
+        .await;
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    }
+    let printer = json_from(
+        &mut office,
+        "POST",
+        "/api/v1/settings/access",
+        access_rule("deny", "192.0.2.66", "the shared kiosk"),
+        desk,
+    )
+    .await;
+    assert_eq!(printer.status, StatusCode::CREATED, "{}", printer.body);
+    assert_eq!(printer.body["network"], "192.0.2.66/32");
+
+    // Only the allowed networks are served; deny wins inside one; everything else is refused.
+    for (address, expected) in [
+        (desk, StatusCode::OK),
+        ("2001:db8::7", StatusCode::OK),
+        ("::ffff:192.0.2.11", StatusCode::OK),
+        ("192.0.2.66", StatusCode::FORBIDDEN),
+        ("203.0.113.9", StatusCode::FORBIDDEN),
+        ("::ffff:203.0.113.9", StatusCode::FORBIDDEN),
+        ("127.0.0.1", StatusCode::FORBIDDEN),
+    ] {
+        let reply = get_from(&mut office, "/api/v1/organisation", address).await;
+        assert_eq!(reply.status, expected, "{address}: {}", reply.body);
+    }
+
+    // Removing the one allow rule the writer is in, while another remains, would refuse it: refused.
+    let listed = get_from(&mut office, "/api/v1/settings/access", desk).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let rules = listed.body.as_array().expect("rules").clone();
+    let id_of = |network: &str| {
+        rules
+            .iter()
+            .find(|rule| rule["network"] == network)
+            .and_then(|rule| rule["id"].as_str())
+            .expect("rule")
+            .to_owned()
+    };
+    let office_rule = id_of("192.0.2.0/24");
+    let kept = delete_from(
+        &mut office,
+        &format!("/api/v1/settings/access/{office_rule}"),
+        desk,
+    )
+    .await;
+    assert_eq!(kept.status, StatusCode::CONFLICT, "{}", kept.body);
+    assert_eq!(kept.body["error"]["code"], "access_would_refuse_you");
+    // The control: removing the other one is taken, and the address it named is refused from then on.
+    let v6_rule = id_of("2001:db8::/32");
+    let removed = delete_from(
+        &mut office,
+        &format!("/api/v1/settings/access/{v6_rule}"),
+        desk,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", "2001:db8::7")
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // What the app's tests read, from what was answered here.
+    let mut fixture_rules = rules.clone();
+    for rule in &mut fixture_rules {
+        rule["id"] = json!("00000000-0000-4000-8000-000000000000");
+        rule["created_at"] = json!("2026-10-23T09:00:00Z");
+    }
+    let fixture = json!({
+        "rules": fixture_rules,
+        "refused": { "status": kept.status.as_u16(), "error": kept.body["error"] },
+    });
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/access.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/access.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_an_organisation_is_held_to_its_rules_and_clears_them_from_the_console()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let away = "198.51.100.7";
+
+    // An operator inside the organisation may add a rule, and cannot remove one, as with anything else.
+    let added = json_from(
+        &mut inside,
+        "POST",
+        "/api/v1/settings/access",
+        access_rule("deny", "198.51.100.0/24", "from the console"),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let rule = added.body["id"].as_str().expect("id").to_owned();
+    let removing = delete_from(
+        &mut inside,
+        &format!("/api/v1/settings/access/{rule}"),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(removing.body["error"]["code"], "destructive_in_a_view");
+
+    // The view session is refused from a denied address exactly as the organisation's own user is...
+    let refused = get_from(&mut inside, "/api/v1/organisation", away).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "access_refused");
+    let user_refused = get_from(&mut office, "/api/v1/organisation", away).await;
+    assert_eq!(user_refused.status, StatusCode::FORBIDDEN);
+    // ...and served from any other, which is the positive control.
+    let served = get_from(&mut inside, "/api/v1/organisation", "203.0.113.5").await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+
+    // The organisation's own administrator reads the rule the operator added.
+    let own = office.get("/api/v1/settings/access").await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body[0]["note"], "from the console");
+
+    // The console reads the rules and clears them, from any address of the operator's.
+    let read = get_from(
+        &mut operator,
+        &format!("/api/v1/operator/organisations/{id}/access"),
+        away,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body[0]["network"], "198.51.100.0/24");
+    let missing = operator
+        .get("/api/v1/operator/organisations/00000000-0000-4000-8000-000000000000/access")
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let cleared = delete_from(
+        &mut operator,
+        &format!("/api/v1/operator/organisations/{id}/access"),
+        away,
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.body);
+    let back = get_from(&mut office, "/api/v1/organisation", away).await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+    let audit = office.get("/api/v1/audit").await;
+    let actions: Vec<&str> = audit.body["entries"]
+        .as_array()
+        .or_else(|| audit.body.as_array())
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"access-rule.added"), "{actions:?}");
+    assert!(actions.contains(&"access-rule.cleared"), "{actions:?}");
     test.finish().await.expect("cleanup");
 }

@@ -12,9 +12,11 @@ use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use siphon_pbx_core::TenantId;
+use siphon_pbx_core::access_rules::Decision;
 use siphon_pbx_core::hostnames::{self, Hostname};
 
 use crate::AppState;
+use crate::client_address::ClientAddress;
 use crate::error::ApiError;
 
 /// The one path a host that is no site is answered on: the UI asks it what to show.
@@ -57,6 +59,38 @@ pub async fn resolve(State(state): State<AppState>, mut request: Request, next: 
         )
         .into_response();
     }
+    // **The organisation's own address rules**, after the hostname has settled whose request this is and
+    // never before: a rule can only refuse a request already resolved to its own organisation, so no
+    // organisation's rules reach another's hostnames. What a refused page needs to say so stays open, as
+    // it does for a disabled organisation, and is told the decision so it can.
+    if let Site::Tenant(tenant) = &site {
+        let path = request.uri().path().to_owned();
+        let address =
+            match ClientAddress::of(request.extensions(), request.headers(), &path, &state) {
+                Ok(ClientAddress(address)) => address,
+                Err(error) => return error.into_response(),
+            };
+        let decision = match state
+            .access_rules
+            .decide(&state.database, tenant, address)
+            .await
+        {
+            Ok(decision) => decision,
+            Err(error) => return ApiError::from(error).into_response(),
+        };
+        if decision == Decision::Refused {
+            if !open_while_disabled(&path) {
+                tracing::info!(
+                    tenant = %tenant,
+                    %address,
+                    path,
+                    "refused by the organisation's own access rules"
+                );
+                return access_refused().into_response();
+            }
+            request.extensions_mut().insert(AccessRefused);
+        }
+    }
     request.extensions_mut().insert(site);
     if let Some(host) = host {
         request.extensions_mut().insert(RequestHost(host));
@@ -88,8 +122,9 @@ async fn lookup(
     })
 }
 
-/// What a disabled organisation's hostnames still answer: the status, which tells the page the organisation
-/// is disabled, and the brand's files the page shows that on. Paths as the API router sees them, under
+/// What a disabled organisation's hostnames still answer, and what an address its rules refuse is still
+/// answered: the status, which tells the page the organisation is disabled or refuses it, and the brand's
+/// files the page shows that on. Paths as the API router sees them, under
 /// `/api/v1`.
 fn open_while_disabled(path: &str) -> bool {
     path == STATUS_PATH || path.starts_with("/brand/")
@@ -102,6 +137,21 @@ pub fn organisation_disabled() -> ApiError {
         StatusCode::FORBIDDEN,
         "organisation_disabled",
         "this organisation has been disabled by the operator of this service, so nobody can sign in or use it; its data is kept",
+    )
+}
+
+/// Kept with a request the organisation's access rules refuse, on one of the few paths that still answer it
+/// (the status, the brand's files), so the status can tell the page why nothing else will.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessRefused;
+
+/// 403 for a request from an address the organisation's own rules refuse. Never 401, for the reason a
+/// disabled organisation's is not: signing in again cannot help.
+pub fn access_refused() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "access_refused",
+        "this organisation does not allow the address this request came from; an administrator of the organisation can change that from an allowed address, or the operator of this service can clear its rules",
     )
 }
 

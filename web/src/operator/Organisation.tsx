@@ -16,6 +16,7 @@ import { toHostname } from "../hostname";
 import { serviceActions } from "../organisationState";
 import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
+import { AccessCard } from "./AccessCard";
 import { ImsCard } from "./ImsCard";
 import { TeamsCard } from "./TeamsCard";
 
@@ -550,6 +551,7 @@ export function OrganisationPage({ id }: { id: string }) {
               </div>
             </div>
             <TeamsCard id={id} record={record} onRecord={show} />
+            <AccessCard id={id} />
           </div>
         </div>
       </div>

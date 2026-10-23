@@ -31,7 +31,7 @@ use crate::session::{
     Acting, ApiJson, CurrentOperator, SignedIn, end_cookie, session_cookie, start_cookie, token,
     view_cookie, with_cookie,
 };
-use crate::site::{Site, TenantSite};
+use crate::site::{AccessRefused, Site, TenantSite};
 use crate::{AppState, ClientAddress, sign_in_throttle};
 
 /// What the UI needs before anyone signs in: which site it is on and, at the operator address,
@@ -54,6 +54,9 @@ pub enum Status {
         /// The operator has disabled the organisation: every other request here is refused, and the page
         /// says so instead of offering a sign-in that cannot succeed.
         disabled: bool,
+        /// The organisation's own access rules refuse the address this request came from: every other
+        /// request from it is refused, and the page says so.
+        access_refused: bool,
     },
     /// A host siphon-pbx does not serve is told nothing more, not even whose deployment it is: it gets
     /// no brand.
@@ -61,7 +64,11 @@ pub enum Status {
 }
 
 /// Which site this is, and what is running. Needs no session, and is answered on any host.
-pub async fn status(State(state): State<AppState>, site: Site) -> ApiResult<Json<Status>> {
+pub async fn status(
+    State(state): State<AppState>,
+    site: Site,
+    refused: Option<axum::Extension<AccessRefused>>,
+) -> ApiResult<Json<Status>> {
     Ok(Json(match site {
         Site::Operator => Status::Operator {
             setup_required: !operators::exist(&state.database).await?,
@@ -74,6 +81,7 @@ pub async fn status(State(state): State<AppState>, site: Site) -> ApiResult<Json
             schema_version: latest_version(),
             brand: branding::get(&state.database).await?.public(),
             disabled: siphon_pbx_core::tenants::is_disabled(&state.database, &tenant).await?,
+            access_refused: refused.is_some(),
         },
         Site::Unknown => Status::Unknown,
     }))

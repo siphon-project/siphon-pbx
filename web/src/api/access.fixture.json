@@ -1,0 +1,32 @@
+{
+  "refused": {
+    "error": {
+      "code": "access_would_refuse_you",
+      "message": "these access rules would refuse 192.0.2.10, the address this change was made from, so nobody here could undo it: allow that address first, or make the change from an address the rules still allow"
+    },
+    "status": 409
+  },
+  "rules": [
+    {
+      "action": "deny",
+      "created_at": "2026-10-23T09:00:00Z",
+      "id": "00000000-0000-4000-8000-000000000000",
+      "network": "192.0.2.66/32",
+      "note": "the shared kiosk"
+    },
+    {
+      "action": "allow",
+      "created_at": "2026-10-23T09:00:00Z",
+      "id": "00000000-0000-4000-8000-000000000000",
+      "network": "192.0.2.0/24",
+      "note": "office"
+    },
+    {
+      "action": "allow",
+      "created_at": "2026-10-23T09:00:00Z",
+      "id": "00000000-0000-4000-8000-000000000000",
+      "network": "2001:db8::/32",
+      "note": "office v6"
+    }
+  ]
+}

@@ -58,16 +58,21 @@ pub fn client_address(peer: IpAddr, headers: &HeaderMap, trusted: &[SourceNetwor
     client
 }
 
-impl FromRequestParts<AppState> for ClientAddress {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+impl ClientAddress {
+    /// The address a request with these extensions and headers is from. The one way this crate tells, used
+    /// by the extractor and by the middleware that has the whole request rather than its parts.
+    pub(crate) fn of(
+        extensions: &axum::http::Extensions,
+        headers: &HeaderMap,
+        path: &str,
+        state: &AppState,
+    ) -> Result<Self, ApiError> {
         // The server is always served with the connecting address; without it every request would be one
         // address's, and a throttle keyed on it would refuse everybody for one client's mistakes. So its
         // absence is a fault in how the server was started, answered as one rather than guessed around.
-        let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() else {
+        let Some(ConnectInfo(peer)) = extensions.get::<ConnectInfo<SocketAddr>>() else {
             tracing::error!(
-                path = parts.uri.path(),
+                path,
                 "the HTTP server was started without the connecting address, so this request's client cannot be told"
             );
             return Err(ApiError::new(
@@ -78,9 +83,17 @@ impl FromRequestParts<AppState> for ClientAddress {
         };
         Ok(Self(client_address(
             peer.ip(),
-            &parts.headers,
+            headers,
             &state.trusted_proxies,
         )))
+    }
+}
+
+impl FromRequestParts<AppState> for ClientAddress {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Self::of(&parts.extensions, &parts.headers, parts.uri.path(), state)
     }
 }
 

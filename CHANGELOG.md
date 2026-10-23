@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An organisation can say which addresses may use its web interface.** Its administrator adds allow and
+  deny rules (a network or one address, with a note) under Settings > Access. A deny rule always wins; once
+  there is an allow rule only the allowed networks are served; with no rules everyone is, as before. A
+  refused request is answered `403 access_refused`, and the page says the address is not allowed. The rules
+  are checked only after a request has resolved to that organisation by its hostname, so they never touch
+  another organisation, the console or SIP. A change that would refuse the address it is made from is
+  refused (`409 access_would_refuse_you`), and an operator can read and clear an organisation's rules from
+  its page in the console. An operator acting as the organisation is held to its rules too. On a deployment
+  of several nodes, a change reaches the other nodes within five seconds. Migration 0072 (expanding).
 - **A phone registered on another node rings.** With several nodes on one database, a ring, ring group,
   queue offer or divert that reaches a phone registered on another node sends that leg to the other node's
   siphon-sip with a signed hop header (HMAC-SHA256 under a key derived from the shared master key, 60-second

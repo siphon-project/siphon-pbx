@@ -212,6 +212,12 @@ impl From<Error> for ApiError {
                 "organisation_bots_not_allowed",
                 error.to_string(),
             ),
+            // 409, not 403: nothing is wrong with who is asking, only with what the rules would be after.
+            error @ Error::WouldRefuseTheRequester(_) => Self::new(
+                StatusCode::CONFLICT,
+                "access_would_refuse_you",
+                error.to_string(),
+            ),
             // How this siphon-pbx is set up, not the request: said as it is, since only whoever runs it
             // can fix it.
             error @ Error::MasterKeyMissing => {
