@@ -105,6 +105,10 @@ services:
       # Over ws:// every caller's voice and the bot's secret cross that network in clear text. voice-bot-apply
       # reads the same variable, so it accepts exactly the bots the console does.
       SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS: ${SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS:-}
+      # The proxies whose X-Forwarded-For names the client, as comma-separated networks. Blank keeps the
+      # default (loopback and the private ranges), which covers the TLS layer's proxy on this network. A
+      # request from anywhere else is from the address that connected, whatever header it carries.
+      SIPHON_PBX_TRUSTED_PROXIES: ${SIPHON_PBX_TRUSTED_PROXIES:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${SIPHON_PBX_PORT:-8080}:8080"

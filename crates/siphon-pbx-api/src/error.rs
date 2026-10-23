@@ -121,6 +121,22 @@ impl ApiError {
         }
     }
 
+    /// The address this sign-in came from has sent too many wrong passwords in its current window, and
+    /// nothing sent is checked until `retry_after` has passed. 429 rather than 401: the password was not
+    /// looked at, so saying it is wrong would be untrue, and a right one is refused too until the window
+    /// ends (refusing only wrong ones would tell a guesser which guess was right).
+    pub fn too_many_sign_ins(retry_after: std::time::Duration) -> Self {
+        let minutes = retry_after.as_secs().div_ceil(60).max(1);
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        Self::too_many(
+            "too_many_sign_ins",
+            format!(
+                "too many wrong passwords have been sent from this address; try again in {minutes} {unit}"
+            ),
+            retry_after,
+        )
+    }
+
     /// 429 with `Retry-After`, rounded up to whole seconds so a client that waits that long is let in.
     pub fn too_many(
         code: &'static str,

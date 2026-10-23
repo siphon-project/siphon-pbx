@@ -25,7 +25,6 @@ use siphon_pbx_flow::countries::{COUNTRIES, Country};
 use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::numbers::NumberPlan;
 
-use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
 use crate::session::{
@@ -33,6 +32,7 @@ use crate::session::{
     view_cookie, with_cookie,
 };
 use crate::site::{Site, TenantSite};
+use crate::{AppState, ClientAddress, sign_in_throttle};
 
 /// What the UI needs before anyone signs in: which site it is on and, at the operator address,
 /// whether the first operator is still to be created.
@@ -189,23 +189,37 @@ pub struct SignIn {
 pub async fn sign_in(
     State(state): State<AppState>,
     TenantSite(tenant): TenantSite,
+    client: ClientAddress,
     ApiJson(body): ApiJson<SignIn>,
 ) -> ApiResult<Response> {
-    let attempt = sessions::sign_in(
+    let admitted = sign_in_throttle::admit(&state, client, "organisation")?;
+    let attempt = match sessions::sign_in(
         &state.database,
         &tenant,
         &body.email,
         &body.password,
         jiff::Timestamp::now(),
     )
-    .await?;
+    .await
+    {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            state.sign_in_throttle.hand_back(admitted);
+            return Err(error.into());
+        }
+    };
     match attempt {
         Some(SignInAttempt::Session(session)) => {
+            state.sign_in_throttle.hand_back(admitted);
             state.metrics.sign_in(true);
             signed_in(&state, &tenant, &session.token).await
         }
-        // Counted as a sign-in once its second step is done or refused.
-        Some(SignInAttempt::SecondFactor(pending)) => Ok(second_factor::asked(pending)),
+        // Counted as a sign-in once its second step is done or refused. The password was right, so it is no
+        // failure here; the second factor locks out on its own.
+        Some(SignInAttempt::SecondFactor(pending)) => {
+            state.sign_in_throttle.hand_back(admitted);
+            Ok(second_factor::asked(pending))
+        }
         None => {
             state.metrics.sign_in(false);
             Err(ApiError::new(

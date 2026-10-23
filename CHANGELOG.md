@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Password sign-in is throttled per client address**, on the console and on every organisation's
+  hostname: 10 wrong passwords from one address (an IPv6 client by its /64) in 5 minutes, then every
+  sign-in from it is answered `429` with `too_many_sign_ins` and `Retry-After` until the window ends, a right
+  password included, so the refusal says nothing about which guess was right. Right passwords are not
+  counted, so an office behind one address is not locked out by its own colleagues, and another address is
+  served throughout. Counted in memory on each instance.
+- **siphon-pbx knows the client's address behind its proxy.** `X-Forwarded-For` is believed only from a
+  trusted proxy (`SIPHON_PBX_TRUSTED_PROXIES`, by default loopback and the private ranges), read from the
+  right; a client reaching the HTTP port directly is its own address whatever header it sends.
 - **A configuration reference, `docs/configuration.md`, for every `SIPHON_PBX_*` variable**: what it does,
   its default, the compose layer that passes it, who reads it and what restarts when it changes, kept
   complete by a test.

@@ -27,7 +27,6 @@ use siphon_pbx_flow::countries::{COUNTRIES, Country};
 use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::schedule::ZoneName;
 
-use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
 use crate::routes::system::LocaleChoice;
@@ -35,6 +34,7 @@ use crate::session::{
     ApiJson, CurrentOperator, end_cookie, operator_cookie, start_cookie, token, with_cookie,
 };
 use crate::site::OperatorSite;
+use crate::{AppState, ClientAddress, sign_in_throttle};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,22 +107,36 @@ pub struct SignIn {
 pub async fn sign_in(
     State(state): State<AppState>,
     _site: OperatorSite,
+    client: ClientAddress,
     ApiJson(body): ApiJson<SignIn>,
 ) -> ApiResult<impl IntoResponse> {
-    let attempt = operators::sign_in(
+    let admitted = sign_in_throttle::admit(&state, client, "console")?;
+    let attempt = match operators::sign_in(
         &state.database,
         &body.email,
         &body.password,
         jiff::Timestamp::now(),
     )
-    .await?;
+    .await
+    {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            state.sign_in_throttle.hand_back(admitted);
+            return Err(error.into());
+        }
+    };
     match attempt {
         Some(SignedIn::Session(session)) => {
+            state.sign_in_throttle.hand_back(admitted);
             state.metrics.sign_in(true);
             signed_in(&state, &session.token, StatusCode::OK).await
         }
-        // Counted as a sign-in once its second step is done or refused.
-        Some(SignedIn::SecondFactor(pending)) => Ok(second_factor::asked(pending)),
+        // Counted as a sign-in once its second step is done or refused. The password was right, so it is no
+        // failure here; the second factor locks out on its own.
+        Some(SignedIn::SecondFactor(pending)) => {
+            state.sign_in_throttle.hand_back(admitted);
+            Ok(second_factor::asked(pending))
+        }
         None => {
             state.metrics.sign_in(false);
             Err(ApiError::new(

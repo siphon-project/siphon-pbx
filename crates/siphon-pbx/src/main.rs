@@ -954,6 +954,8 @@ async fn serve(
             siphon_pbx_api::TOKEN_REQUESTS_PER_MINUTE,
             std::time::Duration::from_secs(60),
         )),
+        sign_in_throttle: Arc::default(),
+        trusted_proxies: config.trusted_proxy_networks().into(),
         master_key,
         invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
         registration_token,
@@ -1006,10 +1008,15 @@ async fn serve(
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", config.listen))?;
     tracing::info!("listening on {}", config.listen);
-    let served = axum::serve(listener, siphon_pbx_api::router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|error| format!("the HTTP server failed: {error}"));
+    // With the connecting address, which is what a request's client is told from (`ClientAddress`): the
+    // sign-in throttle counts per client, and without it every request would be one address's.
+    let served = axum::serve(
+        listener,
+        siphon_pbx_api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|error| format!("the HTTP server failed: {error}"));
 
     // Calls first: they get a moment to finish while the database is still there to record them.
     let _ = stop_live_calls.send(true);

@@ -251,6 +251,35 @@ pub struct Config {
     /// is named; nothing about a deployment without one changes.
     #[serde(default)]
     pub teams: TeamsConfig,
+    /// The networks of the proxies in front of the HTTP server, whose `X-Forwarded-For` is believed.
+    ///
+    /// A request is from the address that connected unless that address is in one of these networks;
+    /// then it is from the rightmost `X-Forwarded-For` entry that is not itself in one, which is the
+    /// address the last trusted proxy saw. Anything a client writes into the header itself sits to the
+    /// left of that and is never read, and a client connecting straight to the HTTP port, from outside
+    /// these networks, cannot name an address at all. The address decides which sign-in throttle a
+    /// request counts toward.
+    ///
+    /// Defaults to [`DEFAULT_TRUSTED_PROXIES`]: loopback and the private ranges, which is where a proxy
+    /// on the same machine or the same container network connects from. A deployment whose HTTP port is
+    /// reachable from a private network that is not its own proxy narrows it to the proxy's address.
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<String>,
+}
+
+/// The proxies trusted to name the client, unless the deployment says otherwise: loopback, the RFC 1918
+/// ranges and IPv6 unique local addresses (RFC 4193), where a proxy beside siphon-pbx connects from.
+pub const DEFAULT_TRUSTED_PROXIES: [&str; 6] = [
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+];
+
+fn default_trusted_proxies() -> Vec<String> {
+    DEFAULT_TRUSTED_PROXIES.map(str::to_owned).to_vec()
 }
 
 /// Where Microsoft Teams' SIP proxies are, in the order Direct Routing tries them: `sip`, then `sip2`, then
@@ -677,6 +706,7 @@ impl Default for Config {
             node_id: crate::instances::NodeId::default(),
             cluster_address: None,
             teams: TeamsConfig::default(),
+            trusted_proxies: default_trusted_proxies(),
         }
     }
 }
@@ -768,6 +798,9 @@ pub mod environment {
     /// The authorities Microsoft's proxies' certificates chain to; set, they are verified. See
     /// `TeamsConfig::server_ca`.
     pub const TEAMS_SERVER_CA: &str = "SIPHON_PBX_TEAMS_SERVER_CA";
+    /// Comma-separated networks of the proxies whose `X-Forwarded-For` is believed. Blank keeps the
+    /// default. See `Config::trusted_proxies`.
+    pub const TRUSTED_PROXIES: &str = "SIPHON_PBX_TRUSTED_PROXIES";
 }
 
 /// The non-blank entries of a comma-separated list, or `None` when there are none, so an unset compose
@@ -976,6 +1009,12 @@ impl Config {
         {
             config.teams.server_ca = Some(PathBuf::from(bundle.trim()));
         }
+        if let Some(proxies) = lookup(environment::TRUSTED_PROXIES)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.trusted_proxies = proxies;
+        }
         config.control = control_from(
             config.control.take(),
             lookup(environment::CONTROL_URL),
@@ -1015,6 +1054,14 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "originate_concurrent_calls and originate_calls_per_minute must be at least 1; calls placed through the API are turned off by issuing no token with the calls:originate scope".to_owned(),
             ));
+        }
+        // Refused rather than dropped, like a trusted source on ISC below: dropping a proxy that did not parse
+        // would make every request through it count as the proxy's, so one client's failed sign-ins would
+        // throttle everybody behind it.
+        for proxy in &self.trusted_proxies {
+            if let Err(error) = crate::trunks::SourceNetwork::parse_deployment_network(proxy) {
+                return Err(ConfigError::Invalid(format!("trusted_proxies: {error}")));
+            }
         }
         // A trusted source is the whole of the trust on ISC, so one that does not parse is refused rather
         // than dropped: dropping it would leave the S-CSCF untrusted and every IMS call routed as a
@@ -1129,6 +1176,16 @@ impl Config {
             )));
         }
         Ok(Some(token.to_owned()))
+    }
+
+    /// The trusted proxies as networks. Every entry was checked when the configuration was loaded, so one
+    /// that does not parse cannot occur here; one that somehow did would trust no proxy rather than one
+    /// nobody named.
+    pub fn trusted_proxy_networks(&self) -> Vec<crate::trunks::SourceNetwork> {
+        self.trusted_proxies
+            .iter()
+            .filter_map(|proxy| crate::trunks::SourceNetwork::parse_deployment_network(proxy).ok())
+            .collect()
     }
 
     /// Whether the session cookie may only travel over HTTPS.
@@ -1359,6 +1416,61 @@ mod tests {
         let named = Config::load(None, environment(&[(environment::NODE_ID, "pbx-node-2")]))
             .expect("named");
         assert_eq!(named.node_id.as_str(), "pbx-node-2");
+    }
+
+    #[test]
+    fn the_trusted_proxies_are_the_private_ranges_until_the_environment_names_others() {
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(unset.trusted_proxies, DEFAULT_TRUSTED_PROXIES);
+        assert_eq!(
+            unset.trusted_proxy_networks().len(),
+            DEFAULT_TRUSTED_PROXIES.len()
+        );
+        let private = |address: &str| {
+            unset
+                .trusted_proxy_networks()
+                .iter()
+                .any(|network| network.contains(address.parse().expect("address")))
+        };
+        for address in [
+            "127.0.0.1",
+            "::1",
+            "10.1.2.3",
+            "172.18.0.4",
+            "192.168.1.9",
+            "fd00::7",
+        ] {
+            assert!(private(address), "{address} is trusted by default");
+        }
+        for address in ["192.0.2.10", "2001:db8::1", "198.51.100.1"] {
+            assert!(!private(address), "{address} is not trusted by default");
+        }
+        // Compose passes an unset variable through as an empty string, which must keep the default.
+        let blank =
+            Config::load(None, environment(&[(environment::TRUSTED_PROXIES, " ")])).expect("blank");
+        assert_eq!(blank.trusted_proxies, DEFAULT_TRUSTED_PROXIES);
+        let named = Config::load(
+            None,
+            environment(&[(environment::TRUSTED_PROXIES, "198.51.100.7, 2001:db8::/48")]),
+        )
+        .expect("named");
+        assert_eq!(named.trusted_proxies, ["198.51.100.7", "2001:db8::/48"]);
+        assert_eq!(named.trusted_proxy_networks().len(), 2);
+    }
+
+    #[test]
+    fn a_trusted_proxy_that_is_not_a_network_is_refused() {
+        for refused in ["pbx.example.com", "198.51.100.7/24", "0.0.0.0/0"] {
+            let error = Config::load(
+                None,
+                environment(&[(environment::TRUSTED_PROXIES, refused)]),
+            )
+            .expect_err(refused);
+            assert!(
+                error.to_string().contains("trusted_proxies"),
+                "{refused}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -9,10 +9,12 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use siphon_pbx_api::{
@@ -37,6 +39,10 @@ const SIMULATIONS: u32 = 2;
 /// How many MCP requests a token may send a minute to the servers in these tests: more than any
 /// test sends with one token, except the one that goes past it.
 const TOKEN_REQUESTS: u32 = 50;
+/// The address a request connects from unless a test names another: a proxy on the same machine, as
+/// the TLS layer's is.
+const PEER: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 40000);
 
 /// One browser: the host it sends requests to and the cookie it holds there. Browsers made with `at`
 /// talk to the same server.
@@ -90,6 +96,12 @@ impl App {
                 TOKEN_REQUESTS,
                 std::time::Duration::from_secs(60),
             )),
+            sign_in_throttle: Arc::default(),
+            // The binary's default: loopback and the private ranges. Every request below connects from
+            // `PEER` unless it names another, so it is trusted to name the client in X-Forwarded-For.
+            trusted_proxies: siphon_pbx_core::config::Config::default()
+                .trusted_proxy_networks()
+                .into(),
             master_key,
             invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
             registration_token: None,
@@ -291,7 +303,15 @@ impl App {
         }
     }
 
-    async fn send(&mut self, request: Request<Body>) -> Reply {
+    async fn send(&mut self, mut request: Request<Body>) -> Reply {
+        // The connecting address the binary's server attaches to every request, unless a test chose one.
+        if request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_none()
+        {
+            request.extensions_mut().insert(ConnectInfo(PEER));
+        }
         let response = self
             .router
             .clone()
@@ -1549,6 +1569,156 @@ async fn a_token_that_sends_too_many_requests_waits_and_other_tokens_do_not() {
     // Each token has a limit of its own.
     let request = send(&office, &quiet);
     assert_eq!(office.send(request).await.status, StatusCode::OK);
+    test.finish().await.expect("cleanup");
+}
+
+/// A password sign-in at `path`, connecting from `peer` and carrying `forwarded` as X-Forwarded-For when
+/// it names one.
+async fn sign_in_from(
+    app: &mut App,
+    path: &str,
+    peer: &str,
+    forwarded: Option<&str>,
+    email: &str,
+    password: &str,
+) -> Reply {
+    let mut builder = app
+        .builder("POST", path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(forwarded) = forwarded {
+        builder = builder.header(siphon_pbx_api::FORWARDED_FOR, forwarded);
+    }
+    let mut request = builder
+        .body(Body::from(
+            json!({ "email": email, "password": password }).to_string(),
+        ))
+        .unwrap();
+    let peer: std::net::IpAddr = peer.parse().expect("peer address");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(peer, 40001)));
+    app.send(request).await
+}
+
+#[tokio::test]
+async fn a_forwarded_address_is_believed_from_a_trusted_proxy_and_from_nobody_else() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let failures = siphon_pbx_api::SIGN_IN_FAILURES;
+
+    // A client reaching the HTTP port directly names a different address on every guess. Each one counts
+    // against the address it connected from all the same, so the limit arrives on time.
+    for guess in 0..failures {
+        let spoofed = format!("203.0.113.{guess}");
+        let refused = sign_in_from(
+            &mut office,
+            "/api/v1/session",
+            "198.51.100.7",
+            Some(&spoofed),
+            "admin@example.com",
+            "nope",
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "guess {guess}");
+    }
+    let throttled = sign_in_from(
+        &mut office,
+        "/api/v1/session",
+        "198.51.100.7",
+        Some("203.0.113.200"),
+        "admin@example.com",
+        PASSWORD,
+    )
+    .await;
+    assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(throttled.body["error"]["code"], "too_many_sign_ins");
+
+    // The positive control: the same header from a trusted proxy is believed, so each address it names
+    // has a budget of its own, and more guesses than the limit pass through it without a refusal.
+    for guess in 0..=failures {
+        let client = format!("203.0.113.{guess}");
+        let refused = sign_in_from(
+            &mut office,
+            "/api/v1/session",
+            "127.0.0.1",
+            Some(&client),
+            "admin@example.com",
+            "nope",
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "client {client}");
+    }
+    // And the address the proxy names is the one counted: the one throttled above is still throttled
+    // when the proxy says it is the client, whatever the client wrote further left.
+    let named = sign_in_from(
+        &mut office,
+        "/api/v1/session",
+        "10.0.0.2",
+        Some("203.0.113.250, 198.51.100.7"),
+        "admin@example.com",
+        PASSWORD,
+    )
+    .await;
+    assert_eq!(named.status, StatusCode::TOO_MANY_REQUESTS);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_password_sign_in_is_refused_past_its_failures_and_another_address_still_signs_in() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let failures = siphon_pbx_api::SIGN_IN_FAILURES;
+
+    // One throttle serves both routes, so each route is tried from addresses of its own.
+    for (app, path, email, host) in [
+        (&mut office, "/api/v1/session", "admin@example.com", 1),
+        (
+            &mut operator,
+            "/api/v1/operator/session",
+            "operator@example.com",
+            2,
+        ),
+    ] {
+        let guesser = format!("192.0.2.1{host}");
+        let colleague = format!("192.0.2.2{host}");
+        let office_nat = format!("192.0.2.3{host}");
+        // Right passwords cost nothing: more of them than the limit, from one address, all succeed.
+        for attempt in 0..=failures {
+            let signed_in = sign_in_from(app, path, &office_nat, None, email, PASSWORD).await;
+            assert_eq!(signed_in.status, StatusCode::OK, "{path} sign-in {attempt}");
+        }
+        for guess in 0..failures {
+            let refused = sign_in_from(app, path, &guesser, None, email, "nope").await;
+            assert_eq!(
+                refused.status,
+                StatusCode::UNAUTHORIZED,
+                "{path} guess {guess}"
+            );
+        }
+        // Past the limit, even the right password is refused, before it is checked.
+        let throttled = sign_in_from(app, path, &guesser, None, email, PASSWORD).await;
+        assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(throttled.body["error"]["code"], "too_many_sign_ins");
+        let wait: u64 = throttled.headers[header::RETRY_AFTER]
+            .to_str()
+            .expect("ascii")
+            .parse()
+            .expect("whole seconds");
+        let window = siphon_pbx_api::SIGN_IN_WINDOW.as_secs();
+        assert!((1..=window).contains(&wait), "{wait}");
+        assert!(
+            throttled.set_cookie.is_none(),
+            "no session for a throttled sign-in"
+        );
+        // Another address is served at once.
+        let elsewhere = sign_in_from(app, path, &colleague, None, email, PASSWORD).await;
+        assert_eq!(
+            elsewhere.status,
+            StatusCode::OK,
+            "{path}: {}",
+            elsewhere.body
+        );
+    }
     test.finish().await.expect("cleanup");
 }
 

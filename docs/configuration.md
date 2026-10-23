@@ -79,6 +79,19 @@ on the node's registry row and shown in the System view beside its node id. Blan
 is right for a single node.
 - Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
+### `SIPHON_PBX_TRUSTED_PROXIES`
+The proxies in front of the HTTP server whose `X-Forwarded-For` is believed, as comma-separated addresses
+or CIDR networks. A request is from the address that connected unless that address is in one of them; then
+it is from the rightmost `X-Forwarded-For` entry that is not itself a trusted proxy, which is the address
+the last trusted proxy saw. So a client connecting straight to the HTTP port from outside these networks
+cannot name an address, and whatever a client writes into the header before a trusted proxy is never read.
+The address is what the password sign-in throttle counts by (10 wrong passwords per address, an IPv6
+client by its /64, in 5 minutes, on each instance). A network with bits set after its prefix, or one that
+is not a network at all, stops siphon-pbx at start. Blank counts as unset. Narrow it to the proxy's own
+address where the HTTP port is reachable from a private network that is not the proxy.
+- Default: `127.0.0.0/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7`. Layers: base.
+  Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ### `SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`
 How many calls placed through the API one organisation may have up at once. At least 1.
 - Default: `5`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.

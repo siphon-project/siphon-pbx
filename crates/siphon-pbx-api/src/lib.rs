@@ -12,6 +12,7 @@
 //! host that is neither is answered only with its status.
 
 mod certificates;
+mod client_address;
 mod error;
 mod internal;
 mod mcp;
@@ -20,6 +21,7 @@ mod operator_access;
 mod rate_limit;
 mod routes;
 mod session;
+mod sign_in_throttle;
 mod simulation;
 mod site;
 mod ui;
@@ -39,11 +41,13 @@ use siphon_pbx_core::message_waiting;
 use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
 use siphon_pbx_core::seal::MasterKey;
 
+pub use client_address::{ClientAddress, FORWARDED_FOR, client_address};
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
 pub use operator_access::{Access as OperatorAccess, ROUTES as OPERATOR_ROUTES};
 pub use rate_limit::{TOKEN_REQUESTS_PER_MINUTE, TokenLimits};
 pub use session::{OPERATOR_COOKIE, SESSION_COOKIE};
+pub use sign_in_throttle::{SIGN_IN_FAILURES, SIGN_IN_WINDOW, SignInThrottle, TRACKED_ADDRESSES};
 pub use ui::ui_is_built;
 
 /// The header a changing request must carry, and its value.
@@ -122,6 +126,13 @@ pub struct AppState {
     pub simulations: Arc<tokio::sync::Semaphore>,
     /// How many requests each API token may still send to `/mcp` on this instance.
     pub token_limits: Arc<TokenLimits>,
+    /// How many wrong passwords each client address may still send to the password sign-in routes on this
+    /// instance, the console's and every organisation's together.
+    pub sign_in_throttle: Arc<SignInThrottle>,
+    /// The proxies in front of this server whose `X-Forwarded-For` is believed
+    /// (`Config::trusted_proxies`). A request from anywhere else is from the address that connected, so a
+    /// client reaching the HTTP port directly cannot name an address of its choosing.
+    pub trusted_proxies: Arc<[siphon_pbx_core::trunks::SourceNetwork]>,
     /// The key authenticator apps' secrets and trunk passwords are sealed under, when one is
     /// configured. Without it no second factor is turned on, an account that has one cannot finish
     /// signing in, and a trunk password is refused rather than stored.
