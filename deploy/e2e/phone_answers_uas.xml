@@ -68,6 +68,11 @@ Content-Length: 0
 ]]>
   </send>
 
+  <!-- A real phone rings before it answers. Sent back to back, siphon-sip may handle the 200 on one worker
+       before the 180 on another and then, correctly, drop the 180 for a caller that already has its final
+       response; a step counting the provisional's Contact would then fail at random under load. -->
+  <pause milliseconds="300" />
+
   <send retrans="500">
     <![CDATA[
 

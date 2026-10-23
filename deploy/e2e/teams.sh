@@ -141,6 +141,16 @@ finish() {
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
     printf 'logs of the stack, the fake Microsoft and each SIPp run are in %s\n' "$work" >&2
+    # CI keeps none of $work, so a failure is only ever diagnosable from what is printed here: the last
+    # requests each fake Microsoft proxy saw, and what the stack said about dials, bridges and TLS.
+    for record in "$work"/out/*.jsonl; do
+      [ -s "$record" ] || continue
+      printf -- '--- last records of %s\n' "${record##*/}" >&2
+      tail -n 15 "$record" >&2 || true
+    done
+    printf -- '--- stack lines about dials, bridges, TLS and failures (last 120)\n' >&2
+    grep -aiE 'dial|bridge|tls|handshake|certificate|failover|hunt|warn|error' "$work/stack.log" 2>/dev/null |
+      grep -av 'registered successfully' | tail -n 120 >&2 || true
   fi
   if [ "${KEEP:-0}" != 1 ]; then
     compose down --volumes --remove-orphans >/dev/null 2>&1 || true
