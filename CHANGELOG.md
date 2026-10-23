@@ -768,6 +768,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **Four dependency advisories fixed.** `rustls-webpki` 0.103.16 closes RUSTSEC-2026-0382 (certificate
+  verification could accept distrusted intermediates), `webpki-roots` 1.0.10 closes RUSTSEC-2026-0381 (the
+  bundled roots trusted distrusted emSign intermediates), `ctutils` 0.4.5 closes RUSTSEC-2026-0385
+  (non-constant-time comparisons, reached through the Postgres client's HMAC) and `tokio` 1.53.3 closes
+  RUSTSEC-2026-0386 (unsound `AsyncFd` constructors). Patch versions only, no new crates.
 - **An organisation's dialling plan can no longer be removed.** `PUT /api/v1/organisation/dialling-plan` with
   a null (or missing) `plan` is refused with a 422 naming `plan`, and the stored plan stays; sending another
   plan still replaces it, and an organisation created before plans were required can still be given one. The
