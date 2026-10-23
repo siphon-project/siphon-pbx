@@ -6042,10 +6042,21 @@ internal_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | t
 [ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://$stack_address:$port/internal/registrants")" = 401 ] ||
   fail "the trunks to register to are served to a caller with no token"
+# Read the route the way siphon-sip does: with the query its rendered file carries. This stack runs as a
+# named node, so its file asks for that node's own trunks, and a read naming no node is refused.
+registrants_query="$(compose run --rm --no-deps -T --entrypoint sh init-telephony \
+  -c 'grep -o "/internal/registrants[^\" ]*" /siphon-sip/siphon.yaml | head -n 1')" ||
+  fail "siphon-sip's rendered registrant source could not be read back"
+[ "$registrants_query" = "/internal/registrants?node=$SIPHON_PBX_NODE_ID" ] ||
+  fail "siphon-sip is not rendered to ask for this node's own trunks: '$registrants_query'"
 [ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   --header "authorization: Bearer $internal_token" \
-  "http://$stack_address:$port/internal/registrants")" = 200 ] ||
+  "http://$stack_address:$port$registrants_query")" = 200 ] ||
   fail "siphon-sip's own token does not read the trunks to register to"
+[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header "authorization: Bearer $internal_token" \
+  "http://$stack_address:$port/internal/registrants")" = 409 ] ||
+  fail "a named node serves its trunks to a poll that does not name it"
 
 step "a feature code dialled from one of the organisation's own phones flips an override, and the same code from a stranger does nothing"
 # Everything here is on the wire against the real stack. The flipping is proved by reading the override
