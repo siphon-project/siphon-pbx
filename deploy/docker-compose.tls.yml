@@ -1,6 +1,7 @@
 # HTTPS in front of siphon-pbx: Caddy on ports 80 and 443, proxying to siphon-pbx, with a certificate
 # issued on first visit for the operator address and for each organisation's hostnames, and for no
-# other name (caddy/Caddyfile says how). It goes on top of the plain stack or the telephony stack:
+# other name (caddy/Caddyfile, the default render, says how). It goes on top of the plain stack or the
+# telephony stack:
 #
 #   export SIPHON_PBX_PUBLIC_URL=https://pbx.example.com   # the operator address
 #   export SIPHON_PBX_PORT=127.0.0.1:8080                  # plain HTTP on loopback only
@@ -11,6 +12,13 @@
 # own port on loopback only, as above, or a password typed at that plain HTTP port crosses the network
 # in the clear. SIPHON_PBX_CERTIFICATE_ISSUER=internal issues from Caddy's own authority instead, for a
 # closed network and for deploy/e2e/tls.sh.
+#
+# siphon-pbx renders Caddy's configuration. init-proxy writes it onto the proxy volume before Caddy
+# starts, and Caddy runs that file. To load a fresh render into the running Caddy, with no restart:
+#
+#   docker compose exec siphon-pbx siphon-pbx proxy apply /proxy
+#
+# A render Caddy refuses is reported and leaves Caddy, and the file it would restart on, as they were.
 
 # Every container's log is bounded. Nothing bounded them before, on a disk that also holds Postgres and
 # the capture: a `json-file` log grows without limit by default, and siphon-sip alone writes a line per
@@ -25,6 +33,22 @@ x-logging: &logging
     max-file: "3"
 
 services:
+  # One-shot: renders Caddy's configuration onto the proxy volume before Caddy starts. As root, because it
+  # also makes the volume's directory root's and the proxy group's (siphon-pbx-core's caddy::PROXY_GROUP)
+  # with the setgid bit, which is what lets Caddy (root, without CAP_DAC_OVERRIDE) and siphon-pbx (uid
+  # 10001) share the socket and the file through that one group and no one else.
+  init-proxy:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    command: ["init-proxy", "/proxy"]
+    volumes:
+      - proxy:/proxy
+    restart: "no"
+
   caddy:
     logging: *logging
     # Stock Caddy plus the layer4 (caddy-l4) app, so the same process that terminates HTTPS on 443 also
@@ -43,8 +67,14 @@ services:
       - "${SIPHON_PBX_HTTPS_PORT:-443}:443"
       # SIP over TLS for extensions. The phone's TLS terminates here; the decrypted SIP goes to siphon-sip.
       - "${SIPHON_PBX_SIPS_PORT:-5061}:5061"
+    # The configuration siphon-pbx rendered, rather than a file from the repository.
+    command: ["caddy", "run", "--config", "/proxy/Caddyfile", "--adapter", "caddyfile"]
+    # The proxy group: the rendered file is the group's to read and the admin socket the group's to
+    # write, and this container's root holds no capability that would read past that.
+    group_add: ["10001"]
     volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # The rendered Caddyfile and the admin API's socket. Mounted by this, siphon-pbx and init-proxy only.
+      - proxy:/proxy
       # Certificates, their keys and the ACME account. Kept across restarts: issuing again on every
       # start would soon run into Let's Encrypt's rate limits.
       - caddy-data:/data
@@ -53,13 +83,22 @@ services:
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE]
     depends_on:
-      - siphon-pbx
+      init-proxy:
+        condition: service_completed_successfully
+      siphon-pbx:
+        condition: service_started
     restart: unless-stopped
 
   siphon-pbx:
     environment:
       SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:?set SIPHON_PBX_PUBLIC_URL to https:// and the operator address, such as https://pbx.example.com}
+    # The proxy volume and its group, so `siphon-pbx proxy apply` can write the render and load it
+    # through Caddy's admin socket.
+    group_add: ["10001"]
+    volumes:
+      - proxy:/proxy
 
 volumes:
   caddy-data:
   caddy-config:
+  proxy:

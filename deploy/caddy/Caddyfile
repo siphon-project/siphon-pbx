@@ -1,5 +1,10 @@
 # The TLS proxy in front of siphon-pbx (docker-compose.tls.yml).
 #
+# siphon-pbx renders this file and Caddy runs the rendered copy: init-proxy writes it onto the proxy
+# volume before Caddy starts, and `siphon-pbx proxy apply` writes it again and loads it into the running
+# Caddy over the admin socket, with no restart. An edit by hand is replaced at the next render.
+# deploy/caddy/Caddyfile in the repository is the render for a deployment that configures nothing.
+#
 # Certificates are issued on demand, the first time a browser opens a name, and only for a name
 # siphon-pbx serves: the operator address or one of an organisation's hostnames. Caddy asks
 # siphon-pbx's internal listener before every issuance, so a hostname given to an organisation in the
@@ -18,6 +23,12 @@
 	servers {
 		protocols h1 h2
 	}
+	# The admin API, on a unix socket on the volume only siphon-pbx and this proxy mount, and never on a
+	# network. Mode 0660 with the directory's group (init-proxy gives the directory group 10001 and the
+	# setgid bit, and both containers hold that group) is what lets siphon-pbx, which runs as another user,
+	# load a render through it. A configuration posted to /load replaces this whole file, so every render
+	# restates this line: without it the API would come back up on localhost:2019.
+	admin unix//proxy/admin.sock|0660
 	# SIP over TLS for extensions (docker-compose.tls.yml publishes 5061). The layer4 app terminates the
 	# phone's TLS here — a per-SNI certificate issued on demand, through the same automation and the same
 	# on_demand_tls gate above, so an organisation's SIP domain gets its certificate on first connection —

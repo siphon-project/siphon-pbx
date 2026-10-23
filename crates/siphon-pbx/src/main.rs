@@ -8,6 +8,8 @@
 //! siphon-pbx apply-telephony <dir>           reload siphon-sip, or restart it where a reload cannot
 //!                                            take the change, if it started before <dir>/siphon.yaml
 //!                                            was written
+//! siphon-pbx init-proxy <dir>                write the TLS proxy's Caddyfile into <dir>
+//! siphon-pbx proxy apply <dir>               load a fresh render into the running TLS proxy
 //! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
 //! siphon-pbx reset-password --operator <email>
 //! siphon-pbx reset-password --organisation <hostname> <email>
@@ -35,6 +37,7 @@ mod log_ring;
 mod one_shot;
 mod operator_token;
 mod probe;
+mod proxy;
 mod recording_retention;
 mod reset;
 mod secrets;
@@ -94,6 +97,12 @@ usage:
                                              before <dir>/siphon.yaml was written, ask it to reload
                                              the file, and restart it (waiting until one that has
                                              read it is running) where a reload cannot take it
+  siphon-pbx init-proxy <dir>                make <dir> the TLS proxy's volume (root and the proxy
+                                             group, setgid) and write its Caddyfile there
+  siphon-pbx proxy apply <dir>               render the TLS proxy's Caddyfile, load it into the Caddy
+                                             whose admin socket is <dir>/admin.sock, and once Caddy
+                                             has taken it write it to <dir>/Caddyfile; a render Caddy
+                                             refuses changes nothing
   siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
   siphon-pbx reset-password --operator <email>
   siphon-pbx reset-password --organisation <hostname> <email>
@@ -133,6 +142,8 @@ enum Command {
     InitSecrets { directory: PathBuf, key_owner: u32 },
     InitTelephony { secrets: PathBuf, config: PathBuf },
     ApplyTelephony { config: PathBuf },
+    InitProxy { directory: PathBuf },
+    ProxyApply { directory: PathBuf },
     Probe { wait: Duration, urls: Vec<String> },
     ResetPassword(reset::Account),
     BrandApply(brand::Apply),
@@ -169,6 +180,18 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         [command, config] if command == "apply-telephony" && !config.starts_with('-') => {
             Ok(Command::ApplyTelephony {
                 config: PathBuf::from(config),
+            })
+        }
+        [command, directory] if command == "init-proxy" && !directory.starts_with('-') => {
+            Ok(Command::InitProxy {
+                directory: PathBuf::from(directory),
+            })
+        }
+        [command, subcommand, directory]
+            if command == "proxy" && subcommand == "apply" && !directory.starts_with('-') =>
+        {
+            Ok(Command::ProxyApply {
+                directory: PathBuf::from(directory),
             })
         }
         [command, rest @ ..] if command == "probe" => {
@@ -448,6 +471,30 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::InitProxy { directory } => match proxy::init(&directory) {
+            Ok(written) => {
+                let path = directory.join(siphon_pbx_core::caddy::CONFIG_FILE);
+                match written {
+                    siphon_pbx_core::caddy::Written::Created => {
+                        println!("created {}", path.display());
+                    }
+                    siphon_pbx_core::caddy::Written::Replaced => println!(
+                        "replaced {}; a running Caddy takes it on `siphon-pbx proxy apply` or when it \
+                         next starts",
+                        path.display()
+                    ),
+                    siphon_pbx_core::caddy::Written::Unchanged => {
+                        println!("{} is up to date", path.display());
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::ProxyApply { directory } => print_lines(proxy::apply(&directory)),
         Command::Probe { wait, urls } => match probe::wait(&urls, wait) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -1363,6 +1410,18 @@ mod tests {
         ));
         assert!(parse(&arguments(&["apply-telephony"])).is_err());
         assert!(parse(&arguments(&["apply-telephony", "--now"])).is_err());
+        assert!(matches!(
+            parse(&arguments(&["init-proxy", "/proxy"])),
+            Ok(Command::InitProxy { directory }) if directory == Path::new("/proxy")
+        ));
+        assert!(parse(&arguments(&["init-proxy"])).is_err());
+        assert!(matches!(
+            parse(&arguments(&["proxy", "apply", "/proxy"])),
+            Ok(Command::ProxyApply { directory }) if directory == Path::new("/proxy")
+        ));
+        assert!(parse(&arguments(&["proxy", "apply"])).is_err());
+        // There is nothing for a reset to clear until there are operator rules to clear.
+        assert!(parse(&arguments(&["proxy", "reset", "/proxy"])).is_err());
         assert!(matches!(
             parse(&arguments(&["--version"])),
             Ok(Command::Version)

@@ -11,6 +11,8 @@
 #   office.test serves its related origins document for passkeys through Caddy, as application/json
 #   a name siphon-pbx does not serve fails the TLS handshake, and no certificate is issued for it
 #   plain HTTP is redirected to HTTPS
+#   Caddy runs the configuration siphon-pbx rendered, and `siphon-pbx proxy apply` loads a render into it
+#     with no restart, while a configuration Caddy refuses leaves the old one serving
 #   a phone registers over SIP/TLS through the proxy and is rung back down that connection
 #   siphon-sip records the phone's own address for that REGISTER, not the proxy's (PROXY protocol on the
 #     hop), and takes a header from — and exempts — the proxy's network alone
@@ -322,6 +324,97 @@ case "$redirect" in
   "308 https://office.test/") ;;
   *) fail "plain HTTP to office.test answered: $redirect" ;;
 esac
+
+step "Caddy runs the configuration siphon-pbx rendered, on an admin socket only the proxy group can reach"
+# init-proxy wrote it before Caddy started. The repository's caddy/Caddyfile is the default render
+# (siphon-pbx-core's caddy tests hold the two equal), so the file Caddy runs must be exactly that.
+running="$work/running.Caddyfile"
+compose exec -T caddy cat /proxy/Caddyfile >"$running" || fail "Caddy has no rendered configuration at /proxy/Caddyfile"
+cmp -s "$running" "$deploy/caddy/Caddyfile" ||
+  fail "the configuration Caddy runs is not the default render: $(diff "$deploy/caddy/Caddyfile" "$running" | head -n 20)"
+# The directory is root's and the proxy group's with the setgid bit, so the socket Caddy made and the file
+# siphon-pbx writes take the group; neither is open to anyone else.
+modes="$(compose exec -T caddy stat -c '%a %g %n' /proxy /proxy/admin.sock /proxy/Caddyfile)" ||
+  fail "could not read the proxy volume's modes"
+expected_modes="$(printf '2770 10001 /proxy\n660 10001 /proxy/admin.sock\n640 10001 /proxy/Caddyfile')"
+[ "$modes" = "$expected_modes" ] || fail "the proxy volume's modes are: $modes"
+
+# office_headers: the response headers office.test answers /api/v1/status with, through the proxy.
+office_headers() {
+  curl --silent --show-error --fail --output /dev/null --dump-header - --cacert "$root" \
+    --resolve "office.test:$https_port:127.0.0.1" "https://office.test:$https_port/api/v1/status"
+}
+caddy_started() { docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet caddy)"; }
+
+step "proxy apply loads a render into the running Caddy, with no restart"
+# A configuration that differs observably is loaded first with Caddy's own client — the default render plus a
+# response header — so that taking it away again is something only siphon-pbx's load can do. Nothing in
+# siphon-pbx can render that header; it exists in this step only.
+started="$(caddy_started)"
+sed 's/^\theader -Server$/\theader -Server\n\theader X-E2E-Variant loaded/' "$deploy/caddy/Caddyfile" \
+  >"$work/variant.Caddyfile"
+grep -q 'X-E2E-Variant' "$work/variant.Caddyfile" || fail "could not make the variant configuration"
+compose exec -T caddy sh -c 'cat > /tmp/variant.Caddyfile' <"$work/variant.Caddyfile"
+compose exec -T caddy caddy reload --config /tmp/variant.Caddyfile --adapter caddyfile \
+  --address unix//proxy/admin.sock >"$work/reload-variant.log" 2>&1 || {
+  cat "$work/reload-variant.log" >&2
+  fail "Caddy did not take the variant configuration over its admin socket"
+}
+office_headers | grep -qi '^x-e2e-variant: loaded' ||
+  fail "the variant configuration is not what office.test is served with"
+
+applied="$(compose exec -T siphon-pbx siphon-pbx proxy apply /proxy 2>&1)" || {
+  printf '%s\n' "$applied" >&2
+  fail "siphon-pbx proxy apply failed"
+}
+printf '%s\n' "$applied"
+headers="$(office_headers)" || fail "office.test is not served after proxy apply"
+if grep -qi '^x-e2e-variant' <<<"$headers"; then
+  fail "Caddy still serves the variant after proxy apply: the render was not loaded"
+fi
+[ "$(caddy_started)" = "$started" ] || fail "Caddy was restarted, not reloaded"
+compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$deploy/caddy/Caddyfile" ||
+  fail "proxy apply left /proxy/Caddyfile different from the render"
+
+step "a configuration Caddy refuses is refused whole, and the one it had keeps serving"
+sed 's/^\theader -Server$/\theader -Server\n\tnot_a_directive at all/' "$deploy/caddy/Caddyfile" \
+  >"$work/broken.Caddyfile"
+compose exec -T caddy sh -c 'cat > /tmp/broken.Caddyfile' <"$work/broken.Caddyfile"
+if compose exec -T caddy caddy reload --config /tmp/broken.Caddyfile --adapter caddyfile \
+  --address unix//proxy/admin.sock >"$work/reload-broken.log" 2>&1; then
+  fail "Caddy took a configuration with a directive it does not know"
+fi
+grep -q 'not_a_directive' "$work/reload-broken.log" ||
+  fail "Caddy's refusal does not name what it refused: $(cat "$work/reload-broken.log")"
+office_headers >/dev/null || fail "office.test stopped being served after a refused load"
+api_call GET /organisation | jq -e '.name == "Example Office"' >/dev/null ||
+  fail "office.test did not serve its organisation after a refused load"
+[ "$(caddy_started)" = "$started" ] || fail "a refused load restarted Caddy"
+
+step "a restarted Caddy starts on the rendered file, over the same socket"
+compose restart caddy >/dev/null
+# A published port on "127.0.0.1:" is picked afresh each time the container starts, so read them again.
+if [ "$host_network" != 1 ]; then
+  published="$(compose port caddy 443)"
+  https_port="${published##*:}"
+  published="$(compose port caddy 80)"
+  http_port="${published##*:}"
+  published="$(compose port caddy 5061)"
+  sips_port="${published##*:}"
+fi
+served=""
+for _ in $(seq 30); do
+  if office_headers >/dev/null 2>&1; then
+    served=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$served" ] || fail "Caddy did not come back after a restart: $(compose logs --no-color --tail 20 caddy)"
+applied="$(compose exec -T siphon-pbx siphon-pbx proxy apply /proxy 2>&1)" || {
+  printf '%s\n' "$applied" >&2
+  fail "the admin socket did not come back with Caddy"
+}
 
 step "SIP over TLS reaches siphon-sip through the front: the SIP domain's certificate is issued on demand and a REGISTER is challenged"
 # A SIP domain that is deliberately not one of the organisation's web hostnames: nothing visits it over

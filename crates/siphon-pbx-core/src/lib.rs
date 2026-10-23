@@ -16,6 +16,7 @@ pub mod audit;
 pub mod base64url;
 pub mod brand_apply;
 pub mod branding;
+pub mod caddy;
 pub mod call_context;
 pub mod call_recordings;
 pub mod calls;

@@ -341,6 +341,48 @@ async fn exchange(request: Request, max_response_bytes: usize) -> Result<Respons
     }
 }
 
+/// Send `request` over the unix socket at `socket` instead of a TCP connection to the URL's host, and
+/// read its answer, within `limits`.
+///
+/// For an admin API that listens on a socket in the filesystem, as the TLS proxy's does
+/// ([`crate::caddy`]). The URL still supplies the path and the `Host` header; its host is never
+/// resolved or connected to. No TLS: the socket is a file on this machine and the exchange never leaves
+/// it, which is also why the loopback rule for a secret header does not apply here.
+pub async fn send_over_unix(
+    socket: &std::path::Path,
+    request: Request,
+    limits: Limits,
+) -> Result<Response, HttpError> {
+    let place = socket.display().to_string();
+    tokio::time::timeout(limits.deadline, async {
+        let stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .map_err(|error| HttpError::Connect {
+                host: place.clone(),
+                reason: error.to_string(),
+            })?;
+        over(stream, request, limits.max_response_bytes)
+            .await
+            .map_err(|error| match error {
+                // `over` names the URL's host, which is not where this went.
+                HttpError::Exchange { reason, .. } => HttpError::Exchange {
+                    host: place.clone(),
+                    reason,
+                },
+                HttpError::TooLarge { limit, .. } => HttpError::TooLarge {
+                    host: place.clone(),
+                    limit,
+                },
+                other => other,
+            })
+    })
+    .await
+    .map_err(|_| HttpError::Timeout {
+        host: place.clone(),
+        deadline: limits.deadline,
+    })?
+}
+
 /// One HTTP/1.1 exchange over an already-connected stream, whether or not TLS is under it.
 async fn over<T>(
     stream: T,

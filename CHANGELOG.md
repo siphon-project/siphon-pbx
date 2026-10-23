@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **siphon-pbx renders the TLS proxy's configuration and loads it into the running Caddy.** Caddy no longer
+  runs a file from the repository: a new one-shot, `init-proxy`, renders the Caddyfile onto a `proxy` volume
+  before Caddy starts, and `docker compose exec siphon-pbx siphon-pbx proxy apply /proxy` loads a fresh render
+  with no restart, writing it to the volume only once Caddy has taken it. A render Caddy refuses is reported
+  with Caddy's reason and leaves both the running proxy and the file it would restart on as they were.
+  Caddy's admin API listens on a unix socket on that volume, which only Caddy and siphon-pbx mount, and on no
+  network; the two share it through group 10001, which both containers are given. What is rendered is
+  today's configuration plus that admin option, so nothing a deployment serves changes. Deploying it
+  recreates Caddy once.
 - **A voice bot can run its own turns.** Each bot has a `media` setting: `engine_turns` (the default, what
   every bot had: noise suppression, echo cancellation, the engine's speech events and barge-in), `bot_turns`
   (echo cancellation and the 16 kHz wire stay, the suppressor, speech events and barge-in go, for a model
@@ -18,7 +27,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   `siphon.yaml` once**, adding the four new profiles (the two existing ones are unchanged), so siphon-sip
   restarts on that deploy: a media profile is not something its config reload applies. Migration 0074,
   expanding.
-
 - **A call out can leave from the node that registers its trunk.** For a carrier that accepts calls only
   from the address that registered, a registering trunk can be set to `outbound_via_owner` ("Calls out
   leave from the node that registers this trunk" on the Trunks page; off by default). A node that does not

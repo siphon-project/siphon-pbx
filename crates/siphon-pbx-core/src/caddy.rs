@@ -1,0 +1,732 @@
+//! The TLS proxy's configuration, rendered by siphon-pbx, and loading it into a running Caddy.
+//!
+//! Caddy terminates HTTPS for the web interface and SIP over TLS for phones (`deploy/docker-compose.tls.yml`).
+//! Its Caddyfile used to be a static file in the repository. It is rendered here instead, so that what a
+//! deployment configures in siphon-pbx can reach the proxy: `siphon-pbx init-proxy` writes the render onto
+//! a volume before Caddy starts, and [`apply`] (`siphon-pbx proxy apply`) loads a fresh render into the
+//! running Caddy and then writes it there too, so a restarted Caddy starts on the same configuration.
+//!
+//! **Nothing configures the render yet**, so it is the same for every deployment: the file
+//! `deploy/caddy/Caddyfile` in the repository is that render, held equal to it by a test.
+//!
+//! Loading goes through Caddy's admin API, `POST /load` with the Caddyfile as `text/caddyfile`. The API
+//! listens on a unix socket on the same volume and on no network ([`ADMIN_SOCKET_FILE`]). Caddy adapts and
+//! validates a posted file before it touches the running configuration, so a refused load leaves the proxy
+//! serving exactly what it served before; [`apply`] then writes nothing and reports Caddy's reason. A load
+//! replaces the whole configuration, the admin option included, which is why the render always restates
+//! where the API listens: a file without it would bring the API back up on `localhost:2019`.
+//!
+//! The volume is shared by two containers running as two different users: Caddy as root, without
+//! `CAP_DAC_OVERRIDE`, and siphon-pbx as uid 10001. Neither can read the other's files by being root or by
+//! owning them, so access goes through one group, [`PROXY_GROUP`], which both containers are given
+//! (`group_add`). init-proxy makes the directory that group's with the setgid bit, so the socket Caddy
+//! creates and the files siphon-pbx writes inherit it, and the socket's mode ([`ADMIN_SOCKET_MODE`]) and the
+//! file's ([`CONFIG_FILE_MODE`]) open them to the group alone. Nothing is world-readable or world-writable,
+//! which matters once the render carries a DNS provider's credentials.
+
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::https::{self, Limits, Request};
+
+/// The rendered file, inside the proxy directory. Caddy is started with it (`--config`).
+pub const CONFIG_FILE: &str = "Caddyfile";
+
+/// The admin API's socket, inside the proxy directory.
+pub const ADMIN_SOCKET_FILE: &str = "admin.sock";
+
+/// The group the proxy directory, its socket and its files belong to, which Caddy and siphon-pbx are both
+/// given in `deploy/docker-compose.tls.yml`. Numeric, because no image names it; 10001 is siphon-pbx's own
+/// uid, which no other account in either image uses as a group.
+pub const PROXY_GROUP: u32 = 10001;
+
+/// The proxy directory: the owner (root, Caddy) and the group, with the setgid bit so what is created in it
+/// takes the group.
+pub const DIRECTORY_MODE: u32 = 0o2770;
+
+/// The rendered file: written by its owner, read by the group.
+pub const CONFIG_FILE_MODE: u32 = 0o640;
+
+/// The admin socket, as the render asks Caddy to set it: the owner and the group may connect, which for a
+/// unix socket needs write permission.
+pub const ADMIN_SOCKET_MODE: u32 = 0o660;
+
+/// The URL a load is sent to: `/load`, Caddy's route for replacing its whole configuration. The host is never connected to: the request goes down the socket, and Caddy
+/// skips its Host check on one. It names what answers, for the `Host` header and nothing else.
+const LOAD_URL: &str = "http://caddy-admin/load";
+
+/// How long Caddy has to adapt, validate and switch to a render. It is local and the file is small; a load
+/// that takes longer than this is something wrong with Caddy, not a reason to wait.
+const LOAD_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The largest answer read. Caddy answers a load with nothing, or with one error.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// The most of Caddy's reason kept in an error, so a page-long answer does not become a page-long log line.
+const MAX_REASON_CHARS: usize = 2000;
+
+/// What went wrong rendering, writing or loading the proxy's configuration.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProxyError {
+    /// The proxy directory is not one the render can name.
+    #[error("{0}")]
+    Directory(String),
+    /// Caddy answered the load, and refused it. It is still on the configuration it had.
+    #[error("Caddy refused the configuration ({status}) and kept the one it had: {reason}")]
+    Refused { status: u16, reason: String },
+    /// Nothing answered on the admin socket, or the exchange failed.
+    #[error("Caddy's admin API could not be reached: {0}")]
+    Unreachable(String),
+    /// The rendered file could not be written.
+    #[error("{0}")]
+    Write(String),
+}
+
+/// The directory the proxy's configuration and admin socket live in: the volume siphon-pbx and Caddy share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyDirectory {
+    path: PathBuf,
+}
+
+impl ProxyDirectory {
+    /// `path`, once it is known to be something the render can write into a Caddyfile: an absolute path
+    /// of letters, digits and `/._-`, so it is one Caddyfile token and needs no quoting.
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self, ProxyError> {
+        let path = path.into();
+        let text = path.to_str().ok_or_else(|| {
+            ProxyError::Directory(format!(
+                "the proxy directory {} is not UTF-8",
+                path.display()
+            ))
+        })?;
+        let plain = text.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '_' | '-')
+        });
+        if !path.is_absolute() || !plain || text.split('/').any(|part| part == "..") {
+            return Err(ProxyError::Directory(format!(
+                "the proxy directory must be an absolute path of letters, digits and /._- only, not {text:?}"
+            )));
+        }
+        Ok(Self { path })
+    }
+
+    /// The directory itself.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The rendered Caddyfile.
+    pub fn config_file(&self) -> PathBuf {
+        self.path.join(CONFIG_FILE)
+    }
+
+    /// The admin API's socket.
+    pub fn admin_socket(&self) -> PathBuf {
+        self.path.join(ADMIN_SOCKET_FILE)
+    }
+}
+
+/// The proxy's Caddyfile, for the proxy directory `directory`.
+pub fn render(directory: &ProxyDirectory) -> String {
+    let mut out = String::new();
+    out.push_str(HEADER);
+    out.push_str("{\n");
+    out.push_str(CERTIFICATES);
+    out.push_str(ADMIN_COMMENT);
+    out.push_str(&admin_line(directory));
+    out.push_str(SIP_TLS);
+    out.push_str("}\n\n");
+    out.push_str(SITE);
+    out
+}
+
+/// The global `admin` option: the API on the directory's socket, at [`ADMIN_SOCKET_MODE`].
+fn admin_line(directory: &ProxyDirectory) -> String {
+    format!(
+        "\tadmin unix/{}|{ADMIN_SOCKET_MODE:04o}\n",
+        directory.admin_socket().display()
+    )
+}
+
+/// What became of the rendered file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    Created,
+    Replaced,
+    Unchanged,
+}
+
+/// Write `rendered` as the directory's Caddyfile, unless it already says exactly that.
+///
+/// Written beside it and renamed over it, so a Caddy starting at that moment never reads half a file. The
+/// new file is [`CONFIG_FILE_MODE`]; its group is the directory's, by the setgid bit init-proxy set.
+pub fn write(directory: &ProxyDirectory, rendered: &str) -> Result<Written, ProxyError> {
+    let path = directory.config_file();
+    let written = match std::fs::read_to_string(&path) {
+        Ok(existing) if existing == rendered => return Ok(Written::Unchanged),
+        Ok(_) => Written::Replaced,
+        Err(error) if error.kind() == ErrorKind::NotFound => Written::Created,
+        Err(error) => {
+            return Err(ProxyError::Write(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let partial = directory.path().join(format!("{CONFIG_FILE}.partial"));
+    match std::fs::remove_file(&partial) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ProxyError::Write(format!(
+                "cannot remove {}: {error}",
+                partial.display()
+            )));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(CONFIG_FILE_MODE);
+    }
+    let mut file = options.open(&partial).map_err(|error| {
+        ProxyError::Write(format!("cannot create {}: {error}", partial.display()))
+    })?;
+    file.write_all(rendered.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            ProxyError::Write(format!("cannot write {}: {error}", partial.display()))
+        })?;
+    std::fs::rename(&partial, &path).map_err(|error| {
+        ProxyError::Write(format!(
+            "cannot move {} into place: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(written)
+}
+
+/// Post `caddyfile` to the Caddy listening on `socket`, as its whole new configuration.
+///
+/// `Ok` is Caddy's `200`: it adapted the file, validated it and is running it (or was already running
+/// exactly that). Anything else is an error carrying Caddy's own reason, and Caddy is still on what it had.
+pub async fn load(socket: &Path, caddyfile: &str) -> Result<(), ProxyError> {
+    let request = Request::post(LOAD_URL, "text/caddyfile", caddyfile.as_bytes().to_vec())
+        .map_err(|error| ProxyError::Unreachable(error.to_string()))?;
+    let response = https::send_over_unix(
+        socket,
+        request,
+        Limits {
+            deadline: LOAD_DEADLINE,
+            max_response_bytes: MAX_ANSWER_BYTES,
+        },
+    )
+    .await
+    .map_err(|error| ProxyError::Unreachable(error.to_string()))?;
+    if response.status == 200 {
+        Ok(())
+    } else {
+        Err(ProxyError::Refused {
+            status: response.status,
+            reason: reason_in(&response.body),
+        })
+    }
+}
+
+/// Caddy's `error`, from an answer that is not a success; the text itself when it is not Caddy's JSON.
+fn reason_in(body: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct Problem {
+        error: String,
+    }
+    let reason = match serde_json::from_slice::<Problem>(body) {
+        Ok(problem) => problem.error,
+        Err(_) => String::from_utf8_lossy(body).trim().to_owned(),
+    };
+    if reason.is_empty() {
+        return "it gave no reason".to_owned();
+    }
+    match reason.char_indices().nth(MAX_REASON_CHARS) {
+        Some((cut, _)) => format!("{}...", &reason[..cut]),
+        None => reason,
+    }
+}
+
+/// Render the proxy's configuration, load it into the running Caddy, and write it to the directory.
+///
+/// Loaded first and written only once Caddy has taken it: a render Caddy refuses must not be left as the
+/// file a restarted Caddy would start on, or the refusal would become an outage at the next restart. A
+/// refusal or an unreachable Caddy is logged here with `error!` as well as returned, because the caller of
+/// this is not always a person watching a terminal.
+pub async fn apply(directory: &ProxyDirectory) -> Result<Written, ProxyError> {
+    let rendered = render(directory);
+    let socket = directory.admin_socket();
+    if let Err(error) = load(&socket, &rendered).await {
+        tracing::error!(socket = %socket.display(), %error, "the TLS proxy did not take its configuration");
+        return Err(error);
+    }
+    write(directory, &rendered).map_err(|error| {
+        tracing::error!(
+            file = %directory.config_file().display(),
+            %error,
+            "the TLS proxy is running a configuration that could not be written for its next start"
+        );
+        error
+    })
+}
+
+/// The file's opening comment, which says what the file is and where it comes from.
+const HEADER: &str = r#"# The TLS proxy in front of siphon-pbx (docker-compose.tls.yml).
+#
+# siphon-pbx renders this file and Caddy runs the rendered copy: init-proxy writes it onto the proxy
+# volume before Caddy starts, and `siphon-pbx proxy apply` writes it again and loads it into the running
+# Caddy over the admin socket, with no restart. An edit by hand is replaced at the next render.
+# deploy/caddy/Caddyfile in the repository is the render for a deployment that configures nothing.
+#
+# Certificates are issued on demand, the first time a browser opens a name, and only for a name
+# siphon-pbx serves: the operator address or one of an organisation's hostnames. Caddy asks
+# siphon-pbx's internal listener before every issuance, so a hostname given to an organisation in the
+# console is served over HTTPS on its first visit, and a name someone else points at this machine gets
+# no certificate.
+#
+# SIPHON_PBX_CERTIFICATE_ISSUER says where certificates come from: acme, the default, is Let's Encrypt,
+# which checks a name over port 80 or 443; internal is Caddy's own certificate authority, for a closed
+# network, whose root is caddy/pki/authorities/local/root.crt in the caddy-data volume.
+"#;
+
+/// The global options for certificates and protocols: issuance on demand, behind siphon-pbx's own gate.
+const CERTIFICATES: &str = r#"	cert_issuer {$SIPHON_PBX_CERTIFICATE_ISSUER:acme}
+	on_demand_tls {
+		ask http://siphon-pbx:9109/tls/allowed
+	}
+	# HTTP/1.1 and HTTP/2 only, so there is no UDP port to publish for HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+"#;
+
+/// Why the admin API is where it is. The line itself is [`admin_line`].
+const ADMIN_COMMENT: &str = r#"	# The admin API, on a unix socket on the volume only siphon-pbx and this proxy mount, and never on a
+	# network. Mode 0660 with the directory's group (init-proxy gives the directory group 10001 and the
+	# setgid bit, and both containers hold that group) is what lets siphon-pbx, which runs as another user,
+	# load a render through it. A configuration posted to /load replaces this whole file, so every render
+	# restates this line: without it the API would come back up on localhost:2019.
+"#;
+
+/// The layer4 route that terminates a phone's SIP over TLS on 5061 and re-encrypts it onto siphon-sip.
+const SIP_TLS: &str = r#"	# SIP over TLS for extensions (docker-compose.tls.yml publishes 5061). The layer4 app terminates the
+	# phone's TLS here — a per-SNI certificate issued on demand, through the same automation and the same
+	# on_demand_tls gate above, so an organisation's SIP domain gets its certificate on first connection —
+	# and re-encrypts the decrypted SIP onto siphon-sip's own TLS listener (on the shared network, on the
+	# same port by default — see below). Re-encrypting rather than forwarding plain TCP is what lets a
+	# phone here be rung: siphon-sip registers an inbound TLS connection for reuse and sends the INVITE
+	# back down it, whereas an inbound plain-TCP connection is not registered, so it has no route back to
+	# a phone behind this proxy. The internal certificate is a self-signed pair on a private volume, so
+	# its verification is skipped. Media (RTP/SRTP) never passes through here.
+	#
+	# The upstream port matches the port a phone dials, because siphon-sip writes the port it BOUND into
+	# the Contact and Record-Route it hands the phone — a hop on its own port would name one this proxy
+	# does not serve. Here the two are in different network namespaces, so the same number is free on
+	# both. A stack on the host's own namespace cannot do that (this proxy holds the port there) and
+	# overrides both sides together.
+	#
+	# Each connection to siphon-sip opens with a PROXY protocol v2 header naming the phone this proxy
+	# accepted, because otherwise this proxy is the source of every phone's SIP: auto-ban would score the
+	# proxy, NAT return-routing would write it into received=/rport=, the media relay would be aimed at it,
+	# and the capture and the CDR would record one address for every phone.
+	#
+	# `before_tls` is load-bearing. It writes the header to the raw connection and runs the handshake
+	# afterwards, which is where the PROXY protocol puts it and where siphon-sip reads it. Plain
+	# `proxy_protocol v2` completes the upstream handshake first and writes the header inside the TLS
+	# session, so siphon-sip sees a ClientHello, logs "first bytes are not a PROXY header" and drops the
+	# connection — every phone with it. The header is cleartext and the SIP behind it is not: this hop
+	# carries the address in front of its own ClientHello, and no hop carries cleartext SIP.
+	#
+	# siphon-sip accepts the header only from the networks its listen.tls names in proxy_protocol.from, and
+	# refuses a connection that arrives without one, so the two sides of this hop change together.
+	layer4 {
+		:5061 {
+			route {
+				tls
+				proxy {
+					proxy_protocol v2 before_tls
+					upstream siphon-pbx:{$SIPHON_PBX_SIP_TLS_UPSTREAM_PORT:5061} {
+						tls
+						tls_insecure_skip_verify
+					}
+				}
+			}
+		}
+	}
+"#;
+
+/// The HTTPS site: every name the gate allows, proxied to siphon-pbx with its Host header unchanged.
+const SITE: &str = r#"https:// {
+	tls {
+		on_demand
+	}
+	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
+	reverse_proxy siphon-pbx:8080
+	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.
+	header -Server
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The directory the compose stack mounts the proxy volume at.
+    fn stack_directory() -> ProxyDirectory {
+        ProxyDirectory::new("/proxy").expect("the stack's directory")
+    }
+
+    /// A fresh directory of its own under the system's temporary directory. Kept short: a unix socket's
+    /// path has to fit in 108 bytes.
+    fn scratch(name: &str) -> ProxyDirectory {
+        let directory =
+            std::env::temp_dir().join(format!("pbx-caddy-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        ProxyDirectory::new(directory).expect("a plain scratch path")
+    }
+
+    #[test]
+    fn the_default_render_is_the_caddyfile_in_the_repository() {
+        // What a deployment that configures nothing runs. If this fails, the render changed what every
+        // such deployment serves, and deploy/caddy/Caddyfile has to say so too.
+        let shipped = include_str!("../../../deploy/caddy/Caddyfile");
+        assert_eq!(render(&stack_directory()), shipped);
+    }
+
+    #[test]
+    fn the_admin_api_is_on_the_directorys_socket_inside_the_global_options() {
+        let rendered = render(&stack_directory());
+        let admin: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.trim_start().starts_with("admin "))
+            .collect();
+        assert_eq!(admin, vec!["\tadmin unix//proxy/admin.sock|0660"]);
+        // In the global options block, which is the first block and closes before the site's opens.
+        let global_opens = rendered.find("\n{\n").expect("a global options block");
+        let site_opens = rendered.find("\nhttps:// {").expect("the HTTPS site");
+        let admin_at = rendered.find("\tadmin unix/").expect("the admin option");
+        assert!(
+            global_opens < admin_at && admin_at < site_opens,
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn every_render_restates_where_the_admin_api_listens_for_its_own_directory() {
+        // A load replaces the whole configuration, so a render naming no socket, or another directory's,
+        // would move the API. The control beside it is the stack's own directory, above.
+        let elsewhere = ProxyDirectory::new("/run/siphon-proxy").expect("a plain path");
+        let rendered = render(&elsewhere);
+        assert!(
+            rendered.contains("\n\tadmin unix//run/siphon-proxy/admin.sock|0660\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("unix//proxy/"), "{rendered}");
+    }
+
+    #[test]
+    fn a_directory_the_render_cannot_name_as_one_token_is_refused() {
+        for refused in [
+            "proxy",
+            "./proxy",
+            "/proxy dir",
+            "/proxy|0666",
+            "/pro\"xy",
+            "/proxy/../etc",
+            "/proxy\n",
+        ] {
+            assert!(ProxyDirectory::new(refused).is_err(), "{refused:?}");
+        }
+        for allowed in ["/proxy", "/run/caddy-admin", "/var/lib/siphon_pbx.proxy"] {
+            assert!(ProxyDirectory::new(allowed).is_ok(), "{allowed:?}");
+        }
+    }
+
+    #[test]
+    fn writing_creates_then_leaves_alone_then_replaces_the_file_readable_by_its_group_alone() {
+        let directory = scratch("write");
+        assert_eq!(write(&directory, "one\n"), Ok(Written::Created));
+        let mode = std::fs::metadata(directory.config_file())
+            .expect("the file")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, CONFIG_FILE_MODE, "{mode:o}");
+        assert_eq!(write(&directory, "one\n"), Ok(Written::Unchanged));
+        assert_eq!(write(&directory, "two\n"), Ok(Written::Replaced));
+        assert_eq!(
+            std::fs::read_to_string(directory.config_file()).expect("the file"),
+            "two\n"
+        );
+        assert!(!directory.path().join("Caddyfile.partial").exists());
+        let _ = std::fs::remove_dir_all(directory.path());
+    }
+
+    /// What a stand-in for Caddy's admin API saw of the one request it was sent.
+    #[derive(Debug, Default)]
+    struct Seen {
+        head: String,
+        body: String,
+    }
+
+    /// A stand-in for Caddy's admin API on a unix socket in `directory`, answering one request with
+    /// `status` and `body`.
+    fn caddy_answering(
+        directory: &ProxyDirectory,
+        status: u16,
+        body: &'static str,
+    ) -> tokio::task::JoinHandle<Seen> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener =
+            tokio::net::UnixListener::bind(directory.admin_socket()).expect("bind the socket");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("a connection");
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let count = stream.read(&mut buffer).await.expect("the request");
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length: usize = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let (head, body_seen) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let answer = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.expect("answer");
+            stream.flush().await.expect("flush");
+            Seen {
+                head: head.to_owned(),
+                body: body_seen.to_owned(),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_load_posts_the_render_to_load_as_a_caddyfile_down_the_socket() {
+        let directory = scratch("load");
+        let caddy = caddy_answering(&directory, 200, "");
+        let rendered = render(&directory);
+        assert_eq!(load(&directory.admin_socket(), &rendered).await, Ok(()));
+        let seen = caddy.await.expect("the stand-in");
+        let head = seen.head.to_ascii_lowercase();
+        assert!(
+            seen.head.starts_with("POST /load HTTP/1.1\r\n"),
+            "{}",
+            seen.head
+        );
+        assert!(
+            head.contains("\r\ncontent-type: text/caddyfile"),
+            "{}",
+            seen.head
+        );
+        assert!(
+            head.contains(&format!("\r\ncontent-length: {}", rendered.len())),
+            "{}",
+            seen.head
+        );
+        assert_eq!(seen.body, rendered);
+        let _ = std::fs::remove_dir_all(directory.path());
+    }
+
+    #[tokio::test]
+    async fn applying_loads_first_and_then_writes_what_caddy_took() {
+        let directory = scratch("apply");
+        let caddy = caddy_answering(&directory, 200, "");
+        assert_eq!(apply(&directory).await, Ok(Written::Created));
+        let seen = caddy.await.expect("the stand-in");
+        let written = std::fs::read_to_string(directory.config_file()).expect("the file");
+        assert_eq!(written, seen.body);
+        assert_eq!(written, render(&directory));
+        let _ = std::fs::remove_dir_all(directory.path());
+    }
+
+    #[tokio::test]
+    async fn a_refused_load_surfaces_caddys_reason_and_writes_nothing() {
+        let directory = scratch("refused");
+        std::fs::write(directory.config_file(), "what Caddy is running\n").expect("the old file");
+        let caddy = caddy_answering(
+            &directory,
+            400,
+            r#"{"error":"loading new config: adapting config using caddyfile: Caddyfile:3: unrecognized directive: nonsense"}"#,
+        );
+        let answer = apply(&directory).await;
+        assert_eq!(
+            answer,
+            Err(ProxyError::Refused {
+                status: 400,
+                reason: "loading new config: adapting config using caddyfile: Caddyfile:3: unrecognized directive: nonsense".to_owned()
+            })
+        );
+        let message = answer.expect_err("refused").to_string();
+        assert!(message.contains("kept the one it had"), "{message}");
+        assert!(message.contains("unrecognized directive"), "{message}");
+        caddy.await.expect("the stand-in");
+        // The file a restarted Caddy would start on is still the one it is running.
+        assert_eq!(
+            std::fs::read_to_string(directory.config_file()).expect("the file"),
+            "what Caddy is running\n"
+        );
+        let _ = std::fs::remove_dir_all(directory.path());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_caddys_json_is_still_the_reason() {
+        let directory = scratch("text");
+        let caddy = caddy_answering(&directory, 500, "internal trouble");
+        assert_eq!(
+            load(&directory.admin_socket(), "x").await,
+            Err(ProxyError::Refused {
+                status: 500,
+                reason: "internal trouble".to_owned()
+            })
+        );
+        caddy.await.expect("the stand-in");
+        let _ = std::fs::remove_dir_all(directory.path());
+    }
+
+    #[tokio::test]
+    async fn no_caddy_on_the_socket_is_unreachable_and_writes_nothing() {
+        let directory = scratch("absent");
+        let answer = apply(&directory).await;
+        assert!(
+            matches!(answer, Err(ProxyError::Unreachable(_))),
+            "{answer:?}"
+        );
+        assert!(!directory.config_file().exists());
+        let _ = std::fs::remove_dir_all(directory.path());
+    }
+
+    /// The compose services, by file, as far as this module cares about them.
+    #[derive(Deserialize)]
+    struct ComposeFile {
+        #[serde(default)]
+        services: std::collections::BTreeMap<String, Service>,
+    }
+
+    #[derive(Deserialize, Default)]
+    struct Service {
+        #[serde(default)]
+        volumes: Vec<String>,
+        #[serde(default)]
+        group_add: Vec<String>,
+        #[serde(default)]
+        command: Vec<String>,
+    }
+
+    fn tls_layer() -> ComposeFile {
+        serde_saphyr::from_str(include_str!("../../../deploy/docker-compose.tls.yml"))
+            .expect("docker-compose.tls.yml")
+    }
+
+    #[test]
+    fn the_tls_layer_runs_caddy_on_the_render_with_the_group_both_containers_share() {
+        let layer = tls_layer();
+        let group = PROXY_GROUP.to_string();
+        let mount = format!("proxy:{}", stack_directory().path().display());
+        for name in ["caddy", "siphon-pbx", "init-proxy"] {
+            let service = layer
+                .services
+                .get(name)
+                .unwrap_or_else(|| panic!("no {name}"));
+            assert!(
+                service.volumes.contains(&mount),
+                "{name}: {:?}",
+                service.volumes
+            );
+        }
+        for name in ["caddy", "siphon-pbx"] {
+            assert_eq!(
+                layer.services[name].group_add,
+                vec![group.clone()],
+                "{name}"
+            );
+        }
+        let config = stack_directory().config_file().display().to_string();
+        assert_eq!(
+            layer.services["caddy"].command,
+            vec![
+                "caddy",
+                "run",
+                "--config",
+                config.as_str(),
+                "--adapter",
+                "caddyfile"
+            ]
+        );
+        assert_eq!(
+            layer.services["init-proxy"].command,
+            vec!["init-proxy", "/proxy"]
+        );
+        // The static file is no longer what Caddy runs.
+        assert!(
+            !layer.services["caddy"]
+                .volumes
+                .iter()
+                .any(|volume| volume.contains("Caddyfile")),
+            "{:?}",
+            layer.services["caddy"].volumes
+        );
+    }
+
+    #[test]
+    fn no_other_service_in_any_layer_mounts_the_proxy_volume() {
+        let layers = [
+            include_str!("../../../deploy/docker-compose.yml"),
+            include_str!("../../../deploy/docker-compose.telephony.yml"),
+            include_str!("../../../deploy/docker-compose.tls.yml"),
+            include_str!("../../../deploy/docker-compose.tls-host.yml"),
+            include_str!("../../../deploy/docker-compose.host.yml"),
+        ];
+        let mut mounting = BTreeSet::new();
+        for layer in layers {
+            let file: ComposeFile = serde_saphyr::from_str(layer).expect("a compose file");
+            for (name, service) in file.services {
+                if service
+                    .volumes
+                    .iter()
+                    .any(|volume| volume.starts_with("proxy:"))
+                {
+                    mounting.insert(name);
+                }
+            }
+        }
+        assert_eq!(
+            mounting,
+            BTreeSet::from([
+                "caddy".to_owned(),
+                "init-proxy".to_owned(),
+                "siphon-pbx".to_owned()
+            ])
+        );
+    }
+}

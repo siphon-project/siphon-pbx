@@ -1731,7 +1731,14 @@ Which addresses may reach the deployment is decided in two places, and the split
 organisation from shutting out another.
 
 - **The operator's rules apply to every site** and belong in the reverse proxy, rendered from the console.
-  They are not built yet.
+  They are not built yet. What they will be rendered into is: siphon-pbx renders Caddy's whole
+  configuration (`siphon_pbx_core::caddy`), `init-proxy` writes it onto the `proxy` volume before Caddy
+  starts, and `siphon-pbx proxy apply` posts a render to Caddy's `/load` and writes it to that volume once
+  Caddy has taken it. A render Caddy refuses changes nothing, in Caddy or on disk. The admin API listens on
+  a unix socket on that volume only, never on a network, and every render restates it, because a load
+  replaces the whole configuration. Caddy runs as root without `CAP_DAC_OVERRIDE` and siphon-pbx as uid
+  10001, so they share the socket and the file through one group (10001) that both containers are given,
+  on a setgid directory: socket `0660`, file `0640`, nothing open to anyone else.
 - **An organisation's own rules** (`access_rules`, migration 0072) are set by its administrator under
   Settings, and decided in `site::resolve` only after the hostname has resolved the request to that
   organisation. So they can refuse that organisation's own traffic and nobody else's. Deny wins; once there is

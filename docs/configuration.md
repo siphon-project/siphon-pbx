@@ -323,10 +323,15 @@ only. Test runs set it; a deployment leaves it empty.
 
 ## TLS proxy (Caddy)
 
+siphon-pbx renders Caddy's configuration (`caddy/Caddyfile` is the default render). init-proxy writes it
+onto the `proxy` volume before Caddy starts, and `docker compose exec siphon-pbx siphon-pbx proxy apply
+/proxy` loads a fresh render into the running Caddy over its admin socket on that volume, with no restart.
+The two variables below are placeholders in that file, which Caddy expands from its own environment.
+
 ### `SIPHON_PBX_CERTIFICATE_ISSUER`
 Which authority Caddy issues certificates from: `acme` (Let's Encrypt), `internal` (Caddy's own, for a
 network without one), or a whole issuer directive such as a staging ACME directory.
-- Default: `acme`. Layers: tls. Read by: caddy (`caddy/Caddyfile`). On change: caddy restarts.
+- Default: `acme`. Layers: tls. Read by: caddy (the rendered Caddyfile). On change: caddy restarts.
 
 ### `SIPHON_PBX_HTTP_PORT`
 The host port Caddy's plain HTTP (redirects and ACME challenges) is published on.
@@ -343,7 +348,7 @@ The host port Caddy takes phones' SIP over TLS on.
 ### `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT`
 The port of siphon-sip's internal TLS listener Caddy re-encrypts phones' SIP onto. It must match the port
 in `SIPHON_PBX_SIP_TLS_LISTEN`.
-- Default: `5061`; `5062` in tls-host. Layers: tls-host. Read by: caddy (`caddy/Caddyfile`). On change:
+- Default: `5061`; `5062` in tls-host. Layers: tls-host. Read by: caddy (the rendered Caddyfile). On change:
   caddy restarts.
 
 ## Voice runtime
