@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
+use siphon_pbx_core::siphon_sip::VOICE_BOT_PROFILE;
 use siphon_pbx_core::{ApiTokenId, FlowId};
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::ids::{NodeId, PortId};
@@ -260,6 +261,7 @@ impl FlowResolver for FakeResolver {
                 )
                 .expect("endpoint"),
                 context,
+                media: siphon_pbx_core::voice_bot_media::BotMedia::default(),
             });
         Box::pin(async move { Ok(found) })
     }
@@ -524,10 +526,20 @@ impl CallControl for FakeControl {
         self.say(self.on_dial_out.clone());
         Box::pin(async { Ok(()) })
     }
-    fn answer_with_bot(&self, _caller: CallerOrigin, _ws_uri: String) -> VerbFuture<'_> {
+    fn answer_with_bot(
+        &self,
+        _caller: CallerOrigin,
+        _media: siphon_pbx_core::voice_bot_media::BotMedia,
+        _ws_uri: String,
+    ) -> VerbFuture<'_> {
         self.other("answer_with_bot")
     }
-    fn attach_bot(&self, _caller: CallerOrigin, _ws_uri: String) -> VerbFuture<'_> {
+    fn attach_bot(
+        &self,
+        _caller: CallerOrigin,
+        _media: siphon_pbx_core::voice_bot_media::BotMedia,
+        _ws_uri: String,
+    ) -> VerbFuture<'_> {
         self.other("attach_bot")
     }
     fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {

@@ -41,7 +41,7 @@ use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
 use siphon_pbx_core::calls::{CallRecord, LegEnd, LegOutcome, LegRecord, Origination};
 use siphon_pbx_core::originate::{Destination, Limits, Originate, Permit, Refusal, Request};
-use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, VOICE_BOT_PROFILE};
+use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
 use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, VoiceReport};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
@@ -813,6 +813,7 @@ impl Run<'_> {
                 instructions: instructions.to_owned(),
                 options: Vec::new(),
                 deadline_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
+                media: reached.media,
                 context,
             };
             let mut reports = services.voice_sessions.open(token.clone(), &owner, brief);
@@ -820,7 +821,9 @@ impl Run<'_> {
             let placement = Placement {
                 channel: channel.clone(),
                 target: Target::Uri(leg.uri.clone()),
-                profile: VOICE_BOT_PROFILE,
+                // The called party is reached through a carrier, so it takes no source hint; the bot's own
+                // media setting picks the treatment, by the rule every hand-over to a bot uses.
+                profile: voice_bot_profile_name(reached.media, false),
                 ws_uri: Some(reached.endpoint.for_call(token.as_str())),
                 from: leg.from.clone(),
                 from_display: None,

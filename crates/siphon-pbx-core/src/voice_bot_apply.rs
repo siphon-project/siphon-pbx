@@ -10,6 +10,7 @@
 //! secret_file: secret
 //! context: organisation    # optional: none, organisation or full
 //! organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
+//! media: bot_turns         # optional: engine_turns, bot_turns or raw
 //! ```
 //!
 //! **The secret is never a value in the YAML and never an argument.** A YAML file is templated, diffed and
@@ -22,7 +23,8 @@
 //! keeps the stored value, on for a bot set for the first time), and
 //! `default_flow_for_new_organisations: true|false`, whether an organisation created from then on starts with
 //! an inbound flow handing every call to the bot, and `context: none|organisation|full`, how much of each call
-//! the bot's brief carries. Either left out keeps the stored value (off, and `none`, for a bot set for the
+//! the bot's brief carries, and `media: engine_turns|bot_turns|raw`, how the media engine treats the bot's
+//! audio. Any of them left out keeps the stored value (off, `none` and `engine_turns` for a bot set for the
 //! first time), so a file written before them changes nothing about them. Everything is checked
 //! before anything is
 //! written, by the checks the console's own save goes through (`deployment_voice_bot::check_each`), and
@@ -45,6 +47,7 @@ use crate::deployment_voice_bot::{self, Checked, DeploymentVoiceBotSettings, Fie
 use crate::error::Error;
 use crate::operators::SessionOperator;
 use crate::seal::MasterKey;
+use crate::voice_bot_media::BotMedia;
 use crate::voice_bots::{BotSecret, PrivateNetworks};
 
 /// The file in the voice-bot directory that describes the bot.
@@ -80,6 +83,9 @@ pub struct VoiceBotFile {
     /// uses. Left out keeps the stored value, which is true for a bot set for the first time.
     #[serde(default)]
     pub organisations_may_add_bots: Option<bool>,
+    /// How the media engine treats the bot's audio. Left out keeps the stored setting.
+    #[serde(default)]
+    pub media: Option<BotMedia>,
 }
 
 /// Why the bot was not applied. Whatever the reason, nothing was written.
@@ -226,6 +232,7 @@ pub fn prepare(
         default_flow_for_new_organisations: file.default_flow_for_new_organisations,
         context: file.context,
         organisations_may_add_bots: file.organisations_may_add_bots,
+        media: file.media,
     };
     match deployment_voice_bot::check_each(&settings, private_networks) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
@@ -247,9 +254,9 @@ pub fn prepare(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations`,
-    /// `context`, `organisations_may_add_bots` — in that order; the first three always when no bot was set, none when the bot already was
-    /// what the directory describes. The last two only when the file names them and they move the stored
-    /// value (off, and `none`, for a bot not yet set).
+    /// `context`, `organisations_may_add_bots`, `media` — in that order; the first three always when no bot was
+    /// set, none when the bot already was what the directory describes. The others only when the file names
+    /// them and they move the stored value (off, `none`, on and `engine_turns` for a bot not yet set).
     pub changed: Vec<&'static str>,
     /// Whether anything was written: false when nothing differed, and always false with [`Mode::Check`].
     pub written: bool,
@@ -303,6 +310,11 @@ pub async fn apply(
     let allowed_differs = wanted
         .organisations_may_add_bots
         .is_some_and(|wanted| wanted != allowed_before);
+    // And the media setting, which for a bot not yet set is `engine_turns`.
+    let stored_media = current
+        .as_ref()
+        .map_or(BotMedia::default(), |current| current.media);
+    let media_differs = wanted.media.is_some_and(|wanted| wanted != stored_media);
     let changed: Vec<&'static str> = match &current {
         None => [
             ("name", true),
@@ -311,6 +323,7 @@ pub async fn apply(
             (DEFAULT_FLOW_KEY, flow_differs),
             ("context", context_differs),
             (ORGANISATION_BOTS_KEY, allowed_differs),
+            ("media", media_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -323,6 +336,7 @@ pub async fn apply(
             (DEFAULT_FLOW_KEY, flow_differs),
             ("context", context_differs),
             (ORGANISATION_BOTS_KEY, allowed_differs),
+            ("media", media_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -440,6 +454,48 @@ mod tests {
             Err(ApplyError::Unusable(message)) => assert!(message.contains("context"), "{message}"),
             other => panic!("an unknown context was taken: {other:?}"),
         }
+    }
+
+    #[test]
+    fn media_is_optional_and_takes_only_the_three_settings() {
+        let base =
+            "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\n";
+        // Left out keeps whatever is stored, which is not the same as asking for `engine_turns`.
+        assert_eq!(parse(base).expect("without media").media, None);
+        for (written, expected) in [
+            ("engine_turns", BotMedia::EngineTurns),
+            ("bot_turns", BotMedia::BotTurns),
+            ("raw", BotMedia::Raw),
+        ] {
+            let file = parse(&format!("{base}media: {written}\n")).expect(written);
+            assert_eq!(file.media, Some(expected), "{written}");
+        }
+        match parse(&format!("{base}media: quiet\n")) {
+            Err(ApplyError::Unusable(message)) => assert!(message.contains("media"), "{message}"),
+            other => panic!("an unknown media setting was taken: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_media_key_reaches_what_is_written() {
+        let directory = scratch("media");
+        write(&directory, "secret", b"a-long-enough-secret-for-the-bot\n");
+        write(
+            &directory,
+            VOICE_BOT_FILE,
+            b"name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\nmedia: bot_turns\n",
+        );
+        let prepared = prepare(&directory, &PrivateNetworks::none()).expect("prepared");
+        assert_eq!(prepared.checked.media, Some(BotMedia::BotTurns));
+        // The control: a file without the key leaves it to the stored value.
+        write(
+            &directory,
+            VOICE_BOT_FILE,
+            b"name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\n",
+        );
+        let prepared = prepare(&directory, &PrivateNetworks::none()).expect("prepared");
+        assert_eq!(prepared.checked.media, None);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -607,6 +663,7 @@ mod tests {
                     default_flow_for_new_organisations: None,
                     context: None,
                     organisations_may_add_bots: None,
+                    media: None,
                 },
                 private_networks,
             );

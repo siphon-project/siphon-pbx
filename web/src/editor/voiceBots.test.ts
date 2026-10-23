@@ -23,6 +23,8 @@ function bot(id: string, name: string): VoiceBot {
     roles: [],
     context: "none",
     context_sends: "what the server says it sends",
+    media: "engine_turns",
+    media_describes: "what the server says it does",
     created_at: "2026-09-29T00:00:00Z",
     updated_at: "2026-09-29T00:00:00Z",
   };

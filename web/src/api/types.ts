@@ -1146,6 +1146,10 @@ export interface VoiceBot {
   context: VoiceBotContext;
   /** What that setting sends, in the server's own words. */
   context_sends: string;
+  /** How the media engine treats the bot's audio. */
+  media: VoiceBotMedia;
+  /** What that setting does, in the server's own words. */
+  media_describes: string;
   created_at: string;
   updated_at: string;
 }
@@ -1159,6 +1163,17 @@ export type VoiceBotContext = "none" | "organisation" | "full";
 export interface VoiceBotContextDescription {
   context: VoiceBotContext;
   sends: string;
+}
+
+/** Who owns turn taking on a bot's call: the media engine (noise suppression, echo cancellation, speech
+ *  events and barge-in), the bot (echo cancellation only), or nobody (the audio as it arrived). The wire is
+ *  16 kHz in all three. */
+export type VoiceBotMedia = "engine_turns" | "bot_turns" | "raw";
+
+/** One media setting and what it does, as the server says it. */
+export interface VoiceBotMediaDescription {
+  media: VoiceBotMedia;
+  describes: string;
 }
 
 /** How a voice bot is reached: at an endpoint somebody else serves, or by this deployment itself. */
@@ -1224,6 +1239,8 @@ export interface VoiceBotSettings {
   local_voice: string | null;
   /** Left out keeps the stored setting; `none` for a new bot. */
   context?: VoiceBotContext;
+  /** Left out keeps the stored setting; `engine_turns` for a new bot. */
+  media?: VoiceBotMedia;
 }
 
 /**
@@ -1260,6 +1277,10 @@ export interface DeploymentVoiceBot {
   context: VoiceBotContext;
   /** What that setting sends, in the server's own words. */
   context_sends: string;
+  /** How the media engine treats the bot's audio. */
+  media: VoiceBotMedia;
+  /** What that setting does, in the server's own words. */
+  media_describes: string;
   created_at: string;
   updated_at: string;
 }
@@ -1276,6 +1297,8 @@ export interface DeploymentVoiceBotSettings {
   context?: VoiceBotContext;
   /** Left out keeps the stored value; true the first time. */
   organisations_may_add_bots?: boolean;
+  /** Left out keeps the stored setting; `engine_turns` the first time. */
+  media?: VoiceBotMedia;
 }
 
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.

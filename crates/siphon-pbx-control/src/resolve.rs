@@ -19,6 +19,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::ims_lines::{self, ImsLine, ServedIdentity};
 use siphon_pbx_core::trunk_hosts::TrunkHosts;
+use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_bots::VoiceRuntime;
 use siphon_pbx_core::{
     FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, feature_codes, flows,
@@ -503,6 +504,8 @@ pub type VoiceBotFuture<'a> =
 pub struct ReachedBot {
     pub endpoint: voice_bots::Endpoint,
     pub context: BotContext,
+    /// The bot's own media setting, which picks the profile the hand-over names.
+    pub media: BotMedia,
 }
 
 /// What the organisation's own settings, and the trunk a call came over, add to a voice bot's context.
@@ -1653,6 +1656,7 @@ impl FlowResolver for DatabaseResolver {
             Ok(Some(ReachedBot {
                 endpoint,
                 context: reached.context,
+                media: reached.media,
             }))
         })
     }

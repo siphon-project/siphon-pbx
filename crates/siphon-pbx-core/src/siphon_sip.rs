@@ -19,6 +19,8 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+use crate::voice_bot_media::BotMedia;
+
 /// The SQL the database credential backend runs: the `sip_credentials` view, by username and realm.
 /// `$1` is the digest username (the extension number), `$2` the realm (the organisation's SIP domain).
 pub const CREDENTIAL_QUERY: &str =
@@ -157,6 +159,40 @@ pub const VOICE_BOT_PROFILE: &str = "voice_bot";
 /// its media really leaves, so hinting it would be a guess — the same judgement
 /// [`PHONE_ANCHOR_PROFILE`] and [`PHONE_TO_TRUNK_PROFILE`] already make.
 pub const PHONE_VOICE_BOT_PROFILE: &str = "phone_voice_bot";
+
+/// [`VOICE_BOT_PROFILE`] for a bot set to `bot_turns` ([`BotMedia::BotTurns`]): a caller that is not one of
+/// the organisation's own phones, handed to a bot that runs its own turn taking.
+pub const VOICE_BOT_BOT_TURNS_PROFILE: &str = "voice_bot_bot_turns";
+
+/// [`PHONE_VOICE_BOT_PROFILE`] for a bot set to `bot_turns`.
+pub const PHONE_VOICE_BOT_BOT_TURNS_PROFILE: &str = "phone_voice_bot_bot_turns";
+
+/// [`VOICE_BOT_PROFILE`] for a bot set to `raw` ([`BotMedia::Raw`]).
+pub const VOICE_BOT_RAW_PROFILE: &str = "voice_bot_raw";
+
+/// [`PHONE_VOICE_BOT_PROFILE`] for a bot set to `raw`.
+pub const PHONE_VOICE_BOT_RAW_PROFILE: &str = "phone_voice_bot_raw";
+
+/// The rendered profile a leg handed to a bot is answered (or attached) with: one per pair of the bot's own
+/// media setting and whether the caller is one of the organisation's own phones.
+///
+/// **The one rule**, asked by the live adapter for both ways a bot is given a leg and by a call this PBX
+/// places to a bot, and walked by the renderer so every name this can answer is a profile siphon-sip has:
+/// siphon-sip refuses a `profile` it was not started with, so a name this answered that the renderer did not
+/// write would fail every such call on the wire.
+///
+/// The `engine_turns` pair keeps the two names every bot had before the setting existed, so a bot nobody
+/// touched is answered exactly as it was.
+pub fn voice_bot_profile_name(media: BotMedia, registered_phone: bool) -> &'static str {
+    match (media, registered_phone) {
+        (BotMedia::EngineTurns, false) => VOICE_BOT_PROFILE,
+        (BotMedia::EngineTurns, true) => PHONE_VOICE_BOT_PROFILE,
+        (BotMedia::BotTurns, false) => VOICE_BOT_BOT_TURNS_PROFILE,
+        (BotMedia::BotTurns, true) => PHONE_VOICE_BOT_BOT_TURNS_PROFILE,
+        (BotMedia::Raw, false) => VOICE_BOT_RAW_PROFILE,
+        (BotMedia::Raw, true) => PHONE_VOICE_BOT_RAW_PROFILE,
+    }
+}
 
 /// The profile a ring toward a Microsoft Teams user is dialled with when the caller is **not** one of the
 /// organisation's own phones, and a call from a Teams user out through a trunk that takes SDES-SRTP: used
@@ -1615,6 +1651,40 @@ fn voice_bot_profile(caller_source_hint: bool) -> MediaProfile {
     }
 }
 
+/// The single leg a voice bot has taken over, for a bot whose own media setting is not `engine_turns`.
+///
+/// `engine_turns` stays [`voice_bot_profile`], untouched, so the profiles every existing bot is answered
+/// with render byte for byte as they did. The other two keep everything that decides whether the bot is
+/// **heard at all** — the source hint on the `answer` half, the `symmetric` gate a takeover reads off the
+/// profile, `replace: origin` and the 16 kHz wire — and differ only in the processing on the uplink:
+///
+///   * `bot_turns`: echo cancellation stays (it is the line's job: a handset or a carrier hybrid sends the
+///     bot's own voice back, and only the engine holds the reference to take it out). The noise suppressor, the
+///     engine's speech detector and its barge-in go: the bot detects speech and interruptions itself, and a second detector and a second
+///     suppressor on the same audio disagree with it and damage what it hears.
+///   * `raw`: nothing but the wire rate. The bot gets the caller's audio as it arrived.
+///
+/// See [`VOICE_BOT_PROFILE`] for why the hint, the gate and the wire rate are load-bearing on a bot leg.
+fn voice_bot_media_profile(media: BotMedia, caller_source_hint: bool) -> MediaProfile {
+    let echo_cancellation = media == BotMedia::BotTurns;
+    let flags = move |received_from: bool| NgFlags {
+        replace: vec!["origin"],
+        received_from,
+        // As on [`voice_bot_profile`], and for the same reason: a takeover's gate is the profile's.
+        flags: vec![PHONE_GATE],
+        echo_cancellation,
+        ws_sample_rate: Some(BOT_WIRE_RATE),
+        ..NgFlags::QUIET
+    };
+    match media {
+        BotMedia::EngineTurns => voice_bot_profile(caller_source_hint),
+        BotMedia::BotTurns | BotMedia::Raw => MediaProfile {
+            offer: flags(false),
+            answer: flags(caller_source_hint),
+        },
+    }
+}
+
 /// A call dialled toward `transport`, anchored at siphon-rtp so the relay owns the addresses and the
 /// crypto rather than passing the other leg's SDP through, gated by `gate` on ingress.
 ///
@@ -2017,11 +2087,8 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         // The same pair again for a leg a voice bot has taken over, and split for the same reason:
         // one of our phones needs the hint, and a carrier signals an address its media really
         // leaves, so hinting that one would be a guess.
-        (VOICE_BOT_PROFILE, voice_bot_profile(false)),
-        (
-            PHONE_VOICE_BOT_PROFILE,
-            voice_bot_profile(PHONE_RECEIVED_FROM),
-        ),
+        // The bot profiles are added below, one per media setting and caller origin, by the rule that
+        // picks them at hand-over.
         // A call out, in the four shapes its two independent questions make: what the carrier
         // takes for its media (the trunk's own setting, resolved from `trunks::TrunkMedia` and
         // its signalling transport) and whether the caller needs a source hint (its origin).
@@ -2052,6 +2119,23 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             ),
         ),
     ]);
+    // A leg a voice bot has taken over, split by caller origin as the anchors are (one of our phones needs
+    // the hint, a carrier signals an address its media really leaves) and by the bot's own media setting.
+    //
+    // **Every setting is rendered always, not only while some bot uses it.** siphon-sip does not reload a
+    // media profile: its config reload applies the server headers and the security block and reports
+    // everything else, profiles included, as needing a restart. Rendering a profile only once a bot named it
+    // would therefore make changing one bot's setting either a siphon-sip restart, which drops every
+    // registration it holds in memory, or a call that fails because the profile is not there until the next
+    // deploy. Rendering all six costs one changed file, once, on the upgrade that adds them.
+    for media in BotMedia::ALL {
+        for registered_phone in [false, true] {
+            profiles.insert(
+                voice_bot_profile_name(media, registered_phone),
+                voice_bot_media_profile(media, registered_phone && PHONE_RECEIVED_FROM),
+            );
+        }
+    }
     if telephony.teams.is_some() {
         // Toward Teams, SDES-SRTP and the caller answered in its own transport; from Teams out through a
         // trunk, the carrier offered what it takes and Teams answered in its own (SRTP). Only a phone of
@@ -3004,6 +3088,240 @@ mod tests {
             }
         }
     }
+    /// The two `engine_turns` profiles as every release before the media setting rendered them, written out
+    /// rather than built from the code under test: changing a knob on them changes what every existing bot
+    /// hears, and restarts siphon-sip on deploy for a change nobody asked for.
+    fn engine_turns_profile(phone: bool) -> Value {
+        let half = |received_from: bool| {
+            let mut flags = serde_json::json!({
+                "ice": "remove",
+                "dtls": "off",
+                "replace": ["origin"],
+                "flags": ["symmetric"],
+                "noise_suppression": true,
+                "echo_cancellation": true,
+                "ws_vad": true,
+                "ws_barge_in": true,
+                "ws_vad_engine": "neural",
+                "ws_vad_min_speech_ms": 100,
+                "ws_sample_rate": 16000,
+            });
+            if received_from {
+                flags["received_from"] = serde_json::json!(true);
+            }
+            flags
+        };
+        serde_json::json!({ "offer": half(false), "answer": half(phone) })
+    }
+
+    #[test]
+    fn the_engine_turns_profiles_are_exactly_what_every_bot_had() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        assert_eq!(profiles[VOICE_BOT_PROFILE], engine_turns_profile(false));
+        assert_eq!(
+            profiles[PHONE_VOICE_BOT_PROFILE],
+            engine_turns_profile(true)
+        );
+    }
+
+    #[test]
+    fn the_engine_turns_profiles_render_byte_for_byte_as_before() {
+        // As text, copied from the file the release before the media setting rendered: the profiles every
+        // existing bot is answered with must not move by a byte, or a deploy restarts siphon-sip for a change
+        // nobody asked for. The four new profiles are the only lines the upgrade adds.
+        let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
+        let phone_voice_bot = concat!(
+            "    phone_voice_bot:\n",
+            "      offer:\n",
+            "        ice: remove\n",
+            "        dtls: \"off\"\n",
+            "        replace:\n",
+            "        - origin\n",
+            "        flags:\n",
+            "        - symmetric\n",
+            "        noise_suppression: true\n",
+            "        echo_cancellation: true\n",
+            "        ws_vad: true\n",
+            "        ws_barge_in: true\n",
+            "        ws_vad_engine: neural\n",
+            "        ws_vad_min_speech_ms: 100\n",
+            "        ws_sample_rate: 16000\n",
+            "      answer:\n",
+            "        ice: remove\n",
+            "        dtls: \"off\"\n",
+            "        replace:\n",
+            "        - origin\n",
+            "        flags:\n",
+            "        - symmetric\n",
+            "        received_from: true\n",
+            "        noise_suppression: true\n",
+            "        echo_cancellation: true\n",
+            "        ws_vad: true\n",
+            "        ws_barge_in: true\n",
+            "        ws_vad_engine: neural\n",
+            "        ws_vad_min_speech_ms: 100\n",
+            "        ws_sample_rate: 16000\n",
+        );
+        let voice_bot = concat!(
+            "    voice_bot:\n",
+            "      offer:\n",
+            "        ice: remove\n",
+            "        dtls: \"off\"\n",
+            "        replace:\n",
+            "        - origin\n",
+            "        flags:\n",
+            "        - symmetric\n",
+            "        noise_suppression: true\n",
+            "        echo_cancellation: true\n",
+            "        ws_vad: true\n",
+            "        ws_barge_in: true\n",
+            "        ws_vad_engine: neural\n",
+            "        ws_vad_min_speech_ms: 100\n",
+            "        ws_sample_rate: 16000\n",
+            "      answer:\n",
+            "        ice: remove\n",
+            "        dtls: \"off\"\n",
+            "        replace:\n",
+            "        - origin\n",
+            "        flags:\n",
+            "        - symmetric\n",
+            "        noise_suppression: true\n",
+            "        echo_cancellation: true\n",
+            "        ws_vad: true\n",
+            "        ws_barge_in: true\n",
+            "        ws_vad_engine: neural\n",
+            "        ws_vad_min_speech_ms: 100\n",
+            "        ws_sample_rate: 16000\n",
+        );
+        assert!(
+            text.contains(phone_voice_bot),
+            "phone_voice_bot moved:\n{text}"
+        );
+        assert!(text.contains(voice_bot), "voice_bot moved:\n{text}");
+    }
+
+    #[test]
+    fn the_bot_turns_profiles_keep_the_line_and_hand_the_turns_to_the_bot() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for (name, phone) in [
+            (VOICE_BOT_BOT_TURNS_PROFILE, false),
+            (PHONE_VOICE_BOT_BOT_TURNS_PROFILE, true),
+        ] {
+            for half in ["offer", "answer"] {
+                let flags = &profiles[name][half];
+                // The line's: echo of the bot's own voice is only the engine's to take out, and the wire rate
+                // is the timing the bot's pipeline was built for.
+                assert_eq!(
+                    flags["echo_cancellation"].as_bool(),
+                    Some(true),
+                    "{name} {half}"
+                );
+                assert_eq!(
+                    flags["ws_sample_rate"].as_u64(),
+                    Some(16_000),
+                    "{name} {half}"
+                );
+                // The bot's: a second detector, a second barge-in and a second suppressor are what the setting
+                // exists to remove.
+                for knob in [
+                    "noise_suppression",
+                    "ws_vad",
+                    "ws_barge_in",
+                    "ws_vad_engine",
+                    "ws_vad_min_speech_ms",
+                ] {
+                    assert!(flags[knob].is_null(), "{name}'s {half} sets {knob}");
+                }
+                // Whether the bot hears the caller at all is not part of the choice: the gate and the
+                // origin rewrite are the engine_turns pair's.
+                assert_eq!(
+                    flags["flags"],
+                    serde_json::json!([PHONE_GATE]),
+                    "{name} {half}"
+                );
+                assert_eq!(
+                    flags["replace"],
+                    serde_json::json!(["origin"]),
+                    "{name} {half}"
+                );
+            }
+            assert_eq!(
+                profiles[name]["answer"]["received_from"].as_bool(),
+                phone.then_some(true),
+                "{name}: the hint follows the caller, as on the engine_turns pair"
+            );
+            assert!(profiles[name]["offer"]["received_from"].is_null(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_raw_profiles_carry_nothing_but_the_wire_rate() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for (name, phone) in [
+            (VOICE_BOT_RAW_PROFILE, false),
+            (PHONE_VOICE_BOT_RAW_PROFILE, true),
+        ] {
+            for half in ["offer", "answer"] {
+                let mut expected = serde_json::json!({
+                    "ice": "remove",
+                    "dtls": "off",
+                    "replace": ["origin"],
+                    "flags": ["symmetric"],
+                    "ws_sample_rate": 16000,
+                });
+                if phone && half == "answer" {
+                    expected["received_from"] = serde_json::json!(true);
+                }
+                assert_eq!(profiles[name][half], expected, "{name} {half}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_profile_the_hand_over_can_name_is_rendered() {
+        // siphon-sip refuses a profile it was not started with, so a name the rule answers that the renderer
+        // did not write is every such call failing on the wire.
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        let mut named = std::collections::BTreeSet::new();
+        for media in BotMedia::ALL {
+            for phone in [false, true] {
+                let name = voice_bot_profile_name(media, phone);
+                assert!(profiles[name].is_object(), "{name} is not rendered");
+                named.insert(name);
+            }
+        }
+        // Six distinct names: no two settings share a profile by accident.
+        assert_eq!(named.len(), 6, "{named:?}");
+        assert_eq!(
+            voice_bot_profile_name(BotMedia::EngineTurns, false),
+            "voice_bot"
+        );
+        assert_eq!(
+            voice_bot_profile_name(BotMedia::EngineTurns, true),
+            "phone_voice_bot"
+        );
+        assert_eq!(
+            voice_bot_profile_name(BotMedia::BotTurns, false),
+            "voice_bot_bot_turns"
+        );
+        assert_eq!(
+            voice_bot_profile_name(BotMedia::BotTurns, true),
+            "phone_voice_bot_bot_turns"
+        );
+        assert_eq!(
+            voice_bot_profile_name(BotMedia::Raw, false),
+            "voice_bot_raw"
+        );
+        assert_eq!(
+            voice_bot_profile_name(BotMedia::Raw, true),
+            "phone_voice_bot_raw"
+        );
+    }
+
     #[test]
     fn a_phone_leg_latches_onto_where_its_media_really_comes_from() {
         let config = rendered();
@@ -4163,9 +4481,13 @@ mod tests {
                 "phone_to_trunk",
                 "phone_to_trunk_srtp",
                 "phone_voice_bot",
+                "phone_voice_bot_bot_turns",
+                "phone_voice_bot_raw",
                 "trunk",
                 "trunk_srtp",
                 "voice_bot",
+                "voice_bot_bot_turns",
+                "voice_bot_raw",
             ]
         );
         assert_eq!(trusted_cidrs(&config), vec!["192.0.2.7/32"]);

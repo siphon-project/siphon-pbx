@@ -7,6 +7,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use siphon_pbx_core::voice_bot_media::BotMedia;
+
 /// Why a verb did not happen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerbError {
@@ -325,9 +327,15 @@ pub trait CallControl: Send + Sync + 'static {
     /// and come from the profile named here. A call the flow has already answered and anchored takes
     /// [`Self::attach_bot`] instead; see there for what that costs.
     ///
-    /// `caller` picks the media profile, the same way an anchored prompt's does: one of the
-    /// organisation's own phones takes the source hint, a carrier does not.
-    fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_>;
+    /// `caller` and `media` pick the media profile: `caller` the way an anchored prompt's does (one of the
+    /// organisation's own phones takes the source hint, a carrier does not), `media` by the bot's own setting
+    /// of who owns turn taking (`siphon_pbx_core::voice_bot_media`).
+    fn answer_with_bot(
+        &self,
+        caller: CallerOrigin,
+        media: BotMedia,
+        ws_uri: String,
+    ) -> VerbFuture<'_>;
     /// Give the bot at `ws_uri` the audio of a call the flow has **already** answered and anchored at the
     /// media engine, or move a bot already on the line to a different server.
     ///
@@ -361,7 +369,7 @@ pub trait CallControl: Send + Sync + 'static {
     /// Refused while a recording, a WebSocket tee, a SIPREC subscription, a DTMF block, echo or an
     /// interception runs on the pipeline (`ws-takeover-anchor-busy`), because handing the leg away would
     /// stop it silently.
-    fn attach_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_>;
+    fn attach_bot(&self, caller: CallerOrigin, media: BotMedia, ws_uri: String) -> VerbFuture<'_>;
     /// Decline the REFER a phone is waiting on, with this final response.
     ///
     /// A transfer a phone asks for reaches siphon-pbx as a pending REFER that siphon-sip holds

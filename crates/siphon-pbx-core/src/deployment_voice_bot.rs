@@ -32,6 +32,7 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::SessionOperator;
 use crate::seal::{self, Context, MasterKey, SealError};
+use crate::voice_bot_media::BotMedia;
 use crate::voice_bots::{
     BotSecret, Endpoint, PrivateNetworks, Reach, Reached, check_bot_endpoint, checked_secret,
 };
@@ -64,6 +65,10 @@ pub struct DeploymentVoiceBot {
     pub context: BotContext,
     /// What that setting sends, [`BotContext::sends`], so the console cannot show the setting without it.
     pub context_sends: &'static str,
+    /// How the media engine treats the bot's audio: see [`crate::voice_bot_media`].
+    pub media: BotMedia,
+    /// What that setting does, [`BotMedia::describes`], so the console cannot show the setting without it.
+    pub media_describes: &'static str,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -103,6 +108,10 @@ pub struct DeploymentVoiceBotSettings {
     /// time, left out is on, which is what every deployment had before the setting existed.
     #[serde(default)]
     pub organisations_may_add_bots: Option<bool>,
+    /// How the media engine treats the bot's audio. Absent keeps the stored setting, and is `engine_turns`
+    /// the first time.
+    #[serde(default)]
+    pub media: Option<BotMedia>,
 }
 
 /// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
@@ -117,6 +126,8 @@ pub(crate) struct Checked {
     pub(crate) context: Option<BotContext>,
     /// `None` keeps what is stored, which is on for a bot set for the first time.
     pub(crate) organisations_may_add_bots: Option<bool>,
+    /// `None` keeps the stored setting, which is `engine_turns` for a bot set for the first time.
+    pub(crate) media: Option<BotMedia>,
 }
 
 /// One setting that was refused, by the field it is about.
@@ -165,6 +176,7 @@ pub(crate) fn check_each(
             default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
             context: settings.context,
             organisations_may_add_bots: settings.organisations_may_add_bots,
+            media: settings.media,
         }),
         _ => Err(refused),
     }
@@ -184,10 +196,11 @@ pub(crate) fn check(
 }
 
 const COLUMNS: &str = "id::text, name, endpoint, created_at, updated_at, \
-     default_flow_for_new_organisations, context, organisations_may_add_bots";
+     default_flow_for_new_organisations, context, organisations_may_add_bots, media";
 
 fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
     let context = BotContext::from_stored(row.get(6))?;
+    let media = BotMedia::from_stored(row.get(8))?;
     let endpoint: String = row.get(2);
     Ok(DeploymentVoiceBot {
         id: VoiceBotId::new(row.get::<_, String>(0)),
@@ -201,6 +214,8 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
         organisations_may_add_bots: row.get(7),
         context,
         context_sends: context.sends(),
+        media,
+        media_describes: media.describes(),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
     })
@@ -387,6 +402,7 @@ pub(crate) async fn store(
                          context = COALESCE($5, context),
                          organisations_may_add_bots =
                              COALESCE($6::boolean, organisations_may_add_bots),
+                         media = COALESCE($7, media),
                          updated_at = now()",
                     &[
                         &checked.name,
@@ -395,6 +411,7 @@ pub(crate) async fn store(
                         &checked.default_flow_for_new_organisations,
                         &checked.context.map(BotContext::as_str),
                         &checked.organisations_may_add_bots,
+                        &checked.media.map(BotMedia::as_str),
                     ],
                 )
                 .await?;
@@ -415,8 +432,8 @@ pub(crate) async fn store(
                 .execute(
                     "INSERT INTO deployment_voice_bot
                          (id, name, endpoint, secret, default_flow_for_new_organisations, context,
-                          organisations_may_add_bots)
-                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7)",
+                          organisations_may_add_bots, media)
+                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8)",
                     &[
                         &id,
                         &checked.name,
@@ -425,6 +442,7 @@ pub(crate) async fn store(
                         &checked.default_flow_for_new_organisations.unwrap_or(false),
                         &checked.context.unwrap_or_default().as_str(),
                         &checked.organisations_may_add_bots.unwrap_or(true),
+                        &checked.media.unwrap_or_default().as_str(),
                     ],
                 )
                 .await?;
@@ -566,7 +584,7 @@ pub async fn delete(database: &Database, by: &SessionOperator) -> Result<()> {
 pub(crate) async fn reach(client: &impl GenericClient, id: &VoiceBotId) -> Result<Option<Reached>> {
     let Some(row) = client
         .query_opt(
-            "SELECT endpoint, context FROM deployment_voice_bot WHERE id = $1::text::uuid",
+            "SELECT endpoint, context, media FROM deployment_voice_bot WHERE id = $1::text::uuid",
             &[&id.as_str()],
         )
         .await?
@@ -576,6 +594,7 @@ pub(crate) async fn reach(client: &impl GenericClient, id: &VoiceBotId) -> Resul
     Ok(Some(Reached {
         reach: Reach::At(Endpoint::parse(row.get(0))?),
         context: BotContext::from_stored(row.get(1))?,
+        media: BotMedia::from_stored(row.get(2))?,
     }))
 }
 
@@ -614,6 +633,7 @@ mod tests {
             default_flow_for_new_organisations: None,
             context: None,
             organisations_may_add_bots: None,
+            media: None,
         }
     }
 

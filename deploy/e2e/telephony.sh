@@ -1726,6 +1726,67 @@ printf '   (the bot heard %s frames and spoke %s, at %s Hz; the call left by %s)
   "$(jq -r '.start.media.sampleRate' <<<"$seen")" \
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
+step "a bot set to run its own turns gets no speech events from the engine, and one the engine runs does"
+# Two calls with the same bot, the same flow and the same caller, who speaks: voiced audio the engine's
+# neural detector takes for speech (`speech_like.pcap`; the tone the other steps play is one it is built to
+# ignore). The first, under `engine_turns`, is the positive control and has to carry the engine's speech
+# edges: without it, "no speech_started" under `bot_turns` would pass just as well against an engine that
+# never heard this caller speak.
+cp "$here/invite_voice_bot_speech_uac.xml" "$work/scenarios/invite_voice_bot_speech_uac.xml"
+cp "$here/speech_like.pcap" "$work/scenarios/speech_like.pcap"
+set_bot_media() {
+  local stored
+  stored="$(api_call PUT "/voice-bots/$bot_id" "$(jq -cn \
+    --arg endpoint "ws://$stack_address:$BOT_PORT/stream" --arg media "$1" \
+    '{name: "Assistant", endpoint: $endpoint, media: $media}')")"
+  jq -e --arg media "$1" '.media == $media' <<<"$stored" >/dev/null ||
+    fail "the bot's media setting did not become $1: $stored"
+}
+bot_turns_profiles() {
+  # tracing quotes a string field's value, so the quotes are part of what is matched.
+  echo $(($(logged_field siphon-pbx 'profile="voice_bot_bot_turns"') + \
+    $(logged_field siphon-pbx 'profile="phone_voice_bot_bot_turns"')))
+}
+call_id="e2e-voice-engine-turns-$run@example.invalid"
+engine_turns_seen="$(serve_one_bot_call sales "$call_id" "" invite_voice_bot_speech_uac.xml)"
+[ -n "$engine_turns_seen" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot said nothing about the engine_turns call it served"
+}
+jq -e '.brief.media == "engine_turns" and (.events.speech_started // 0) >= 1' \
+  <<<"$engine_turns_seen" >/dev/null ||
+  fail "an engine_turns bot was sent no speech_started for a speaking caller, so the bot_turns check below proves nothing: $engine_turns_seen"
+
+bot_turns_profiles_before="$(bot_turns_profiles)"
+set_bot_media bot_turns
+call_id="e2e-voice-bot-turns-$run@example.invalid"
+bot_turns_seen="$(serve_one_bot_call sales "$call_id" "" invite_voice_bot_speech_uac.xml)"
+# Put the bot back before asserting anything, so a failure here cannot leave every later bot step running
+# under the other profile: the bot is shared by the whole run.
+set_bot_media engine_turns
+[ -n "$bot_turns_seen" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot said nothing about the bot_turns call it served"
+}
+# The brief says which treatment the leg has, so the bot can check it is what it was built for.
+jq -e '.brief.media == "bot_turns"' <<<"$bot_turns_seen" >/dev/null ||
+  fail "the bot_turns bot's brief did not say so: $bot_turns_seen"
+# No speech edges at all, while the same speaking caller still reached the bot (so the silence is the
+# setting, not a dead uplink), at the same 16 kHz wire.
+jq -e '(.events.speech_started // 0) == 0 and (.events.speech_stopped // 0) == 0
+  and .audio_frames_in > 25 and .audio_frames_out > 25
+  and .start.media.sampleRate == 16000' <<<"$bot_turns_seen" >/dev/null ||
+  fail "a bot_turns bot was sent speech events or no audio: $bot_turns_seen"
+# And the leg was answered under a bot_turns profile: siphon-pbx names it, and siphon-sip refuses a profile
+# it was not started with, so an answered call is one that profile exists for.
+[ "$(bot_turns_profiles)" -gt "$bot_turns_profiles_before" ] ||
+  fail "the bot_turns call was not answered under a bot_turns profile"
+record="$(call_record "$call_id")"
+jq -e '.final_code == 200 and .outcome.node == "chose-sales"' <<<"$record" >/dev/null ||
+  fail "the bot_turns call was kept as $record"
+printf '   (engine_turns events %s; bot_turns events %s)\n' "$(jq -c '.events' <<<"$engine_turns_seen")" \
+  "$(jq -c '.events' <<<"$bot_turns_seen")"
+
 step "a bot on a private network the operator names is reached over plain ws://, and refused while none is named"
 # A deployment whose bot runs on another machine on its own private subnet, with no certificate, names that
 # subnet in SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS. Proved here with the stub bot listening on the shared

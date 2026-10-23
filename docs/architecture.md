@@ -1080,8 +1080,8 @@ answer "what happens if" questions exactly.
 ### What a voice bot is told about a call
 
 A bot reads its brief at `GET /voice/sessions/{token}` with its own secret in `Authorization: Bearer`. The
-brief carries `call_id`, `instructions`, `options` and `deadline_secs`, and, depending on the bot's
-`context` setting, a `context` object saying whose call it is.
+brief carries `call_id`, `instructions`, `options`, `deadline_secs` and `media` (the bot's media setting,
+below), and, depending on the bot's `context` setting, a `context` object saying whose call it is.
 
 - **The setting is per bot**, `none`, `organisation` or `full`, and `none` by default. An organisation's
   administrator sets it on each of its own bots (`context` on `/api/v1/voice-bots`); the operator sets it on
@@ -1092,8 +1092,8 @@ brief carries `call_id`, `instructions`, `options` and `deadline_secs`, and, dep
   each setting with its sentence, and every stored bot carries the one for its own setting as
   `context_sends`. The consoles print those sentences as they stand and write none of their own;
   `web/src/api/voice-bot-contexts.fixture.json` is the catalogue as this server emits it.
-- **`none` is byte for byte the brief from before the setting existed**: no `context` key at all, not even a
-  `null`, so a bot written against the old shape reads the same document.
+- **`none` sends no `context` key at all**, not even a `null`. The one key added to every brief since is
+  `media`, which says nothing about the caller and which a parser reading only the keys it knows passes over.
 - **An operator acting as an organisation cannot change it**, either way, on an existing bot or by creating
   one told anything (`disclosure_in_a_view`). Who called and on which number is the organisation's to
   disclose to a third party, so it is its administrator's decision; the operator still sees the setting and
@@ -1346,7 +1346,7 @@ the table does not name, and a route missing from it is closed to tokens.
 | --- | --- |
 | `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET …/{id}/access`, `GET /operator/dialling-plans` |
 | `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `DELETE …/{id}/access`, `invite` |
-| `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts` |
+| `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts`, `GET /operator/voice-bot-media` |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |
 
 IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP
@@ -1529,6 +1529,40 @@ organisation.
   page: not where it is, not its id, not whether it has a secret. It is not a row of `/api/v1/voice-bots`,
   which lists what the organisation owns, edits, deletes and names in a flow.
 
+### Who runs the turns on a bot's call
+
+Each bot has a `media` setting saying how the media engine treats its audio. Telephony owns what the line
+needs (echo, timing, the wire rate); the bot owns conversation behaviour when it says it does.
+
+| `media` | noise suppression | echo cancellation | speech events (`ws_vad`) | barge-in | wire |
+|---|---|---|---|---|---|
+| `engine_turns` (default) | on | on | on (neural) | in the engine | 16 kHz |
+| `bot_turns` | off | on | off | off | 16 kHz |
+| `raw` | off | off | off | off | 16 kHz |
+
+- **For a model with its own turn detection** (a speech-to-speech model, typically), `bot_turns`. Under
+  `engine_turns` it gets a second detector and a second suppressor on the same audio: the two detectors
+  disagree, the engine's barge-in flushes audio the bot still meant to play, and suppression applied twice
+  damages speech.
+- **Each setting is a rendered siphon-sip profile**, split by caller origin as before: `voice_bot` /
+  `phone_voice_bot` are `engine_turns`, unchanged, beside `voice_bot_bot_turns` / `phone_voice_bot_bot_turns`
+  and `voice_bot_raw` / `phone_voice_bot_raw`. The hand-over picks one from the bot's setting and the
+  caller's origin (`siphon_sip::voice_bot_profile_name`), on the answer, on the attach behind a greeting and
+  on a call this PBX places to a bot. The gate, the source hint and `replace: origin` are the same in all
+  six, so whether the bot hears the caller is not part of the choice.
+- **All six are rendered always**, not only once a bot uses one. siphon-sip's config reload does not apply a
+  media profile (it reports one as needing a restart), so rendering on demand would make changing one bot's
+  setting either a siphon-sip restart, dropping every registration it holds in memory, or a call refused for
+  a profile that is not there until the next deploy. The cost is one changed `siphon.yaml`, once, on the
+  upgrade that adds them.
+- **Set where bots are set**: `media` on `/api/v1/voice-bots` and `/api/v1/operator/voice-bot`, the Voice
+  bots page and the console's Voice bot page, and `media:` in `voice-bot.yaml`. Left out of a change it keeps
+  what it was. `GET /api/v1/voice-bot-media` (and `/api/v1/operator/voice-bot-media`) lists each setting with
+  the server's sentence for it, and each stored bot carries its own as `media_describes`;
+  `web/src/api/voice-bot-media.fixture.json` is that catalogue as this server emits it.
+- **The bot is told**: the brief carries `media` on every call, so a bot can check the line is what it was
+  built for.
+
 `siphon-pbx voice-bot apply <dir> --as <operator email> [--check]` sets it from a directory, the same way
 `brand apply` sets the brand and with the same machinery. The directory holds `voice-bot.yaml` and the file
 holding the secret, which the YAML names by a path relative to the directory:
@@ -1539,16 +1573,18 @@ endpoint: wss://bot.example.com/stream
 secret_file: secret
 context: organisation    # optional: none, organisation or full
 organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
+media: bot_turns         # optional: engine_turns, bot_turns or raw
 ```
 
 - **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed
   by the tools that write it, and an argument is visible to every process on the host. A `secret` key is
   refused; the file must lie inside the directory, as a brand file must.
-- **Every key is required but three**, every refusal is named at once, and the checks are the console's own.
+- **Every key is required but these**, every refusal is named at once, and the checks are the console's own.
   One transaction, under an operator who already exists, recorded as the console records it. The optional
   keys are `default_flow_for_new_organisations: true|false` and `organisations_may_add_bots: true|false`
-  (both below) and `context: none|organisation|full` (see What a voice bot is told about a call); each left
-  out keeps the stored value.
+  (both below), `context: none|organisation|full` (see What a voice bot is told about a call) and
+  `media: engine_turns|bot_turns|raw` (see Who runs the turns on a bot's call); each left out keeps the
+  stored value.
 - **Idempotent.** The name and address are compared by their checked values and the secret by opening the
   stored one, so it reads the master key. When nothing differs nothing is written and nothing is recorded.
   The last line is `voice-bot: unchanged`, `voice-bot: changed (<keys>)`, or with `--check`

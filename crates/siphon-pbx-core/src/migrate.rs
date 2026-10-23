@@ -675,6 +675,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0073_outbound_via_owner.sql"),
     },
+    // Expanding: a defaulted column on both bot tables, which an older release neither selects nor writes.
+    // Such a release answers every bot under the `engine_turns` profiles, as it always did. It carries 67
+    // from the contracting migration 67.
+    Migration {
+        version: 74,
+        name: "voice bot media",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0074_voice_bot_media.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

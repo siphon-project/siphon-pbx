@@ -1,0 +1,14 @@
+[
+  {
+    "describes": "The media engine runs the turns: it cleans up background noise, cancels echo, tells the bot when the caller starts and stops speaking, and stops the bot's audio the moment the caller talks over it.",
+    "media": "engine_turns"
+  },
+  {
+    "describes": "The bot runs its own turns: the media engine still cancels echo, but sends no speech events, never cuts the bot's audio off, and leaves noise alone. For a model that detects speech and interruptions itself.",
+    "media": "bot_turns"
+  },
+  {
+    "describes": "The bot gets the caller's audio exactly as it arrived, at 16 kHz: no echo cancellation, no noise suppression, no speech events and no barge-in.",
+    "media": "raw"
+  }
+]

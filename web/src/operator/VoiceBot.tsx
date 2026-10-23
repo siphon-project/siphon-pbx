@@ -12,8 +12,11 @@ import type {
   DeploymentVoiceBotSettings,
   VoiceBotContext,
   VoiceBotContextDescription,
+  VoiceBotMedia,
+  VoiceBotMediaDescription,
 } from "../api/types";
 import { ContextPicker } from "../components/ContextPicker";
+import { MediaPicker } from "../components/MediaPicker";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -113,11 +116,19 @@ function VoiceBotForm({
   );
   const [context, setContext] = useState<VoiceBotContext>(stored?.context ?? "none");
   const [contexts, setContexts] = useState<VoiceBotContextDescription[] | null>(null);
+  const [media, setMedia] = useState<VoiceBotMedia>(stored?.media ?? "engine_turns");
+  const [mediaServed, setMediaServed] = useState<VoiceBotMediaDescription[] | null>(null);
   useEffect(() => {
     let active = true;
     api.operator.voiceBot.contexts().then(
       (served) => {
         if (active) setContexts(served);
+      },
+      (failure) => toastError(failure),
+    );
+    api.operator.voiceBot.media().then(
+      (served) => {
+        if (active) setMediaServed(served);
       },
       (failure) => toastError(failure),
     );
@@ -142,6 +153,7 @@ function VoiceBotForm({
         default_flow_for_new_organisations: startsNewOrganisations,
         organisations_may_add_bots: organisationsMayAddBots,
         context,
+        media,
       };
       const bot = await api.operator.voiceBot.set(settings);
       setSecret("");
@@ -204,6 +216,7 @@ function VoiceBotForm({
         onChange={setContext}
         note="On every organisation's calls, each told its own."
       />
+      <MediaPicker served={mediaServed} value={media} onChange={setMedia} />
       {error ? (
         <div className="notice crit">
           <Icon name="warning" />

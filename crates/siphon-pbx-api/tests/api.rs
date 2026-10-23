@@ -12405,6 +12405,7 @@ fn open_a_session(
             instructions: "Ask what the caller wants.".to_owned(),
             options: Vec::new(),
             deadline_secs: 30,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
             context: None,
         },
     )
@@ -12429,6 +12430,7 @@ fn open_a_session_with_context(
             instructions: "Ask what the caller wants.".to_owned(),
             options: Vec::new(),
             deadline_secs: 30,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
             context: Some(context),
         },
     )
@@ -19253,6 +19255,140 @@ async fn what_each_context_setting_sends_is_served_and_is_the_text_the_console_p
     assert!(
         actual == expected,
         "web/src/api/voice-bot-contexts.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **A bot's `media` setting is set, kept and refused the same way through both consoles' routes**, and
+/// what each setting does is served from one catalogue, pinned to `web/src/api/voice-bot-media.fixture.json`
+/// so the console prints this server's sentences. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_bots_media_setting_is_set_kept_and_refused_through_both_routes() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    // The organisation's bot: defaulted, set, kept when left out, and refused when it is not a setting.
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream" }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    assert_eq!(bot.body["media"], "engine_turns");
+    let id = bot.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/voice-bots/{id}");
+    let changed = office
+        .json(
+            "PUT",
+            &path,
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "media": "bot_turns" }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["media"], "bot_turns");
+    let kept = office
+        .json(
+            "PUT",
+            &path,
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream" }),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(
+        kept.body["media"], "bot_turns",
+        "left out keeps the stored value"
+    );
+    let refused = office
+        .json(
+            "PUT",
+            &path,
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "media": "quiet" }),
+        )
+        .await;
+    assert!(
+        refused.status.is_client_error(),
+        "{}: {}",
+        refused.status,
+        refused.body
+    );
+    assert_eq!(
+        office.get(&path).await.body["media"],
+        "bot_turns",
+        "a refusal wrote"
+    );
+
+    // The operator's bot: the same three answers.
+    let provided = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({
+                "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-operators-own-secret", "media": "raw",
+            }),
+        )
+        .await;
+    assert_eq!(provided.status, StatusCode::OK, "{}", provided.body);
+    assert_eq!(provided.body["media"], "raw");
+    let kept = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream" }),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body["media"], "raw", "left out keeps the stored value");
+    let refused = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream", "media": "quiet" }),
+        )
+        .await;
+    assert!(
+        refused.status.is_client_error(),
+        "{}: {}",
+        refused.status,
+        refused.body
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body["media"],
+        "raw",
+        "a refusal wrote"
+    );
+
+    // The catalogue, the same at both addresses, and carried by each stored bot for its own setting.
+    let served = office.get("/api/v1/voice-bot-media").await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let at_the_operator = operator.get("/api/v1/operator/voice-bot-media").await;
+    assert_eq!(
+        at_the_operator.status,
+        StatusCode::OK,
+        "{}",
+        at_the_operator.body
+    );
+    assert_eq!(served.body, at_the_operator.body);
+    assert_eq!(
+        served.body,
+        serde_json::to_value(siphon_pbx_core::voice_bot_media::descriptions()).expect("json")
+    );
+    assert_eq!(kept.body["media_describes"], served.body[2]["describes"]);
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&served.body).expect("json")
+    );
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/voice-bot-media.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&fixture, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&fixture).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/voice-bot-media.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }

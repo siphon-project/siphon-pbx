@@ -112,6 +112,8 @@ describe("a voice-bot endpoint", () => {
       roles: [],
       context: "none",
       context_sends: "what the server says it sends",
+      media: "engine_turns",
+      media_describes: "what the server says it does",
       created_at: "2026-09-28T00:00:00Z",
       updated_at: "2026-09-28T00:00:00Z",
     });
@@ -132,6 +134,8 @@ describe("a voice-bot endpoint", () => {
       localVoice: "",
       // A new bot is told nothing about a call until someone chooses otherwise.
       context: "none",
+      // And keeps the media treatment every bot had until someone chooses otherwise.
+      media: "engine_turns",
     });
   });
 
@@ -147,12 +151,18 @@ describe("a voice-bot endpoint", () => {
       roles: [],
       context: "full",
       context_sends: "what the server says it sends",
+      media: "bot_turns",
+      media_describes: "what the server says it does",
       created_at: "2026-09-28T00:00:00Z",
       updated_at: "2026-09-28T00:00:00Z",
     });
     expect(stored.context).toBe("full");
     expect(voiceBotSettings(stored).context).toBe("full");
     expect(voiceBotSettings({ ...stored, kind: "hosted" }).context).toBe("full");
+    // Who runs the turns travels the same way, for both kinds.
+    expect(stored.media).toBe("bot_turns");
+    expect(voiceBotSettings(stored).media).toBe("bot_turns");
+    expect(voiceBotSettings({ ...stored, kind: "hosted" }).media).toBe("bot_turns");
   });
 });
 

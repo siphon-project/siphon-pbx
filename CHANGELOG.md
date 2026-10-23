@@ -8,6 +8,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot can run its own turns.** Each bot has a `media` setting: `engine_turns` (the default, what
+  every bot had: noise suppression, echo cancellation, the engine's speech events and barge-in), `bot_turns`
+  (echo cancellation and the 16 kHz wire stay, the suppressor, speech events and barge-in go, for a model
+  that detects speech and interruptions itself) or `raw` (only the 16 kHz wire). Set on the Voice bots page,
+  the console's Voice bot page, `media` on `/voice-bots` and `/operator/voice-bot`, or `media:` in
+  `voice-bot.yaml`; left out it keeps the stored value. Each setting is its own siphon-sip media profile,
+  chosen at hand-over, and the bot's brief carries `media` on every call. **The upgrade re-renders
+  `siphon.yaml` once**, adding the four new profiles (the two existing ones are unchanged), so siphon-sip
+  restarts on that deploy: a media profile is not something its config reload applies. Migration 0074,
+  expanding.
+
 - **A call out can leave from the node that registers its trunk.** For a carrier that accepts calls only
   from the address that registered, a registering trunk can be set to `outbound_via_owner` ("Calls out
   leave from the node that registers this trunk" on the Trunks page; off by default). A node that does not

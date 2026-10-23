@@ -4302,6 +4302,7 @@ impl Calling<'_> {
                 })
                 .collect(),
             deadline_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
+            media: reached.media,
             context,
         };
         let ws_uri = endpoint.for_call(token.as_str());
@@ -4330,10 +4331,12 @@ impl Calling<'_> {
         let outcome = if repointing || attaching_to_the_engines_own_leg {
             // The caller's origin goes to both shapes, because both name a media profile with it: the
             // answer builds the leg from that profile, the attach reads its bridge settings off it.
-            self.control.attach_bot(self.caller_origin, ws_uri).await
+            self.control
+                .attach_bot(self.caller_origin, reached.media, ws_uri)
+                .await
         } else {
             self.control
-                .answer_with_bot(self.caller_origin, ws_uri)
+                .answer_with_bot(self.caller_origin, reached.media, ws_uri)
                 .await
         };
         match outcome {
@@ -5436,6 +5439,7 @@ fn command_arguments(command: &Command) -> String {
 mod tests {
     use super::*;
     use crate::control::OutboundLeg;
+    use siphon_pbx_core::voice_bot_media::BotMedia;
 
     #[test]
     fn an_identity_uri_names_the_host_without_the_port() {
@@ -5737,11 +5741,11 @@ mod tests {
         DialOut(Vec<OutboundLeg>, CallerOrigin, WhenAnswered),
         /// Answered with a bot as the caller's far side: where the caller was (which names the media
         /// profile), and the address the engine was told to dial.
-        AnswerWithBot(CallerOrigin, String),
+        AnswerWithBot(CallerOrigin, BotMedia, String),
         /// A bot given a leg the engine already holds, or a takeover moved to another bot without
         /// renegotiating. Carries the caller's origin for the same reason `AnswerWithBot` does: it is what
         /// names the media profile, and since siphon-sip 1.12.0 the attach names one too.
-        AttachBot(CallerOrigin, String),
+        AttachBot(CallerOrigin, BotMedia, String),
         DetachBot,
         /// The final response a phone's transfer request was declined with, and the reason phrase
         /// beside it. Both are carried: the status is the decision, and the phrase is the only thing on
@@ -5841,6 +5845,8 @@ mod tests {
         voice_bots: Vec<(&'static str, &'static str)>,
         /// What every one of those bots is set to be told about a call. `none` unless a test says.
         bot_context: BotContext,
+        /// How the engine treats every one of those bots' audio. `engine_turns` unless a test says.
+        bot_media: BotMedia,
         /// The organisation's settings cannot be read when a bot set to be told whose call it is needs
         /// them (the database is away).
         context_sources_fail: bool,
@@ -6415,9 +6421,14 @@ mod tests {
             self.dial_result()
         }
 
-        fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
+        fn answer_with_bot(
+            &self,
+            caller: CallerOrigin,
+            media: BotMedia,
+            ws_uri: String,
+        ) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
-            self.record(Verb::AnswerWithBot(caller, ws_uri));
+            self.record(Verb::AnswerWithBot(caller, media, ws_uri));
             let result = self.answer_with_bot.clone();
             let follow = if result.is_ok() {
                 // What a real engine sends: the bridge is up, then whatever the bot does with it.
@@ -6443,9 +6454,14 @@ mod tests {
             })
         }
 
-        fn attach_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
+        fn attach_bot(
+            &self,
+            caller: CallerOrigin,
+            media: BotMedia,
+            ws_uri: String,
+        ) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
-            self.record(Verb::AttachBot(caller, ws_uri));
+            self.record(Verb::AttachBot(caller, media, ws_uri));
             let result = self.attach_bot.clone();
             // **The rate is the answering path's, because the attach now carries the same profile.** It was
             // 8000 here while a runtime attach took no profile and the engine fell back to the leg's own PCM
@@ -6954,6 +6970,8 @@ mod tests {
         teams_lines: Vec<(&'static str, &'static str)>,
         /// What the organisation's bots are set to be told about a call.
         bot_context: BotContext,
+        /// How the engine treats the organisation's bots' audio.
+        bot_media: BotMedia,
         context_sources_fail: bool,
         /// The source each request for a context's organisation half asked a trunk to be found at, in
         /// order: one entry per voice block that needed one.
@@ -6984,6 +7002,7 @@ mod tests {
                 teams: None,
                 teams_lines: Vec::new(),
                 bot_context: BotContext::None,
+                bot_media: BotMedia::EngineTurns,
                 context_sources_fail: false,
                 context_asks: Arc::default(),
             }
@@ -7107,7 +7126,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::AnswerWithBot(_, uri) | Verb::AttachBot(_, uri) => Some(uri),
+                    Verb::AnswerWithBot(_, _, uri) | Verb::AttachBot(_, _, uri) => Some(uri),
                     _ => None,
                 })
                 .collect()
@@ -7147,6 +7166,7 @@ mod tests {
                         endpoint: siphon_pbx_core::voice_bots::Endpoint::parse(endpoint)
                             .expect("the fixture's endpoint is one the store would accept"),
                         context: self.bot_context,
+                        media: self.bot_media,
                     }))
             })
         }
@@ -9701,6 +9721,7 @@ mod tests {
             resolver.voice_bots = plan.voice_bots.clone();
         }
         resolver.bot_context = plan.bot_context;
+        resolver.bot_media = plan.bot_media;
         resolver.context_sources_fail = plan.context_sources_fail;
         let context_asks = Arc::clone(&resolver.context_asks);
         let history = Arc::new(history);
@@ -12942,9 +12963,9 @@ mod tests {
         let attaches: Vec<&Verb> = finished
             .verbs
             .iter()
-            .filter(|verb| matches!(verb, Verb::AttachBot(_, _)))
+            .filter(|verb| matches!(verb, Verb::AttachBot(_, _, _)))
             .collect();
-        let [Verb::AttachBot(caller, _)] = attaches.as_slice() else {
+        let [Verb::AttachBot(caller, _, _)] = attaches.as_slice() else {
             panic!(
                 "the bot is given the engine's own leg, once: {:?}",
                 finished.verbs
@@ -12966,7 +12987,7 @@ mod tests {
         let attached = finished
             .verbs
             .iter()
-            .position(|verb| matches!(verb, Verb::AttachBot(_, _)))
+            .position(|verb| matches!(verb, Verb::AttachBot(_, _, _)))
             .expect("the bot is attached");
         assert!(played < attached, "{:?}", finished.verbs);
         let [record] = finished.records.as_slice() else {
@@ -13111,7 +13132,8 @@ mod tests {
         )
         .await;
         // Answering and attaching are one verb, under the profile written for a bot leg.
-        let [Verb::AnswerWithBot(caller, address), Verb::Hangup] = finished.verbs.as_slice() else {
+        let [Verb::AnswerWithBot(caller, _, address), Verb::Hangup] = finished.verbs.as_slice()
+        else {
             panic!(
                 "expected one answer-with-bot then a hang-up, got {:?}",
                 finished.verbs
@@ -13137,6 +13159,43 @@ mod tests {
         };
         assert_eq!(visited(record), vec!["inbound", "ask", "end-sales"]);
         assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_bots_own_media_setting_names_the_profile_on_both_ways_in_and_reaches_its_brief() {
+        // Both ways a bot is given a leg — answering, and attaching behind a greeting — carry the bot's media
+        // setting to the verb that names the profile, and the brief says the same thing to the bot.
+        for media in BotMedia::ALL {
+            for (flow, attaching) in [
+                (spoken_menu_flow(), false),
+                (greeting_then_menu_flow(), true),
+            ] {
+                let finished = run_call(
+                    Lookup::Live(flow),
+                    handover(Some(NUMBER)),
+                    Plan {
+                        bot_media: media,
+                        ..bot_reporting("sales")
+                    },
+                    FakeHistory::default(),
+                )
+                .await;
+                let handed: Vec<BotMedia> = finished
+                    .verbs
+                    .iter()
+                    .filter_map(|verb| match verb {
+                        Verb::AnswerWithBot(_, media, _) if !attaching => Some(*media),
+                        Verb::AttachBot(_, media, _) if attaching => Some(*media),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(handed, vec![media], "{media:?}: {:?}", finished.verbs);
+                let [brief] = finished.briefs.as_slice() else {
+                    panic!("expected one bot dialled, got {:?}", finished.briefs);
+                };
+                assert_eq!(brief.media, media);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -13206,6 +13265,7 @@ mod tests {
                         means: String::new(),
                     }],
                     deadline_secs: 60,
+                    media: BotMedia::EngineTurns,
                     context: None,
                 },
             );
@@ -13515,7 +13575,7 @@ mod tests {
         let repoints = finished
             .verbs
             .iter()
-            .filter(|verb| matches!(verb, Verb::AttachBot(_, _)))
+            .filter(|verb| matches!(verb, Verb::AttachBot(_, _, _)))
             .count();
         assert_eq!(answers, 1, "answered once: {:?}", finished.verbs);
         assert_eq!(repoints, 1, "and re-pointed once: {:?}", finished.verbs);
@@ -13527,7 +13587,7 @@ mod tests {
             .verbs
             .iter()
             .filter_map(|verb| match verb {
-                Verb::AnswerWithBot(_, uri) | Verb::AttachBot(_, uri) => Some(uri),
+                Verb::AnswerWithBot(_, _, uri) | Verb::AttachBot(_, _, uri) => Some(uri),
                 _ => None,
             })
             .collect();

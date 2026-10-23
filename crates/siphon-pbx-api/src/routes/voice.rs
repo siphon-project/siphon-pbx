@@ -34,6 +34,7 @@ use siphon_pbx_core::call_context::{self, ContextDescription};
 use siphon_pbx_core::deployment_voice_bot::{
     self, DeploymentVoiceBot, DeploymentVoiceBotSettings, ProvidedVoiceBot,
 };
+use siphon_pbx_core::voice_bot_media::{self, MediaDescription};
 use siphon_pbx_core::voice_bots::{
     self, BotAuthentication, HostedRuntime, Role, VoiceBot, VoiceBotSettings,
 };
@@ -221,6 +222,16 @@ pub async fn operator_contexts(
     _operator: CurrentOperator,
 ) -> ApiResult<Json<Vec<ContextDescription>>> {
     Ok(Json(call_context::descriptions()))
+}
+
+/// What each setting of a bot's `media` does, in the order a picker lists them.
+pub async fn media(_acting: Acting) -> ApiResult<Json<Vec<MediaDescription>>> {
+    Ok(Json(voice_bot_media::descriptions()))
+}
+
+/// The same catalogue, at the operator address, for the bot the deployment provides.
+pub async fn operator_media(_operator: CurrentOperator) -> ApiResult<Json<Vec<MediaDescription>>> {
+    Ok(Json(voice_bot_media::descriptions()))
 }
 
 // ── the operator's bot ───────────────────────────────────────────────────────────────────────────────

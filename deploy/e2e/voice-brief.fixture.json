@@ -26,5 +26,6 @@
   },
   "deadline_secs": 30,
   "instructions": "Ask what the caller wants.",
+  "media": "engine_turns",
   "options": []
 }

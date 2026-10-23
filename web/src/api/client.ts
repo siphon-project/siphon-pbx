@@ -118,6 +118,7 @@ import type {
   ViewLink,
   VoiceBot,
   VoiceBotContextDescription,
+  VoiceBotMediaDescription,
   VoiceBotSettings,
   DeploymentVoiceBot,
   DeploymentVoiceBotSettings,
@@ -470,6 +471,7 @@ export const api = {
       get: () => get<DeploymentVoiceBot | null>("/operator/voice-bot"),
       /** What each `context` setting sends, in the server's words, for the picker. */
       contexts: () => get<VoiceBotContextDescription[]>("/operator/voice-bot-contexts"),
+      media: () => get<VoiceBotMediaDescription[]>("/operator/voice-bot-media"),
       set: (settings: DeploymentVoiceBotSettings) => put<DeploymentVoiceBot>("/operator/voice-bot", settings),
       remove: () => remove("/operator/voice-bot"),
     },
@@ -597,6 +599,7 @@ export const api = {
     list: () => get<VoiceBot[]>("/voice-bots"),
     /** What each `context` setting sends, in the server's words, for the picker. */
     contexts: () => get<VoiceBotContextDescription[]>("/voice-bot-contexts"),
+    media: () => get<VoiceBotMediaDescription[]>("/voice-bot-media"),
     get: (id: string) => get<VoiceBot>(`/voice-bots/${segment(id)}`),
     create: (settings: VoiceBotSettings) => post<VoiceBot>("/voice-bots", settings),
     update: (id: string, settings: VoiceBotSettings) => put<VoiceBot>(`/voice-bots/${segment(id)}`, settings),

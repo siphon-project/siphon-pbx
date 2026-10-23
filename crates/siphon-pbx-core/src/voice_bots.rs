@@ -54,6 +54,7 @@ use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
 use crate::seal::{self, Context, MasterKey, SealError};
 use crate::trunks::SourceNetwork;
+use crate::voice_bot_media::BotMedia;
 use crate::{AiModelId, AiProviderId, AiVoiceId, TenantId, VoiceBotId, clean_name, is_uuid};
 
 /// The longest endpoint accepted, matching the column.
@@ -225,8 +226,18 @@ impl Endpoint {
     /// transcriber. Taken as a string rather than as either type, because this builds an address and the
     /// two kinds of session are indistinguishable at that level — a second builder per kind would be two
     /// places for the placeholder and the escaping rule to drift.
+    ///
+    /// **A bare host keeps a path of `/`.** The stored form drops trailing slashes, so `ws://host:9001/`
+    /// is stored as `ws://host:9001`, and appending the query to that gives `ws://host:9001?call=..`, whose
+    /// request target the engine sends as `?call=..` rather than `/?call=..`. Some servers answer that 403.
+    /// A path the administrator gave is kept as given.
     pub fn for_call(&self, session: &str) -> String {
-        format!("{}?call={{call_id}}&session={session}", self.uri)
+        let has_path = self
+            .uri
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.contains('/'));
+        let slash = if has_path { "" } else { "/" };
+        format!("{}{slash}?call={{call_id}}&session={session}", self.uri)
     }
 }
 
@@ -760,6 +771,10 @@ pub struct VoiceBot {
     pub context: BotContext,
     /// What that setting sends, [`BotContext::sends`], so the console cannot show the setting without it.
     pub context_sends: &'static str,
+    /// How the media engine treats the bot's audio: see [`crate::voice_bot_media`].
+    pub media: BotMedia,
+    /// What that setting does, [`BotMedia::describes`], so the console cannot show the setting without it.
+    pub media_describes: &'static str,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -801,6 +816,10 @@ pub struct VoiceBotSettings {
     /// setting for a change, so a client written before this existed changes nothing by leaving it out.
     #[serde(default)]
     pub context: Option<BotContext>,
+    /// How the media engine treats the bot's audio. Absent means `engine_turns` for a new bot, and the stored
+    /// setting for a change.
+    #[serde(default)]
+    pub media: Option<BotMedia>,
 }
 
 /// The columns [`from_row`] reads, in its order.
@@ -814,7 +833,7 @@ const COLUMNS: &str = "voice_bots.id::text, voice_bots.name, voice_bots.endpoint
      speech_to_text.name, speech_to_text_provider.name, speech_to_text_provider.base_url,
      voice_bots.local_speech_to_text,
      voice.name, voice_provider.name, voice_provider.base_url, voice_bots.local_voice,
-     voice_bots.context";
+     voice_bots.context, voice_bots.media";
 
 /// The joins [`COLUMNS`] reads. Each role reaches its provider through the composite key, so a join can
 /// never wander into another organisation's row even if an id were somehow wrong.
@@ -878,6 +897,7 @@ fn role_from_row(
 fn from_row(row: &Row) -> Result<VoiceBot> {
     let kind = BotKind::from_stored(row.get(6))?;
     let context = BotContext::from_stored(row.get(18))?;
+    let media = BotMedia::from_stored(row.get(19))?;
     let endpoint: Option<String> = row.get(2);
     let parsed = endpoint.as_deref().map(Endpoint::parse);
     Ok(VoiceBot {
@@ -908,6 +928,8 @@ fn from_row(row: &Row) -> Result<VoiceBot> {
         .collect(),
         context,
         context_sends: context.sends(),
+        media,
+        media_describes: media.describes(),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
     })
@@ -1326,6 +1348,7 @@ pub async fn create(
 ) -> Result<VoiceBot> {
     let checked = checked(settings, runs_bots, private_networks)?;
     let context = settings.context.unwrap_or_default();
+    let media = settings.media.unwrap_or_default();
     by.may_change_a_disclosure(context != BotContext::None)?;
     let sealing = match &checked {
         Checked::Endpoint {
@@ -1386,9 +1409,9 @@ pub async fn create(
         .execute(
             "INSERT INTO voice_bots (id, tenant_id, name, kind, endpoint, secret,
                  language_model_id, speech_to_text_id, local_speech_to_text, voice_id, local_voice,
-                 context)
+                 context, media)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6::bytea,
-                 $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11, $12)",
+                 $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11, $12, $13)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1402,6 +1425,7 @@ pub async fn create(
                 &voice,
                 &local_voice,
                 &context.as_str(),
+                &media.as_str(),
             ],
         )
         .await
@@ -1539,7 +1563,7 @@ pub async fn update(
                  secret = CASE WHEN $6::boolean THEN secret ELSE $7::bytea END,
                  language_model_id = $8::text::uuid, speech_to_text_id = $9::text::uuid,
                  local_speech_to_text = $10, voice_id = $11::text::uuid, local_voice = $12,
-                 context = $13, updated_at = now()
+                 context = $13, media = COALESCE($14, media), updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1555,6 +1579,7 @@ pub async fn update(
                 &voice,
                 &local_voice,
                 &context.as_str(),
+                &settings.media.map(BotMedia::as_str),
             ],
         )
         .await
@@ -1639,7 +1664,7 @@ pub async fn reach(
     let connection = database.get().await?;
     let Some(row) = connection
         .query_opt(
-            "SELECT kind, endpoint, context FROM voice_bots
+            "SELECT kind, endpoint, context, media FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -1648,6 +1673,7 @@ pub async fn reach(
         return crate::deployment_voice_bot::reach(&*connection, id).await;
     };
     let context = BotContext::from_stored(row.get(2))?;
+    let media = BotMedia::from_stored(row.get(3))?;
     let reach = match BotKind::from_stored(row.get(0))? {
         BotKind::Hosted => Reach::HostedRuntime,
         BotKind::Endpoint => {
@@ -1659,7 +1685,11 @@ pub async fn reach(
             Reach::At(Endpoint::parse(&endpoint)?)
         }
     };
-    Ok(Some(Reached { reach, context }))
+    Ok(Some(Reached {
+        reach,
+        context,
+        media,
+    }))
 }
 
 /// How one bot is reached, and how much of a call it is to be told: read together, in the one query the
@@ -1668,6 +1698,8 @@ pub async fn reach(
 pub struct Reached {
     pub reach: Reach,
     pub context: BotContext,
+    /// Which media profile the hand-over names: see [`crate::voice_bot_media`].
+    pub media: BotMedia,
 }
 
 /// Which credential authorises reading and reporting on one of this bot's sessions.
@@ -1885,6 +1917,7 @@ mod tests {
             voice: None,
             local_voice: None,
             context: None,
+            media: None,
         }
     }
 
@@ -2060,6 +2093,42 @@ mod tests {
         // `{call_id}` is left for siphon-sip: it expands it against the A-leg's SIP Call-ID, which is
         // what every call record and capture is keyed on, so the two sides join with nothing agreed.
         assert!(dialled.contains("{call_id}"));
+    }
+
+    #[test]
+    fn a_bare_host_is_dialled_at_the_root_path_and_a_given_path_is_kept() {
+        // A bare host used to lose its slash, giving `ws://host:9001?call=..`: the engine then sends a request
+        // target of `?call=..`, which some bots answer 403.
+        for (given, dialled) in [
+            (
+                "ws://127.0.0.1:9001",
+                "ws://127.0.0.1:9001/?call={call_id}&session=t",
+            ),
+            (
+                "ws://127.0.0.1:9001/",
+                "ws://127.0.0.1:9001/?call={call_id}&session=t",
+            ),
+            (
+                "wss://bot.example.com",
+                "wss://bot.example.com/?call={call_id}&session=t",
+            ),
+            (
+                "ws://[::1]:9001/",
+                "ws://[::1]:9001/?call={call_id}&session=t",
+            ),
+            // The control: a path the administrator gave is kept exactly, slash and all.
+            (
+                "wss://bot.example.com/stream",
+                "wss://bot.example.com/stream?call={call_id}&session=t",
+            ),
+            (
+                "wss://bot.example.com/a/b",
+                "wss://bot.example.com/a/b?call={call_id}&session=t",
+            ),
+        ] {
+            let endpoint = Endpoint::parse(given).expect("an endpoint");
+            assert_eq!(endpoint.for_call("t"), dialled, "{given}");
+        }
     }
 
     #[test]

@@ -37,11 +37,13 @@ import type {
   ProvidedVoiceBot,
   VoiceBot,
   VoiceBotContextDescription,
+  VoiceBotMediaDescription,
   VoiceBotKind,
   VoiceBotRoleName,
   VoiceRuntimeHosting,
 } from "../api/types";
 import { ContextPicker } from "../components/ContextPicker";
+import { MediaPicker } from "../components/MediaPicker";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -413,11 +415,18 @@ function BotEditor({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [contexts, setContexts] = useState<VoiceBotContextDescription[] | null>(null);
+  const [media, setMedia] = useState<VoiceBotMediaDescription[] | null>(null);
   useEffect(() => {
     let active = true;
     api.voiceBots.contexts().then(
       (served) => {
         if (active) setContexts(served);
+      },
+      (failure) => toastError(failure),
+    );
+    api.voiceBots.media().then(
+      (served) => {
+        if (active) setMedia(served);
       },
       (failure) => toastError(failure),
     );
@@ -520,6 +529,7 @@ function BotEditor({
           onChange={(context) => update({ context })}
           closed={viewing ? whyUnavailable("disclosure") : undefined}
         />
+        <MediaPicker served={media} value={form.media} onChange={(media) => update({ media })} />
         {error ? (
           <div className="notice crit">
             <Icon name="warning" />

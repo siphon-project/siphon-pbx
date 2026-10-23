@@ -316,6 +316,7 @@ fn endpoint_bot(
         voice: None,
         local_voice: None,
         context: None,
+        media: None,
     }
 }
 
@@ -1720,14 +1721,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, and whether a call out leaves from a trunk's owner. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, and how the engine treats a voice bot's audio. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73,
+            67, 68, 69, 70, 71, 72, 73, 74,
         ]
     );
     drop(connection);
@@ -3783,14 +3784,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, and whether a call out leaves from a trunk's owner, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner and how the engine treats a voice bot's audio, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73,
+                69, 70, 71, 72, 73, 74,
             ]
         );
     }
@@ -18613,6 +18614,7 @@ fn hosted_bot(
         voice: Some(siphon_pbx_core::AiVoiceId::new(voice)),
         local_voice: None,
         context: None,
+        media: None,
     }
 }
 
@@ -23241,6 +23243,7 @@ fn deployment_bot(
         default_flow_for_new_organisations: None,
         context: None,
         organisations_may_add_bots: None,
+        media: None,
     }
 }
 
@@ -23567,6 +23570,7 @@ async fn a_block_naming_no_bot_reaches_the_operators_bot_only_while_the_organisa
                 voice_bots::Endpoint::parse("ws://127.0.0.1:9001/stream").expect("endpoint")
             ),
             context: siphon_pbx_core::call_context::BotContext::None,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
         })
     );
 
@@ -25038,6 +25042,190 @@ async fn the_operators_bot_is_told_what_the_operator_sets_from_the_console_or_fr
             .expect("set")
             .context,
         BotContext::Full
+    );
+    let again = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(again.changed.is_empty(), "{:?}", again.changed);
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_bots_media_setting_is_stored_kept_when_left_out_and_read_on_the_calls_path_for_both_tables()
+ {
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+    use siphon_pbx_core::voice_bot_media::BotMedia;
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let user = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let none = siphon_pbx_core::voice_bots::PrivateNetworks::none();
+    let settings = |media: Option<BotMedia>| voice_bots::VoiceBotSettings {
+        media,
+        ..endpoint_bot("Assistant", "ws://127.0.0.1:9001/stream", None)
+    };
+
+    // An organisation's bot: `engine_turns` unless it is created otherwise, kept when a write leaves it out.
+    let bot = voice_bots::create(database, user, &tenant, None, false, &none, &settings(None))
+        .await
+        .expect("created");
+    assert_eq!(bot.media, BotMedia::EngineTurns);
+    assert_eq!(bot.media_describes, BotMedia::EngineTurns.describes());
+    let bot = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &bot.id,
+        &settings(Some(BotMedia::BotTurns)),
+    )
+    .await
+    .expect("changed");
+    assert_eq!(bot.media, BotMedia::BotTurns);
+    let kept = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &bot.id,
+        &settings(None),
+    )
+    .await
+    .expect("left out");
+    assert_eq!(kept.media, BotMedia::BotTurns);
+    // What the call's path reads, beside where the bot is.
+    let reached = voice_bots::reach(database, &tenant, &bot.id)
+        .await
+        .expect("reach")
+        .expect("found");
+    assert_eq!(reached.media, BotMedia::BotTurns);
+    // A bot created with a setting has it from the start.
+    let raw = voice_bots::create(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &voice_bots::VoiceBotSettings {
+            name: "Raw".to_owned(),
+            ..settings(Some(BotMedia::Raw))
+        },
+    )
+    .await
+    .expect("created raw");
+    assert_eq!(raw.media, BotMedia::Raw);
+    // A value outside the three is refused by the table too, not only by the type.
+    let refused = database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE voice_bots SET media = 'quiet' WHERE id = $1::text::uuid",
+            &[&bot.id.as_str()],
+        )
+        .await;
+    assert!(refused.is_err(), "the CHECK let an unknown setting in");
+
+    // The operator's bot, from the console.
+    let set = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &deployment_bot(
+            "ws://127.0.0.1:9001/stream",
+            Some("the-operators-bot-secret"),
+        ),
+    )
+    .await
+    .expect("set");
+    assert_eq!(set.media, BotMedia::EngineTurns);
+    let changed = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &deployment_voice_bot::DeploymentVoiceBotSettings {
+            media: Some(BotMedia::Raw),
+            ..deployment_bot("ws://127.0.0.1:9001/stream", None)
+        },
+    )
+    .await
+    .expect("changed");
+    assert_eq!(changed.media, BotMedia::Raw);
+    let kept = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &deployment_bot("ws://127.0.0.1:9001/stream", None),
+    )
+    .await
+    .expect("left out");
+    assert_eq!(kept.media, BotMedia::Raw);
+    // The organisation's call reaches the operator's bot with the operator's setting.
+    let elsewhere = siphon_pbx_core::TenantId::new("99999999-9999-4999-8999-999999999999");
+    assert_eq!(
+        voice_bots::reach(database, &elsewhere, &set.id)
+            .await
+            .expect("reach")
+            .expect("found")
+            .media,
+        BotMedia::Raw
+    );
+
+    // From a directory: a file that leaves `media` out changes nothing about it.
+    let directory = voice_bot_directory(
+        "media",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let prepared = voice_bot_apply::prepare(&directory, &none).expect("prepared");
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(applied.changed.is_empty(), "{:?}", applied.changed);
+    // One that names it is one change, named as such, and then no change.
+    std::fs::write(
+        directory.join(voice_bot_apply::VOICE_BOT_FILE),
+        "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\nmedia: bot_turns\n",
+    )
+    .expect("voice-bot.yaml");
+    let prepared = voice_bot_apply::prepare(&directory, &none).expect("prepared");
+    let checked = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Check)
+        .await
+        .expect("checked");
+    assert_eq!(checked.changed, ["media"]);
+    assert_eq!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .media,
+        BotMedia::Raw,
+        "--check wrote"
+    );
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(applied.changed, ["media"]);
+    assert_eq!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .media,
+        BotMedia::BotTurns
     );
     let again = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
         .await

@@ -37,6 +37,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::call_context::CallContext;
+use crate::voice_bot_media::BotMedia;
 use crate::{TenantId, VoiceBotId};
 
 /// How many reports may wait for one call's actor. One is the honest number — a block waits for one
@@ -82,8 +83,12 @@ pub struct BriefOption {
 /// instructions, the options it declares, and the call's own identifiers. No caller number, no name, no
 /// organisation detail — a bot that needs none of it is not given it — **unless the bot's own `context`
 /// setting asks for them**, and then they are in [`Self::context`], in the versioned shape
-/// [`crate::call_context`] defines. A bot set to `none` is sent exactly what every bot was sent before that
-/// setting existed, byte for byte.
+/// [`crate::call_context`] defines.
+///
+/// One field is sent to every bot whatever its `context`: [`Self::media`], how the engine is treating its
+/// audio. It says nothing about the caller, and a bot needs it to know whether the speech events and the
+/// barge-in it may be waiting for will come. It sits beside `context` rather than in it because `context` is
+/// left out for a bot set to `none`, and because it is about the bot's leg, not about whose call it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionBrief {
     /// The SIP Call-ID, so a bot's own logs can be lined up with the PBX's.
@@ -98,6 +103,9 @@ pub struct SessionBrief {
     pub options: Vec<BriefOption>,
     /// How long the flow will wait for a report before giving up on the bot.
     pub deadline_secs: u16,
+    /// How the media engine treats the bot's audio on this call: the bot's own setting, which chose the
+    /// media profile the leg was answered with. Always sent.
+    pub media: BotMedia,
     /// Whose call it is, for a bot whose setting asks for it. Left out entirely, never sent as `null`, for a
     /// bot set to `none`: a bot written before this existed must not find a field it was never told about.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,6 +316,7 @@ mod tests {
                 means: "buying something".to_owned(),
             }],
             deadline_secs: 60,
+            media: BotMedia::EngineTurns,
             context: None,
         }
     }
@@ -646,6 +655,7 @@ mod tests {
                 },
             ],
             deadline_secs: 30,
+            media: BotMedia::EngineTurns,
             context: None,
         };
         let json = serde_json::to_value(&brief).expect("serialize");
@@ -667,23 +677,47 @@ mod tests {
         let fields: Vec<&String> = json.as_object().expect("an object").keys().collect();
         assert_eq!(
             fields,
-            vec!["call_id", "deadline_secs", "instructions", "options"]
+            vec![
+                "call_id",
+                "deadline_secs",
+                "instructions",
+                "media",
+                "options"
+            ]
         );
         assert_eq!(json["options"][0]["option"], "sales");
         assert_eq!(json["options"][0]["means"], "buying something");
     }
 
     #[test]
-    fn a_brief_with_no_context_is_byte_for_byte_what_a_brief_was_before_context_existed() {
-        // Pinned as text rather than compared as a value: an endpoint bot parses this document, and the
-        // promise to a bot set to `none` is that nothing about it changed, not even a `null` it could trip on.
+    fn a_brief_with_no_context_is_what_it_was_with_the_media_setting_added_and_no_null_anywhere() {
+        // Pinned as text rather than compared as a value: an endpoint bot parses this document. A bot set to
+        // `none` gets no `context` key, not even a `null` it could trip on; the one field added since is
+        // `media`, sent to every bot, which a parser that reads the fields it knows passes over.
         assert_eq!(
             serde_json::to_string(&brief()).expect("serialize"),
             concat!(
                 r#"{"call_id":"b2b-1@example.invalid","instructions":"Ask what they want.","#,
-                r#""options":[{"option":"sales","means":"buying something"}],"deadline_secs":60}"#
+                r#""options":[{"option":"sales","means":"buying something"}],"deadline_secs":60,"#,
+                r#""media":"engine_turns"}"#
             )
         );
+    }
+
+    #[test]
+    fn the_brief_says_how_the_engine_treats_the_bots_audio_whatever_the_context() {
+        for media in BotMedia::ALL {
+            let json = serde_json::to_value(SessionBrief { media, ..brief() }).expect("serialize");
+            assert_eq!(json["media"], media.as_str(), "with no context");
+            let json = serde_json::to_value(SessionBrief {
+                media,
+                ..brief_for(&tenants().0, "Example Office")
+            })
+            .expect("serialize");
+            assert_eq!(json["media"], media.as_str(), "with a context");
+            // Beside the context, not inside it: the context's own versioned shape is untouched.
+            assert!(json["context"].get("media").is_none(), "{json}");
+        }
     }
 
     #[tokio::test]

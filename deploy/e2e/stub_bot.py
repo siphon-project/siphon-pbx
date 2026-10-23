@@ -25,6 +25,10 @@ The decision is `--report <option>` for a spoken menu, `--finish` for a conversa
 `--fail` for a bot that cannot serve the call. `--result` is a file this writes a summary into, so the
 harness can assert on what the bot actually saw rather than only on what the PBX recorded.
 
+`events` in the summary counts every text frame the engine sent after `start`, by its `type`, so a harness
+can tell a bot the engine runs the turns for (`speech_started` and `speech_stopped` arrive) from one left to
+run its own (they never do).
+
 `--other-secret` is for the one thing only a real bot on a real session can show: an organisation may have
 several bots, each with a secret of its own, and one bot's secret must not open another's session. Given
 another bot's secret, this re-reads its **own** live session with it and records the status under
@@ -225,7 +229,13 @@ def call_pbx(
 
 def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> dict:
     """Serve one call: read its brief, speak, report, and say what happened."""
-    seen: dict = {"brief": None, "audio_frames_in": 0, "audio_frames_out": 0, "report": None}
+    seen: dict = {
+        "brief": None,
+        "audio_frames_in": 0,
+        "audio_frames_out": 0,
+        "report": None,
+        "events": {},
+    }
     target = handshake(connection)
     parameters = session_parameters(target)
     seen["target"] = target
@@ -298,6 +308,14 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
         opcode, payload = frame
         if opcode == OPCODE_BINARY:
             seen["audio_frames_in"] += 1
+        elif opcode == OPCODE_TEXT:
+            # Every control message the engine sends after `start`, counted by its `type`: what tells a bot
+            # left to run its own turns (no `speech_started`, no `speech_stopped`) from one the engine runs.
+            try:
+                kind = str(json.loads(payload.decode("utf-8")).get("type", ""))
+            except (ValueError, AttributeError):
+                kind = "unreadable"
+            seen["events"][kind] = seen["events"].get(kind, 0) + 1
         elif opcode == OPCODE_PING:
             write_frame(connection, OPCODE_PONG, payload)
         elif opcode == OPCODE_CLOSE:
