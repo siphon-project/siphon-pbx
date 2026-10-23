@@ -19,6 +19,14 @@
 #                                        second node's registration BEFORE the first node sends its
 #                                        de-REGISTER (Expires 0) for its own contact, and the first node does
 #                                        send one
+#   B1  201 on the first node calls     202, registered on the second node, is rung over its own registration
+#       202 on the second               by the second node's siphon-sip, and the caller's audio crosses both
+#                                        engines (each engine's own per-leg counters)
+#   B2  a number of the first node      a ring group of 201 and 202: both ring, 202 answers through the second
+#       rings 201 and 202               node, and 201 is CANCELled
+#   B3  forged hops                     a hop header from outside the cluster network, and one with a bad MAC
+#                                        from inside it, are both dropped without an answer and counted; the
+#                                        valid hops of B1 and B2 beside them are the positive control
 #
 # **What A3 cannot assert: that the carrier then holds one contact.** siphon-sip (v1.15.1) sends the
 # de-REGISTER for a registration it was told to drop fire-and-forget and without credentials
@@ -55,8 +63,14 @@ second_prefix="$(pick "$((${first_prefix##*.} + 1))")" || exit 1
   printf 'FAIL: both stacks were offered %s\n' "$first_prefix" >&2
   exit 1
 }
+# Where a forged hop comes from in B3: an address of another /24, outside the cluster network.
+outside_prefix="$(pick "$((${second_prefix##*.} + 1))")" || exit 1
 first_address="$first_prefix.1"
 second_address="$second_prefix.1"
+outside_address="$outside_prefix.9"
+# The networks the nodes send their SIP from. 127.0.0.1 beside the two /24s, because a connection one node's
+# siphon-sip opens to the other may leave from the loopback's own source address rather than its bind.
+cluster_network="$first_prefix.0/24,$second_prefix.0/24,127.0.0.1/32"
 # The carriers, at an address of their own in the first /24, reached by both nodes over loopback.
 carrier_address="$first_prefix.3"
 printf 'the first node on %s, the second on %s, the carriers on %s\n' \
@@ -69,6 +83,11 @@ port=8080
 work="$(mktemp -d)"
 mkdir "$work/scenarios" "$work/registrars"
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
+for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
+  phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap; do
+  cp "$here/$scenario" "$work/scenarios/$scenario"
+done
+sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
@@ -84,6 +103,7 @@ stack_environment() {
     "SIPHON_PBX_TELEPHONY_ADDRESS=$1" \
     "SIPHON_PBX_SIP_ADDRESS=$1" \
     "SIPHON_PBX_CLUSTER_ADDRESS=$1" \
+    "SIPHON_PBX_CLUSTER_NETWORK=$cluster_network" \
     "SIPHON_PBX_NODE_ID=$2" \
     "SIPHON_PBX_MEDIA_PORT_MIN=$3" \
     "SIPHON_PBX_MEDIA_PORT_MAX=$(($3 + 15))"
@@ -136,8 +156,13 @@ fail() {
 }
 
 registrar_containers=()
+phone_containers=()
 finish() {
   local status=$?
+  for container in "${phone_containers[@]}"; do
+    docker logs "$container" >"$work/phone-$container.log" 2>&1 || true
+    docker rm --force "$container" >/dev/null 2>&1 || true
+  done
   for container in "${registrar_containers[@]}"; do
     docker logs "$container" >"$work/registrar-$container.log" 2>&1 || true
     docker rm --force "$container" >/dev/null 2>&1 || true
@@ -251,12 +276,14 @@ operator_call POST /operator/setup "$(jq -cn --arg code "$code" '{code: $code, o
 organisation="$(operator_call POST /operator/organisations \
   '{"name": "Example Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
 operator_call POST "/operator/organisations/$organisation/hostnames" '{"hostname": "office.test"}' >/dev/null
+# The SIP domain the phones of B1-B3 register in, and the realm their digests are made for.
+operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
 link="$(operator_call POST "/operator/organisations/$organisation/invite" \
   '{"email": "admin@example.com"}' | jq -r .link)"
 api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
   organisation: {name: "Example Office", time_zone: "Europe/Amsterdam"},
   administrator: {name: "Alex Morgan", password: "correct horse battery staple"},
-  extensions: {first: "201", count: 1, names: ["Alex Morgan"]}}}')" >/dev/null
+  extensions: {first: "201", count: 2, names: ["Alex Morgan", "Sam Carter"]}}}')" >/dev/null
 wait_until_connected "$first_address"
 
 step "the second node: its own stack on $second_address, as $second_node, on the first node's database"
@@ -397,3 +424,190 @@ printf '   (trunk %s: registered from the second node at line %s, let go by the 
   fail "the node that came back registers more than its share"
 
 step "both nodes, every trunk registered from exactly one: passed"
+
+# ── B: ringing a phone registered on the other node ──────────────────────────────────────────────────────
+
+# sipp <args...>: a SIPp run on the host's namespace, with the scenarios mounted.
+sipp() { docker run --rm --network host --volume "$work/scenarios:/scenarios:ro" "$sipp_image" "$@"; }
+# sipp_detached <args...>: the same, left running and kept for the finish trap; prints its id.
+sipp_detached() {
+  local container
+  container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$sipp_image" "$@")"
+  phone_containers+=("$container")
+  printf '%s' "$container"
+}
+# phone_passed <container> <what it checked>: the phone's own verdict, from its exit status.
+phone_passed() {
+  local status
+  status="$(timeout 60 docker wait "$1" 2>/dev/null || echo "did not finish")"
+  [ "$status" = 0 ] || {
+    docker logs "$1" 2>&1 | tail -n 40 >&2 || true
+    fail "a phone failed its own checks (exit: $status): $2"
+  }
+}
+# register <node address> <extension> <password> <local port>: a phone registers on that node's siphon-sip.
+register() {
+  printf 'SEQUENTIAL\noffice.test;%s;r%s\n' "$2" "$(date +%s%N)" >"$work/scenarios/register-$2.csv"
+  sipp -sf /scenarios/register_uac.xml -inf "/scenarios/register-$2.csv" -au "$2" -ap "$3" \
+    -m 1 -timeout 30s -i "$1" -p "$4" "$1:5060" >"$work/sipp-register-$2.log" 2>&1 || {
+    tail -n 40 "$work/sipp-register-$2.log" >&2
+    fail "extension $2 did not register on the node at $1"
+  }
+}
+# metric <stack function> <node address> <sample>: one sample from that node's siphon-pbx metrics listener.
+metric() {
+  "$1" exec -T siphon-pbx bash -c \
+    'exec 3<>/dev/tcp/"$1"/9109; printf "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n" >&3; cat <&3' \
+    metrics "$2" | awk -v sample="$3" '$1 == sample {print $2}'
+}
+# engine_log <stack function>: that node's siphon-rtp log without colour escapes.
+engine_log() { "$1" logs --no-color siphon-rtp | sed "s/$(printf '\033')\[[0-9;]*m//g"; }
+# leg_counter <log> <pattern> <counter>: the last value of a counter on the engine's leg lines matching.
+leg_counter() {
+  { printf '%s\n' "$1" | grep -E 'leg="(near|far)"' | grep -E "$2" | grep -o "$3=[0-9]\+" | cut -d= -f2 |
+    tail -n 1; } || true
+}
+escaped() { printf '%s' "${1//./\\.}"; }
+
+step "B: 201 registers on the first node, 202 on the second"
+password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
+password_202="$(api_call POST /extensions/202/credential | jq -r .password)"
+[ -n "$password_201" ] && [ "$password_201" != null ] && [ -n "$password_202" ] && [ "$password_202" != null ] ||
+  fail "no credentials were issued for 201 and 202"
+register "$first_address" 201 "$password_201" 5071
+register "$second_address" 202 "$password_202" 5081
+# Each binding is held by the node its phone registered on: that is what the ring has to read.
+held=""
+for _ in $(seq 40); do
+  held="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "201" or .number == "202") | .number + "@" + (.contacts[0].node)]
+      | sort | join(",")')"
+  [ "$held" = "201@$first_node,202@$second_node" ] && break
+  sleep 0.5
+done
+[ "$held" = "201@$first_node,202@$second_node" ] ||
+  fail "the phones are not held by the nodes they registered on (got: $held)"
+hops_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+[ -n "$hops_before" ] || fail "the second node serves no hop counter"
+
+step "B1: 201 on the first node calls 202 on the second; the caller's audio crosses both engines"
+first_engine_before="$(engine_log first | wc -l)"
+second_engine_before="$(engine_log second | wc -l)"
+phone="$(sipp_detached -sf /scenarios/phone_answers_uas.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+call_id="cluster-b1-$(date +%s%N)@example.invalid"
+sipp -sf /scenarios/invite_out_nat_uac.xml -i "$first_address" -p 5071 -mi "$first_address" -mp 6075 \
+  -s 202 -cid_str "$call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$first_address:5060" >"$work/sipp-b1.log" 2>&1 || {
+  tail -n 40 "$work/sipp-b1.log" >&2
+  docker logs "$phone" 2>&1 | tail -n 40 >&2
+  fail "201 on the first node could not reach 202 on the second"
+}
+# The phone's own scenario requires the INVITE on its registered port, shown the caller at the organisation's
+# domain: the second node rang it over its own registration, with the identity the first node presented.
+phone_passed "$phone" "202 is rung by the second node, shown the caller at the organisation's domain"
+first_legs=""
+second_legs=""
+for _ in $(seq 30); do
+  first_legs="$(engine_log first | tail -n +"$((first_engine_before + 1))")"
+  second_legs="$(engine_log second | tail -n +"$((second_engine_before + 1))")"
+  printf '%s\n' "$first_legs" | grep -q 'leg="far"' && printf '%s\n' "$second_legs" | grep -q 'leg="far"' && break
+  sleep 1
+done
+# The caller's leg by its own tag: its SDP names a NAT'd address, so its remote is not where it sends from.
+caller_in="$(leg_counter "$first_legs" 'leg="near" tag="[0-9]+SIPpTag' packets_in)"
+across_out="$(leg_counter "$first_legs" "leg=\"far\".*remote=$(escaped "$second_prefix")\." packets_out)"
+across_in="$(leg_counter "$second_legs" "leg=\"near\".*remote=$(escaped "$first_prefix")\." packets_in)"
+phone_out="$(leg_counter "$second_legs" "remote=$(escaped "$second_address"):6081" packets_out)"
+printf '   (first engine: caller in %s, to the second node %s; second engine: from the first node %s, to 202 %s)\n' \
+  "${caller_in:-?}" "${across_out:-?}" "${across_in:-?}" "${phone_out:-?}"
+[ "${caller_in:-0}" -gt 0 ] || fail "no audio from 201 reached the first node's engine: $first_legs"
+[ "${across_out:-0}" -gt 0 ] || fail "the first node's engine sent nothing toward the second node: $first_legs"
+[ "${across_in:-0}" -gt 0 ] || fail "the second node's engine received nothing from the first: $second_legs"
+[ "${phone_out:-0}" -gt 0 ] || fail "the second node's engine carried nothing to 202: $second_legs"
+
+step "B2: a number of the first node rings a group of 201 and 202; 202 answers through the second node, 201 is CANCELled"
+flow="$(api_call POST /flows '{"name": "Both nodes"}' | jq -r .id)"
+api_call PUT "/flows/$flow/draft" "$(jq -cn '{revision: 1, flow: {
+  name: "Both nodes",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550111"]}},
+    {id: "group", position: {x: 200, y: 0}, block: {type: "ring_group",
+      extensions: ["201", "202"], strategy: "all", timeout_secs: 20}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "group"},
+    {from: "group", port: "no_answer", to: "bye"},
+    {from: "group", port: "busy", to: "bye"},
+    {from: "group", port: "unavailable", to: "bye"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the ring group flow does not validate"
+api_call POST "/flows/$flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the ring group flow was not published"
+rung="$(sipp_detached -sf /scenarios/phone_rings_on_connecting_uas.xml \
+  -i "$first_address" -p 5071 -mi "$first_address" -mp 6071 -m 1 -timeout 120s)"
+phone="$(sipp_detached -sf /scenarios/phone_answers_uas.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+call_id="cluster-b2-$(date +%s%N)@example.invalid"
+sipp -sf /scenarios/invite_ring_answered_uac.xml -i "$first_address" -p 5085 -mi "$first_address" -mp 6085 \
+  -s +15550111 -cid_str "$call_id" -m 1 -timeout 60s -timeout_error "$first_address:5060" \
+  >"$work/sipp-b2.log" 2>&1 || {
+  tail -n 40 "$work/sipp-b2.log" >&2
+  fail "the ring group across both nodes was not answered"
+}
+phone_passed "$phone" "202 answers the ring group through the second node"
+phone_passed "$rung" "201 is CANCELled once 202 answered on the other node"
+# The record is the first node's, which owns the call: 202's leg went to the second node and answered, 201's
+# was cancelled, and the second node's own leg to 202 joined the record naming that node.
+record=""
+for _ in $(seq 45); do
+  record="$(api_call GET "/calls?call_id=$(jq -rn --arg value "$call_id" '$value | @uri')" | jq -c '.[0] // empty')"
+  [ -n "$record" ] && [ "$(jq '.legs | length' <<<"$record")" -ge 3 ] && break
+  sleep 1
+done
+[ -n "$record" ] || fail "the first node kept no record of the ring group call"
+# Three legs: the first node's two branches, and the second node's own leg to 202, appended to this record.
+[ "$(jq '.legs | length' <<<"$record")" -ge 3 ] ||
+  fail "the second node's leg to 202 never joined the record: $(jq -c .legs <<<"$record")"
+jq -e '.outcome.outcome == "answered" and .outcome.by == "202"' <<<"$record" >/dev/null ||
+  fail "the ring group across both nodes was kept as $record"
+jq -e '.legs | map(select(.extension_number == "201"))[0].outcome == "cancelled"' <<<"$record" >/dev/null ||
+  fail "201's leg is not recorded as cancelled: $(jq -c .legs <<<"$record")"
+jq -e '[.legs[] | select(.extension_number == "202" and .outcome == "answered")] | length >= 1' \
+  <<<"$record" >/dev/null || fail "202's leg is not recorded as answered: $(jq -c .legs <<<"$record")"
+hops_after="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
+[ "$((hops_after - hops_before))" -ge 2 ] ||
+  fail "the second node served $((hops_after - hops_before)) hops for B1 and B2, not 2"
+
+step "B3: a hop header from outside the cluster network and one with a bad MAC are dropped and counted"
+refused_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop_refused"}')"
+[ -n "$refused_before" ] || fail "the second node serves no refused-hop counter"
+forge() { # <name> <source address> <header value>
+  sed "s|^Max-Forwards: 70\$|Max-Forwards: 70\nX-Siphon-Cluster: $3|" "$here/invite_dropped_uac.xml" \
+    >"$work/scenarios/$1.xml"
+  sipp -sf "/scenarios/$1.xml" -i "$2" -p 5089 -s 202 -cid_str "cluster-$1-$(date +%s%N)@example.invalid" \
+    -m 1 -timeout 30s "$second_address:5060" >"$work/sipp-$1.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$1.log" >&2
+    fail "the forged hop ($1) got a final response; it should have been dropped in silence"
+  }
+}
+now="$(date +%s)"
+forge outside "$outside_address" \
+  "v1;from=$first_node;kind=ext;aor=sip:202@office.test;ts=$now;n=forged1;mac=$(printf '%064d' 0)"
+forge bad-mac "$first_address" \
+  "v1;from=$first_node;kind=ext;aor=sip:202@office.test;ts=$now;n=forged2;mac=$(printf '%064d' 1)"
+refused_after=""
+for _ in $(seq 20); do
+  refused_after="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop_refused"}')"
+  [ "$((refused_after - refused_before))" -ge 2 ] && break
+  sleep 0.5
+done
+[ "$((refused_after - refused_before))" = 2 ] ||
+  fail "the second node counted $((refused_after - refused_before)) refused hops, not 2"
+second_pbx_log() { second logs --no-color siphon-pbx | sed "s/$(printf '\033')\[[0-9;]*m//g"; }
+[ "$(second_pbx_log | grep -c 'does not come from the cluster network')" -ge 1 ] ||
+  fail "the hop from outside the cluster network was not refused for its source"
+[ "$(second_pbx_log | grep -c "signature does not verify")" -ge 1 ] ||
+  fail "the hop with a bad MAC was not refused for its signature"
+
+step "both nodes ring each other's phones, and refuse forged hops: passed"

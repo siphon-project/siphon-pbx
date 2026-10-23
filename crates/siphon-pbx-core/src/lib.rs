@@ -20,6 +20,7 @@ pub mod call_recordings;
 pub mod calls;
 pub mod capture;
 pub mod cbor;
+pub mod cluster_hop;
 pub mod config;
 pub mod cose;
 pub mod counts;

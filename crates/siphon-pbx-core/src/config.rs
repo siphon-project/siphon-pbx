@@ -247,6 +247,13 @@ pub struct Config {
     /// port. Not configured, as it is by default, nothing reaches this node from another.
     #[serde(default)]
     pub cluster_address: Option<std::net::IpAddr>,
+    /// The networks the other nodes send their SIP from (`SIPHON_PBX_CLUSTER_NETWORK`), as CIDRs. A call
+    /// carrying another node's signed hop header is acted on only from inside one of them; from anywhere
+    /// else it is dropped and counted, whatever its signature. They are also rendered into siphon-sip's
+    /// abuse-control exemptions, for the reason a carrier's are: a node never presents a digest, so it could
+    /// never clear a score. Empty, as it is by default, no call is ever taken as another node's.
+    #[serde(default)]
+    pub cluster_network: Vec<String>,
     /// The deployment as a Microsoft Teams Direct Routing SBC. Off, as it is by default, until an SBC FQDN
     /// is named; nothing about a deployment without one changes.
     #[serde(default)]
@@ -705,6 +712,7 @@ impl Default for Config {
             isc: IscConfig::default(),
             node_id: crate::instances::NodeId::default(),
             cluster_address: None,
+            cluster_network: Vec::new(),
             teams: TeamsConfig::default(),
             trusted_proxies: default_trusted_proxies(),
         }
@@ -785,6 +793,9 @@ pub mod environment {
     pub const NODE_ID: &str = "SIPHON_PBX_NODE_ID";
     /// The address the other nodes reach this one at. Blank is unset. See `Config::cluster_address`.
     pub const CLUSTER_ADDRESS: &str = "SIPHON_PBX_CLUSTER_ADDRESS";
+    /// The networks the other nodes send their SIP from, comma-separated CIDRs. Blank is unset. See
+    /// `Config::cluster_network`.
+    pub const CLUSTER_NETWORK: &str = "SIPHON_PBX_CLUSTER_NETWORK";
     /// The Teams SBC's base FQDN; set, the deployment is a Direct Routing SBC. See `TeamsConfig::sbc_fqdn`.
     pub const TEAMS_SBC_FQDN: &str = "SIPHON_PBX_TEAMS_SBC_FQDN";
     /// The Teams listener's port. See `TeamsConfig::port`.
@@ -971,6 +982,14 @@ impl Config {
                         })?,
                 );
         }
+        if let Some(networks) = lookup(environment::CLUSTER_NETWORK) {
+            config.cluster_network = networks
+                .split(',')
+                .map(str::trim)
+                .filter(|network| !network.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
         // Blank is unset throughout: the compose layer passes each variable through, and an unset one
         // arrives as "". So a deployment without Teams, whose variables are all blank, keeps the defaults.
         if let Some(fqdn) =
@@ -1061,6 +1080,18 @@ impl Config {
         for proxy in &self.trusted_proxies {
             if let Err(error) = crate::trunks::SourceNetwork::parse_deployment_network(proxy) {
                 return Err(ConfigError::Invalid(format!("trusted_proxies: {error}")));
+            }
+        }
+        // The cluster network is half of the trust in another node's hop (the signature is the other half),
+        // so one that does not parse is refused rather than dropped, as an S-CSCF source is: dropped, every
+        // node's calls to this one would be refused as forged, which reads as the cluster being broken
+        // rather than as a typo. A prefix of zero is refused with it, since it would trust the internet.
+        for network in &self.cluster_network {
+            if let Err(error) = crate::trunks::SourceNetwork::parse_deployment_network(network) {
+                return Err(ConfigError::Invalid(format!(
+                    "{}: {error}",
+                    environment::CLUSTER_NETWORK
+                )));
             }
         }
         // A trusted source is the whole of the trust on ISC, so one that does not parse is refused rather
@@ -1213,6 +1244,17 @@ impl Config {
     pub fn public_address(&self) -> Result<PublicAddress, ConfigError> {
         PublicAddress::parse(&self.base_url())
             .map_err(|error| ConfigError::Invalid(error.to_string()))
+    }
+
+    /// The networks the other nodes send their SIP from, each checked when the configuration was loaded.
+    /// One that somehow did not parse would trust nobody rather than somebody nobody named.
+    pub fn cluster_networks(&self) -> Vec<crate::trunks::SourceNetwork> {
+        self.cluster_network
+            .iter()
+            .filter_map(|network| {
+                crate::trunks::SourceNetwork::parse_deployment_network(network).ok()
+            })
+            .collect()
     }
 
     /// The master key, read from `master_key_file` without surrounding whitespace; `None` when no
@@ -1470,6 +1512,35 @@ mod tests {
                 error.to_string().contains("trusted_proxies"),
                 "{refused}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_cluster_network_is_a_list_of_cidrs_and_a_bad_one_is_refused() {
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert!(unset.cluster_networks().is_empty());
+        let set = Config::load(
+            None,
+            environment(&[(
+                environment::CLUSTER_NETWORK,
+                " 198.51.100.0/24 , 203.0.113.7 ,",
+            )]),
+        )
+        .expect("networks");
+        assert_eq!(
+            set.cluster_networks()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["198.51.100.0/24".to_owned(), "203.0.113.7/32".to_owned()]
+        );
+        for bad in ["not-a-network", "0.0.0.0/0", "198.51.100.1/24"] {
+            match Config::load(None, environment(&[(environment::CLUSTER_NETWORK, bad)])) {
+                Err(ConfigError::Invalid(message)) => {
+                    assert!(message.contains(environment::CLUSTER_NETWORK), "{message}")
+                }
+                other => panic!("{bad:?} should be refused, got {other:?}"),
+            }
         }
     }
 

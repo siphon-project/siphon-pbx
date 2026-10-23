@@ -346,6 +346,10 @@ pub enum Ending {
     /// A call an S-CSCF handed over that this PBX has nothing to do with, sent back to the S-CSCF
     /// unchanged. siphon-sip owns it from there.
     ContinuedSession,
+    /// Another node's signed hop, served: the phone it named was rung from this node's registrar.
+    ClusterHop,
+    /// A call carrying a hop header that was not a node's, dropped without an answer.
+    ClusterHopRefused,
     /// The call ran through its flow and ended like this.
     Flow(FlowEnding),
 }
@@ -434,6 +438,12 @@ pub async fn run(
     let sip_call_id = handover.sip_call_id.as_str();
     let started_at = services.clock.now();
     let source = handover.call.source();
+    // **A call carrying another node's hop header is a hop or nothing**, settled before anything else is
+    // looked up for it: no flow, no number lookup, no peer question. A header that does not verify is not
+    // a call to route some other way — it is a forgery or a fault, and is dropped and counted.
+    if let Some(header) = handover.call.cluster_hop.as_deref() {
+        return crate::cluster::serve(header, &handover, control, mailbox, services).await;
+    }
     let Some(number) = handover.call.dialled_number.clone() else {
         // A call that dials nothing reaches no flow either way, so the same question decides it: a
         // peer is owed an answer, a stranger nothing. The resolver is asked directly because there is
@@ -2606,46 +2616,47 @@ impl Calling<'_> {
         step
     }
 
-    /// The addresses of record to ring these extensions at, in the order given.
+    /// What to ring for `extension`: every address-of-record its phones are registered under, on this node
+    /// as `{aor}` and on another live node through that node's siphon-sip with a signed hop
+    /// ([`RingTarget::Node`]); the built `sip:<number>@<domain>` when none is registered, which a dial then
+    /// reports as unreachable — the right outcome for an extension whose phone is switched off.
     ///
-    /// Each is the exact address-of-record its phone registered under where it has a live binding — so a
-    /// phone registered over TLS, whose address-of-record carries the transport port, is matched — and
-    /// the built `sip:<number>@<domain>` otherwise, which a dial then reports as unreachable: the right
-    /// outcome for an extension whose phone is switched off.
+    /// Each local one is the exact address-of-record its phone registered under, so a phone registered over
+    /// TLS, whose address-of-record carries the transport port, is matched.
     ///
-    /// One implementation for a ring block, a divert to an extension and a queue's offer, because the
-    /// question is the same one and a queue that built the address differently would reach a TLS phone
-    /// for an ordinary ring and not for a queue call.
-    async fn aors_for(
+    /// One implementation for a ring block, a ring group, a divert to an extension and a queue's offer,
+    /// because the question is the same one and a ring that built the targets differently would reach a
+    /// phone on another node for one of them and not for the rest.
+    async fn targets_for(
         &self,
-        extensions: &[ExtensionId],
+        extension: &ExtensionId,
         domain: &str,
         services: &Services,
         tenant: &TenantId,
-    ) -> Vec<String> {
-        let mut aors: Vec<String> = Vec::with_capacity(extensions.len());
-        for extension in extensions {
-            let built = format!("sip:{}@{domain}", extension.as_str());
-            let aor = match services
-                .resolver
-                .registered_aor(tenant, extension.as_str())
-                .await
-            {
-                Ok(Some(registered)) => registered,
-                Ok(None) => built,
-                Err(error) => {
-                    tracing::debug!(
-                        sip_call_id = self.sip_call_id,
-                        %error,
-                        extension = extension.as_str(),
-                        "looking up an extension's registered address-of-record failed; dialling the built one"
-                    );
-                    built
-                }
-            };
-            aors.push(aor);
+    ) -> Vec<RingTarget> {
+        let built = || {
+            vec![RingTarget::Aor(format!(
+                "sip:{}@{domain}",
+                extension.as_str()
+            ))]
+        };
+        match services
+            .resolver
+            .registered_targets(tenant, extension.as_str(), services.clock.now())
+            .await
+        {
+            Ok(targets) if !targets.is_empty() => targets,
+            Ok(_) => built(),
+            Err(error) => {
+                tracing::debug!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    extension = extension.as_str(),
+                    "looking up where an extension is registered failed; dialling the built address-of-record"
+                );
+                built()
+            }
         }
-        aors
     }
 
     /// What to ring for each extension on a call an S-CSCF handed over: the extension's IMS line, back
@@ -2679,12 +2690,11 @@ impl Calling<'_> {
             }
             match domain {
                 Some(domain) => {
-                    let aors = self
-                        .aors_for(std::slice::from_ref(extension), domain, services, tenant)
-                        .await;
+                    let targets = self.targets_for(extension, domain, services, tenant).await;
                     rung.extend(
-                        aors.into_iter()
-                            .map(|aor| (RingTarget::Aor(aor), extension.clone())),
+                        targets
+                            .into_iter()
+                            .map(|target| (target, extension.clone())),
                     );
                 }
                 None => tracing::info!(
@@ -2722,10 +2732,10 @@ impl Calling<'_> {
                 rung.extend(self.teams_ring_targets(one, services, tenant).await);
             } else if let Some(domain) = domain {
                 rung.extend(
-                    self.aors_for(one, domain, services, tenant)
+                    self.targets_for(extension, domain, services, tenant)
                         .await
                         .into_iter()
-                        .map(|aor| (RingTarget::Aor(aor), extension.clone())),
+                        .map(|target| (target, extension.clone())),
                 );
             }
         }
@@ -3658,24 +3668,6 @@ impl Calling<'_> {
                         Err(step) => return step,
                     };
                     let built = format!("sip:{}@{domain}", extension.as_str());
-                    let aor = match services
-                        .resolver
-                        .registered_aor(tenant, extension.as_str())
-                        .await
-                    {
-                        Ok(Some(registered)) => registered,
-                        Ok(None) => built.clone(),
-                        Err(error) => {
-                            tracing::debug!(
-                                sip_call_id = self.sip_call_id,
-                                %error,
-                                extension = extension.as_str(),
-                                "looking up an extension's registered address-of-record failed; \
-                                 diverting to the built one"
-                            );
-                            built.clone()
-                        }
-                    };
                     // The history names the extension by its address-of-record, not by the contact the
                     // registrar happens to hold: a phone that re-registers on another port is the same
                     // party, and a port in a diversion header would read as a different one.
@@ -3696,15 +3688,18 @@ impl Calling<'_> {
                     );
                     // On a call an S-CSCF handed over, an extension with an IMS line is diverted to through
                     // the S-CSCF, carrying the same history a registered phone would get.
-                    let target = match &self.ims {
+                    let targets = match &self.ims {
                         Some(session) => {
                             match services.resolver.ims_line(tenant, extension.as_str()).await {
                                 Ok(Some(line)) => {
                                     let mut leg = session.ring_leg(&line.impu);
                                     leg.headers.extend(headers.iter().cloned());
-                                    RingTarget::Ims(leg)
+                                    vec![RingTarget::Ims(leg)]
                                 }
-                                Ok(None) => RingTarget::Aor(aor),
+                                Ok(None) => {
+                                    self.targets_for(&extension, &domain, services, tenant)
+                                        .await
+                                }
                                 Err(error) => {
                                     tracing::warn!(
                                         sip_call_id = self.sip_call_id,
@@ -3713,7 +3708,8 @@ impl Calling<'_> {
                                         "an extension's IMS line could not be read; diverting to its \
                                          registered phone"
                                     );
-                                    RingTarget::Aor(aor)
+                                    self.targets_for(&extension, &domain, services, tenant)
+                                        .await
                                 }
                             }
                         }
@@ -3728,7 +3724,7 @@ impl Calling<'_> {
                                 .await
                                 .pop()
                             {
-                                Some((target, _)) => target,
+                                Some((target, _)) => vec![target],
                                 None => {
                                     return Step::Restart(executor.handle(
                                         services.clock.now(),
@@ -3738,16 +3734,28 @@ impl Calling<'_> {
                                 }
                             }
                         }
-                        None => RingTarget::Aor(aor),
+                        None => {
+                            self.targets_for(&extension, &domain, services, tenant)
+                                .await
+                        }
                     };
-                    self.dialled_at = dialled_at(&[(target.clone(), extension.clone())]);
+                    self.dialled_at = dialled_at(
+                        &targets
+                            .iter()
+                            .map(|target| (target.clone(), extension.clone()))
+                            .collect::<Vec<_>>(),
+                    );
                     // The diversion headers ride a leg to one of our own phones. An IMS leg goes through a
                     // core with headers of its own, and a Teams leg is left without them in this release:
                     // which of the two Microsoft reads from an SBC is one of the things to settle on a
                     // trial tenant, and sending a header nobody has seen accepted is not a guess to ship.
-                    let headers = match target {
-                        RingTarget::Ims(_) | RingTarget::Teams(_) => Vec::new(),
-                        RingTarget::Aor(_) => headers,
+                    let headers = if targets
+                        .iter()
+                        .any(|target| matches!(target, RingTarget::Ims(_) | RingTarget::Teams(_)))
+                    {
+                        Vec::new()
+                    } else {
+                        headers
                     };
                     self.ringing = vec![extension.clone()];
                     self.placing_a_dial(Dialling::Divert);
@@ -3761,7 +3769,7 @@ impl Calling<'_> {
                     match self
                         .control
                         .dial(
-                            vec![target],
+                            targets,
                             timeout_ms,
                             headers,
                             presented,
@@ -4970,7 +4978,7 @@ async fn send_final_response(
 /// to answer "is anyone probing us": `siphon_pbx_calls_ended_total{outcome="dropped"}` counts every one
 /// of them, the INVITE is in the operator's capture the way any call no flow took is, and siphon-sip
 /// logs and CDRs the drop with its reason.
-async fn abandon(control: &dyn CallControl, sip_call_id: &str) -> CallSummary {
+pub(crate) async fn abandon(control: &dyn CallControl, sip_call_id: &str) -> CallSummary {
     if let Err(error) = control.drop_call(UNSOLICITED).await {
         // Nothing else can be done for it: a call that cannot be dropped is one siphon-sip has already
         // let go of, or a control plane that is not answering, and it is owed no response either way.
@@ -5590,6 +5598,8 @@ mod tests {
         ),
         /// The call was said to come through Microsoft Teams, presenting this Contact host.
         ThroughTeams(String),
+        /// The Contact host the calling node of a hop is shown.
+        ReachedAt(String),
         /// A call handed back to the S-CSCF unchanged, and the one leg that does it: where it goes, the
         /// route it goes through, and what it still asserts.
         ContinueSession(crate::control::ImsLeg),
@@ -6405,6 +6415,10 @@ mod tests {
             self.record(Verb::ThroughTeams(caller.contact_host));
         }
 
+        fn caller_reaches_us_at(&self, host: String) {
+            self.record(Verb::ReachedAt(host));
+        }
+
         /// The call is siphon-sip's from here; nothing about it reaches this actor again, so nothing
         /// follows.
         fn continue_session(&self, onward: crate::control::ImsLeg) -> VerbFuture<'_> {
@@ -6771,6 +6785,10 @@ mod tests {
         lookup: Lookup,
         sip_domain: Option<String>,
         registered_aor: Option<String>,
+        /// What ringing an extension reaches on other nodes, after the local AoR above.
+        node_targets: Vec<RingTarget>,
+        /// What a call carrying a hop header is. `None` refuses it, as a node with no cluster does.
+        hop: Option<crate::resolve::HopVerdict>,
         /// `{trunk}` stands for the trunk's own id, so one fixture serves any of them.
         trunk_route: Option<String>,
         /// The user the trunk authenticates as, which a call out may present as its `From`.
@@ -6814,6 +6832,8 @@ mod tests {
                 lookup,
                 sip_domain: Some("office.test".to_owned()),
                 registered_aor: None,
+                node_targets: Vec::new(),
+                hop: None,
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
                 trunk_identity: Some("account".to_owned()),
                 carrier_identifies_us_by: Identification::PresentedNumber,
@@ -7161,6 +7181,37 @@ mod tests {
             Box::pin(async move { Ok(aor) })
         }
 
+        fn registered_targets<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _number: &'a str,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::RegisteredTargetsFuture<'a> {
+            let mut targets: Vec<RingTarget> = self
+                .registered_aor
+                .iter()
+                .cloned()
+                .map(RingTarget::Aor)
+                .collect();
+            targets.extend(self.node_targets.iter().cloned());
+            Box::pin(async move { Ok(targets) })
+        }
+
+        fn classify_hop<'a>(
+            &'a self,
+            _header: &'a str,
+            _source: crate::incoming::CallSource<'a>,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::HopFuture<'a> {
+            let verdict = self
+                .hop
+                .clone()
+                .unwrap_or(crate::resolve::HopVerdict::Refused {
+                    reason: "this fake is a single node",
+                });
+            Box::pin(async move { Ok(verdict) })
+        }
+
         fn trunk_route<'a>(
             &'a self,
             _tenant: &'a TenantId,
@@ -7192,6 +7243,8 @@ mod tests {
         claims_fail: bool,
         /// Every recording part stored, as (call id, position, measured length in ms).
         parts: Mutex<Vec<(String, i32, u64)>>,
+        /// Every hop's legs appended to the calling node's record, by the hop's Call-ID.
+        hop_legs: Mutex<Vec<(String, Vec<siphon_pbx_core::calls::LegRecord>)>>,
     }
 
     impl FakeHistory {
@@ -7218,6 +7271,13 @@ mod tests {
 
         fn recording_parts(&self) -> Vec<(String, i32, u64)> {
             self.parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn hop_legs(&self) -> Vec<(String, Vec<siphon_pbx_core::calls::LegRecord>)> {
+            self.hop_legs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
@@ -7263,6 +7323,18 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((call_id.to_owned(), part.position, measured));
             Box::pin(async move { Ok(measured) })
+        }
+
+        fn append_hop_legs<'a>(
+            &'a self,
+            hop_sip_call_id: &'a str,
+            legs: &'a [siphon_pbx_core::calls::LegRecord],
+        ) -> crate::history::AppendFuture<'a> {
+            self.hop_legs
+                .lock()
+                .expect("hop legs")
+                .push((hop_sip_call_id.to_owned(), legs.to_vec()));
+            Box::pin(async { Ok(true) })
         }
 
         fn claim<'a>(
@@ -9386,11 +9458,13 @@ mod tests {
                 dialled_domain: Some("office.test".to_owned()),
                 caller_number: "+15550142".to_owned(),
                 caller_name: "Test Caller".to_owned(),
+                caller_uri: "sip:+15550142@carrier.example.test".to_owned(),
                 asserted_caller: Some("+15550142".to_owned()),
                 source: None,
                 source_address: None,
                 diverted: diversion::Received::default(),
                 isc: None,
+                cluster_hop: None,
             },
         }
     }
@@ -9447,6 +9521,8 @@ mod tests {
         transcription_sessions: Vec<(String, bool)>,
         /// Every recording part stored, as (call id, position, measured length in ms).
         recording_parts: Vec<(String, i32, u64)>,
+        /// The legs this node appended to another node's call record, by the hop's Call-ID.
+        hop_legs: Vec<(String, Vec<siphon_pbx_core::calls::LegRecord>)>,
         /// What each call registered as ringing elsewhere was asked, as (the extension that asked, the
         /// channel it gave). Empty unless the plan put something in the pickup registry.
         pickups_asked: Vec<(ExtensionId, String)>,
@@ -9624,6 +9700,7 @@ mod tests {
             records: history.records(),
             claims: history.claims(),
             recording_parts: history.recording_parts(),
+            hop_legs: history.hop_legs(),
             pickups_asked: pickups_asked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -14191,5 +14268,219 @@ mod tests {
         .await;
         assert!(declines(&phone_leg).is_empty());
         assert_eq!(transfers_to_a_phone(&phone_leg).len(), 1);
+    }
+
+    // ── Another node's signed hop ─────────────────────────────────────────────────────────────────────
+
+    const HOP_AOR: &str = "sip:202@office.test:5061";
+
+    fn hop_handover() -> Handover {
+        let mut handover = handover(Some("202"));
+        handover.call.cluster_hop =
+            Some("v1;from=node-a;kind=ext;aor=x;ts=1;n=2;mac=00".to_owned());
+        handover.call.caller_uri = "sip:201@office.test".to_owned();
+        handover.call.caller_name = "Alex Morgan".to_owned();
+        handover
+    }
+
+    fn a_valid_hop() -> FakeResolver {
+        let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()));
+        resolver.hop = Some(crate::resolve::HopVerdict::Ring {
+            aor: HOP_AOR.to_owned(),
+            from: siphon_pbx_core::instances::NodeId::parse("node-a").expect("node"),
+            contact_host: Some("198.51.100.2".to_owned()),
+        });
+        resolver
+    }
+
+    fn a_phone_on_another_node() -> RingTarget {
+        RingTarget::Node(crate::control::NodeLeg::new(
+            "sip:202@office.test:5061",
+            "node-b",
+            "198.51.100.2".parse().expect("address"),
+            "198.51.100.1".parse().expect("address"),
+            "v1;signed".to_owned(),
+        ))
+    }
+
+    /// A valid hop rings the one phone it names from this node's registrar, connecting, showing the caller
+    /// as the calling node presented it and this node's cluster address as the Contact host, and writes no
+    /// call record of its own: the calling node owns the call.
+    #[tokio::test]
+    async fn a_valid_hop_rings_the_phone_it_names_and_keeps_no_record_of_its_own() {
+        let finished = run_call_with(
+            a_valid_hop(),
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![CallInput::Branch(crate::legs::Branch {
+                    leg_id: "leg-1".to_owned(),
+                    sip_call_id: "b-leg@example.invalid".to_owned(),
+                    target: "sip:202@192.0.2.60:5061;transport=tls".to_owned(),
+                    aor: Some(HOP_AOR.to_owned()),
+                    ended: None,
+                })],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished
+                .verbs
+                .contains(&Verb::ReachedAt("198.51.100.2".to_owned())),
+            "{:?}",
+            finished.verbs
+        );
+        let dials: Vec<_> = finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::Dial(targets, _, presented, when) => {
+                    Some((targets.clone(), presented.clone(), *when))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dials,
+            vec![(
+                vec![RingTarget::Aor(HOP_AOR.to_owned())],
+                Some(PresentedCaller {
+                    uri: "sip:201@office.test".to_owned(),
+                    display: "Alex Morgan".to_owned(),
+                }),
+                WhenAnswered::ConnectTheWaitingCaller,
+            )]
+        );
+        assert_eq!(finished.summary.ending, Ending::ClusterHop);
+        assert_eq!(finished.summary.final_code, Some(200));
+        assert!(finished.records.is_empty(), "{:?}", finished.records);
+        // Its leg is appended to the calling node's record, under the hop's own Call-ID.
+        assert_eq!(finished.hop_legs.len(), 1);
+        assert_eq!(finished.hop_legs[0].0, "e2e-1@example.invalid");
+        assert_eq!(
+            finished.hop_legs[0].1[0].extension_number.as_deref(),
+            Some("202")
+        );
+    }
+
+    /// A hop is never passed on. The fake knows a phone of 202 on yet another node, and an ordinary ring of
+    /// 202 reaches it (the positive control); the hop rings the one AoR its signature names and nothing else.
+    #[tokio::test]
+    async fn a_hop_is_never_forwarded_to_another_node() {
+        let mut resolver = a_valid_hop();
+        resolver.node_targets = vec![a_phone_on_another_node()];
+        let hop = run_call_with(
+            resolver,
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(hop.dials, vec![vec![HOP_AOR.to_owned()]]);
+
+        let mut ordinary = FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201");
+        ordinary.node_targets = vec![a_phone_on_another_node()];
+        let ring = run_call_with(
+            ordinary,
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            ring.dials
+                .iter()
+                .flatten()
+                .any(|key| key == "sip:202@office.test:5061;x-siphon-node=node-b"),
+            "an ordinary ring must reach the phone on the other node: {:?}",
+            ring.dials
+        );
+    }
+
+    /// A phone that is busy is relayed back as `486`, and one that did not answer as `480`, so the calling
+    /// node's dial learns the outcome and every hop is answered.
+    #[tokio::test]
+    async fn a_hops_outcome_is_relayed_back_as_its_final_response() {
+        for (ring, code) in [
+            (RingResult::Busy, 486),
+            (RingResult::NoAnswer, 480),
+            (RingResult::Unavailable, 480),
+        ] {
+            let finished = run_call_with(
+                a_valid_hop(),
+                hop_handover(),
+                Plan {
+                    ring: Some(ring),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished
+                    .rejects
+                    .iter()
+                    .map(|(code, _)| *code)
+                    .collect::<Vec<_>>(),
+                vec![code]
+            );
+            assert_eq!(finished.summary.ending, Ending::ClusterHop);
+        }
+    }
+
+    /// A hop that is not a node's is dropped without an answer and counted, and nothing is rung for it. The
+    /// valid hop above is the positive control: the same handover with the verdict changed rings.
+    #[tokio::test]
+    async fn a_hop_that_is_not_a_nodes_is_dropped_and_rings_nobody() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow())),
+            hop_handover(),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::ClusterHopRefused);
+        assert_eq!(finished.summary.final_code, None);
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        assert!(finished.rejects.is_empty(), "{:?}", finished.rejects);
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Drop(_))),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    /// A transfer the remote phone asks for is refused at once, rather than left to siphon-sip's deadline.
+    #[tokio::test]
+    async fn a_transfer_asked_for_by_a_phone_rung_for_a_hop_is_refused() {
+        let finished = run_call_with(
+            a_valid_hop(),
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                while_connected: vec![pressed_transfer_from_the_leg(
+                    "leg-1",
+                    "sip:203@office.test",
+                )],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            declines(&finished),
+            vec![crate::cluster::TRANSFER_FROM_A_HOP]
+        );
     }
 }

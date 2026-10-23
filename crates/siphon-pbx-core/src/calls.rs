@@ -290,24 +290,7 @@ async fn insert(
             call.sip_call_id
         )));
     }
-    for leg in &call.legs {
-        if let Some(ended) = &leg.ended {
-            if ended.at < leg.started_at {
-                return Err(Error::Invalid(format!(
-                    "leg {} of call {} cannot end before it started",
-                    leg.sip_call_id, call.sip_call_id
-                )));
-            }
-            if let Some(code) = ended.code
-                && !(100..=699).contains(&code)
-            {
-                return Err(Error::Invalid(format!(
-                    "leg {} of call {} has no SIP response code {code}",
-                    leg.sip_call_id, call.sip_call_id
-                )));
-            }
-        }
-    }
+    check_legs(&call.sip_call_id, &call.legs)?;
     let outcome = to_stored("call outcome", &call.outcome)?;
     let trace = to_stored("call trace", &call.trace)?;
     let final_code = call.final_code.map(i32::from);
@@ -361,43 +344,131 @@ async fn insert(
     for (position, leg) in call.legs.iter().enumerate() {
         let position = i32::try_from(position)
             .map_err(|_| Error::Invalid(format!("call {} has too many legs", call.sip_call_id)))?;
-        let outcome = leg
-            .ended
-            .as_ref()
-            .map_or(RINGING, |ended| ended.outcome.as_str());
-        let code = leg
-            .ended
-            .as_ref()
-            .and_then(|ended| ended.code)
-            .map(i32::from);
-        let reason = leg.ended.as_ref().and_then(|ended| ended.reason.as_deref());
-        let ended_at = leg.ended.as_ref().map(|ended| time::system_time(ended.at));
-        transaction
-            .execute(
-                "INSERT INTO call_legs (call_id, position, leg_id, sip_call_id, target, aor,
-                                        extension_number, outcome, code, reason, started_at, ended_at,
-                                        node_id)
-                 VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-                &[
-                    &id,
-                    &position,
-                    &leg.leg_id,
-                    &leg.sip_call_id,
-                    &leg.target,
-                    &leg.aor,
-                    &leg.extension_number,
-                    &outcome,
-                    &code,
-                    &reason,
-                    &time::system_time(leg.started_at),
-                    &ended_at,
-                    &node.as_str(),
-                ],
-            )
-            .await?;
+        insert_leg(&transaction, &id, position, leg, node).await?;
     }
     transaction.commit().await?;
     Ok(id)
+}
+
+/// Refuse a leg that ends before it starts or carries no SIP response code, before anything is written.
+fn check_legs(sip_call_id: &str, legs: &[LegRecord]) -> Result<()> {
+    for leg in legs {
+        if let Some(ended) = &leg.ended {
+            if ended.at < leg.started_at {
+                return Err(Error::Invalid(format!(
+                    "leg {} of call {} cannot end before it started",
+                    leg.sip_call_id, sip_call_id
+                )));
+            }
+            if let Some(code) = ended.code
+                && !(100..=699).contains(&code)
+            {
+                return Err(Error::Invalid(format!(
+                    "leg {} of call {} has no SIP response code {code}",
+                    leg.sip_call_id, sip_call_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write one leg of the call `call_id` at `position`, as placed by `node`'s siphon-sip.
+async fn insert_leg(
+    transaction: &tokio_postgres::Transaction<'_>,
+    call_id: &str,
+    position: i32,
+    leg: &LegRecord,
+    node: &NodeId,
+) -> Result<()> {
+    let outcome = leg
+        .ended
+        .as_ref()
+        .map_or(RINGING, |ended| ended.outcome.as_str());
+    let code = leg
+        .ended
+        .as_ref()
+        .and_then(|ended| ended.code)
+        .map(i32::from);
+    let reason = leg.ended.as_ref().and_then(|ended| ended.reason.as_deref());
+    let ended_at = leg.ended.as_ref().map(|ended| time::system_time(ended.at));
+    transaction
+        .execute(
+            "INSERT INTO call_legs (call_id, position, leg_id, sip_call_id, target, aor,
+                                    extension_number, outcome, code, reason, started_at, ended_at,
+                                    node_id)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            &[
+                &call_id,
+                &position,
+                &leg.leg_id,
+                &leg.sip_call_id,
+                &leg.target,
+                &leg.aor,
+                &leg.extension_number,
+                &outcome,
+                &code,
+                &reason,
+                &time::system_time(leg.started_at),
+                &ended_at,
+                &node.as_str(),
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Add the legs `node` placed for a call another node owns — the phone it rang for that node's signed hop —
+/// to that call's record, after the legs already there. The call is found by `hop_sip_call_id`, the Call-ID
+/// of the leg the owning node sent the hop on, which that node records as one of the call's own legs and
+/// which is also the Call-ID this node received the hop under.
+///
+/// **No call record of this node's own**: the node that placed the hop owns the call, writes its record and
+/// its flow's trace, and is where the call is read. What this node adds is the one thing only it knows,
+/// the leg to the phone it holds the registration of, so the record shows which phone took the call and
+/// under which Call-ID its traffic is filed.
+///
+/// Answers whether the call was found. The owning node writes its record when the call ends, which can be
+/// a moment after this node's side of it ends, so `false` is a record not written yet and the caller may
+/// try again. A leg already on the record (by `leg_id`) is not written twice, so a retry is safe.
+pub async fn append_hop_legs(
+    database: &Database,
+    node: &NodeId,
+    hop_sip_call_id: &str,
+    legs: &[LegRecord],
+) -> Result<bool> {
+    check_legs(hop_sip_call_id, legs)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // The call row is locked, so two appends to one call cannot take the same position.
+    let Some(row) = transaction
+        .query_opt(
+            "SELECT calls.id::text FROM calls
+             WHERE calls.id = (SELECT call_id FROM call_legs WHERE sip_call_id = $1 LIMIT 1)
+             FOR UPDATE",
+            &[&hop_sip_call_id],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let call_id: String = row.get(0);
+    for leg in legs {
+        let next = transaction
+            .query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM call_legs WHERE call_id = $1::text::uuid AND leg_id = $2),
+                        coalesce(max(position) + 1, 0)
+                 FROM call_legs WHERE call_id = $1::text::uuid",
+                &[&call_id, &leg.leg_id],
+            )
+            .await?;
+        let (new, position): (bool, i32) = (next.get(0), next.get(1));
+        if new {
+            insert_leg(&transaction, &call_id, position, leg, node).await?;
+        }
+    }
+    transaction.commit().await?;
+    Ok(true)
 }
 
 /// The calls `viewer` may see that started at or after `since`, newest first, at most `limit` of them:

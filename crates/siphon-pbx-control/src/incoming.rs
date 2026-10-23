@@ -35,6 +35,10 @@ pub struct IncomingCall {
     pub caller_number: String,
     /// The From display name, empty when none was sent.
     pub caller_name: String,
+    /// The From URI as it arrived, without its tag or other header parameters. What a node ringing a phone
+    /// for another node's hop shows that phone, so it sees the caller exactly as the calling node presented
+    /// it.
+    pub caller_uri: String,
     /// The caller's number as the INVITE asserts it: the user part of the first `P-Asserted-Identity`,
     /// or of the From when there is none. **Read, not believed:** what a call from Microsoft Teams names its
     /// Teams user by, and counted only for a call from Microsoft's own sources (see
@@ -61,6 +65,11 @@ pub struct IncomingCall {
     /// whether it counts is the resolver's to settle against the configured S-CSCF sources, and from any
     /// other source it is ignored.
     pub isc: Option<IscRequest>,
+    /// The value of another siphon-pbx node's signed hop header (`X-Siphon-Cluster`), when the INVITE
+    /// carries one. **Read, not believed:** whether it counts is the resolver's to settle, from the source,
+    /// the signature and the membership of the node it names, and a call that carries one is never routed
+    /// any other way — it is acted on as a hop or dropped.
+    pub cluster_hop: Option<String>,
 }
 
 /// Which side of a session the served user is on (RFC 5502 `sescase`).
@@ -216,7 +225,11 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         dialled_domain: uri_host(ruri),
         caller_number,
         caller_name,
+        caller_uri: from_uri.trim().to_owned(),
         caller_withheld,
+        cluster_hop: header_values(invite, &[siphon_pbx_core::cluster_hop::HEADER])
+            .next()
+            .map(str::to_owned),
         source: source_of(payload),
         source_address: source_address_of(payload),
     })
@@ -511,6 +524,31 @@ mod tests {
     }
 
     const FROM: &str = "<sip:+15550142@example.com>;tag=1";
+
+    #[test]
+    fn another_nodes_hop_header_is_read_whatever_its_case_and_absent_otherwise() {
+        let plain = parse(&payload("sip:202@office.test", FROM)).expect("parse");
+        assert_eq!(plain.cluster_hop, None);
+        let hopped = parse(&payload_with_headers(
+            "sip:202@office.test;x-siphon-node=node-a",
+            vec![
+                json!(["From", "\"Test Caller\" <sip:201@office.test>;tag=9"]),
+                json!([
+                    "x-siphon-cluster",
+                    " v1;from=node-a;kind=ext;aor=sip:202@office.test;ts=1;n=2;mac=00 "
+                ]),
+            ],
+        ))
+        .expect("parse");
+        assert_eq!(
+            hopped.cluster_hop.as_deref(),
+            Some("v1;from=node-a;kind=ext;aor=sip:202@office.test;ts=1;n=2;mac=00")
+        );
+        // The From URI travels whole, without its tag, so the phone rung for the hop is shown what the
+        // calling node presented.
+        assert_eq!(hopped.caller_uri, "sip:201@office.test");
+        assert_eq!(hopped.caller_name, "Test Caller");
+    }
 
     #[test]
     fn the_dialled_number_is_the_user_part_of_the_request_uri() {

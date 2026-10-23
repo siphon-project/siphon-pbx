@@ -138,6 +138,11 @@ services:
       # must be the same variable siphon-pbx reads, and stable. Unset renders "siphon-pbx", the value every
       # release before node ids rendered, which is what keeps the calls up during an upgrade.
       SIPHON_PBX_NODE_ID: ${SIPHON_PBX_NODE_ID:-}
+      # Where the other nodes reach this one, and the networks they send from: an extra TCP listener on
+      # the address when SIP binds another single one, and the networks exempt from the abuse controls.
+      # Both unset for a single node, which renders the file it always did.
+      SIPHON_PBX_CLUSTER_ADDRESS: ${SIPHON_PBX_CLUSTER_ADDRESS:-}
+      SIPHON_PBX_CLUSTER_NETWORK: ${SIPHON_PBX_CLUSTER_NETWORK:-}
     volumes:
       - secrets:/secrets:ro
       - siphon-sip-config:/siphon-sip

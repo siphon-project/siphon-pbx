@@ -32,7 +32,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
@@ -167,7 +167,8 @@ pub enum Written {
 /// on the responses relayed back to it (`Telephony::isc_application_server`). `node_id` is the siphon-pbx
 /// node this siphon-sip belongs to, which it claims to the media engine (`Telephony::node_id`). `teams` is
 /// the deployment as a Microsoft Teams Direct Routing SBC, which renders nothing unless it names an SBC
-/// FQDN (see [`teams_sbc`]).
+/// FQDN (see [`teams_sbc`]). `cluster_address` is where the other siphon-pbx nodes reach this one, when more
+/// than one runs; it adds a SIP listener there unless SIP already binds it (see [`cluster_listen`]).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
@@ -181,6 +182,7 @@ pub fn init(
     isc_application_server: bool,
     node_id: &NodeId,
     teams: &TeamsConfig,
+    cluster_address: Option<IpAddr>,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
@@ -247,6 +249,7 @@ pub fn init(
         isc_application_server,
         node_id: node_id.clone(),
         teams: teams_sbc(namespace, teams),
+        cluster_listen: cluster_listen(&namespace.sip_bind, cluster_address),
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -331,6 +334,29 @@ impl Namespace {
             &configured_address(TELEPHONY_ADDRESS_VARIABLE, TELEPHONY_ADDRESS),
         )
     }
+}
+
+/// Where another siphon-pbx node's signed hop arrives on this node: SIP over TCP at `cluster_address`, on the
+/// SIP port the other nodes send to, when SIP binds a single address that is not already that one.
+///
+/// A wildcard SIP bind (`0.0.0.0`, or `::` for an IPv6 cluster address) already listens there, and a second
+/// bind of an address siphon-sip already holds would end it, so both render nothing extra. `None` for a node
+/// with no cluster address, which renders exactly the file it always did.
+fn cluster_listen(sip_bind: &str, cluster_address: Option<IpAddr>) -> Option<String> {
+    let cluster_address = cluster_address?;
+    let bind = sip_bind
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let covered = match bind.parse::<IpAddr>() {
+        Ok(bound) => {
+            bound == cluster_address
+                || (bound.is_unspecified() && bound.is_ipv4() == cluster_address.is_ipv4())
+        }
+        // A bind that is not an address (a name) is not known to cover the cluster address.
+        Err(_) => false,
+    };
+    (!covered).then(|| socket_address(&cluster_address.to_string(), SIP_PORT))
 }
 
 /// The Teams SBC siphon-sip is rendered as, or `None` when the deployment is not one.
@@ -669,6 +695,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                None,
             ),
             Ok(Written::Created)
         );
@@ -707,6 +734,7 @@ mod tests {
             false,
             &node,
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         assert!(
@@ -719,6 +747,78 @@ mod tests {
         })
         .expect("render");
         assert_eq!(scratch.written(), expected);
+    }
+
+    #[test]
+    fn a_node_listens_for_the_others_on_its_cluster_address_unless_sip_already_binds_it() {
+        let cluster: IpAddr = "198.51.100.7".parse().expect("address");
+        assert_eq!(
+            cluster_listen("203.0.113.1", Some(cluster)).as_deref(),
+            Some("198.51.100.7:5060")
+        );
+        // Already covered: a wildcard of the same family, or SIP bound to the cluster address itself.
+        assert_eq!(cluster_listen("0.0.0.0", Some(cluster)), None);
+        assert_eq!(cluster_listen("198.51.100.7", Some(cluster)), None);
+        // A wildcard of the other family does not cover it.
+        assert_eq!(
+            cluster_listen("::", Some(cluster)).as_deref(),
+            Some("198.51.100.7:5060")
+        );
+        let v6: IpAddr = "2001:db8::7".parse().expect("address");
+        assert_eq!(cluster_listen("::", Some(v6)), None);
+        assert_eq!(
+            cluster_listen("203.0.113.1", Some(v6)).as_deref(),
+            Some("[2001:db8::7]:5060")
+        );
+        // No cluster address, no listener, whatever SIP binds.
+        assert_eq!(cluster_listen("203.0.113.1", None), None);
+    }
+
+    /// The cluster address reaches the rendered file through `init`, on a SIP bind that does not cover it,
+    /// and a node without one renders exactly what it rendered before.
+    #[test]
+    fn a_cluster_address_reaches_the_rendered_file_only_when_one_is_configured() {
+        let render_with = |cluster: Option<IpAddr>| {
+            let scratch = Scratch::new("cluster").with_secrets();
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                &Namespace::new("203.0.113.1", "127.0.0.1"),
+                "192.0.2.10",
+                proxy_cidrs(),
+                Vec::new(),
+                None,
+                None,
+                false,
+                &NodeId::default(),
+                &TeamsConfig::default(),
+                cluster,
+            )
+            .expect("init");
+            scratch.written()
+        };
+        let without = render_with(None);
+        let with = render_with(Some("198.51.100.7".parse().expect("address")));
+        assert_eq!(
+            without,
+            render(&Telephony {
+                sip_listen: "203.0.113.1:5060".to_owned(),
+                metrics_listen: "203.0.113.1:8888".to_owned(),
+                ..rendered_telephony()
+            })
+            .expect("render")
+        );
+        assert_eq!(
+            with,
+            render(&Telephony {
+                sip_listen: "203.0.113.1:5060".to_owned(),
+                metrics_listen: "203.0.113.1:8888".to_owned(),
+                cluster_listen: Some("198.51.100.7:5060".to_owned()),
+                ..rendered_telephony()
+            })
+            .expect("render")
+        );
+        assert_ne!(with, without);
     }
 
     /// What a scratch with secrets and no registration token renders to, so a test that changes one
@@ -757,6 +857,7 @@ mod tests {
             isc_application_server: false,
             node_id: NodeId::default(),
             teams: None,
+            cluster_listen: None,
         }
     }
 
@@ -786,6 +887,7 @@ mod tests {
             false,
             &NodeId::default(),
             &teams_config(),
+            None,
         )
         .expect("init");
         let written = scratch.written();
@@ -853,6 +955,7 @@ mod tests {
                 sbc_fqdn: None,
                 ..teams_config()
             },
+            None,
         )
         .expect("init");
         let written = scratch.written();
@@ -878,6 +981,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -907,6 +1011,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         assert!(
@@ -944,6 +1049,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         let written = scratch.written();
@@ -980,6 +1086,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                None,
             )
             .expect("init");
             let written = scratch.written();
@@ -1005,6 +1112,7 @@ mod tests {
             true,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         let written = scratch.written();
@@ -1035,6 +1143,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         let written = scratch.written();
@@ -1060,6 +1169,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         scratch.written()
@@ -1184,6 +1294,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         let written = scratch.written();
@@ -1262,6 +1373,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect("init");
         assert!(
@@ -1386,6 +1498,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                None,
             ),
             Ok(Written::Created)
         );
@@ -1402,6 +1515,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                None,
             ),
             Ok(Written::Unchanged)
         );
@@ -1420,6 +1534,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                None,
             ),
             Ok(Written::Replaced)
         );
@@ -1437,6 +1552,7 @@ mod tests {
                 false,
                 &NodeId::default(),
                 &TeamsConfig::default(),
+                None,
             ),
             Ok(Written::Replaced)
         );
@@ -1465,6 +1581,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -1488,6 +1605,7 @@ mod tests {
                     false,
                     &NodeId::default(),
                     &TeamsConfig::default(),
+                    None,
                 )
                 .is_err(),
                 "{address:?}"
@@ -1511,6 +1629,7 @@ mod tests {
             false,
             &NodeId::default(),
             &TeamsConfig::default(),
+            None,
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

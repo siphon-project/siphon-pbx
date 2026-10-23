@@ -112,6 +112,12 @@ impl MasterKey {
         self.id
     }
 
+    /// The key's own bytes, for deriving a key of another purpose from it (see
+    /// [`crate::cluster_hop::HopKey::derive`]). Crate-private: nothing outside derives from it.
+    pub(crate) fn bytes(&self) -> &[u8; KEY_LEN] {
+        &self.bytes
+    }
+
     fn cipher(&self) -> Result<LessSafeKey, SealError> {
         UnboundKey::new(&AES_256_GCM, &self.bytes)
             .map(LessSafeKey::new)

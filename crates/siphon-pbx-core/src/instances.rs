@@ -259,6 +259,23 @@ pub fn live_trunk_nodes() -> String {
     )
 }
 
+/// Whether `node` is a member now: some process running as it beat within [`INSTANCE_LIVENESS`], by the
+/// database's clock and the same rule [`live`] reads membership by. What a node receiving another node's
+/// signed hop checks the sender against: a node that stopped beating sends nothing that is acted on.
+pub async fn is_live_member(database: &Database, node: &NodeId) -> Result<bool> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM instances AS member WHERE member.node_id = $1 AND {})",
+                is_live("member")
+            ),
+            &[&node.as_str()],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 /// The members: every process whose heartbeat the database saw within [`INSTANCE_LIVENESS`], oldest
 /// schema first, each saying whether it holds the leader lease.
 ///

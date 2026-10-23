@@ -331,7 +331,7 @@ fn main() -> ExitCode {
             // media engine is the node siphon-pbx registers as. And the same configuration says whether
             // this deployment is a Microsoft Teams SBC, whose listener, certificate and trusted networks are
             // rendered from it.
-            let (isc_application_server, node_id, teams) = match Config::load(
+            let (isc_application_server, node_id, teams, cluster_address) = match Config::load(
                 std::env::var_os("SIPHON_PBX_CONFIG")
                     .map(PathBuf::from)
                     .as_deref(),
@@ -340,7 +340,20 @@ fn main() -> ExitCode {
                 Ok(loaded) => {
                     let s_cscfs = loaded.isc.trusted_networks();
                     exempt_networks.extend(s_cscfs.iter().map(ToString::to_string));
-                    (!s_cscfs.is_empty(), loaded.node_id, loaded.teams)
+                    // The other siphon-pbx nodes, for the same reason again: a node's hop carries a
+                    // signature, never a digest, so its source could never clear a score.
+                    for network in loaded.cluster_networks() {
+                        let network = network.to_string();
+                        if !exempt_networks.contains(&network) {
+                            exempt_networks.push(network);
+                        }
+                    }
+                    (
+                        !s_cscfs.is_empty(),
+                        loaded.node_id,
+                        loaded.teams,
+                        loaded.cluster_address,
+                    )
                 }
                 Err(error) => {
                     eprintln!(
@@ -361,6 +374,7 @@ fn main() -> ExitCode {
                 isc_application_server,
                 &node_id,
                 &teams,
+                cluster_address,
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
@@ -791,8 +805,21 @@ async fn serve(
                             own_host: config.isc.own_host().to_owned(),
                         },
                     )
-                    .with_teams(
-                        siphon_pbx_control::resolve::TeamsPolicy::from_config(&config.teams),
+                    .with_teams(siphon_pbx_control::resolve::TeamsPolicy::from_config(
+                        &config.teams,
+                    ))
+                    // This node among the others on its database. The hop key is derived from the
+                    // master key every node of one deployment shares, so there is no second secret to keep
+                    // in step; without one no hop is sent or accepted.
+                    .with_cluster(
+                        siphon_pbx_control::resolve::ClusterPolicy::new(
+                            registration.node.clone(),
+                            config.cluster_address,
+                            config.cluster_networks(),
+                            master_key
+                                .as_deref()
+                                .map(siphon_pbx_core::cluster_hop::HopKey::derive),
+                        ),
                     ),
                 ),
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(

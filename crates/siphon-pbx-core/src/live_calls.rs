@@ -44,11 +44,18 @@ pub enum CallOutcome {
     /// An S-CSCF handed the call over on ISC and it was handed back unchanged: a served user nobody
     /// has bound, or a number nothing here claims for an organisation with no outbound flow.
     ContinuedSession,
+    /// Another node's signed hop: this node rang the phone registered here that the hop named, and the
+    /// calling node owns the call.
+    ClusterHop,
+    /// A call carrying a hop header that was not a node's — from outside the cluster network, signed
+    /// under another key, stale, replayed, or naming a node that is not a live member — dropped without
+    /// an answer. The counter an operator reads to see whether someone is forging hops.
+    ClusterHopRefused,
 }
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
@@ -65,6 +72,8 @@ impl CallOutcome {
         Self::Rejected,
         Self::DialledOut,
         Self::ContinuedSession,
+        Self::ClusterHop,
+        Self::ClusterHopRefused,
     ];
 
     /// The metrics label value.
@@ -86,6 +95,8 @@ impl CallOutcome {
             Self::Rejected => "rejected",
             Self::DialledOut => "dialled_out",
             Self::ContinuedSession => "continued_session",
+            Self::ClusterHop => "cluster_hop",
+            Self::ClusterHopRefused => "cluster_hop_refused",
         }
     }
 

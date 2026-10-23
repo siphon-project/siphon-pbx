@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A phone registered on another node rings.** With several nodes on one database, a ring, ring group,
+  queue offer or divert that reaches a phone registered on another node sends that leg to the other node's
+  siphon-sip with a signed hop header (HMAC-SHA256 under a key derived from the shared master key, 60-second
+  window, one use), and that node rings the phone from its own registrar and relays the outcome. A ring group
+  with members on both nodes is one parallel dial. A hop is acted on only from `SIPHON_PBX_CLUSTER_NETWORK`
+  and from a live member; anything else is dropped and counted (`cluster_hop_refused`). siphon-sip gets an
+  extra TCP listener on the cluster address when SIP binds another single address. A transfer asked for by a
+  phone rung this way is refused, and a pickup is served only by the node that placed the ring.
+
 - **Password sign-in is throttled per client address**, on the console and on every organisation's
   hostname: 10 wrong passwords from one address (an IPv6 client by its /64) in 5 minutes, then every
   sign-in from it is answered `429` with `too_many_sign_ins` and `Retry-After` until the window ends, a right

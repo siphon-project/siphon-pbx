@@ -226,6 +226,47 @@ contact per node for one account and fork calls between them.
   fix, and `deploy/e2e/cluster.sh` shows it. A release older than this one, running beside it during an upgrade, serves every trunk as it
   always did. Every node needs the same master key, since a trunk's password is sealed under it.
 
+### Several nodes on one database: ringing a phone registered on another node
+
+A registrar is a node's own: a phone that registered on node B is reachable through node B's siphon-sip
+alone, over the connection it registered on, and an `{aor}` dial on node A resolves only against A's
+registrar. So when a ring on node A reaches an extension whose phone is registered on node B, A sends that
+leg to B's siphon-sip and B's controller rings the phone (`cluster` in siphon-pbx-control).
+
+- **Where each phone is.** A ring reads every live binding of the extension with the node that holds it
+  (`registrations::bindings_by_node`). A binding on this node is an `{aor}` target as before; one on another
+  live node is a `{uri}` target sent over TCP to that node's cluster address on 5060
+  (`sip:<aor>;x-siphon-node=<node>`, with `to` the AoR), carrying a signed `X-Siphon-Cluster` header, this
+  node's cluster address as its Contact host, and a carrier's media profile toward the other engine. Ring
+  groups, queue offers and diverts take the same path, so a ring group with members on both nodes is one
+  parallel dial: the first to answer wins and the rest are CANCELled, the remote ones by that node.
+- **The hop header is signed.** `v1;from=<node>;kind=ext;aor=<aor>;ts=<unix>;n=<nonce>;mac=<hex>`, the MAC
+  HMAC-SHA256 under a key derived with HKDF from the master key every node already shares (label
+  `siphon-pbx cluster hop`). A node acts on one only when **all** of these hold: the INVITE came from inside
+  `SIPHON_PBX_CLUSTER_NETWORK`, the MAC verifies, the timestamp is within 60 seconds of its own clock, the
+  nonce has not been acted on before, the sender is not itself, and the sender is a live member. Anything
+  else is dropped without an answer and counted as `siphon_pbx_calls_ended_total{outcome="cluster_hop_refused"}`.
+  A call carrying the header is never routed any other way. Only `kind=ext` is acted on; any other kind is
+  refused like a malformed header.
+- **The receiving node runs no flow.** It rings the one AoR the signature covers, with a connecting dial
+  under the phone profile, showing the phone the caller exactly as the calling node presented it, and relays
+  the outcome as the hop's final response (`486` busy, `480` no answer, otherwise the phone's own code). It
+  never resolves the extension again, so a hop is never forwarded to a third node or back. It writes no call
+  record of its own: the calling node owns the call, and the receiving node appends its leg to that record,
+  found by the hop's Call-ID, with its own node id on the row.
+- **Media goes through both engines:** the caller's engine anchors the caller, plain RTP crosses to the
+  other node's engine, which anchors the phone.
+- **Listener and abuse controls.** When SIP binds a single address that is not the cluster address, the
+  rendered siphon-sip configuration gets an extra `listen.tcp` on `<cluster address>:5060`; a wildcard bind
+  already covers it. The cluster networks join `security.trusted_cidrs`, since a node never presents a
+  digest and so could never clear a score. A node with neither configured renders the file it always did.
+- **Known limits.** In-call features of a phone rung through another node land on that node's controller,
+  which holds no flow for the call: **a transfer that phone asks for is refused** (`603 Transfer Not
+  Available`), and **a pickup is served only by the node that placed the ring** (a phone registered on
+  another node finds nothing ringing to pick up). A transfer *to* an extension registered only on another
+  node is not carried out either (refused `480`). Every node needs the same master key, a cluster address
+  (`SIPHON_PBX_CLUSTER_ADDRESS`) and the cluster network (`SIPHON_PBX_CLUSTER_NETWORK`).
+
 ### The telephony stack
 
 siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback:

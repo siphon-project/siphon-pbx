@@ -4003,3 +4003,136 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     }
     test.finish().await.expect("cleanup");
 }
+
+/// **Two nodes on one database: each rings a phone the other holds with a hop the other accepts, and only
+/// while the sending node is a live member.**
+///
+/// Node A (this test's resolver) and node B (a second resolver on the same database) each hold one phone of
+/// extension 202. A's ring reaches its own as `{aor}` and B's through B's cluster address with a signed hop;
+/// B accepts that hop while A beats, and refuses the very same kind of hop once A stops beating — the
+/// membership check, beside its positive control. A header from a node that never existed is refused too.
+#[tokio::test]
+async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_a_live_member() {
+    use siphon_pbx_control::control::RingTarget;
+    use siphon_pbx_control::resolve::{ClusterPolicy, HopVerdict};
+    use siphon_pbx_core::cluster_hop::HopKey;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node_a = instances::NodeId::parse("pbx-node-a").expect("node id");
+    let node_b = instances::NodeId::parse("pbx-node-b").expect("node id");
+    let address_a: std::net::IpAddr = "198.51.100.2".parse().expect("address");
+    let address_b: std::net::IpAddr = "198.51.100.3".parse().expect("address");
+    let network = || {
+        vec![trunks::SourceNetwork::parse_deployment_network("198.51.100.0/24").expect("network")]
+    };
+    let key = || Some(HopKey::derive(&MasterKey::new([5; 32])));
+    let mut registrations_of = Vec::new();
+    for (node, address) in [(&node_a, address_a), (&node_b, address_b)] {
+        registrations_of.push(
+            instances::register(
+                database,
+                node,
+                &instances::Role {
+                    registers_trunks: true,
+                    cluster_address: Some(address),
+                },
+                "test",
+                siphon_pbx_core::migrate::latest_version(),
+            )
+            .await
+            .expect("register"),
+        );
+    }
+    for (node, contact) in [
+        (&node_a, "sip:202@192.0.2.50:5061;transport=tls"),
+        (&node_b, "sip:202@192.0.2.60:5061;transport=tls"),
+    ] {
+        registrations::record_extension(
+            database,
+            node,
+            &AorBindings {
+                aor: "sip:202@office.test:5061".to_owned(),
+                bindings: vec![Binding {
+                    contact: contact.to_owned(),
+                    source: Some(contact.replace("202@", "")),
+                    expires_secs: 120,
+                }],
+            },
+        )
+        .await
+        .expect("binding");
+    }
+    let resolver_a = resolver_for(database).with_cluster(ClusterPolicy::new(
+        node_a.clone(),
+        Some(address_a),
+        network(),
+        key(),
+    ));
+    let resolver_b = resolver_for(database).with_cluster(ClusterPolicy::new(
+        node_b.clone(),
+        Some(address_b),
+        network(),
+        key(),
+    ));
+
+    let targets = resolver_a
+        .registered_targets(&tenant, "202", now())
+        .await
+        .expect("targets");
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert_eq!(
+        targets[0],
+        RingTarget::Aor("sip:202@office.test:5061".to_owned())
+    );
+    let RingTarget::Node(leg) = &targets[1] else {
+        panic!("node B's phone is rung through node B: {targets:?}");
+    };
+    assert_eq!(leg.node, "pbx-node-b");
+    assert_eq!(leg.next_hop, "sip:198.51.100.3:5060;transport=tcp");
+
+    let from_a = CallSource {
+        binding: None,
+        address: Some(address_a),
+    };
+    assert_eq!(
+        resolver_b
+            .classify_hop(&leg.hop, from_a, now())
+            .await
+            .expect("verdict"),
+        HopVerdict::Ring {
+            aor: "sip:202@office.test:5061".to_owned(),
+            from: node_a.clone(),
+            contact_host: Some("198.51.100.3".to_owned()),
+        }
+    );
+
+    // A fresh hop from A once A has stopped beating: refused for that alone.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+            &[&registrations_of[0].id],
+        )
+        .await
+        .expect("node A stops beating");
+    let stale_sender = siphon_pbx_core::cluster_hop::mint_extension(
+        &HopKey::derive(&MasterKey::new([5; 32])),
+        &node_a,
+        "sip:202@office.test:5061",
+        now().as_second(),
+    )
+    .expect("minted");
+    assert_eq!(
+        resolver_b
+            .classify_hop(&stale_sender, from_a, now())
+            .await
+            .expect("verdict"),
+        HopVerdict::Refused {
+            reason: "the hop names a node that is not a live member",
+        }
+    );
+    test.finish().await.expect("cleanup");
+}

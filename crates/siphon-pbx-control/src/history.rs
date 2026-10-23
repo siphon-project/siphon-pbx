@@ -29,6 +29,10 @@ pub type StorePartFuture<'a> =
 pub type ClaimFuture<'a> =
     Pin<Box<dyn Future<Output = Result<bool, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// Whether a hop's legs found the call they belong to, once the write is done.
+pub type AppendFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<bool, siphon_pbx_core::Error>> + Send + 'a>>;
+
 /// Keeps what is known about calls.
 pub trait CallHistory: Send + Sync + 'static {
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a>;
@@ -53,6 +57,15 @@ pub trait CallHistory: Send + Sync + 'static {
         call_id: &'a str,
         part: &'a calls_recordings::NewPart<'a>,
     ) -> StorePartFuture<'a>;
+
+    /// Add the legs this node placed for another node's hop to the record of the call that node owns, found
+    /// by the hop's own Call-ID. `false` when that record is not written yet. See
+    /// `siphon_pbx_core::calls::append_hop_legs`.
+    fn append_hop_legs<'a>(
+        &'a self,
+        hop_sip_call_id: &'a str,
+        legs: &'a [calls::LegRecord],
+    ) -> AppendFuture<'a>;
 
     /// Claim the call's captured traffic for the organisation whose flow took it.
     fn claim<'a>(
@@ -105,6 +118,19 @@ impl CallHistory for DatabaseHistory {
             tenant,
             call_id,
             part,
+        ))
+    }
+
+    fn append_hop_legs<'a>(
+        &'a self,
+        hop_sip_call_id: &'a str,
+        legs: &'a [calls::LegRecord],
+    ) -> AppendFuture<'a> {
+        Box::pin(calls::append_hop_legs(
+            &self.database,
+            &self.node,
+            hop_sip_call_id,
+            legs,
         ))
     }
 

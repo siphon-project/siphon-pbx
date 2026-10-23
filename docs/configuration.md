@@ -76,8 +76,19 @@ the media engine holds and reattaches this node's calls under, so keep it stable
 ### `SIPHON_PBX_CLUSTER_ADDRESS`
 The address the other nodes on one database reach this node at, as an IP address without a port. Recorded
 on the node's registry row and shown in the System view beside its node id. Blank counts as unset, which
-is right for a single node.
-- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+is right for a single node. init-telephony reads it too: when SIP binds a single address that is not this
+one, siphon-sip gets an extra TCP listener on it, where the other nodes' hops arrive.
+- Default: unset. Layers: base, telephony. Read by: siphon-pbx, init-telephony. On change: siphon-pbx
+  restarts and siphon-sip re-renders.
+
+### `SIPHON_PBX_CLUSTER_NETWORK`
+The networks the other siphon-pbx nodes on one database send their SIP from, as comma-separated CIDRs (a bare
+address is a single host). Another node's signed hop, which is how a phone registered on another node is
+rung, is acted on only from inside one of them; from anywhere else it is dropped and counted. They are also
+rendered into siphon-sip's abuse-control exemptions. A network that does not parse, or one holding every
+address, is refused at start. Blank counts as unset, which is right for a single node.
+- Default: unset. Layers: base, telephony. Read by: siphon-pbx, init-telephony. On change: siphon-pbx
+  restarts and siphon-sip re-renders.
 
 ### `SIPHON_PBX_TRUSTED_PROXIES`
 The proxies in front of the HTTP server whose `X-Forwarded-For` is believed, as comma-separated addresses

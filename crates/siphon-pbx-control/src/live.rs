@@ -27,6 +27,9 @@ pub struct LiveCall {
     /// caller. Set once, before anything answers or rings (see [`CallControl::caller_through_teams`]), so a
     /// cell that is only ever written once is all it needs.
     teams: std::sync::OnceLock<TeamsCaller>,
+    /// Set when the call is another node's signed hop: the host every Contact that node is shown names. See
+    /// [`CallControl::caller_reaches_us_at`].
+    reached_at: std::sync::OnceLock<String>,
 }
 
 impl LiveCall {
@@ -34,12 +37,16 @@ impl LiveCall {
         Self {
             call,
             teams: std::sync::OnceLock::new(),
+            reached_at: std::sync::OnceLock::new(),
         }
     }
 
-    /// The Contact host the caller is shown, when it came in through Teams.
+    /// The Contact host the caller is shown, when it came in through Teams or is another node's hop.
     fn caller_contact_host(&self) -> Option<&str> {
-        self.teams.get().map(|caller| caller.contact_host.as_str())
+        self.teams
+            .get()
+            .map(|caller| caller.contact_host.as_str())
+            .or_else(|| self.reached_at.get().map(String::as_str))
     }
 }
 
@@ -72,6 +79,17 @@ impl CallControl for LiveCall {
                 kept = ?self.teams.get(),
                 refused = refused.contact_host,
                 "a call was said to come through Teams twice with two different hosts; the first stands"
+            );
+        }
+    }
+
+    fn caller_reaches_us_at(&self, host: String) {
+        if let Err(refused) = self.reached_at.set(host) {
+            // Never reached: the hop path says it once. The first stands for the reason a Teams host does.
+            tracing::error!(
+                kept = ?self.reached_at.get(),
+                refused,
+                "a hop's caller was given two Contact hosts; the first stands"
             );
         }
     }
@@ -208,6 +226,7 @@ impl CallControl for LiveCall {
                 presented.as_ref(),
                 when_answered,
                 caller,
+                self.teams.get().is_some(),
             );
             present_to_the_caller(&mut arguments, self.caller_contact_host());
             self.call
@@ -1037,6 +1056,7 @@ fn looping_play_arguments(path: &str) -> serde_json::Value {
 /// other ring is parallel, one target per person, and a Teams user in it goes through the first proxy only:
 /// a parallel dial has no way to nest a sequence inside one of its targets. See
 /// [`crate::control::TeamsLeg`].
+#[allow(clippy::too_many_arguments)]
 fn ring_arguments(
     targets: &[RingTarget],
     timeout_ms: u64,
@@ -1044,6 +1064,7 @@ fn ring_arguments(
     presented: Option<&PresentedCaller>,
     when_answered: WhenAnswered,
     caller: CallerOrigin,
+    teams_caller: bool,
 ) -> serde_json::Value {
     let (branches, strategy): (Vec<serde_json::Value>, &str) = match targets {
         [RingTarget::Teams(leg)] => (
@@ -1071,6 +1092,11 @@ fn ring_arguments(
                     // first proxy, in a ring of several people at once.
                     (RingTarget::Teams(leg), _) => {
                         teams_target(leg, leg.first_hop(), when_answered, caller)
+                    }
+                    // A phone on another node, through that node's siphon-sip, shown the caller exactly as a
+                    // phone registered here is: the other node copies what this leg presents.
+                    (RingTarget::Node(leg), presented) => {
+                        node_target(leg, headers, presented, when_answered, caller, teams_caller)
                     }
                 })
                 .collect(),
@@ -1189,6 +1215,55 @@ fn teams_target(
     }
     if leg.verify_server() {
         target["verify_server"] = serde_json::json!(true);
+    }
+    target
+}
+
+/// One phone on another siphon-pbx node as a `dial` target: a `{uri}` target sent over TCP to that node's
+/// siphon-sip, carrying the signed hop that tells its controller which phone to ring
+/// ([`crate::control::NodeLeg`]).
+///
+/// - `to` is the AoR, so the phone sees itself called, not the parameter that names its node.
+/// - `headers` carry the hop, and the dial's own headers beside it: a target's `headers` stand in for the
+///   dial's rather than adding to them, so a divert's history would otherwise be lost on this one leg.
+/// - `profile` is a carrier's, plain RTP toward the other node's engine with no source hint on its half —
+///   that engine signals the address its media really leaves — and the caller's half hinted when the caller
+///   is one of our phones behind NAT, exactly as for a call out ([`outbound_profile`]). The other node
+///   anchors its phone under the phone profile, so each engine faces the party it knows how to treat. It is
+///   named on the target, and the dial names a profile of its own whenever it holds a target like this
+///   ([`ring_profile`]), which a connecting dial needs: one whose targets mix naming a profile and naming
+///   none is refused when the dial names none.
+/// - `contact_host` is this node's cluster address ([`crate::control::NodeLeg::contact_host`]).
+/// - `offer: "early"` on a bridging dial, for the reason a Teams leg takes it: such a dial's legs go out
+///   without SDP by default, and the other node answers the hop with a connecting dial whose anchor needs an
+///   offer to answer.
+fn node_target(
+    leg: &crate::control::NodeLeg,
+    headers: &[(String, String)],
+    presented: Option<&PresentedCaller>,
+    when_answered: WhenAnswered,
+    caller: CallerOrigin,
+    teams_caller: bool,
+) -> serde_json::Value {
+    let mut carried: Vec<(String, String)> = headers.to_vec();
+    carried.push((
+        siphon_pbx_core::cluster_hop::HEADER.to_owned(),
+        leg.hop.clone(),
+    ));
+    let mut target = serde_json::json!({
+        "uri": leg.uri,
+        "to": leg.aor,
+        "next_hop": leg.next_hop,
+        "headers": header_object(&carried),
+        "profile": outbound_profile(caller, trunks::CarrierMedia::Plain, teams_caller),
+        "contact_host": leg.contact_host,
+    });
+    if let Some(caller) = presented {
+        target["from"] = serde_json::json!(caller.uri);
+        target["from_display"] = serde_json::json!(caller.display);
+    }
+    if when_answered != WhenAnswered::ConnectTheWaitingCaller {
+        target["offer"] = serde_json::json!("early");
     }
     target
 }
@@ -1798,6 +1873,7 @@ mod tests {
             }),
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(
             arguments["targets"],
@@ -1821,6 +1897,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert!(
             waiting.get("profile").is_none(),
@@ -1833,6 +1910,7 @@ mod tests {
             None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(
             anchored["profile"],
@@ -1849,6 +1927,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(
             mixed["profile"],
@@ -1887,6 +1966,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(
             arguments["profile"],
@@ -1908,6 +1988,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(
             arguments["profile"],
@@ -1928,6 +2009,7 @@ mod tests {
             None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(
             arguments["on_answer"], "bridge",
@@ -1964,6 +2046,7 @@ mod tests {
             None,
             WhenAnswered::BridgeWithoutARingback,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(offered["on_answer"], serde_json::json!("bridge"));
         assert_eq!(
@@ -1979,6 +2062,7 @@ mod tests {
             None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(rung["ringback"], serde_json::json!(true));
     }
@@ -1994,6 +2078,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert!(arguments.get("on_answer").is_none(), "{arguments}");
         assert!(arguments.get("ringback").is_none(), "{arguments}");
@@ -2052,6 +2137,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(arguments["timeout"], 1);
     }
@@ -2069,6 +2155,7 @@ mod tests {
             Some(&caller),
             WhenAnswered::BridgeOntoTheCallersAnchor,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(
             arguments["targets"],
@@ -2096,6 +2183,7 @@ mod tests {
             Some(&caller),
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(arguments["targets"][0]["from_display"], "");
     }
@@ -3071,6 +3159,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(arguments["strategy"], "sequential");
         assert_eq!(
@@ -3111,6 +3200,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert_eq!(arguments["strategy"], "parallel");
         assert_eq!(
@@ -3142,6 +3232,7 @@ mod tests {
                 None,
                 WhenAnswered::ConnectTheWaitingCaller,
                 caller,
+                false,
             );
             assert_eq!(arguments["strategy"], "parallel");
             assert_eq!(arguments["profile"], PHONE_PROFILE);
@@ -3176,6 +3267,7 @@ mod tests {
                 None,
                 when,
                 CallerOrigin::Elsewhere,
+                false,
             );
             let offers: Vec<&serde_json::Value> = alone["targets"]
                 .as_array()
@@ -3192,6 +3284,7 @@ mod tests {
                 None,
                 when,
                 CallerOrigin::Elsewhere,
+                false,
             );
             assert!(mixed.get("offer").is_none(), "{mixed}");
             assert!(mixed["targets"][0].get("offer").is_none(), "{mixed}");
@@ -3204,6 +3297,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert!(
             connecting["targets"]
@@ -3227,6 +3321,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert!(arguments["targets"][0].get("verify_server").is_none());
         assert_eq!(arguments["targets"][1]["verify_server"], true);
@@ -3237,6 +3332,7 @@ mod tests {
             None,
             WhenAnswered::ConnectTheWaitingCaller,
             CallerOrigin::Elsewhere,
+            false,
         );
         assert!(
             alone["targets"]
@@ -3371,5 +3467,89 @@ mod tests {
             WhenAnswered::ConnectTheWaitingCaller,
         );
         assert_eq!(arguments["profile"], TEAMS_TO_TRUNK_PROFILE);
+    }
+
+    fn a_phone_on_another_node() -> RingTarget {
+        RingTarget::Node(crate::control::NodeLeg::new(
+            "sip:202@office.test:5061",
+            "node-b",
+            "198.51.100.3".parse().expect("address"),
+            "198.51.100.2".parse().expect("address"),
+            "v1;signed".to_owned(),
+        ))
+    }
+
+    /// A ring group with a phone here and a phone on another node is one parallel dial: the local phone as
+    /// `{aor}`, the remote one as a `{uri}` to that node's siphon-sip carrying the hop, its own profile, this
+    /// node's Contact host and the caller as presented, and a profile at the dial level, which a connecting
+    /// dial whose targets mix naming a profile and naming none needs.
+    #[test]
+    fn a_ring_of_a_local_and_a_remote_phone_is_one_parallel_dial_naming_a_dial_profile() {
+        let presented = PresentedCaller {
+            uri: "sip:201@office.test".to_owned(),
+            display: "Alex Morgan".to_owned(),
+        };
+        let arguments = ring_arguments(
+            &[aor("sip:203@office.test"), a_phone_on_another_node()],
+            20_000,
+            &[("Diversion".to_owned(), "<sip:200@office.test>".to_owned())],
+            Some(&presented),
+            WhenAnswered::ConnectTheWaitingCaller,
+            CallerOrigin::RegisteredPhone,
+            false,
+        );
+        assert_eq!(arguments["strategy"], "parallel");
+        assert_eq!(
+            arguments["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE)
+        );
+        assert_eq!(arguments["targets"][0]["aor"], "sip:203@office.test");
+        assert_eq!(
+            arguments["targets"][1],
+            serde_json::json!({
+                "uri": "sip:202@office.test:5061;x-siphon-node=node-b",
+                "to": "sip:202@office.test:5061",
+                "next_hop": "sip:198.51.100.3:5060;transport=tcp",
+                "headers": {
+                    "Diversion": "<sip:200@office.test>",
+                    "X-Siphon-Cluster": "v1;signed",
+                },
+                "profile": siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE,
+                "contact_host": "198.51.100.2",
+                "from": "sip:201@office.test",
+                "from_display": "Alex Morgan",
+            })
+        );
+    }
+
+    /// Every dial holding a phone on another node names a profile at the dial level, whatever else it holds
+    /// and however it reaches the caller; a bridging one offers the other node early.
+    #[test]
+    fn a_dial_holding_a_remote_phone_always_names_a_dial_profile() {
+        for when in [
+            WhenAnswered::ConnectTheWaitingCaller,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+            WhenAnswered::BridgeWithoutARingback,
+        ] {
+            let arguments = ring_arguments(
+                &[a_phone_on_another_node()],
+                20_000,
+                &[],
+                None,
+                when,
+                CallerOrigin::Elsewhere,
+                false,
+            );
+            assert!(arguments["profile"].is_string(), "{when:?}: {arguments}");
+            assert_eq!(
+                arguments["targets"][0]["profile"],
+                siphon_pbx_core::siphon_sip::TRUNK_PROFILE
+            );
+            let early = arguments["targets"][0].get("offer").cloned();
+            match when {
+                WhenAnswered::ConnectTheWaitingCaller => assert_eq!(early, None),
+                _ => assert_eq!(early, Some(serde_json::json!("early"))),
+            }
+        }
     }
 }

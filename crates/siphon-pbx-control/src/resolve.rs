@@ -31,7 +31,7 @@ use siphon_pbx_flow::model::{
 };
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
-use crate::control::{CallerOrigin, ImsLeg, TeamsCaller};
+use crate::control::{CallerOrigin, ImsLeg, RingTarget, TeamsCaller};
 use crate::ims::{ImsSession, continue_leg};
 use crate::incoming::{CallSource, IscRequest, SessionCase};
 
@@ -234,7 +234,175 @@ pub type SipDomainFuture<'a> =
 pub type RegisteredAorFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
 
-/// Where one of an organisation's voice bots is, once it has been looked up.
+/// What ringing an extension reaches, once it has been looked up.
+pub type RegisteredTargetsFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<RingTarget>, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// A hop's verdict, once it has been reached.
+pub type HopFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<HopVerdict, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// What a call carrying another node's hop header is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HopVerdict {
+    /// A live member asked this node to ring the phones registered here at `aor`.
+    Ring {
+        aor: String,
+        from: siphon_pbx_core::instances::NodeId,
+        /// This node's cluster address, which every Contact the calling node is shown names. `None` when
+        /// this node has none configured, and then siphon-sip's advertised address is shown.
+        contact_host: Option<String>,
+    },
+    /// Not a node's, for this reason. Static text, naming no part of what the sender wrote.
+    Refused { reason: &'static str },
+}
+
+/// How this node takes part in a cluster of siphon-pbx nodes on one database: who it is, where the others
+/// reach it, which networks they send from, and the key their hops are signed under.
+pub struct ClusterPolicy {
+    node: siphon_pbx_core::instances::NodeId,
+    address: Option<std::net::IpAddr>,
+    networks: Vec<trunks::SourceNetwork>,
+    key: Option<siphon_pbx_core::cluster_hop::HopKey>,
+    /// The nonces of the hops accepted within the skew window, with when each was signed, so a captured
+    /// header cannot be replayed inside it. Held under a std mutex that is never held across an await.
+    seen: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+}
+
+impl std::fmt::Debug for ClusterPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClusterPolicy")
+            .field("node", &self.node)
+            .field("address", &self.address)
+            .field("networks", &self.networks)
+            .field("key", &self.key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClusterPolicy {
+    /// This node, `node`, reached at `address` by the others, which send from `networks` and sign under
+    /// `key` (derived from the master key; `None` without one, and then no hop is sent or accepted).
+    pub fn new(
+        node: siphon_pbx_core::instances::NodeId,
+        address: Option<std::net::IpAddr>,
+        networks: Vec<trunks::SourceNetwork>,
+        key: Option<siphon_pbx_core::cluster_hop::HopKey>,
+    ) -> Self {
+        Self {
+            node,
+            address,
+            networks,
+            key,
+            seen: std::sync::Mutex::default(),
+        }
+    }
+
+    /// A single node: no address, no networks, no key. Every binding on another node is unreachable from
+    /// it, and every hop header is refused.
+    pub fn alone(node: siphon_pbx_core::instances::NodeId) -> Self {
+        Self::new(node, None, Vec::new(), None)
+    }
+
+    /// The hop's verdict as far as this node alone can tell, without the membership check, which needs the
+    /// database: the source, the signature, the age and the nonce, in that order. Split out so each is
+    /// tested without a database.
+    fn check_hop(
+        &self,
+        header: &str,
+        address: Option<std::net::IpAddr>,
+        now: Timestamp,
+    ) -> Result<siphon_pbx_core::cluster_hop::Hop, &'static str> {
+        if !address.is_some_and(|address| {
+            self.networks
+                .iter()
+                .any(|network| network.contains(address))
+        }) {
+            return Err("the call carries a hop header and does not come from the cluster network");
+        }
+        let Some(key) = &self.key else {
+            return Err(
+                "the call carries a hop header and this node has no master key to check it with",
+            );
+        };
+        let hop = siphon_pbx_core::cluster_hop::verify(key, header, now.as_second()).map_err(
+            |refusal| match refusal {
+                siphon_pbx_core::cluster_hop::HopRefusal::Malformed => {
+                    "the hop header is not in a format this release reads"
+                }
+                siphon_pbx_core::cluster_hop::HopRefusal::BadMac => {
+                    "the hop header's signature does not verify under this deployment's key"
+                }
+                siphon_pbx_core::cluster_hop::HopRefusal::UnknownKind => {
+                    "the hop asks for a kind of hop this release does not act on"
+                }
+                siphon_pbx_core::cluster_hop::HopRefusal::Stale { .. } => {
+                    "the hop was signed too long ago, or too far ahead of this node's clock"
+                }
+            },
+        )?;
+        // A node does not hop to itself: whatever sent it, acting on it could only loop.
+        if hop.from == self.node {
+            return Err("the hop names this node as its sender");
+        }
+        let mut seen = self
+            .seen
+            .lock()
+            .map_err(|_| "the record of accepted hops is unusable")?;
+        let window = siphon_pbx_core::cluster_hop::MAX_SKEW_SECS;
+        seen.retain(|_, signed| now.as_second().saturating_sub(*signed) <= 2 * window);
+        if seen.insert(hop.nonce.clone(), hop.issued_at).is_some() {
+            return Err("the hop was already acted on: a header is good for one call");
+        }
+        Ok(hop)
+    }
+
+    /// A target for the phone at `aor` registered on `node`, reached at `peer`, with its hop signed at `now`.
+    /// `None`, said why, when this node cannot reach another: no cluster address of its own or the other
+    /// node's, or no key to sign with.
+    fn node_target(
+        &self,
+        aor: &str,
+        node: &str,
+        peer: Option<&str>,
+        now: Timestamp,
+    ) -> Option<RingTarget> {
+        let reason = match (
+            &self.key,
+            self.address,
+            peer.and_then(|peer| peer.parse().ok()),
+        ) {
+            (Some(key), Some(own), Some(peer)) => {
+                let from = &self.node;
+                match siphon_pbx_core::cluster_hop::mint_extension(key, from, aor, now.as_second())
+                {
+                    Ok(hop) => {
+                        return Some(RingTarget::Node(crate::control::NodeLeg::new(
+                            aor, node, peer, own, hop,
+                        )));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, aor, node, "a hop to another node could not be signed");
+                        return None;
+                    }
+                }
+            }
+            (None, _, _) => "this node has no master key to sign a hop with",
+            (_, None, _) => "this node has no cluster address (SIPHON_PBX_CLUSTER_ADDRESS)",
+            (_, _, None) => "the node holding it records no cluster address",
+        };
+        tracing::warn!(
+            aor,
+            node,
+            reason,
+            "a phone registered on another node cannot be rung from this one"
+        );
+        None
+    }
+}
+
+/// Where one of an organisation's voice bots is, once it has been looked up./// Where one of an organisation's voice bots is, once it has been looked up.
 pub type VoiceBotFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<ReachedBot>, siphon_pbx_core::Error>> + Send + 'a>>;
 
@@ -348,6 +516,32 @@ pub trait FlowResolver: Send + Sync + 'static {
         tenant: &'a TenantId,
         number: &'a str,
     ) -> RegisteredAorFuture<'a>;
+    /// What ringing extension `number` reaches now: a [`RingTarget::Aor`] for each address-of-record its
+    /// phones are registered under on this node, and a [`RingTarget::Node`] for each one registered on
+    /// another live node that this node can reach, its hop signed at `now`. Empty when no live binding can be
+    /// rung, so the caller dials the built `sip:<number>@<domain>` instead, which a dial reports unreachable.
+    ///
+    /// **The one answer to "where is this phone" once there is more than one node.** A registrar is a node's
+    /// own, so an AoR registered on another node dialled as `{aor}` here reaches nobody: siphon-sip resolves
+    /// it against this node's registrar alone.
+    fn registered_targets<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        number: &'a str,
+        now: Timestamp,
+    ) -> RegisteredTargetsFuture<'a>;
+    /// Whether a call carrying another node's hop header (`siphon_pbx_core::cluster_hop`) is one to act on,
+    /// and if so which phone it rings. Asked **before** anything else is looked up for such a call, and
+    /// answered from three facts, every one of which is required: the call came from inside the configured
+    /// cluster network, the header's signature verifies under this deployment's hop key and is fresh and
+    /// unseen, and the node it names is a live member. Anything else is [`HopVerdict::Refused`], which the
+    /// call is dropped for and counted.
+    fn classify_hop<'a>(
+        &'a self,
+        header: &'a str,
+        source: CallSource<'a>,
+        now: Timestamp,
+    ) -> HopFuture<'a>;
     /// Where a call placed through this trunk is sent, and the identity it presents. The request
     /// URI keeps the dialled number's shape. `None` when the trunk no longer exists.
     fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a>;
@@ -417,6 +611,8 @@ pub struct DatabaseResolver {
     isc: IscPolicy,
     /// The deployment as a Microsoft Teams SBC; off by default.
     teams: TeamsPolicy,
+    /// This node among the others on its database; a single node by default.
+    cluster: Arc<ClusterPolicy>,
 }
 
 impl DatabaseResolver {
@@ -432,7 +628,16 @@ impl DatabaseResolver {
             voice_runtime,
             isc,
             teams: TeamsPolicy::default(),
+            cluster: Arc::new(ClusterPolicy::alone(
+                siphon_pbx_core::instances::NodeId::default(),
+            )),
         }
+    }
+
+    /// The same resolver as one node of several on one database.
+    pub fn with_cluster(mut self, cluster: ClusterPolicy) -> Self {
+        self.cluster = Arc::new(cluster);
+        self
     }
 
     /// The same resolver on a deployment that is a Microsoft Teams Direct Routing SBC.
@@ -1141,6 +1346,57 @@ impl FlowResolver for DatabaseResolver {
         Box::pin(async move { registrations::dial_aor(&self.database, tenant, number).await })
     }
 
+    fn registered_targets<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        number: &'a str,
+        now: Timestamp,
+    ) -> RegisteredTargetsFuture<'a> {
+        Box::pin(async move {
+            let bindings = registrations::bindings_by_node(&self.database, tenant, number).await?;
+            Ok(bindings
+                .into_iter()
+                .filter_map(|binding| {
+                    if binding.node == self.cluster.node.as_str() {
+                        Some(RingTarget::Aor(binding.aor))
+                    } else {
+                        self.cluster.node_target(
+                            &binding.aor,
+                            &binding.node,
+                            binding.cluster_address.as_deref(),
+                            now,
+                        )
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn classify_hop<'a>(
+        &'a self,
+        header: &'a str,
+        source: CallSource<'a>,
+        now: Timestamp,
+    ) -> HopFuture<'a> {
+        Box::pin(async move {
+            let hop = match self.cluster.check_hop(header, source.address, now) {
+                Ok(hop) => hop,
+                Err(reason) => return Ok(HopVerdict::Refused { reason }),
+            };
+            if !siphon_pbx_core::instances::is_live_member(&self.database, &hop.from).await? {
+                return Ok(HopVerdict::Refused {
+                    reason: "the hop names a node that is not a live member",
+                });
+            }
+            let siphon_pbx_core::cluster_hop::HopKind::Extension { aor } = hop.kind;
+            Ok(HopVerdict::Ring {
+                aor,
+                from: hop.from,
+                contact_host: self.cluster.address.map(|address| address.to_string()),
+            })
+        })
+    }
+
     fn voice_bot<'a>(&'a self, tenant: &'a TenantId, bot: &'a str) -> VoiceBotFuture<'a> {
         Box::pin(async move {
             let Some(reached) =
@@ -1454,6 +1710,184 @@ fn dialled_e164(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod cluster {
+        use super::*;
+        use siphon_pbx_core::cluster_hop::{self, HopKey};
+        use siphon_pbx_core::instances::NodeId;
+        use siphon_pbx_core::seal::MasterKey;
+
+        const NOW: i64 = 1_700_000_000;
+
+        fn key() -> HopKey {
+            HopKey::derive(&MasterKey::new([7; 32]))
+        }
+
+        fn node(text: &str) -> NodeId {
+            NodeId::parse(text).expect("node id")
+        }
+
+        fn policy(own: &str) -> ClusterPolicy {
+            ClusterPolicy::new(
+                node(own),
+                Some("198.51.100.2".parse().expect("address")),
+                vec![
+                    trunks::SourceNetwork::parse_deployment_network("198.51.100.0/24")
+                        .expect("network"),
+                ],
+                Some(key()),
+            )
+        }
+
+        fn now() -> Timestamp {
+            Timestamp::from_second(NOW).expect("timestamp")
+        }
+
+        fn inside() -> Option<std::net::IpAddr> {
+            Some("198.51.100.1".parse().expect("address"))
+        }
+
+        fn header_from(sender: &str) -> String {
+            cluster_hop::mint_extension(&key(), &node(sender), "sip:202@office.test", NOW)
+                .expect("minted")
+        }
+
+        #[test]
+        fn a_hop_from_inside_the_cluster_network_signed_by_another_node_is_accepted() {
+            let hop = policy("node-b")
+                .check_hop(&header_from("node-a"), inside(), now())
+                .expect("accepted");
+            assert_eq!(hop.from, node("node-a"));
+        }
+
+        /// The address is half of the trust: the same validly signed header from outside the network is
+        /// refused, beside the positive control from inside.
+        #[test]
+        fn a_validly_signed_hop_from_outside_the_cluster_network_is_refused() {
+            let header = header_from("node-a");
+            let outside = Some("203.0.113.9".parse().expect("address"));
+            assert!(policy("node-b").check_hop(&header, outside, now()).is_err());
+            assert!(policy("node-b").check_hop(&header, None, now()).is_err());
+            assert!(policy("node-b").check_hop(&header, inside(), now()).is_ok());
+        }
+
+        #[test]
+        fn a_hop_signed_under_another_key_or_too_old_is_refused() {
+            let foreign = cluster_hop::mint_extension(
+                &HopKey::derive(&MasterKey::new([8; 32])),
+                &node("node-a"),
+                "sip:202@office.test",
+                NOW,
+            )
+            .expect("minted");
+            assert!(
+                policy("node-b")
+                    .check_hop(&foreign, inside(), now())
+                    .is_err()
+            );
+            let later =
+                Timestamp::from_second(NOW + cluster_hop::MAX_SKEW_SECS + 1).expect("later");
+            assert!(
+                policy("node-b")
+                    .check_hop(&header_from("node-a"), inside(), later)
+                    .is_err()
+            );
+        }
+
+        /// A header is good for one call: the second time it arrives it is refused, while a fresh one from
+        /// the same node is still accepted.
+        #[test]
+        fn a_hop_header_is_good_for_one_call() {
+            let policy = policy("node-b");
+            let header = header_from("node-a");
+            assert!(policy.check_hop(&header, inside(), now()).is_ok());
+            assert_eq!(
+                policy.check_hop(&header, inside(), now()).map(|_| ()),
+                Err("the hop was already acted on: a header is good for one call")
+            );
+            assert!(
+                policy
+                    .check_hop(&header_from("node-a"), inside(), now())
+                    .is_ok()
+            );
+        }
+
+        /// A node does not act on a hop naming itself as the sender, which could only loop.
+        #[test]
+        fn a_hop_naming_this_node_as_its_sender_is_refused() {
+            assert_eq!(
+                policy("node-a")
+                    .check_hop(&header_from("node-a"), inside(), now())
+                    .map(|_| ()),
+                Err("the hop names this node as its sender")
+            );
+            assert!(
+                policy("node-b")
+                    .check_hop(&header_from("node-a"), inside(), now())
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn a_node_with_no_master_key_accepts_no_hop_and_sends_none() {
+            let keyless = ClusterPolicy::new(
+                node("node-b"),
+                Some("198.51.100.2".parse().expect("address")),
+                vec![
+                    trunks::SourceNetwork::parse_deployment_network("198.51.100.0/24")
+                        .expect("network"),
+                ],
+                None,
+            );
+            assert!(
+                keyless
+                    .check_hop(&header_from("node-a"), inside(), now())
+                    .is_err()
+            );
+            assert_eq!(
+                keyless.node_target("sip:202@office.test", "node-a", Some("198.51.100.1"), now()),
+                None
+            );
+        }
+
+        /// A phone on another node is rung through that node's cluster address, with a hop that node will
+        /// accept; without this node's own cluster address, or the other node's, it is not rung at all.
+        #[test]
+        fn a_phone_on_another_node_is_rung_through_its_cluster_address_with_a_hop_it_accepts() {
+            let sender = policy("node-a");
+            let Some(RingTarget::Node(leg)) =
+                sender.node_target("sip:202@office.test", "node-b", Some("198.51.100.3"), now())
+            else {
+                panic!("a node target");
+            };
+            assert_eq!(leg.uri, "sip:202@office.test;x-siphon-node=node-b");
+            assert_eq!(leg.next_hop, "sip:198.51.100.3:5060;transport=tcp");
+            assert_eq!(leg.contact_host, "198.51.100.2");
+            let accepted = policy("node-b")
+                .check_hop(&leg.hop, inside(), now())
+                .expect("the receiving node accepts it");
+            assert_eq!(
+                accepted.kind,
+                cluster_hop::HopKind::Extension {
+                    aor: "sip:202@office.test".to_owned()
+                }
+            );
+            assert_eq!(
+                sender.node_target("sip:202@office.test", "node-b", None, now()),
+                None
+            );
+            let addressless = ClusterPolicy::new(node("node-a"), None, Vec::new(), Some(key()));
+            assert_eq!(
+                addressless.node_target(
+                    "sip:202@office.test",
+                    "node-b",
+                    Some("198.51.100.3"),
+                    now()
+                ),
+                None
+            );
+        }
+    }
 
     fn plan() -> siphon_pbx_flow::numbers::NumberPlan {
         siphon_pbx_flow::numbers::NumberPlan {

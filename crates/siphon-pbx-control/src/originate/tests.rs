@@ -189,6 +189,29 @@ impl FlowResolver for FakeResolver {
         Box::pin(async move { Ok(Some(aor)) })
     }
 
+    fn registered_targets<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        number: &'a str,
+        _now: jiff::Timestamp,
+    ) -> crate::resolve::RegisteredTargetsFuture<'a> {
+        let aor = format!("sip:{number}@office.test:5061");
+        Box::pin(async move { Ok(vec![crate::control::RingTarget::Aor(aor)]) })
+    }
+
+    fn classify_hop<'a>(
+        &'a self,
+        _header: &'a str,
+        _source: crate::incoming::CallSource<'a>,
+        _now: jiff::Timestamp,
+    ) -> crate::resolve::HopFuture<'a> {
+        Box::pin(async move {
+            Ok(crate::resolve::HopVerdict::Refused {
+                reason: "a placed call is never a hop",
+            })
+        })
+    }
+
     fn trunk_route<'a>(&'a self, _tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a> {
         let host = if trunk == FIRST_TRUNK {
             "first.carrier.test"
@@ -296,6 +319,18 @@ impl CallHistory for FakeHistory {
         _part: &'a siphon_pbx_core::call_recordings::NewPart<'a>,
     ) -> crate::history::StorePartFuture<'a> {
         Box::pin(async { Ok(0) })
+    }
+
+    fn append_hop_legs<'a>(
+        &'a self,
+        _hop_sip_call_id: &'a str,
+        _legs: &'a [siphon_pbx_core::calls::LegRecord],
+    ) -> crate::history::AppendFuture<'a> {
+        Box::pin(async {
+            Err(siphon_pbx_core::Error::Invalid(
+                "a placed call appends no hop legs".to_owned(),
+            ))
+        })
     }
 
     fn claim<'a>(
@@ -461,6 +496,9 @@ impl CallControl for FakeControl {
     }
     fn caller_through_teams(&self, _caller: crate::control::TeamsCaller) {
         // A placed call is never one that came in through Teams.
+    }
+    fn caller_reaches_us_at(&self, _host: String) {
+        // A placed call is never another node's hop.
     }
     fn cancel_dial(&self, _reason: &'static str) -> VerbFuture<'_> {
         self.other("cancel_dial")

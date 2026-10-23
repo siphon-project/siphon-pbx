@@ -273,6 +273,12 @@ pub trait CallControl: Send + Sync + 'static {
     /// be known before either. Nothing is sent to siphon-sip by this call itself; every verb that answers
     /// or dials for the caller carries it.
     fn caller_through_teams(&self, caller: TeamsCaller);
+    /// Say that this call is another node's signed hop, so every Contact the caller — that node's
+    /// siphon-sip — is shown names `host`, this node's cluster address, where that node reaches it. Without
+    /// it the 200 would name the address phones and carriers reach, which another node on a private network
+    /// may not, and its BYE would go nowhere. Said once, before the dial that answers the hop; nothing is
+    /// sent by this call itself.
+    fn caller_reaches_us_at(&self, host: String);
     /// Give up on the dial still ringing for this caller, **leaving the caller alone**: every phone is
     /// CANCELled (RFC 3261 §9.1), each reported as a branch that failed `cancelled`, and the dial ends
     /// `DialFailed {code: 487}` carrying `reason` as its cause. The caller is exactly as the dial found
@@ -499,6 +505,8 @@ pub enum RingTarget {
     Ims(ImsLeg),
     /// A Microsoft Teams user, rung through Microsoft's SIP proxy.
     Teams(TeamsLeg),
+    /// A phone registered on another siphon-pbx node, rung through that node's siphon-sip with a signed hop.
+    Node(NodeLeg),
 }
 
 impl RingTarget {
@@ -510,6 +518,7 @@ impl RingTarget {
             Self::Aor(aor) => aor,
             Self::Ims(leg) => &leg.uri,
             Self::Teams(leg) => &leg.first_hop().uri,
+            Self::Node(leg) => &leg.uri,
         }
     }
 
@@ -522,7 +531,63 @@ impl RingTarget {
                 .chain(&leg.hops)
                 .map(|hop| hop.uri.as_str())
                 .collect(),
-            Self::Aor(_) | Self::Ims(_) => vec![self.key()],
+            Self::Aor(_) | Self::Ims(_) | Self::Node(_) => vec![self.key()],
+        }
+    }
+}
+
+/// A phone registered on another siphon-pbx node, and how to ring it from this one.
+///
+/// **Every node's registrar is its own**, so a phone that registered on node B is reachable through node B's
+/// siphon-sip alone, over the connection it registered on. This node therefore sends that leg to node B's
+/// siphon-sip as an ordinary `{uri}` target — over TCP to B's cluster address — carrying a signed hop
+/// header that tells B's controller which phone to ring (`siphon_pbx_core::cluster_hop`). B rings it from
+/// its own registrar and relays the outcome back on this leg, so to this call it is one more branch of its
+/// dial: forked beside local phones, CANCELled when another answers, reported by its Request-URI.
+///
+/// The media goes through both engines: this node's anchors the caller, B's anchors the phone, and the two
+/// are joined by plain RTP between the nodes. See `live.rs`'s `node_target` for the profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeLeg {
+    /// The address-of-record as the other node's registrar keyed it.
+    pub aor: String,
+    /// The node that holds the registration.
+    pub node: String,
+    /// The Request-URI: the AoR with an `x-siphon-node` parameter naming the node, so a branch to a phone
+    /// on another node is never confused with one to the same AoR registered here, which a dial reports by
+    /// the same name otherwise.
+    pub uri: String,
+    /// `sip:<that node's cluster address>:5060;transport=tcp`: where the INVITE actually goes.
+    pub next_hop: String,
+    /// The signed `X-Siphon-Cluster` header value.
+    pub hop: String,
+    /// This node's own cluster address, presented as the host of its Contact on the leg, so the other node
+    /// sends its in-dialog requests where this node is reachable from it rather than to the address phones
+    /// and carriers reach.
+    pub contact_host: String,
+}
+
+impl NodeLeg {
+    /// The phone at `aor` on `node`, reached at `peer` (that node's cluster address), with `hop` signed for
+    /// it, presenting `own` (this node's cluster address) as its Contact host.
+    pub fn new(
+        aor: &str,
+        node: &str,
+        peer: std::net::IpAddr,
+        own: std::net::IpAddr,
+        hop: String,
+    ) -> Self {
+        let host = |address: std::net::IpAddr| match address {
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+        };
+        Self {
+            aor: aor.to_owned(),
+            node: node.to_owned(),
+            uri: format!("{aor};x-siphon-node={node}"),
+            next_hop: format!("sip:{}:5060;transport=tcp", host(peer)),
+            hop,
+            contact_host: own.to_string(),
         }
     }
 }

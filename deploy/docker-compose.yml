@@ -99,6 +99,9 @@ services:
       # address. Unset is fine for a single node. Each node of several also takes a share of the trunks to
       # register (see docs/architecture.md), and every node needs the same master key and database.
       SIPHON_PBX_CLUSTER_ADDRESS: ${SIPHON_PBX_CLUSTER_ADDRESS:-}
+      # The networks the other nodes send their SIP from, comma-separated CIDRs. Another node's signed hop
+      # (ringing a phone registered here for a call that node owns) is acted on only from inside them.
+      SIPHON_PBX_CLUSTER_NETWORK: ${SIPHON_PBX_CLUSTER_NETWORK:-}
       # Private networks a voice bot may be reached on over plain ws://, comma-separated CIDRs inside
       # 10/8, 172.16/12, 192.168/16, 100.64/10 or fc00::/7. Unset (the default) a bot needs wss://, or
       # ws:// to loopback. A bot's address must then be an IP written out inside one of them, never a name.

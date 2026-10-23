@@ -8,6 +8,7 @@
 
 pub mod actor;
 pub mod clock;
+pub mod cluster;
 pub mod control;
 pub mod diversion;
 pub mod history;

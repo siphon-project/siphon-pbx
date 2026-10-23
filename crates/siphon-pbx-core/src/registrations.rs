@@ -266,6 +266,60 @@ pub async fn dial_aor(
     Ok(row.map(|row| row.get::<_, String>(0)))
 }
 
+/// One address-of-record `number` is registered under on one live node, with the address that node is
+/// reached at by the others (`instances.cluster_address`), when it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeBinding {
+    /// The node whose siphon-sip holds the binding, and so the only one that can ring it.
+    pub node: String,
+    /// The address-of-record as that node's registrar keyed it.
+    pub aor: String,
+    /// Where the other nodes reach that node, as its live registry row records it.
+    pub cluster_address: Option<String>,
+}
+
+/// Every address-of-record `number`'s phones are registered under right now, one per node and AoR, on live
+/// nodes only, ordered by node and then AoR so a ring reads the same every time.
+///
+/// **What ringing an extension needs once there is more than one node.** A registrar is a node's own: a
+/// phone registered on node B is reachable through node B's siphon-sip alone, over the connection it
+/// registered on, so a ring has to know which node holds each binding and not merely that one does. The
+/// address comes from the holding node's own registry row; a node that stopped beating holds nothing here.
+pub async fn bindings_by_node(
+    database: &Database,
+    tenant: &TenantId,
+    number: &str,
+) -> Result<Vec<NodeBinding>> {
+    let connection = database.get().await?;
+    let live = instances::live_nodes();
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT DISTINCT registrations.node_id, registrations.aor,
+                        (SELECT member.cluster_address FROM instances AS member
+                          WHERE member.node_id = registrations.node_id
+                            AND member.cluster_address IS NOT NULL
+                            AND member.node_id IN ({live})
+                          ORDER BY member.last_seen DESC
+                          LIMIT 1)
+                 FROM extension_registrations AS registrations
+                 WHERE registrations.tenant_id = $1::text::uuid AND registrations.number = $2
+                   AND registrations.expires_at > now() AND registrations.node_id IN ({live})
+                 ORDER BY registrations.node_id, registrations.aor"
+            ),
+            &[&tenant.as_str(), &number],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| NodeBinding {
+            node: row.get(0),
+            aor: row.get(1),
+            cluster_address: row.get(2),
+        })
+        .collect())
+}
+
 /// Which extension holds the connection a request arrived on, from the source the registrar recorded
 /// for its binding (`sip:<ip>:<port>;transport=<proto>`), on any live node.
 ///

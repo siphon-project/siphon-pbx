@@ -363,6 +363,11 @@ pub struct Telephony {
     /// The deployment as a Microsoft Teams Direct Routing SBC, when it is one. `None` renders exactly the
     /// file a PBX without Teams always had. See [`TeamsSbc`].
     pub teams: Option<TeamsSbc>,
+    /// An extra SIP-over-TCP listener on the address the other siphon-pbx nodes reach this one at, when
+    /// SIP binds a single address that is not that one: where another node's signed hop arrives (see
+    /// `cluster_hop`). An address and a port. `None` renders exactly the file a single node always had,
+    /// which is also what a node whose SIP binds every interface renders, since 5060 already covers it.
+    pub cluster_listen: Option<String>,
 }
 
 /// Why siphon-sip's configuration could not be rendered.
@@ -400,6 +405,10 @@ pub enum RenderError {
         "the Teams SBC FQDN {value:?} cannot be advertised on the Teams listener: {reason}. Give the name alone, as Microsoft reaches it and its certificate covers it"
     )]
     TeamsFqdn { value: String, reason: &'static str },
+    #[error(
+        "the cluster listener \"{value}\" is not an address and a port siphon-sip can bind; give the node's cluster address with the SIP port, such as 198.51.100.7:5060"
+    )]
+    ClusterListen { value: String },
     #[error(
         "the Teams signalling network \"{value}\" is not a usable CIDR: siphon-sip would drop it from its exemptions without a word, so Microsoft's proxies would be scored like strangers"
     )]
@@ -1827,6 +1836,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         ("TLS listen address", &telephony.tls_listen),
         ("SIP product", &telephony.sip_product),
     ];
+    if let Some(listen) = &telephony.cluster_listen {
+        fields.push(("cluster listener", listen));
+    }
     for domain in &telephony.local_domains {
         fields.push(("local domain", domain));
     }
@@ -1949,6 +1961,20 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             }
         }
     }
+    // Another node's hop arrives over TCP, at the node's cluster address. A listener siphon-sip cannot bind
+    // ends the process, so a value that is not a socket address is refused here; one equal to the SIP
+    // listener is not rendered twice, which siphon-sip would refuse as a second bind of one address.
+    let mut tcp_listeners = vec![telephony.sip_listen.as_str()];
+    if let Some(listen) = &telephony.cluster_listen {
+        if listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(RenderError::ClusterListen {
+                value: listen.clone(),
+            });
+        }
+        if !tcp_listeners.contains(&listen.as_str()) {
+            tcp_listeners.push(listen);
+        }
+    }
     let mut tls_listeners = vec![TlsListener {
         address: &telephony.tls_listen,
         advertise: None,
@@ -2051,7 +2077,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     let document = Document {
         listen: Listen {
             udp: vec![&telephony.sip_listen],
-            tcp: vec![&telephony.sip_listen],
+            tcp: tcp_listeners,
             tls: tls_listeners,
         },
         tls,
@@ -2252,6 +2278,7 @@ mod tests {
             isc_application_server: false,
             node_id: crate::instances::NodeId::default(),
             teams: None,
+            cluster_listen: None,
         }
     }
 
@@ -2311,7 +2338,11 @@ mod tests {
 
     fn rendered() -> Value {
         let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
-        serde_saphyr::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
+        yaml_value(&text)
+    }
+
+    fn yaml_value(text: &str) -> Value {
+        serde_saphyr::from_str(text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
     }
 
     #[test]
@@ -4152,6 +4183,90 @@ mod tests {
             "Microsoft connects to this listener directly, so a PROXY header would let it name any address"
         );
         assert_eq!(config["listen"]["tls"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// A node whose SIP binds one address gets a second TCP listener on its cluster address, which is where
+    /// another node's hop arrives; the UDP listeners and everything else are what they were.
+    #[test]
+    fn a_node_bound_to_one_address_listens_for_other_nodes_on_its_cluster_address() {
+        let bound = Telephony {
+            sip_listen: "198.51.100.7:5060".to_owned(),
+            ..telephony()
+        };
+        let without = yaml_value(&render(&bound).expect("renders"));
+        let with = yaml_value(
+            &render(&Telephony {
+                cluster_listen: Some("203.0.113.7:5060".to_owned()),
+                ..bound.clone()
+            })
+            .expect("renders"),
+        );
+        assert_eq!(
+            with["listen"]["tcp"],
+            serde_json::json!(["198.51.100.7:5060", "203.0.113.7:5060"])
+        );
+        // The positive control for "only the TCP list changed": without a cluster listener it is the one
+        // address, and nothing else in the file moves.
+        assert_eq!(
+            without["listen"]["tcp"],
+            serde_json::json!(["198.51.100.7:5060"])
+        );
+        assert_eq!(with["listen"]["udp"], without["listen"]["udp"]);
+        assert_eq!(with["listen"]["tls"], without["listen"]["tls"]);
+        assert_eq!(with["security"], without["security"]);
+    }
+
+    /// A cluster listener on the address SIP already binds is not rendered a second time: siphon-sip would
+    /// refuse the second bind of one address and end.
+    #[test]
+    fn a_cluster_listener_on_the_sip_address_is_not_bound_twice() {
+        let rendered = yaml_value(
+            &render(&Telephony {
+                sip_listen: "198.51.100.7:5060".to_owned(),
+                cluster_listen: Some("198.51.100.7:5060".to_owned()),
+                ..telephony()
+            })
+            .expect("renders"),
+        );
+        assert_eq!(
+            rendered["listen"]["tcp"],
+            serde_json::json!(["198.51.100.7:5060"])
+        );
+    }
+
+    /// A node with no cluster address renders exactly the file it always did: compared as text, so a
+    /// reordered key or a new empty one is caught too.
+    #[test]
+    fn a_node_without_a_cluster_listener_renders_the_file_it_always_did() {
+        let rendered = render(&telephony()).expect("renders");
+        assert!(
+            rendered.contains("tcp:\n  - 0.0.0.0:5060\n  tls:"),
+            "{rendered}"
+        );
+        assert_eq!(
+            render(&Telephony {
+                cluster_listen: None,
+                ..telephony()
+            })
+            .expect("renders"),
+            rendered
+        );
+    }
+
+    #[test]
+    fn a_cluster_listener_that_is_not_a_socket_address_is_refused() {
+        for bad in ["203.0.113.7", "node-b:5060", "203.0.113.7:99999"] {
+            assert_eq!(
+                render(&Telephony {
+                    cluster_listen: Some(bad.to_owned()),
+                    ..telephony()
+                }),
+                Err(RenderError::ClusterListen {
+                    value: bad.to_owned()
+                }),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

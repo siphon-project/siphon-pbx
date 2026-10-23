@@ -26681,6 +26681,173 @@ mod registrations_per_node {
         );
         test.finish().await.expect("cleanup");
     }
+
+    /// Where an extension's phones are, node by node: each node's own AoR with that node's cluster address,
+    /// and nothing from a node that stopped beating, whose binding sits beside a live one as the control.
+    #[tokio::test]
+    async fn an_extensions_bindings_are_listed_by_node_with_each_nodes_cluster_address() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let local = registering(&test, &tenant).await;
+        let remote = instances::register(
+            database,
+            &instances::NodeId::parse("pbx-node-b").expect("node id"),
+            &instances::Role {
+                registers_trunks: true,
+                cluster_address: Some("198.51.100.3".parse().expect("address")),
+            },
+            "test",
+            latest_version(),
+        )
+        .await
+        .expect("register node B");
+        let gone = node(database, "pbx-node-c").await;
+        for (node, source) in [
+            (&local, SOURCE_A),
+            (&remote.node, SOURCE_B),
+            (&gone.node, "sip:192.0.2.70:5061;transport=tls"),
+        ] {
+            registrations::record_extension(
+                database,
+                node,
+                &aor_bindings(TLS_AOR, &[(TLS_CONTACT, Some(source), 3600)]),
+            )
+            .await
+            .expect("binding");
+        }
+        let listed = registrations::bindings_by_node(database, &tenant, "201")
+            .await
+            .expect("bindings");
+        assert_eq!(
+            listed.len(),
+            3,
+            "while all three beat, all three count: {listed:?}"
+        );
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+                &[&gone.id],
+            )
+            .await
+            .expect("node C stops beating");
+        assert_eq!(
+            registrations::bindings_by_node(database, &tenant, "201")
+                .await
+                .expect("bindings"),
+            vec![
+                registrations::NodeBinding {
+                    node: "pbx-node-b".to_owned(),
+                    aor: TLS_AOR.to_owned(),
+                    cluster_address: Some("198.51.100.3".to_owned()),
+                },
+                registrations::NodeBinding {
+                    node: "siphon-pbx".to_owned(),
+                    aor: TLS_AOR.to_owned(),
+                    cluster_address: None,
+                },
+            ]
+        );
+        assert!(
+            registrations::bindings_by_node(database, &tenant, "202")
+                .await
+                .expect("bindings")
+                .is_empty()
+        );
+        // Membership by the same rule: B is a member, C no longer is.
+        assert!(
+            instances::is_live_member(database, &remote.node)
+                .await
+                .expect("member")
+        );
+        assert!(
+            !instances::is_live_member(database, &gone.node)
+                .await
+                .expect("member")
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    /// The leg a node placed for another node's hop joins that node's call record, after its own legs and
+    /// naming the node that placed it; before the record exists nothing is written, and a retry writes the
+    /// leg once.
+    #[tokio::test]
+    async fn a_hops_leg_joins_the_calling_nodes_record_naming_the_node_that_placed_it() {
+        let (test, tenant, _) = set_up().await;
+        let database = &test.database;
+        let caller_node = instances::NodeId::parse("pbx-node-a").expect("node id");
+        let phone_node = instances::NodeId::parse("pbx-node-b").expect("node id");
+        let mut call = placed_call(&tenant, "hop-1@siphon");
+        let hop_leg = calls::LegRecord {
+            leg_id: "leg-hop".to_owned(),
+            sip_call_id: "hop-leg@example.invalid".to_owned(),
+            target: "sip:202@office.test;x-siphon-node=pbx-node-b".to_owned(),
+            aor: None,
+            extension_number: Some("202".to_owned()),
+            started_at: call.started_at,
+            ended: None,
+        };
+        let phone_leg = calls::LegRecord {
+            leg_id: "leg-phone".to_owned(),
+            sip_call_id: "phone-leg@example.invalid".to_owned(),
+            target: "sip:202@192.0.2.60:5061;transport=tls".to_owned(),
+            aor: Some("sip:202@office.test".to_owned()),
+            extension_number: Some("202".to_owned()),
+            started_at: call.started_at,
+            ended: None,
+        };
+        assert!(
+            !calls::append_hop_legs(
+                database,
+                &phone_node,
+                "hop-leg@example.invalid",
+                std::slice::from_ref(&phone_leg)
+            )
+            .await
+            .expect("append"),
+            "no record yet, so nothing to join"
+        );
+        call.legs = vec![hop_leg];
+        let id = calls::record(database, &caller_node, &call)
+            .await
+            .expect("record");
+        for _ in 0..2 {
+            assert!(
+                calls::append_hop_legs(
+                    database,
+                    &phone_node,
+                    "hop-leg@example.invalid",
+                    std::slice::from_ref(&phone_leg)
+                )
+                .await
+                .expect("append")
+            );
+        }
+        let rows = database
+            .get()
+            .await
+            .expect("connection")
+            .query(
+                "SELECT position, leg_id, node_id FROM call_legs WHERE call_id = $1::text::uuid ORDER BY position",
+                &[&id],
+            )
+            .await
+            .expect("read");
+        let legs: Vec<(i32, String, Option<String>)> = rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect();
+        assert_eq!(
+            legs,
+            vec![
+                (0, "leg-hop".to_owned(), Some("pbx-node-a".to_owned())),
+                (1, "leg-phone".to_owned(), Some("pbx-node-b".to_owned())),
+            ]
+        );
+        test.finish().await.expect("cleanup");
+    }
 }
 
 /// **A Teams subdomain label is one organisation's at most, is the operator's to set, and finds that

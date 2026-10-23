@@ -307,6 +307,8 @@ fn outcome_of(ending: Ending) -> CallOutcome {
         Ending::OrganisationDisabled => CallOutcome::OrganisationDisabled,
         Ending::EndedBeforeFlow => CallOutcome::EndedBeforeFlow,
         Ending::ContinuedSession => CallOutcome::ContinuedSession,
+        Ending::ClusterHop => CallOutcome::ClusterHop,
+        Ending::ClusterHopRefused => CallOutcome::ClusterHopRefused,
         Ending::Flow(FlowEnding::HungUp) => CallOutcome::HungUp,
         Ending::Flow(FlowEnding::CallerHungUp) => CallOutcome::CallerHungUp,
         Ending::Flow(FlowEnding::FlowError) => CallOutcome::FlowError,
