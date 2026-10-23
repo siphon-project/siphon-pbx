@@ -102,6 +102,14 @@ pub trait Directory {
     /// the rest and forgot this would answer "none", and every such call would take its unavailable port
     /// while the simulator said it reached the bot.
     fn deployment_voice_bot(&self) -> Option<&VoiceBotId>;
+    /// Whether the deployment's operator lets organisations use voice bots of their own. When it does not,
+    /// [`choose_voice_bot`] hands every voice block to [`Directory::deployment_voice_bot`], whatever bot the
+    /// block names.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::voice_bots`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer one way for every organisation, and either the simulator would
+    /// show calls reaching a bot the live call never reaches, or the reverse.
+    fn organisations_may_add_bots(&self) -> bool;
     /// Whether the organisation has this voice bot.
     fn has_voice_bot(&self, bot: &VoiceBotId) -> bool {
         self.voice_bots().contains(bot)
@@ -141,6 +149,10 @@ pub enum VoiceBotChoice {
     /// The block names no bot, the organisation has none, and the operator provides none either. The
     /// ordinary state of a deployment that does not use voice bots.
     NothingConfigured,
+    /// The operator lets organisations use only the bot it provides, and it provides none at the moment.
+    /// The setting is a column of the operator's own bot, and removing that bot is refused while the setting
+    /// is off, so a live call cannot normally see this; it is answered rather than assumed away.
+    OperatorBotRequiredButNoneProvided,
     /// The block names no bot and the organisation has several, so which one is not a question the flow
     /// answers. Carries how many there are, because that is what the author needs to be told.
     Ambiguous(usize),
@@ -164,7 +176,18 @@ pub enum VoiceBotChoice {
 /// ambiguous whatever the operator provides, because an organisation that set up two bots has said it
 /// chooses, and quietly sending the call somewhere neither of them is would be a third answer nobody chose.
 /// A block that names a bot never reaches the operator's, including when the bot it names is gone.
+///
+/// **Except when the operator says organisations may not add bots of their own.** Then every voice block
+/// resolves to the operator's bot, whatever it names and whatever bots the organisation still has stored:
+/// decided here, at call time, so nothing an organisation does or did can take its calls off the operator's
+/// bot. With that setting off and no operator bot, there is nothing the block may reach, and it says so.
 pub fn choose_voice_bot(named: Option<&VoiceBotId>, directory: &dyn Directory) -> VoiceBotChoice {
+    if !directory.organisations_may_add_bots() {
+        return match directory.deployment_voice_bot() {
+            Some(provided) => VoiceBotChoice::ProvidedByOperator(provided.clone()),
+            None => VoiceBotChoice::OperatorBotRequiredButNoneProvided,
+        };
+    }
     match named {
         Some(bot) if directory.has_voice_bot(bot) => VoiceBotChoice::This(bot.clone()),
         Some(bot) => VoiceBotChoice::Gone(bot.clone()),
@@ -206,6 +229,8 @@ pub struct StaticDirectory {
     number_plan: Option<NumberPlan>,
     voice_bots: BTreeSet<VoiceBotId>,
     deployment_voice_bot: Option<VoiceBotId>,
+    /// Inverted so the derived default is the setting's own default: organisations may add bots.
+    operator_bot_only: bool,
     teams_lines: BTreeSet<ExtensionId>,
 }
 
@@ -325,6 +350,12 @@ impl StaticDirectory {
         self
     }
 
+    /// Say whether organisations may use voice bots of their own (the default) or only the operator's.
+    pub fn with_organisations_may_add_bots(mut self, allowed: bool) -> Self {
+        self.operator_bot_only = !allowed;
+        self
+    }
+
     /// Bind an extension to a Microsoft Teams user, so ringing it rings Teams.
     pub fn with_teams_line(mut self, extension: impl Into<ExtensionId>) -> Self {
         self.teams_lines.insert(extension.into());
@@ -408,6 +439,10 @@ impl Directory for StaticDirectory {
 
     fn deployment_voice_bot(&self) -> Option<&VoiceBotId> {
         self.deployment_voice_bot.as_ref()
+    }
+
+    fn organisations_may_add_bots(&self) -> bool {
+        !self.operator_bot_only
     }
 
     fn rings_teams(&self, extension: &ExtensionId) -> bool {
@@ -599,6 +634,44 @@ mod tests {
         );
         // The operator's bot is not one of the organisation's: nothing can name it.
         assert!(!provided.has_voice_bot(&VoiceBotId::from("operator-bot")));
+    }
+
+    #[test]
+    fn with_organisation_bots_locked_every_block_resolves_to_the_operators_bot() {
+        let open = StaticDirectory::new()
+            .with_voice_bot("assistant")
+            .with_voice_bot("after-hours")
+            .with_deployment_voice_bot("operator-bot");
+        let locked = open.clone().with_organisations_may_add_bots(false);
+        let operator = VoiceBotChoice::ProvidedByOperator(VoiceBotId::from("operator-bot"));
+        // Named, named and gone, and unnamed among several: all the operator's bot.
+        for named in [Some("assistant"), Some("retired"), None] {
+            let named = named.map(VoiceBotId::from);
+            assert_eq!(
+                choose_voice_bot(named.as_ref(), &locked),
+                operator,
+                "{named:?}"
+            );
+        }
+        // The controls, on the same bots with the setting on: today's answers, none of them the operator's.
+        assert!(open.organisations_may_add_bots(), "the default is on");
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("assistant")), &open),
+            VoiceBotChoice::This(VoiceBotId::from("assistant"))
+        );
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("retired")), &open),
+            VoiceBotChoice::Gone(VoiceBotId::from("retired"))
+        );
+        assert_eq!(choose_voice_bot(None, &open), VoiceBotChoice::Ambiguous(2));
+        // Locked with no operator bot: nothing to reach, said as its own answer, never an organisation bot.
+        let nothing = StaticDirectory::new()
+            .with_voice_bot("assistant")
+            .with_organisations_may_add_bots(false);
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("assistant")), &nothing),
+            VoiceBotChoice::OperatorBotRequiredButNoneProvided
+        );
     }
 
     #[test]

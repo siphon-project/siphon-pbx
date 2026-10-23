@@ -1212,7 +1212,8 @@ export interface VoiceBotSettings {
 }
 
 /**
- * The voice bot the deployment's operator provides, as an organisation sees it: its name and nothing else.
+ * The voice bot the deployment's operator provides, as an organisation sees it: its name, and whether the
+ * organisation may use bots of its own beside it.
  *
  * Not one of the organisation's bots: it cannot be changed, removed or named in a flow. A voice block that
  * names no bot reaches it while the organisation has no bot of its own. Where it is and whether it has a
@@ -1220,6 +1221,9 @@ export interface VoiceBotSettings {
  */
 export interface ProvidedVoiceBot {
   name: string;
+  /** False: this is the only bot the organisation uses. Every voice block reaches it, whatever bot it names,
+   *  and adding a bot is refused (`organisation_bots_not_allowed`). */
+  organisations_may_add_bots: boolean;
 }
 
 /** The voice bot the deployment provides, as the operator reads it back: whether it has a secret, never
@@ -1234,6 +1238,9 @@ export interface DeploymentVoiceBot {
   /** Whether an organisation created from now on starts with an inbound flow handing every call to this
    *  bot. Organisations that already exist are never touched by it. */
   default_flow_for_new_organisations: boolean;
+  /** Whether organisations may use voice bots of their own. False makes this the only bot any organisation
+   *  uses, and removing it is refused until it is true again. */
+  organisations_may_add_bots: boolean;
   /** How much of each call its brief carries: the calling organisation's details on each call. */
   context: VoiceBotContext;
   /** What that setting sends, in the server's own words. */
@@ -1252,6 +1259,8 @@ export interface DeploymentVoiceBotSettings {
   default_flow_for_new_organisations?: boolean;
   /** Left out keeps the stored setting; `none` the first time. */
   context?: VoiceBotContext;
+  /** Left out keeps the stored value; true the first time. */
+  organisations_may_add_bots?: boolean;
 }
 
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.

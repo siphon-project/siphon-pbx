@@ -73,7 +73,7 @@ export function VoiceBotPage() {
       {removing ? (
         <Confirm
           title="Remove the voice bot?"
-          message="Its secret goes with it, and so does the setting that starts new organisations with a flow to it. A voice block that names no bot, in an organisation with no bot of its own, takes its unavailable output from then on; the flow new organisations started with then hangs up."
+          message="Its secret goes with it, and so does the setting that starts new organisations with a flow to it. While organisations may not add their own voice bot, removing it is refused. A voice block that names no bot, in an organisation with no bot of its own, takes its unavailable output from then on; the flow new organisations started with then hangs up."
           confirm="Remove"
           onConfirm={() => void remove()}
           onClose={() => setRemoving(false)}
@@ -108,6 +108,9 @@ function VoiceBotForm({
   const [startsNewOrganisations, setStartsNewOrganisations] = useState(
     stored?.default_flow_for_new_organisations ?? false,
   );
+  const [organisationsMayAddBots, setOrganisationsMayAddBots] = useState(
+    stored?.organisations_may_add_bots ?? true,
+  );
   const [context, setContext] = useState<VoiceBotContext>(stored?.context ?? "none");
   const [contexts, setContexts] = useState<VoiceBotContextDescription[] | null>(null);
   useEffect(() => {
@@ -137,6 +140,7 @@ function VoiceBotForm({
         endpoint: endpoint.trim(),
         secret: secret.trim() === "" ? null : secret.trim(),
         default_flow_for_new_organisations: startsNewOrganisations,
+        organisations_may_add_bots: organisationsMayAddBots,
         context,
       };
       const bot = await api.operator.voiceBot.set(settings);
@@ -193,6 +197,7 @@ function VoiceBotForm({
         />
       </Field>
       <NewOrganisationsSetting checked={startsNewOrganisations} onChange={setStartsNewOrganisations} />
+      <OrganisationBotsSetting checked={organisationsMayAddBots} onChange={setOrganisationsMayAddBots} />
       <ContextPicker
         served={contexts}
         value={context}
@@ -238,6 +243,28 @@ export function NewOrganisationsSetting({
     <SwitchRow
       label="New organisations start with a flow that hands every call to this bot"
       hint={NEW_ORGANISATIONS_HINT}
+      on={checked}
+      onChange={onChange}
+    />
+  );
+}
+
+/** What the setting does, in one sentence. */
+export const ORGANISATION_BOTS_HINT =
+  "When this is off, this bot is the only one any organisation uses: every voice block reaches it, whatever bot it names, and organisations cannot add their own.";
+
+/** Whether organisations may add voice bots of their own, as a switch with what it does said beside it. */
+export function OrganisationBotsSetting({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <SwitchRow
+      label="Organisations may add their own voice bot"
+      hint={ORGANISATION_BOTS_HINT}
       on={checked}
       onChange={onChange}
     />

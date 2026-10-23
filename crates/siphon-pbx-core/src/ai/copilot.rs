@@ -641,6 +641,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // The block names no bot and the organisation has several. Which one is a fact about the
         // organisation, so without the directory the model cannot choose.
         | IssueCode::AmbiguousVoiceBot
+        // The operator lets organisations use only its own bot: the operator's setting, not the flow's.
+        | IssueCode::VoiceBotReplacedByOperators
         // The organisation's own telephone numbers. A flow claims them, but which numbers it has to
         // choose from is not in the flow language, so a model that was not told them is told to claim
         // none and the administrator claims them in the editor.

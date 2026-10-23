@@ -17,6 +17,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **siphon-pbx knows the client's address behind its proxy.** `X-Forwarded-For` is believed only from a
   trusted proxy (`SIPHON_PBX_TRUSTED_PROXIES`, by default loopback and the private ranges), read from the
   right; a client reaching the HTTP port directly is its own address whatever header it sends.
+- **The operator can make its voice bot the only one organisations use.** A new setting, "Organisations may
+  add their own voice bot" (`organisations_may_add_bots`), on by default, on the console's Voice bot page, in
+  `PUT /api/v1/operator/voice-bot` and in `voice-bot.yaml`. Off, every voice block of every organisation
+  reaches the operator's bot at call time, whatever bot it names; adding a bot is refused
+  (`409 organisation_bots_not_allowed`) and existing ones are kept but unused; a flow naming one still
+  publishes, with a warning saying where its calls go. `/api/v1/provided-voice-bot` now carries the setting
+  too. Removing the operator's bot is refused while it is off. Migration 0071, expanding: an older release
+  ignores the setting.
 - **A configuration reference, `docs/configuration.md`, for every `SIPHON_PBX_*` variable**: what it does,
   its default, the compose layer that passes it, who reads it and what restarts when it changes, kept
   complete by a test.

@@ -1720,14 +1720,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, and a voice bot's wider plain-ws check. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, and whether organisations may add bots. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70,
+            67, 68, 69, 70, 71,
         ]
     );
     drop(connection);
@@ -3783,14 +3783,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, and a voice bot's wider plain-ws check, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, and whether organisations may add bots, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70,
+                69, 70, 71,
             ]
         );
     }
@@ -23239,6 +23239,7 @@ fn deployment_bot(
         secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
         default_flow_for_new_organisations: None,
         context: None,
+        organisations_may_add_bots: None,
     }
 }
 
@@ -23830,6 +23831,280 @@ async fn a_voice_bot_applied_from_a_directory_is_written_once_and_then_unchanged
             .endpoint,
         "ws://127.0.0.1:9001/stream"
     );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+// ── whether organisations may add voice bots of their own ────────────────────────────────────────────
+
+/// The operator's bot with `organisations_may_add_bots` as given (`None` keeps what is stored).
+async fn set_organisation_bots_allowed(
+    database: &siphon_pbx_core::db::Database,
+    operator: &SessionOperator,
+    key: &MasterKey,
+    allowed: Option<bool>,
+) -> siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBot {
+    siphon_pbx_core::deployment_voice_bot::set(
+        database,
+        operator,
+        Some(key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        &siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
+            organisations_may_add_bots: allowed,
+            ..deployment_bot(
+                "ws://127.0.0.1:9001/stream",
+                Some("the-operators-bot-secret"),
+            )
+        },
+    )
+    .await
+    .expect("set the operator's bot")
+}
+
+#[tokio::test]
+async fn with_organisation_bots_locked_an_organisation_cannot_add_one_and_its_flows_reach_the_operators()
+ {
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+    use siphon_pbx_flow::directory::{VoiceBotChoice, choose_voice_bot};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let add = |name: &'static str, port: u16| {
+        let administrator = &administrator;
+        let key = &key;
+        let tenant = &tenant;
+        async move {
+            voice_bots::create(
+                database,
+                Actor::User(administrator),
+                tenant,
+                Some(key),
+                false,
+                &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+                &endpoint_bot(
+                    name,
+                    &format!("ws://127.0.0.1:{port}/stream"),
+                    Some("the-organisations-secret"),
+                ),
+            )
+            .await
+        }
+    };
+
+    // Set for the first time with the setting left out: on, as every deployment was before it existed.
+    let provided = set_organisation_bots_allowed(database, &operator, &key, None).await;
+    assert!(provided.organisations_may_add_bots);
+    assert!(
+        deployment_voice_bot::provided(database)
+            .await
+            .expect("read")
+            .expect("provided")
+            .organisations_may_add_bots
+    );
+    // The positive control: with it on, the organisation adds a bot, and a block naming it reaches it.
+    let own = add("Assistant", 9002)
+        .await
+        .expect("the organisation's own bot");
+    let named = Some(siphon_pbx_flow::ids::VoiceBotId::from(own.id.as_str()));
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        choose_voice_bot(named.as_ref(), &seen),
+        VoiceBotChoice::This(named.clone().expect("named"))
+    );
+
+    // Off: the same block reaches the operator's bot, and adding another bot is refused, naming the setting.
+    let locked = set_organisation_bots_allowed(database, &operator, &key, Some(false)).await;
+    assert!(!locked.organisations_may_add_bots);
+    assert!(
+        !deployment_voice_bot::provided(database)
+            .await
+            .expect("read")
+            .expect("provided")
+            .organisations_may_add_bots
+    );
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(!siphon_pbx_flow::directory::Directory::organisations_may_add_bots(&seen));
+    assert_eq!(
+        choose_voice_bot(named.as_ref(), &seen),
+        VoiceBotChoice::ProvidedByOperator(siphon_pbx_flow::ids::VoiceBotId::from(
+            provided.id.as_str()
+        ))
+    );
+    match add("After hours", 9003).await {
+        Err(Error::OrganisationBotsNotAllowed) => {}
+        other => panic!("a bot was added while the operator allows only its own: {other:?}"),
+    }
+    let message = Error::OrganisationBotsNotAllowed.to_string();
+    assert!(
+        message.contains("organisations may add their own voice bot"),
+        "{message}"
+    );
+    // The organisation's bot stays stored, unused.
+    assert_eq!(
+        voice_bots::ids(database, &tenant).await.expect("ids"),
+        vec![own.id.clone()]
+    );
+    // A flow naming it still publishes, with the warning saying where its calls go.
+    let flow = flows::create(
+        database,
+        by,
+        &tenant,
+        "Assistant line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow,
+        1,
+        &voice_flow("Assistant line", "+15550101", Some(own.id.as_str())),
+    )
+    .await
+    .expect("save");
+    match flows::publish(database, by, &tenant, &flow, 2, &seen)
+        .await
+        .expect("publish")
+    {
+        PublishOutcome::Published { validation, .. } => assert_eq!(
+            validation
+                .with_code(siphon_pbx_flow::validate::IssueCode::VoiceBotReplacedByOperators)
+                .count(),
+            1,
+            "{:#?}",
+            validation.issues
+        ),
+        other => panic!("a flow naming the organisation's bot was refused: {other:?}"),
+    }
+    // Removing the operator's bot is refused while it is the only one allowed: the setting would go with it.
+    match deployment_voice_bot::delete(database, &operator).await {
+        Err(Error::Conflict(message)) => assert!(
+            message.contains("organisations may add their own voice bot"),
+            "{message}"
+        ),
+        other => {
+            panic!("the operator's bot was removed while it is the only one allowed: {other:?}")
+        }
+    }
+    // Recorded once, as its own entry.
+    let entries = audit_entries(database).await;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.action == "deployment_voice_bot.organisations_may_add_bots")
+            .map(|entry| entry.subject.as_str())
+            .collect::<Vec<_>>(),
+        vec!["off"]
+    );
+    // A change that leaves it out keeps it off.
+    assert!(
+        !set_organisation_bots_allowed(database, &operator, &key, None)
+            .await
+            .organisations_may_add_bots
+    );
+
+    // On again: today's behaviour back, the add accepted and the removal allowed.
+    set_organisation_bots_allowed(database, &operator, &key, Some(true)).await;
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        choose_voice_bot(named.as_ref(), &seen),
+        VoiceBotChoice::This(named.clone().expect("named"))
+    );
+    add("After hours", 9003)
+        .await
+        .expect("a second bot, with the setting on again");
+    deployment_voice_bot::delete(database, &operator)
+        .await
+        .expect("removed, with the setting on");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn organisations_may_add_bots_applied_from_a_directory_is_checked_written_and_then_unchanged()
+{
+    use siphon_pbx_core::deployment_voice_bot;
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+
+    let (test, _tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = operators::by_email(database, "operator@example.com")
+        .await
+        .expect("lookup")
+        .expect("the operator");
+    let key = MasterKey::new([0x5a; 32]);
+    let directory = voice_bot_directory(
+        "organisation-bots",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let prepare = || {
+        voice_bot_apply::prepare(
+            &directory,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        )
+        .expect("prepared")
+    };
+    // The control: without the key, the bot is set and the setting is on.
+    voice_bot_apply::apply(database, &operator, Some(&key), &prepare(), Mode::Write)
+        .await
+        .expect("applied");
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .organisations_may_add_bots
+    );
+    let yaml = directory.join(voice_bot_apply::VOICE_BOT_FILE);
+    std::fs::write(
+        &yaml,
+        "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\norganisations_may_add_bots: false\n",
+    )
+    .expect("voice-bot.yaml");
+    // --check names the change and writes nothing.
+    let checked = voice_bot_apply::apply(database, &operator, Some(&key), &prepare(), Mode::Check)
+        .await
+        .expect("checked");
+    assert_eq!(checked.changed, ["organisations_may_add_bots"]);
+    assert!(!checked.written);
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .organisations_may_add_bots
+    );
+    // Written, it reads back off, exactly as the console's save would leave it.
+    let written = voice_bot_apply::apply(database, &operator, Some(&key), &prepare(), Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(written.changed, ["organisations_may_add_bots"]);
+    assert!(written.written);
+    assert!(
+        !deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .organisations_may_add_bots
+    );
+    // And again: unchanged.
+    let again = voice_bot_apply::apply(database, &operator, Some(&key), &prepare(), Mode::Write)
+        .await
+        .expect("applied");
+    assert!(again.changed.is_empty(), "{:?}", again.changed);
     let _ = std::fs::remove_dir_all(&directory);
     test.finish().await.expect("cleanup");
 }

@@ -5623,6 +5623,117 @@ fn an_organisation_with_a_bot_of_its_own_keeps_reaching_it_whatever_the_operator
     );
 }
 
+/// A conversation block naming `bot`, every port to its own hang-up.
+fn voice_bot_flow_naming(bot: Option<&str>) -> Arc<Flow> {
+    let mut build = Build::new();
+    build.node("bot", voice_bot_of(bot, 300));
+    build.wire("in", port::NEXT, "bot");
+    build.finish_as_stored()
+}
+
+#[test]
+fn with_organisation_bots_locked_a_call_reaches_the_operators_bot_whatever_the_block_names() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    // The organisation has two bots of its own, and the blocks name one, a gone one, and none.
+    let open = directory().with_deployment_voice_bot(OPERATOR_BOT);
+    let locked = open.clone().with_organisations_may_add_bots(false);
+    for named in [Some(ASSISTANT), Some(AFTER_HOURS), Some("retired"), None] {
+        let simulation = run_with(voice_bot_flow_naming(named), &locked, &scenario);
+        assert_eq!(
+            started_bot(&simulation),
+            VoiceBotId::from(OPERATOR_BOT),
+            "a block naming {named:?}"
+        );
+        assert_eq!(ended_at_node(&simulation), "end:bot:completed", "{named:?}");
+    }
+    // The positive control, the same flows on the same bots with the setting on: today's behaviour.
+    assert_eq!(
+        started_bot(&run_with(
+            voice_bot_flow_naming(Some(ASSISTANT)),
+            &open,
+            &scenario
+        )),
+        VoiceBotId::from(ASSISTANT)
+    );
+    assert_eq!(
+        started_bot(&run_with(
+            voice_bot_flow_naming(Some(AFTER_HOURS)),
+            &open,
+            &scenario
+        )),
+        VoiceBotId::from(AFTER_HOURS)
+    );
+}
+
+#[test]
+fn with_organisation_bots_locked_and_no_operator_bot_the_block_takes_its_unavailable_port_at_once()
+{
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    let locked = directory().with_organisations_may_add_bots(false);
+    let simulation = run_with(voice_bot_flow_naming(Some(ASSISTANT)), &locked, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 0);
+    assert!(
+        left_by(&simulation, port::UNAVAILABLE).contains("only the voice bot it provides"),
+        "{}",
+        left_by(&simulation, port::UNAVAILABLE)
+    );
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::StartVoiceBot { .. })),
+        "the organisation's own bot was reached while the operator allows only its own"
+    );
+    // The control: the same flow with the setting on reaches the bot it names.
+    assert_eq!(
+        started_bot(&run_with(
+            voice_bot_flow_naming(Some(ASSISTANT)),
+            &directory(),
+            &scenario
+        )),
+        VoiceBotId::from(ASSISTANT)
+    );
+}
+
+#[test]
+fn with_organisation_bots_locked_a_block_naming_one_publishes_with_a_warning_saying_where_calls_go()
+{
+    let locked = directory()
+        .with_deployment_voice_bot(OPERATOR_BOT)
+        .with_organisations_may_add_bots(false);
+    let validation = validate(&voice_bot_flow_naming(Some(ASSISTANT)), &locked);
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    assert_eq!(
+        validation
+            .with_code(IssueCode::VoiceBotReplacedByOperators)
+            .count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+    // A gone name and an unnamed block among several are no longer refused: the call reaches the operator's.
+    for named in [Some("retired"), None] {
+        let checked = validate(&voice_bot_flow_naming(named), &locked);
+        assert!(checked.is_publishable(), "{named:?}: {:#?}", checked.issues);
+    }
+    // The control: the same flow with the setting on publishes with nothing said.
+    let open = directory().with_deployment_voice_bot(OPERATOR_BOT);
+    assert!(
+        validate(&voice_bot_flow_naming(Some(ASSISTANT)), &open)
+            .issues
+            .is_empty()
+    );
+    // And with no operator bot, the warning says the block cannot run.
+    let nothing = validate(
+        &voice_bot_flow_naming(Some(ASSISTANT)),
+        &directory().with_organisations_may_add_bots(false),
+    );
+    assert_eq!(nothing.with_code(IssueCode::NoVoiceBot).count(), 1);
+}
+
 #[test]
 fn a_block_hands_the_call_to_the_bot_it_names_and_not_to_the_other_one() {
     // Routing by name, proved by asking for each of two bots in turn against the same directory. With

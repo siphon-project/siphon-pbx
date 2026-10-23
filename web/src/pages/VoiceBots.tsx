@@ -135,6 +135,9 @@ export function VoiceBots() {
   };
 
   const loaded = bots !== null;
+  // The operator may let organisations use only the bot it provides. Then nothing here can be added, and the
+  // server refuses it anyway (`organisation_bots_not_allowed`): the buttons are hidden rather than offered.
+  const operatorOnly = onlyTheOperatorsBot(provided);
 
   return (
     <>
@@ -142,6 +145,7 @@ export function VoiceBots() {
         title="Voice bots"
         note={loaded ? `${bots.length} ${bots.length === 1 ? "bot" : "bots"}` : undefined}
         actions={
+          operatorOnly ? undefined : (
           <>
             {hosting?.runs_bots ? (
               <button
@@ -164,6 +168,7 @@ export function VoiceBots() {
               {hosting?.runs_bots ? "Add a bot" : "Add a bot"}
             </button>
           </>
+          )
         }
       />
       <div className="page stack">
@@ -205,6 +210,17 @@ export function VoiceBots() {
             ) : null}
           </span>
         </div>
+
+        {operatorOnly ? (
+          <div className="notice info">
+            <Icon name="bot" />
+            <span>
+              Your provider chose the bot below as the only voice bot organisations use. Every voice block
+              hands its callers to it, whatever bot the block names, and no bot can be added here.
+              {bots && bots.length > 0 ? " The bots listed further down are kept but not used." : null}
+            </span>
+          </div>
+        ) : null}
 
         {provided ? <ProvidedBot provided={provided} ownBots={bots?.length ?? 0} /> : null}
 
@@ -329,6 +345,11 @@ export function VoiceBots() {
   );
 }
 
+/** Whether the operator lets this organisation use only the bot it provides, so nothing can be added here. */
+export function onlyTheOperatorsBot(provided: ProvidedVoiceBot | null): boolean {
+  return provided !== null && !provided.organisations_may_add_bots;
+}
+
 /**
  * The bot the operator provides, read-only: its name, and whether a block naming no bot reaches it here.
  * Where it is, and how it proves itself, are the operator's, so neither is shown.
@@ -352,9 +373,11 @@ export function ProvidedBot({ provided, ownBots }: { provided: ProvidedVoiceBot;
               </span>
             </td>
             <td style={{ fontSize: 12 }}>
-              {ownBots === 0
-                ? "A voice block that names no bot, while this organisation has no bot of its own."
-                : "Nothing here at present: a voice block that names no bot goes to this organisation's own bots first."}
+              {!provided.organisations_may_add_bots
+                ? "Every voice block of this organisation: the provider chose it as the only bot."
+                : ownBots === 0
+                  ? "A voice block that names no bot, while this organisation has no bot of its own."
+                  : "Nothing here at present: a voice block that names no bot goes to this organisation's own bots first."}
             </td>
           </tr>
         </tbody>

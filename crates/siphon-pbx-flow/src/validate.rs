@@ -111,6 +111,9 @@ pub enum IssueCode {
     NoVoiceBot,
     UnknownVoiceBot,
     AmbiguousVoiceBot,
+    /// The block names one of the organisation's bots, and the operator lets organisations use only the bot
+    /// it provides, so a call reaching the block goes to the operator's bot instead. A warning, not an error.
+    VoiceBotReplacedByOperators,
     BotUnderATranscript,
     QueuePositionIsNotSpoken,
     BotUnderARecording,
@@ -1163,9 +1166,34 @@ fn check_voice_bot(
     validation: &mut Validation,
 ) {
     match choose_voice_bot(named, directory) {
+        // The operator lets organisations use only its own bot, and this block names one of the
+        // organisation's. **Allowed, with a warning, rather than refused.** The call resolves to the
+        // operator's bot whatever the block names (`choose_voice_bot` decides that at call time), so refusing
+        // would protect nothing: it would only stop an organisation publishing an unrelated change to a flow
+        // drawn before the setting was turned off, and would make the setting break flows instead of steering
+        // their calls. The warning says where the call really goes, so nobody is misled by the name on the
+        // block.
+        VoiceBotChoice::ProvidedByOperator(_)
+            if named.is_some() && !directory.organisations_may_add_bots() =>
+        {
+            validation.warning(
+                IssueCode::VoiceBotReplacedByOperators,
+                Some(node),
+                "the operator lets organisations use only the voice bot it provides, so a call reaching \
+                 this block goes to that bot, not to the one the block names"
+                    .to_owned(),
+            )
+        }
         // The operator's bot is a bot like any other to a call, so a block that reaches it is publishable and
         // owes the author no note: it works.
         VoiceBotChoice::This(_) | VoiceBotChoice::ProvidedByOperator(_) => {}
+        VoiceBotChoice::OperatorBotRequiredButNoneProvided => validation.warning(
+            IssueCode::NoVoiceBot,
+            Some(node),
+            "the operator lets organisations use only the voice bot it provides, and it provides none at \
+             the moment, so a call reaching this block takes its unavailable port"
+                .to_owned(),
+        ),
         VoiceBotChoice::NothingConfigured => validation.warning(
             IssueCode::NoVoiceBot,
             Some(node),

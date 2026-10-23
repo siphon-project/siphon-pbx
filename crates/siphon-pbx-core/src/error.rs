@@ -42,6 +42,12 @@ pub enum Error {
         "what a voice bot is told about the organisation's calls is the organisation's to decide, so only its own administrator can change it"
     )]
     DisclosureInAView,
+    /// An organisation tried to add a voice bot of its own while the deployment's operator lets
+    /// organisations use only the bot it provides.
+    #[error(
+        "the operator lets organisations use only the voice bot it provides (the operator setting \u{201c}organisations may add their own voice bot\u{201d} is off), so this organisation cannot add one"
+    )]
+    OrganisationBotsNotAllowed,
 }
 
 /// A core result.

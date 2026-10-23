@@ -196,10 +196,13 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The bot the operator provides, as this organisation sees it: its name, or `null` while none is set.
+/// The bot the operator provides, as this organisation sees it: its name and whether the organisation may
+/// use bots of its own beside it, or `null` while none is set (and then it may).
 ///
-/// A voice block naming no bot reaches it while the organisation has no bot of its own. Nothing about where
-/// it is or how it authenticates: that is the operator's, and the same for every organisation.
+/// A voice block naming no bot reaches it while the organisation has no bot of its own; with
+/// `organisations_may_add_bots` false, every voice block reaches it and adding a bot is refused
+/// (`organisation_bots_not_allowed`). Nothing about where it is or how it authenticates: that is the
+/// operator's, and the same for every organisation.
 pub async fn provided(
     State(state): State<AppState>,
     _acting: Acting,
@@ -250,7 +253,8 @@ pub async fn operator_set(
 }
 
 /// Remove the voice bot the deployment provides. A voice block that reached it takes its unavailable port
-/// from then on, as it did before it was set.
+/// from then on, as it did before it was set. Refused (409) while organisations may not add bots of their
+/// own, since that setting is the bot's and would go with it.
 pub async fn operator_delete(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,

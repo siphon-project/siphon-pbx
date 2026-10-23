@@ -1307,6 +1307,9 @@ pub async fn ids(database: &Database, tenant: &TenantId) -> Result<Vec<VoiceBotI
 
 /// Add a bot. A secret needs the master key to seal it under.
 ///
+/// **Refused while the operator lets organisations use only the bot it provides**
+/// ([`Error::OrganisationBotsNotAllowed`]).
+///
 /// **Refused while a live flow version leaves a voice block unnamed and this would be the second bot.**
 /// Such a version resolves to the organisation's bot only while there is exactly one, so adding a second
 /// would take every call reaching that block to the block's unavailable port, with nothing having said so.
@@ -1344,6 +1347,9 @@ pub async fn create(
             &[&tenant.as_str()],
         )
         .await?;
+    // The operator may let organisations use only the bot it provides. Checked inside the transaction, and
+    // held, so the setting cannot be turned off between this answer and the bot being committed.
+    crate::deployment_voice_bot::refuse_unless_organisations_may_add_bots(&transaction).await?;
     let existing: i64 = transaction
         .query_one(
             "SELECT count(*) FROM voice_bots WHERE tenant_id = $1::text::uuid",

@@ -206,6 +206,12 @@ impl From<Error> for ApiError {
             // organisation is kept from: the console shows it the same way.
             Error::HoldsASecret(_) => Refused::ASecret.into(),
             Error::DisclosureInAView => Refused::Disclosure.into(),
+            // The operator's decision, not the request's: its own code, so the console can say who decides.
+            error @ Error::OrganisationBotsNotAllowed => Self::new(
+                StatusCode::CONFLICT,
+                "organisation_bots_not_allowed",
+                error.to_string(),
+            ),
             // How this siphon-pbx is set up, not the request: said as it is, since only whoever runs it
             // can fix it.
             error @ Error::MasterKeyMissing => {

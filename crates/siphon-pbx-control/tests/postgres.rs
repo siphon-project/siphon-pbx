@@ -3194,6 +3194,7 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
             )),
             default_flow_for_new_organisations: None,
             context: Some(BotContext::Full),
+            organisations_may_add_bots: None,
         },
     )
     .await
@@ -3237,6 +3238,192 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
         .await
         .expect("the organisation's half");
     assert_eq!(sources.trunk, None);
+    test.finish().await.expect("cleanup");
+}
+
+/// **The live path's half of the operator's lock.** An organisation's published flow names one of its own
+/// bots. A carrier's call to its number is resolved exactly as a live call is (the resolver reads the flow
+/// and the directory from Postgres) and run on the one executor: with organisations allowed their own bots
+/// the call is handed to that bot, and with the operator's setting off the same call, on the same published
+/// version, is handed to the operator's bot instead. Nothing about the flow changed between the two.
+#[tokio::test]
+async fn with_organisation_bots_locked_a_live_call_to_a_flow_naming_its_own_bot_reaches_the_operators()
+ {
+    use siphon_pbx_core::deployment_voice_bot::{self, DeploymentVoiceBotSettings};
+    use siphon_pbx_core::voice_bots::{self, BotSecret, PrivateNetworks, VoiceBotSettings};
+    use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command};
+
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let by = Actor::Operator(&operator);
+    let key = MasterKey::new([0x5a; 32]);
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["198.51.100.0/24"],
+    )
+    .await;
+    let own = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        false,
+        &PrivateNetworks::none(),
+        &VoiceBotSettings {
+            name: "Assistant".to_owned(),
+            kind: None,
+            endpoint: Some("ws://127.0.0.1:9002/stream".to_owned()),
+            secret: None,
+            language_model: None,
+            speech_to_text: None,
+            local_speech_to_text: None,
+            voice: None,
+            local_voice: None,
+            context: None,
+        },
+    )
+    .await
+    .expect("the organisation's own bot");
+    let flow_id = flows::create(
+        database,
+        by,
+        &tenant,
+        "Assistant line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    let flow = Flow {
+        name: "Assistant line".to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(Inbound {
+                    numbers: vec!["+15550101".to_owned()],
+                    ..Inbound::default()
+                }),
+            },
+            Node {
+                id: NodeId::from("bot"),
+                position: Position::default(),
+                label: None,
+                block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                    bot: Some(siphon_pbx_flow::ids::VoiceBotId::from(own.id.as_str())),
+                    instructions: "Answer questions about opening hours.".to_owned(),
+                    max_secs: 120,
+                }),
+            },
+            Node {
+                id: NodeId::from("bye"),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            },
+        ],
+        edges: [
+            ("inbound", port::NEXT, "bot"),
+            ("bot", port::COMPLETED, "bye"),
+            ("bot", port::UNAVAILABLE, "bye"),
+        ]
+        .into_iter()
+        .map(|(from, port, to)| Edge {
+            from: NodeId::from(from),
+            port: port.into(),
+            to: NodeId::from(to),
+        })
+        .collect(),
+    };
+    flows::save_draft(database, &tenant, &flow_id, 1, &flow)
+        .await
+        .expect("save");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(matches!(
+        flows::publish(database, by, &tenant, &flow_id, 2, &seen)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published { .. }
+    ));
+    let set_operator_bot = |allowed: Option<bool>| {
+        let key = &key;
+        let operator = &operator;
+        async move {
+            deployment_voice_bot::set(
+                database,
+                operator,
+                Some(key),
+                &PrivateNetworks::none(),
+                &DeploymentVoiceBotSettings {
+                    name: "Receptionist".to_owned(),
+                    endpoint: "ws://127.0.0.1:9001/stream".to_owned(),
+                    secret: Some(BotSecret::new("the-operators-bot-secret")),
+                    default_flow_for_new_organisations: None,
+                    context: None,
+                    organisations_may_add_bots: allowed,
+                },
+            )
+            .await
+            .expect("the operator's bot")
+        }
+    };
+    let resolver = resolver_for(database);
+    // The bot a carrier's call to the number is handed to, resolved and run as a live call is.
+    let reached = || async {
+        let resolution = resolver
+            .resolve(
+                "+15550101",
+                None,
+                arriving_from("sip:198.51.100.7:5060;transport=udp"),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve");
+        let Resolution::Live {
+            flow, directory, ..
+        } = resolution
+        else {
+            panic!("expected the published flow, got {resolution:?}");
+        };
+        let (_executor, commands) = CallExecutor::start(
+            flow,
+            CallInfo {
+                caller_number: "+15550142".to_owned(),
+                caller_name: String::new(),
+                dialled_number: "+15550101".to_owned(),
+            },
+            now(),
+            directory.as_ref(),
+        );
+        commands
+            .into_iter()
+            .find_map(|command| match command {
+                Command::StartVoiceBot { bot, .. } => Some(bot.as_str().to_owned()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no bot was started"))
+    };
+
+    // The positive control: the operator's bot is set and organisations may have their own, so the block's
+    // own bot takes the call.
+    let provided = set_operator_bot(None).await;
+    assert_eq!(reached().await, own.id.as_str());
+    // Off: the same published version, the same call, now the operator's bot.
+    set_operator_bot(Some(false)).await;
+    assert_eq!(reached().await, provided.id.as_str());
+    // On again: back to the organisation's own.
+    set_operator_bot(Some(true)).await;
+    assert_eq!(reached().await, own.id.as_str());
     test.finish().await.expect("cleanup");
 }
 

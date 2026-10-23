@@ -2402,6 +2402,19 @@ impl CallExecutor {
                 );
                 return;
             }
+            VoiceBotChoice::OperatorBotRequiredButNoneProvided => {
+                self.exit(
+                    &node,
+                    port::UNAVAILABLE,
+                    "the operator lets organisations use only the voice bot it provides, and it provides \
+                     none"
+                        .to_owned(),
+                    now,
+                    directory,
+                    out,
+                );
+                return;
+            }
             VoiceBotChoice::Gone(bot) => {
                 self.exit(
                     &node,

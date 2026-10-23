@@ -649,6 +649,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0070_voice_bot_private_networks.sql"),
     },
+    // Expanding: a defaulted column on the operator's bot, which an older release neither selects nor writes.
+    // Such a release does not enforce it: organisations add and use their own bots, as they always did. It
+    // carries 67 from the contracting migration 67.
+    Migration {
+        version: 71,
+        name: "organisations may add bots",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0071_organisations_may_add_bots.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

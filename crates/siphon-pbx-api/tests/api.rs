@@ -18742,7 +18742,10 @@ async fn the_operator_sets_the_deployment_voice_bot_and_an_organisation_sees_its
     let seen = office.get("/api/v1/provided-voice-bot").await;
     assert_eq!(seen.status, StatusCode::OK, "{}", seen.body);
     assert_eq!(seen.cache_control.as_deref(), Some("no-store"));
-    assert_eq!(seen.body, json!({ "name": "Receptionist" }));
+    assert_eq!(
+        seen.body,
+        json!({ "name": "Receptionist", "organisations_may_add_bots": true })
+    );
     let own = office.get("/api/v1/voice-bots").await;
     assert_eq!(own.body, json!([]));
 
@@ -18790,7 +18793,7 @@ async fn the_operator_sets_the_deployment_voice_bot_and_an_organisation_sees_its
     assert_eq!(moved.body["id"], stored.body["id"]);
     assert_eq!(
         office.get("/api/v1/provided-voice-bot").await.body,
-        json!({ "name": "Front desk" })
+        json!({ "name": "Front desk", "organisations_may_add_bots": true })
     );
 
     assert_eq!(
@@ -18809,6 +18812,111 @@ async fn the_operator_sets_the_deployment_voice_bot_and_an_organisation_sees_its
     assert!(audit.contains("deployment_voice_bot.set"), "{audit}");
     assert!(audit.contains("deployment_voice_bot.removed"), "{audit}");
     assert!(!audit.contains(secret));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn with_organisation_bots_locked_an_organisation_is_refused_a_bot_of_its_own_and_told_who_decides()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let add = |name: &str| json!({ "name": name, "endpoint": format!("wss://{}.example.com/calls", name.to_lowercase()) });
+
+    let stored = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream", "secret": "the-operators-bot-secret" }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["organisations_may_add_bots"], true);
+    // The positive control: with the setting on, the organisation adds a bot.
+    let first = office
+        .json("POST", "/api/v1/voice-bots", add("Assistant"))
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+
+    // Off, by the operator's session: the same request is refused with its own code naming the setting.
+    let locked = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream", "organisations_may_add_bots": false }),
+        )
+        .await;
+    assert_eq!(locked.status, StatusCode::OK, "{}", locked.body);
+    assert_eq!(locked.body["organisations_may_add_bots"], false);
+    let seen = office.get("/api/v1/provided-voice-bot").await;
+    assert_eq!(
+        seen.body,
+        json!({ "name": "Receptionist", "organisations_may_add_bots": false })
+    );
+    let refused = office
+        .json("POST", "/api/v1/voice-bots", add("Second"))
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(
+        refused.body["error"]["code"],
+        "organisation_bots_not_allowed"
+    );
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("organisations may add their own voice bot"),
+        "{}",
+        refused.body
+    );
+    // The organisation's bot stays stored.
+    assert_eq!(
+        office
+            .get("/api/v1/voice-bots")
+            .await
+            .body
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    // Removing the operator's bot is refused while it is the only one allowed.
+    assert_eq!(
+        operator.delete("/api/v1/operator/voice-bot").await.status,
+        StatusCode::CONFLICT
+    );
+
+    // On again, by an operator token with voice-bot:write: the same path, the same result as the session.
+    let (token, _) = operator_token(&mut operator, "Provisioning", &["voice-bot:write"]).await;
+    let unlocked = operator
+        .as_a_program(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            &token,
+            Some(json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream", "organisations_may_add_bots": true })),
+        )
+        .await;
+    assert_eq!(unlocked.status, StatusCode::OK, "{}", unlocked.body);
+    assert_eq!(unlocked.body["organisations_may_add_bots"], true);
+    let second = office
+        .json("POST", "/api/v1/voice-bots", add("Second"))
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    // And off again by the token, so both ways are proven on it.
+    let relocked = operator
+        .as_a_program(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            &token,
+            Some(json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream", "organisations_may_add_bots": false })),
+        )
+        .await;
+    assert_eq!(relocked.status, StatusCode::OK, "{}", relocked.body);
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/voice-bots", add("Third"))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
     test.finish().await.expect("cleanup");
 }
 

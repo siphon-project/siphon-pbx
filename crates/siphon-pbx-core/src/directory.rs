@@ -143,9 +143,13 @@ pub async fn load(
     // The operator's bot, beside the organisation's rather than among them: the flow crate decides when a
     // block reaches it, and one snapshot carrying both is what keeps the validator, the simulator and a live
     // call giving the same answer.
-    if let Some(bot) = deployment_voice_bot::id(database).await? {
+    // And whether organisations may use bots of their own at all, read with it: off, every voice block
+    // resolves to the operator's bot whatever it names.
+    let provided = deployment_voice_bot::for_directory(database).await?;
+    if let Some(bot) = provided.id {
         directory = directory.with_deployment_voice_bot(bot.as_str());
     }
+    directory = directory.with_organisations_may_add_bots(provided.organisations_may_add_bots);
     // Which extensions ring a Microsoft Teams user. Read whether or not this deployment is a Teams SBC: a
     // binding says where the extension rings, and a deployment that stopped being an SBC leaves those
     // extensions unreachable rather than quietly ringing a phone nobody set up for them.

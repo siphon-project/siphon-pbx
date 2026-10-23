@@ -9,6 +9,7 @@
 //! endpoint: wss://bot.example.com/stream
 //! secret_file: secret
 //! context: organisation    # optional: none, organisation or full
+//! organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
 //! ```
 //!
 //! **The secret is never a value in the YAML and never an argument.** A YAML file is templated, diffed and
@@ -16,7 +17,9 @@
 //! own can be written by a secret store with a mode only root reads, and is read here and sealed under the
 //! master key without ever being printed.
 //!
-//! Every key is required but two: the file describes the whole bot. The exceptions are
+//! Every key is required but three: the file describes the whole bot. The exceptions are
+//! `organisations_may_add_bots: true|false`, whether organisations may use voice bots of their own (left out
+//! keeps the stored value, on for a bot set for the first time), and
 //! `default_flow_for_new_organisations: true|false`, whether an organisation created from then on starts with
 //! an inbound flow handing every call to the bot, and `context: none|organisation|full`, how much of each call
 //! the bot's brief carries. Either left out keeps the stored value (off, and `none`, for a bot set for the
@@ -54,6 +57,8 @@ pub const MAX_SECRET_FILE_BYTES: usize = 4 * 1024;
 const DIRECTORY: &str = "voice-bot directory";
 /// The optional key saying whether a new organisation starts with a flow to the bot, as `changed` names it.
 const DEFAULT_FLOW_KEY: &str = "default_flow_for_new_organisations";
+/// The optional key saying whether organisations may use bots of their own, as `changed` names it.
+const ORGANISATION_BOTS_KEY: &str = "organisations_may_add_bots";
 
 /// `voice-bot.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -71,6 +76,10 @@ pub struct VoiceBotFile {
     /// How much of each call the bot's brief carries. Left out keeps the stored setting.
     #[serde(default)]
     pub context: Option<BotContext>,
+    /// Whether organisations may use voice bots of their own. False makes this the only bot any organisation
+    /// uses. Left out keeps the stored value, which is true for a bot set for the first time.
+    #[serde(default)]
+    pub organisations_may_add_bots: Option<bool>,
 }
 
 /// Why the bot was not applied. Whatever the reason, nothing was written.
@@ -216,6 +225,7 @@ pub fn prepare(
         secret,
         default_flow_for_new_organisations: file.default_flow_for_new_organisations,
         context: file.context,
+        organisations_may_add_bots: file.organisations_may_add_bots,
     };
     match deployment_voice_bot::check_each(&settings, private_networks) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
@@ -237,7 +247,7 @@ pub fn prepare(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations`,
-    /// `context` — in that order; the first three always when no bot was set, none when the bot already was
+    /// `context`, `organisations_may_add_bots` — in that order; the first three always when no bot was set, none when the bot already was
     /// what the directory describes. The last two only when the file names them and they move the stored
     /// value (off, and `none`, for a bot not yet set).
     pub changed: Vec<&'static str>,
@@ -286,6 +296,13 @@ pub async fn apply(
     let context_differs = wanted
         .context
         .is_some_and(|wanted| wanted != stored_context);
+    // And whether organisations may add bots, which for a bot not yet set is on.
+    let allowed_before = current
+        .as_ref()
+        .is_none_or(|current| current.organisations_may_add_bots);
+    let allowed_differs = wanted
+        .organisations_may_add_bots
+        .is_some_and(|wanted| wanted != allowed_before);
     let changed: Vec<&'static str> = match &current {
         None => [
             ("name", true),
@@ -293,6 +310,7 @@ pub async fn apply(
             ("secret", true),
             (DEFAULT_FLOW_KEY, flow_differs),
             ("context", context_differs),
+            (ORGANISATION_BOTS_KEY, allowed_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -304,6 +322,7 @@ pub async fn apply(
             ("secret", secret_differs),
             (DEFAULT_FLOW_KEY, flow_differs),
             ("context", context_differs),
+            (ORGANISATION_BOTS_KEY, allowed_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -378,6 +397,28 @@ mod tests {
         assert_eq!(file.endpoint, "wss://bot.example.com/stream");
         assert_eq!(file.secret_file, "secret");
         assert_eq!(file.context, Some(BotContext::Organisation));
+    }
+
+    #[test]
+    fn organisations_may_add_bots_is_optional_and_read_when_written() {
+        let base =
+            "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\n";
+        assert_eq!(
+            parse(base).expect("without it").organisations_may_add_bots,
+            None
+        );
+        assert_eq!(
+            parse(&format!("{base}organisations_may_add_bots: false\n"))
+                .expect("off")
+                .organisations_may_add_bots,
+            Some(false)
+        );
+        assert_eq!(
+            parse(&format!("{base}organisations_may_add_bots: true\n"))
+                .expect("on")
+                .organisations_may_add_bots,
+            Some(true)
+        );
     }
 
     #[test]
@@ -565,6 +606,7 @@ mod tests {
                     secret: Some(BotSecret::new("a-long-enough-secret-for-the-bot")),
                     default_flow_for_new_organisations: None,
                     context: None,
+                    organisations_may_add_bots: None,
                 },
                 private_networks,
             );

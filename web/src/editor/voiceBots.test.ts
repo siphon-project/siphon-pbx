@@ -43,7 +43,7 @@ function directoryWith(bots: VoiceBot[], provided: string | null = null): Direct
     queues: [],
     trunks: [],
     voiceBots: bots,
-    providedVoiceBot: provided === null ? [] : [{ name: provided }],
+    providedVoiceBot: provided === null ? [] : [{ name: provided, organisations_may_add_bots: true }],
   };
 }
 

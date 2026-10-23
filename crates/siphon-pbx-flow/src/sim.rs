@@ -1075,6 +1075,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.deployment_voice_bot()
     }
 
+    fn organisations_may_add_bots(&self) -> bool {
+        self.inner.organisations_may_add_bots()
+    }
+
     fn rings_teams(&self, extension: &ExtensionId) -> bool {
         self.inner.rings_teams(extension)
     }

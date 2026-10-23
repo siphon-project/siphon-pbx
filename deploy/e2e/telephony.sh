@@ -112,7 +112,11 @@
 #                                      new one starts with one published flow on its catch-all, and a call
 #                                      from its only trunk's address, for a number nobody claims, reaches
 #                                      the operator's bot and is heard
-#   a brief read without the          404 with nothing in it, the same answer an unknown session gets:
+#   organisations kept to the         200 through the operator's bot: `voice-bot apply` turns
+#     operator's bot                   `organisations_may_add_bots` off, a second bot is refused 409, and
+#                                      the call the organisation's own bot would have taken reaches the
+#                                      operator's stub instead
+#   a brief read without the         404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
 #   a SUBSCRIBE for its own mailbox  the counts of the mailbox its extension owns, then a fresh NOTIFY
@@ -2227,7 +2231,8 @@ applied="$(compose --profile voice-bot run --rm --no-deps -T voice-bot-apply 2>>
   fail "voice-bot apply wrote an unchanged bot again: $applied"
 unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
 # The organisation sees the name and nothing else, and its own list of bots is still empty.
-api_call GET /provided-voice-bot | jq -e '. == {name: "Operator receptionist"}' >/dev/null ||
+api_call GET /provided-voice-bot |
+  jq -e '. == {name: "Operator receptionist", organisations_may_add_bots: true}' >/dev/null ||
   fail "the organisation does not see the operator's bot by name alone: $(api_call GET /provided-voice-bot)"
 api_call GET /voice-bots | jq -e 'length == 0' >/dev/null ||
   fail "the operator's bot appeared among the organisation's own: $(api_call GET /voice-bots)"
@@ -2446,6 +2451,86 @@ api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -e 'length == 0' >/
 printf '   (a new organisation with only a trunk: its catch-all reached the operator'"'"'s bot, which heard %s frames)\n' \
   "$(jq -r '.[0].audio_frames_in' <"$work/bot-fresh.json")"
 fresh_call DELETE "/trunks/$fresh_trunk" >/dev/null || fail "the new organisation's trunk could not be removed"
+
+step "with organisations kept to the operator's bot, a call to a block its own bot would take reaches the operator's"
+# The first organisation adds a bot of its own while it may, so its unnamed voice block (the step above's
+# flow) now resolves to that bot. Then the operator turns "organisations may add their own voice bot" off with
+# the YAML key, and the same call on the same published version reaches the operator's stub instead. Adding a
+# second bot is refused with its own code. Everything is put back at the end: the setting on, the bot gone,
+# so the second-bot step below starts from an organisation with none.
+# Its address is the second stub port, where nothing listens during this step: had the call been handed to
+# it, the dial would have reached nothing and the block would have left by unavailable.
+own_bot="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$stack_address:$SECOND_BOT_PORT/stream" \
+  '{name: "Office own bot", endpoint: $endpoint}')" | jq -r .id)"
+[ -n "$own_bot" ] && [ "$own_bot" != null ] || fail "the organisation could not add a bot while it may"
+printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\norganisations_may_add_bots: false\n' \
+  "$stack_address" "$BOT_PORT" >"$voice_bot_dir/voice-bot.yaml"
+export SIPHON_PBX_VOICE_BOT_DIR="$voice_bot_dir" SIPHON_PBX_VOICE_BOT_OPERATOR="operator@example.com"
+applied="$(compose run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" || {
+  cat "$work/voice-bot-apply.log" >&2
+  fail "voice-bot apply refused organisations_may_add_bots: $applied"
+}
+unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: changed (organisations_may_add_bots)" ] ||
+  fail "voice-bot apply did not say it turned organisations_may_add_bots off, and nothing else: $applied"
+api_call GET /provided-voice-bot |
+  jq -e '. == {name: "Operator receptionist", organisations_may_add_bots: false}' >/dev/null ||
+  fail "the organisation is not told it may not add bots: $(api_call GET /provided-voice-bot)"
+# The bot it added before stays; a second one is refused. The add above, on this same path, is the control.
+second_status="$(office_status_for POST /voice-bots "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/second" \
+  '{name: "Office second bot", endpoint: $endpoint}')")"
+[ "$second_status" = 409 ] || fail "adding a bot with organisations kept to the operator's was answered $second_status"
+
+operator_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$operator_bot_secret" --other-secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-locked.json)"
+listening=""
+for _ in $(seq 40); do
+  if docker logs "$operator_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub standing in for the operator's bot did not start listening for the locked call"
+}
+call_id="e2e-voice-locked-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6083 \
+  -s +15550110 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the call to the voice block did not complete with organisations kept to the operator's bot"
+}
+timeout 30 docker wait "$operator_bot_container" >/dev/null 2>&1 || true
+docker logs "$operator_bot_container" >"$work/bot-locked.log" 2>&1 || true
+docker rm --force "$operator_bot_container" >/dev/null 2>&1 || true
+operator_bot_container=""
+record="$(call_record "$call_id")"
+jq -e --arg flow "$unnamed_voice_flow" '.final_code == 200 and .flow_id == $flow
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "completed"))' \
+  <<<"$record" >/dev/null || fail "the locked call did not complete through a bot: $record"
+# The operator's stub served it, on the operator's bot's secret, and the block left by completed: the
+# organisation's own bot, on a port nothing listens on, was never dialled.
+jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
+  and .[0].other_secret_status == 404 and .[0].audio_frames_in > 25' \
+  <"$work/bot-locked.json" >/dev/null ||
+  fail "the operator's bot did not serve the call the organisation's own bot would have: $(cat "$work/bot-locked.json")"
+printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\norganisations_may_add_bots: true\n' \
+  "$stack_address" "$BOT_PORT" >"$voice_bot_dir/voice-bot.yaml"
+export SIPHON_PBX_VOICE_BOT_DIR="$voice_bot_dir" SIPHON_PBX_VOICE_BOT_OPERATOR="operator@example.com"
+applied="$(compose run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" ||
+  fail "voice-bot apply could not turn organisations_may_add_bots on again: $applied"
+unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
+api_call DELETE "/voice-bots/$own_bot" >/dev/null || fail "the organisation's own bot could not be removed"
+printf '   (organisations kept to the operator'"'"'s bot: the block its own bot would take reached the operator'"'"'s, which heard %s frames)\n' \
+  "$(jq -r '.[0].audio_frames_in' <"$work/bot-locked.json")"
 
 # Removed again through the console's own route, so the steps below see the deployment they always did.
 operator_call DELETE /operator/voice-bot >/dev/null ||

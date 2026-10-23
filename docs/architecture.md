@@ -1443,7 +1443,8 @@ organisation.
 - **Sessions.** A session minted for the operator's bot records its id, so the route a bot reports on opens
   the operator's bot's secret for it and nothing else; an organisation bot's secret opens only its own
   sessions, and the voice-runtime token opens neither. Every refusal is the same 404.
-- **What an organisation sees.** Its name, at `/api/v1/provided-voice-bot` and read-only on the Voice bots
+- **What an organisation sees.** Its name and whether the organisation may use bots of its own
+  (`organisations_may_add_bots`, below), at `/api/v1/provided-voice-bot` and read-only on the Voice bots
   page: not where it is, not its id, not whether it has a secret. It is not a row of `/api/v1/voice-bots`,
   which lists what the organisation owns, edits, deletes and names in a flow.
 
@@ -1456,15 +1457,17 @@ name: Receptionist
 endpoint: wss://bot.example.com/stream
 secret_file: secret
 context: organisation    # optional: none, organisation or full
+organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
 ```
 
 - **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed
   by the tools that write it, and an argument is visible to every process on the host. A `secret` key is
   refused; the file must lie inside the directory, as a brand file must.
-- **Every key is required but two**, every refusal is named at once, and the checks are the console's own.
+- **Every key is required but three**, every refusal is named at once, and the checks are the console's own.
   One transaction, under an operator who already exists, recorded as the console records it. The optional
-  keys are `default_flow_for_new_organisations: true|false` (below) and `context: none|organisation|full`
-  (see What a voice bot is told about a call); either left out keeps the stored value.
+  keys are `default_flow_for_new_organisations: true|false` and `organisations_may_add_bots: true|false`
+  (both below) and `context: none|organisation|full` (see What a voice bot is told about a call); each left
+  out keeps the stored value.
 - **Idempotent.** The name and address are compared by their checked values and the secret by opening the
   stored one, so it reads the master key. When nothing differs nothing is written and nothing is recorded.
   The last line is `voice-bot: unchanged`, `voice-bot: changed (<keys>)`, or with `--check`
@@ -1534,6 +1537,29 @@ created while it is off.
 - **It lives on the bot's row.** It cannot be on with no bot, and removing the bot removes it; set again, the
   bot starts with it off. A change is recorded in the machine's audit log as
   `deployment_voice_bot.default_flow_for_new_organisations`.
+
+### Organisations may add their own voice bot, or not
+
+`organisations_may_add_bots`, on by default, on the console's Voice bot page ("Organisations may add their own
+voice bot"), in the operator API's settings body (`PUT /api/v1/operator/voice-bot`, an operator session or a
+token with `voice-bot:write`) and in `voice-bot.yaml`. All three write through one function
+(`deployment_voice_bot::store`). On, nothing changes. Off, the operator's bot is the only bot any
+organisation uses:
+
+- **Every voice block resolves to it, at call time, whatever bot it names.** Decided in
+  `siphon_pbx_flow::directory::choose_voice_bot`, the one function the validator, the simulator and a live call
+  ask, so no flow an organisation publishes, then or before, can take its calls off the operator's bot.
+- **Adding a bot is refused** with `409 organisation_bots_not_allowed`, naming the setting. Bots an organisation
+  already has stay stored and are not used; the Voice bots page hides the add buttons and says the provider
+  chose the operator's bot.
+- **Publishing a flow that names an organisation's bot is allowed, with a warning**
+  (`voice_bot_replaced_by_operators`) saying where its calls go. Refusing would protect nothing, since the call
+  resolves to the operator's bot anyway, and would only stop an organisation publishing an unrelated change.
+- **It lives on the bot's row**, so it means something only while there is a bot: removing the bot is refused
+  while the setting is off. Should a directory ever say off with no bot, a voice block takes its unavailable
+  port with a reason saying so. A change is recorded as `deployment_voice_bot.organisations_may_add_bots`.
+- **Rolling back.** Migration 0071 is expanding: a release before it neither reads nor writes the column, and
+  simply does not enforce the setting (organisations add and use their own bots, as before).
 
 ## First start
 
