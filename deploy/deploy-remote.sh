@@ -242,7 +242,10 @@ ssh "$TARGET" "cd $REMOTE_DIR/deploy && sudo docker compose up -d --no-build"
 ssh "$TARGET" "cd $REMOTE_DIR/deploy && sudo docker compose logs --no-log-prefix apply-telephony 2>&1 | tail -n 1" || true
 
 say "waiting for telephony to come up"
-ssh "$TARGET" "cd $REMOTE_DIR/deploy && sudo docker compose run --rm telephony-ready" || die "telephony did not come up; try: ssh $TARGET 'cd $REMOTE_DIR/deploy && sudo docker compose logs --tail 80 siphon-pbx siphon-sip'"
+# --no-deps: `up` above already started everything the probe needs. Without it, `compose run` brings the
+# dependencies up again under a configuration hash of its own and recreates siphon-sip, which drops every
+# phone's registration a second time on each deploy.
+ssh "$TARGET" "cd $REMOTE_DIR/deploy && sudo docker compose run --rm --no-deps telephony-ready" || die "telephony did not come up; try: ssh $TARGET 'cd $REMOTE_DIR/deploy && sudo docker compose logs --tail 80 siphon-pbx siphon-sip'"
 
 say "checking"
 ssh "$TARGET" "cd $REMOTE_DIR/deploy && sudo docker compose logs siphon-pbx --since 5m 2>&1 | grep -E 'database schema is current|applied database migration' | tail -5" || true

@@ -425,6 +425,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   replaces an existing one that does not cover the current address; with the Teams layer the warning is
   checked against the SBC certificate instead, so it can still appear there.
 - `docs/configuration.md` lists `SIPHON_PBX_CLUSTER_ADDRESS`, which its drift test found missing.
+- **A deploy no longer restarts siphon-sip twice.** `deploy/deploy-remote.sh` and the README ran the
+  readiness probe with `docker compose run --rm telephony-ready`, which starts the probe's dependencies
+  again under a configuration hash of its own and so recreates siphon-sip after `up` already had, dropping
+  every phone's registration once more. Both now pass `--no-deps`. The architecture doc also says what a
+  release with a contracting migration waits for when another node still runs the older one.
+
 - **A divert or dial out no longer fails every call in an organisation with no dialling plan.** Without
   a plan, the number was never written at all, whatever form the trunk asked for, so a Divert to an
   outside number ended every call as a flow error and a Dial out always took `no_route`. Now only the

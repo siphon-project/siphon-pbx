@@ -166,8 +166,11 @@ digest, on top of the stack above:
 cd deploy
 export SIPHON_PBX_SIP_ADDRESS=192.0.2.10    # the host phones and trunks reach this machine at, no port
 docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
-docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm telephony-ready
+docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm --no-deps telephony-ready
 ```
+
+Run the probe with `--no-deps` after `up`. Without it, `compose run` starts the dependencies again under
+a configuration hash of its own and recreates siphon-sip, which drops every phone's registration.
 
 siphon-sip takes SIP on port 5060 (`SIPHON_PBX_SIP_PORT` publishes another) and hands every call to
 siphon-pbx, which runs the live flow of the dialled number, the Request-URI's user part. siphon-pbx

@@ -557,6 +557,12 @@ database until the old one has finished the calls it holds.
   used it is gone.
 - **Instances are known.** Each process registers and refreshes a row while it runs, so an upgrade in
   progress is visible in the UI and to the migration gate.
+- **Several nodes and a contracting migration.** A new release that carries a contracting migration
+  waits, logging that the older release should drain and stop, for as long as any older siphon-pbx on
+  the same database is live, including one on another node. It opens no ports while it waits, so a
+  readiness probe times out without naming the other node. Upgrade by stopping siphon-pbx on the other
+  nodes first (their calls drain first if they are stopped gracefully), or upgrade every node before
+  expecting any of them to answer.
 - **Why not restart and resync.** The control plane hands a reconnecting controller its calls back,
   but not where each call was: which menu it was in, how long it had been queued. Finishing those
   calls in the old process is the only way to keep them whole.
