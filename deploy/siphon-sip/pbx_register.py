@@ -70,7 +70,10 @@ def _read_token():
 REGISTRATION_TOKEN = _read_token()
 SIPHON_PBX_REACHABLE = http is not None and REGISTRATION_TOKEN is not None
 if not SIPHON_PBX_REACHABLE:
-    log.info("siphon-pbx cannot be reached from here (no http extension or no registration token)")
+    log.info(
+        "siphon-pbx cannot be reached from here (no http extension or no registration token), so no "
+        "organisation's access rules are applied to a REGISTER"
+    )
 
 
 async def _post(path, payload):
@@ -149,6 +152,41 @@ async def _third_party_register(request, source):
         request.reply(500, "Server Internal Error")
 
 
+# Whether the organisation a REGISTER's realm names takes registrations from the address it came from: its
+# own access rules, which siphon-pbx holds.
+REGISTRATION_ACCESS_PATH = "/internal/registration-access"
+
+
+async def _source_allowed(request, aor, realm, source):
+    """Whether the realm's organisation lets a phone register from this REGISTER's source address.
+
+    Asked only once the digest has passed, so a stranger's unauthenticated REGISTER costs siphon-pbx
+    nothing, and the realm is then one whose credential the phone holds: only that organisation's rules are
+    read, so no organisation can refuse another's phones.
+
+    **Fails open.** Only a `403` refuses. siphon-pbx being unreachable (restarting, say), or answering
+    anything else, registers the phone anyway and says so, because a refusal on an outage would take every
+    phone on the deployment off at its next refresh. The rules are the organisation's preference about its
+    own phones; they are not what authenticates them, the digest above is.
+    """
+    if not SIPHON_PBX_REACHABLE:
+        return True
+    status, _ = await _ask(
+        REGISTRATION_ACCESS_PATH,
+        {"realm": realm, "source": request.source_ip},
+        f"whether {aor} may register from {source}",
+    )
+    if status == 204:
+        return True
+    if status == 403:
+        return False
+    log.warn(
+        f"REGISTER {aor} tenant={realm} from {source}: the organisation's access rules could not be "
+        f"checked (siphon-pbx said {status}); registering it anyway"
+    )
+    return True
+
+
 @proxy.on_request("REGISTER")
 async def register(request):
     # A third-party REGISTER from an S-CSCF is not a phone registering here: it says which of an IMS
@@ -184,6 +222,15 @@ async def register(request):
             log.warn(
                 f"REGISTER {aor} tenant={realm} from {source} rejected: credentials not accepted"
             )
+        return
+
+    # The organisation's own access rules, after the digest and before anything is stored. A binding already
+    # held is not torn down by a new rule: it lapses at its expiry, because its refresh is refused here.
+    if not await _source_allowed(request, aor, realm, source):
+        log.warn(
+            f"REGISTER {aor} tenant={realm} from {source} refused by the organisation's access rules"
+        )
+        request.reply(403, "Forbidden")
         return
 
     request.fix_nated_register()  # store the source the REGISTER really came from, not a NATed Contact

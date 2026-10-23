@@ -31,6 +31,9 @@ describe("an organisation's access rules", () => {
   it("warns that the first allow rule refuses everyone else, and only then", () => {
     const denyOnly = rules.filter((rule) => rule.action === "deny");
     expect(warningFor(denyOnly, "allow")).toMatch(/every address it does not name is refused/);
+    // A call is refused by the same list, so the warning says whose calls stop with it.
+    expect(warningFor(denyOnly, "allow")).toMatch(/your carrier's calls/);
+    expect(warningFor(denyOnly, "allow")).toMatch(/Microsoft Teams/);
     expect(warningFor([], "allow")).not.toBeNull();
     // The controls: a second allow rule, or a deny rule, changes nobody else's access.
     expect(warningFor(rules, "allow")).toBeNull();

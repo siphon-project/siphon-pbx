@@ -45,8 +45,9 @@ export function AccessCard({ id }: { id: string }) {
         <h2>Access rules</h2>
       </div>
       <p className="muted" style={{ margin: 0 }}>
-        The organisation's own rules about which addresses may use its web interface, set by its administrators.
-        They apply to its addresses alone. Clearing them opens it to every address again.
+        The organisation's own rules about which addresses may use its web interface, call it and register its
+        phones, set by its administrators. They apply to its addresses and its calls alone. Clearing them opens it
+        to every address again, calls included.
       </p>
       {!rules ? (
         <div className="loading">Loading…</div>

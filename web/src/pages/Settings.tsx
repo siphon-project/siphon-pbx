@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { describeRules, ordered, warningFor, wouldRefuseYou } from "../access";
+import { CALLS_NOTICE, describeRules, ordered, warningFor, wouldRefuseYou } from "../access";
 import { api } from "../api/client";
 import type { AccessRule, Me, NewAccessRule, Organisation, OrganisationMail, OrganisationSystem } from "../api/types";
 import { useBrand } from "../brand";
@@ -268,7 +268,7 @@ function MailCard() {
   );
 }
 
-/** The organisation's own access rules: which addresses may use this web interface. */
+/** The organisation's own access rules: which addresses may use this web interface, call it and register its phones. */
 function AccessCard() {
   const [rules, setRules] = useState<AccessRule[] | null>(null);
   const [draft, setDraft] = useState<NewAccessRule>({ action: "allow", network: "", note: "" });
@@ -321,9 +321,14 @@ function AccessCard() {
         <h2>Access</h2>
       </div>
       <p className="muted" style={{ margin: 0 }}>
-        Which addresses may use this organisation's web interface. A deny rule always wins. Once there is an allow
-        rule, only the networks allowed may sign in or use the app. These rules apply to this organisation alone.
+        Which addresses may use this organisation's web interface, call it and register its phones. A deny rule
+        always wins. Once there is an allow rule, only the networks allowed may sign in, use the app, call or
+        register. These rules apply to this organisation alone.
       </p>
+      <div className="notice warn">
+        <Icon name="warning" />
+        <span>{CALLS_NOTICE}</span>
+      </div>
       {!rules ? (
         <div className="loading">Loading…</div>
       ) : (

@@ -890,6 +890,12 @@ pub fn router(state: AppState) -> Router {
                 post(internal::dialog_subscribed),
             )
             .route("/internal/dialog-state/ended", post(internal::dialog_ended))
+            // Whether the organisation a REGISTER's realm names takes registrations from the address it
+            // came from: its own access rules, asked once the digest has passed.
+            .route(
+                "/internal/registration-access",
+                post(internal::registration_access),
+            )
             .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
     });
 

@@ -21866,3 +21866,138 @@ async fn an_operator_acting_as_an_organisation_is_held_to_its_rules_and_clears_t
     assert!(actions.contains(&"access-rule.cleared"), "{actions:?}");
     test.finish().await.expect("cleanup");
 }
+
+/// **A REGISTER is refused by its own organisation's rules and by no other organisation's.** siphon-sip's
+/// script asks this once the digest has passed, naming the realm the digest was verified under, so the realm's
+/// organisation is the only one whose rules are read. Each refusal stands beside the same question answered
+/// `204`: before the rule, from a source the rule does not name, and from the denied source in the other
+/// organisation's realm. Asked of a server that reads the rules afresh, so no copy cached before a rule was
+/// written answers for it.
+#[tokio::test]
+async fn a_registration_is_refused_by_its_own_organisations_rules_and_never_by_another_organisations()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (_other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let other_id = tenant_of(&test, "other.test").await;
+    let office_id = tenant_of(&test, "office.test").await;
+    for (id, domain) in [(&office_id, "office.test"), (&other_id, "other.test")] {
+        let set = operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{id}/sip-domain"),
+                json!({ "sip_domain": domain }),
+            )
+            .await;
+        assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    }
+    let mut ingest = office
+        .deciding_access_from_the_database()
+        .with_registration_token("t0ken");
+    let path = "/internal/registration-access";
+    let ask = |realm: &str, source: &str| json!({ "realm": realm, "source": source });
+    let denied = "198.51.100.7";
+
+    // siphon-sip's alone: no token, a wrong one or a browser Origin is refused.
+    for (token, origin) in [(None, false), (Some("nope"), false), (Some("t0ken"), true)] {
+        let refused = ingest
+            .push(path, token, origin, ask("office.test", denied))
+            .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+    // No rules: the address may register in both realms.
+    for realm in ["office.test", "other.test"] {
+        let before = ingest
+            .push(path, Some("t0ken"), false, ask(realm, denied))
+            .await;
+        assert_eq!(
+            before.status,
+            StatusCode::NO_CONTENT,
+            "{realm}: {}",
+            before.body
+        );
+    }
+
+    let added = json_from(
+        &mut office,
+        "POST",
+        "/api/v1/settings/access",
+        access_rule("deny", "198.51.100.0/24", "guest network"),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+
+    let refused = ingest
+        .push(path, Some("t0ken"), false, ask("office.test", denied))
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::FORBIDDEN,
+        "the organisation's own rule did not refuse the registration"
+    );
+    // An IPv4 address written as IPv6 is the same address, and refused the same way.
+    let mapped = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("office.test", "::ffff:198.51.100.7"),
+        )
+        .await;
+    assert_eq!(mapped.status, StatusCode::FORBIDDEN);
+    // The positive control: a source the rule does not name registers.
+    let elsewhere = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("office.test", "203.0.113.5"),
+        )
+        .await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        elsewhere.body
+    );
+    // **The blackhole pair:** the address the office denies registers with the other organisation.
+    let theirs = ingest
+        .push(path, Some("t0ken"), false, ask("other.test", denied))
+        .await;
+    assert_eq!(
+        theirs.status,
+        StatusCode::NO_CONTENT,
+        "one organisation's rule refused a registration to another: {}",
+        theirs.body
+    );
+    // What the script reads as no answer, and so registers the phone anyway: a realm nobody has, a source
+    // that is no address, a body it did not mean.
+    let nobody = ingest
+        .push(path, Some("t0ken"), false, ask("nobody.test", denied))
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+    let garbled = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("office.test", "not an address"),
+        )
+        .await;
+    assert_eq!(garbled.status, StatusCode::BAD_REQUEST);
+    let extra = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            json!({ "realm": "office.test", "source": denied, "organisation": other_id }),
+        )
+        .await;
+    assert_eq!(
+        extra.status,
+        StatusCode::BAD_REQUEST,
+        "a request naming its own organisation is refused rather than believed"
+    );
+    test.finish().await.expect("cleanup");
+}

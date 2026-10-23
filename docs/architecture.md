@@ -1702,6 +1702,25 @@ organisation from shutting out another.
   an allow rule only allowed networks are served; with no rules everyone is. A refusal is `403
   access_refused`, logged at `info` with the organisation and the address. The status and the brand's files
   stay open so the page can say why.
+- **The same rules apply to calls and to registrations.** A call is checked in `DatabaseResolver::resolve`,
+  the one gate every resolution to a flow passes, against the organisation the call resolved to and its
+  `source_ip` from siphon-sip's handover. A refused call is answered `403 Forbidden` before anything runs,
+  logged at `info` with the organisation, the address and the Call-ID, and counted as
+  `siphon_pbx_calls_ended_total{outcome="access_refused"}`. Every source is judged, a carrier's, Microsoft's
+  (Teams) and an S-CSCF's (IMS) included, because the rule is the organisation's own choice about its own
+  calls; the UI warns that denying your carrier, or allowing only your office, stops your inbound calls. A
+  handover that names no source is refused by an allow list and admitted by rules of deny alone.
+- A REGISTER is checked by `pbx_register.py` once its digest has passed: it asks
+  `POST /internal/registration-access` with the digest realm and the source, and only that realm's
+  organisation's rules are read. Only a `403` refuses (answered `403 Forbidden`, not bound). Anything else,
+  siphon-pbx unreachable included, registers the phone and logs a warning, so a restart of siphon-pbx cannot
+  take every phone off. A binding held before a rule was added lapses at its expiry, since its refresh is
+  refused. The third-party REGISTER an S-CSCF sends is not checked: it is not a phone registering here.
+- Behind the TLS proxy, siphon-sip reads the phone's own address from the PROXY header before the handshake
+  (`listen.tls[].proxy_protocol`, `accept_proxied` in siphon-sip's `transport/tls.rs`), and that is the
+  address both checks see.
+- The API and the call resolver share one copy of the rules per process, so a rule saved on a node counts for
+  that node's next call as well as its next request.
 - An organisation's rules are **never** rendered into the proxy, into siphon-sip's `security` block or into
   any other state the organisations share: that is how a trunk's address once reached `trusted_cidrs` for the
   whole machine.

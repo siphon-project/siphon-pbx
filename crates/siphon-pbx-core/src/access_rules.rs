@@ -1,7 +1,9 @@
-//! Which addresses may use an organisation's web interface: the organisation's own allow and deny rules.
+//! Which addresses may use an organisation's web interface, call it and register its phones: the
+//! organisation's own allow and deny rules.
 //!
 //! **A rule can only ever refuse its own organisation's traffic.** It is consulted after a request has been
-//! resolved to that organisation by the hostname it was sent to, and nowhere else: it is never rendered into
+//! resolved to that organisation by the hostname it was sent to, after a call has been resolved to it by the
+//! call resolver, and after a REGISTER's digest has passed under its realm, and nowhere else: it is never rendered into
 //! the reverse proxy's configuration, into siphon-sip's machine-wide `security` block, or into any other
 //! state every organisation shares. That is what keeps one organisation from shutting another out, which a
 //! rule written into shared state could (the lesson of a trunk's address reaching `trusted_cidrs`). The
@@ -135,6 +137,26 @@ pub fn decide<'a>(
         Decision::Allowed
     } else {
         Decision::Refused
+    }
+}
+
+/// What `rules` make of a source nobody could say the address of: refused exactly when there is an allow
+/// rule, because an allow list admits only what it is shown to hold, and an address nobody knows is held by
+/// none of its networks. A deny rule cannot hold it either, so rules of deny alone admit it, as they admit
+/// every address they do not name.
+///
+/// Reached on the call path only: siphon-sip's handover always names the source a call came from, so this is
+/// the answer for a handover that one day does not, settled rather than guessed.
+pub fn decide_unplaced<'a>(
+    rules: impl IntoIterator<Item = (RuleAction, &'a SourceNetwork)>,
+) -> Decision {
+    if rules
+        .into_iter()
+        .any(|(action, _)| action == RuleAction::Allow)
+    {
+        Decision::Refused
+    } else {
+        Decision::Allowed
     }
 }
 
@@ -397,6 +419,18 @@ impl AccessRules {
         tenant: &TenantId,
         address: IpAddr,
     ) -> Result<Decision> {
+        self.decide_source(database, tenant, Some(address)).await
+    }
+
+    /// What the organisation's rules make of a source that may not have an address: [`decide`] when it
+    /// has one, [`decide_unplaced`] when it has none. The call path's question, because a call's source is
+    /// what siphon-sip's handover says it is.
+    pub async fn decide_source(
+        &self,
+        database: &Database,
+        tenant: &TenantId,
+        address: Option<IpAddr>,
+    ) -> Result<Decision> {
         let held = match self.fresh(tenant) {
             Some(held) => held,
             None => {
@@ -409,10 +443,11 @@ impl AccessRules {
                 held
             }
         };
-        Ok(decide(
-            held.iter().map(|(action, network)| (*action, network)),
-            address,
-        ))
+        let rules = held.iter().map(|(action, network)| (*action, network));
+        Ok(match address {
+            Some(address) => decide(rules, address),
+            None => decide_unplaced(rules),
+        })
     }
 
     /// Drop this process's copy of the organisation's rules, so the next request reads them again. Every
@@ -524,6 +559,26 @@ mod tests {
         assert_eq!(decide_with(&allowed, "::ffff:192.0.2.1"), Decision::Allowed);
         assert_eq!(
             decide_with(&allowed, "::ffff:203.0.113.1"),
+            Decision::Refused
+        );
+    }
+
+    #[test]
+    fn a_source_with_no_address_is_refused_only_by_an_allow_list() {
+        let none: Vec<(RuleAction, SourceNetwork)> = Vec::new();
+        let unplaced = |list: &[(RuleAction, SourceNetwork)]| {
+            decide_unplaced(list.iter().map(|(action, network)| (*action, network)))
+        };
+        assert_eq!(unplaced(&none), Decision::Allowed);
+        assert_eq!(
+            unplaced(&rules(&[(RuleAction::Deny, "198.51.100.0/24")])),
+            Decision::Allowed
+        );
+        assert_eq!(
+            unplaced(&rules(&[
+                (RuleAction::Deny, "198.51.100.0/24"),
+                (RuleAction::Allow, "192.0.2.0/24"),
+            ])),
             Decision::Refused
         );
     }

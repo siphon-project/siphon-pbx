@@ -620,14 +620,14 @@ wait_until_connected() {
   fail "siphon-pbx did not connect to siphon-sip's control plane"
 }
 
-# place_call <dialled number> <expected final status> <call id>
+# place_call <dialled number> <expected final status> <call id> [source address]
 place_call() {
-  local number="$1" status="$2" call_id="$3"
+  local number="$1" status="$2" call_id="$3" from="${4:-$stack_address}"
   local scenario="invite_$status.xml" log="$work/sipp-$call_id.log"
   sed "s/EXPECTED_STATUS/$status/" "$here/invite_final_uac.xml" >"$work/scenarios/$scenario"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/$scenario" -i "$stack_address" -p 5070 -s "$number" -cid_str "$call_id" \
+    -sf "/scenarios/$scenario" -i "$from" -p 5070 -s "$number" -cid_str "$call_id" \
     -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     fail "the call to $number did not end in $status"
@@ -684,7 +684,7 @@ place_answered_call() {
   fi
 }
 
-# register_phone <sip domain> <extension> <password> [timeout] [local port]: a phone REGISTERs with
+# register_phone <sip domain> <extension> <password> [timeout] [local port] [source address]: a phone REGISTERs with
 # digest auth. Exit 0 when it gets the 200 OK, non-zero otherwise. siphon-sip challenges with the SIP
 # domain as the realm (the minimal REGISTER script) and verifies the digest against the sip_credentials
 # view.
@@ -694,6 +694,7 @@ place_answered_call() {
 # register from the port it will call from.
 register_phone() {
   local domain="$1" extension="$2" password="$3" timeout="${4:-30s}" port_local="${5:-5071}"
+  local from="${6:-$stack_address}"
   cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
   # A token unique to this run goes in the Via branch (register_uac.xml explains why SIPp's own
   # [branch] is not enough): without it, two runs from the same port are one SIP transaction and the
@@ -702,7 +703,7 @@ register_phone() {
   docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$extension" -ap "$password" \
-    -m 1 -timeout "$timeout" -i "$stack_address" -p "$port_local" "$stack_address:5060" \
+    -m 1 -timeout "$timeout" -i "$from" -p "$port_local" "$stack_address:5060" \
     >"$work/sipp-register-$extension-$port_local.log" 2>&1
 }
 
@@ -7177,6 +7178,85 @@ request provisioned.test "$provisioned_cookies" POST /setup "$(jq -cn --arg invi
   fail "the provisioned invite did not set the organisation up on the hostname provisioned with it"
 request provisioned.test "$provisioned_cookies" GET /session | jq -e '.locale == "nl"' >/dev/null ||
   fail "the administrator did not start in the language the invite named"
+
+# An organisation's own access rules on the wire. The run's two addresses are the two sources: the stack's
+# own, and the second address of its /24, which calls and registers in this step and nowhere after it. In one
+# step, so each refusal stands beside the same thing succeeding: the denied source's INVITE to the office is
+# answered 403 while the stack's own address still reaches the flow, the same denied source still reaches the
+# other organisation's number (no organisation's rules can refuse another's calls), and a phone registers
+# from the allowed address while the same credential from the denied one is refused.
+#
+# The first call, before the rule, fills the resolver's copy of the office's rules. The refusal straight after
+# the rule is saved therefore also proves the API and the call path share one copy: on a copy of its own the
+# resolver would still hold the empty rules for up to five seconds and let the call through.
+step "an organisation's access rules refuse a denied source's calls and registrations and nobody else's, and never another organisation's"
+refused_before="$(metric 'siphon_pbx_calls_ended_total{outcome="access_refused"}')"
+[ -n "$refused_before" ] || fail "siphon-pbx serves no counter for calls its organisations' access rules refuse"
+# The other organisation's number: the provisioned branch from the step above claims one of its own.
+access_branch() { request provisioned.test "$provisioned_cookies" "$@"; }
+access_flow="$(access_branch POST /flows '{"name": "Branch access line"}' | jq -r .id)"
+access_branch PUT "/flows/$access_flow/draft" '{"revision": 1, "flow": {"name": "Branch access line",
+  "nodes": [{"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550189"]}},
+            {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]}}' >/dev/null
+access_branch POST "/flows/$access_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the branch's access flow was not published"
+# An extension no step has used: walked up from a number of its own rather than `max + 1`, for the reason the
+# disabled-organisation step gives.
+access_extension=8810
+while api_call GET /extensions | jq -e --arg number "$access_extension" 'any(.[]; .number == $number)' >/dev/null; do
+  access_extension=$((access_extension + 1))
+done
+api_call POST /extensions "$(jq -cn --arg number "$access_extension" \
+  '{number: $number, name: "Access rules phone", voicemail: false}')" >/dev/null
+access_password="$(api_call POST "/extensions/$access_extension/credential" | jq -r .password)"
+[ -n "$access_password" ] && [ "$access_password" != null ] ||
+  fail "no credential was issued for extension $access_extension"
+
+place_call +15550100 480 "e2e-access-before-$run@example.invalid" "$stranger_address"
+access_rule="$(api_call POST /settings/access "$(jq -cn --arg network "$stranger_address" \
+  '{action: "deny", network: $network, note: "e2e"}')" | jq -r .id)"
+[ -n "$access_rule" ] && [ "$access_rule" != null ] || fail "the office could not deny $stranger_address"
+call_id="e2e-access-denied-$run@example.invalid"
+place_call +15550100 403 "$call_id" "$stranger_address"
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 403"))'
+place_call +15550100 480 "e2e-access-allowed-$run@example.invalid"
+place_call +15550189 480 "e2e-access-elsewhere-$run@example.invalid" "$stranger_address"
+for _ in $(seq 20); do
+  refused_after="$(metric 'siphon_pbx_calls_ended_total{outcome="access_refused"}')"
+  [ "$refused_after" = "$((refused_before + 1))" ] && break
+  sleep 0.5
+done
+[ "$refused_after" = "$((refused_before + 1))" ] ||
+  fail "exactly the one refused call was not counted: the counter went from $refused_before to $refused_after"
+[ "$(logged siphon-pbx "the organisation's own access rules refuse the address this call came from")" -ge 1 ] ||
+  fail "siphon-pbx did not log the refused call"
+
+# Registrations, last: whatever siphon-sip scores a refused REGISTER for is then spent on an address no later
+# step calls from.
+register_phone office.test "$access_extension" "$access_password" 30s 5117 || {
+  tail -n 40 "$work/sipp-register-$access_extension-5117.log" >&2
+  fail "extension $access_extension did not register from an address the office's rules allow"
+}
+if register_phone office.test "$access_extension" "$access_password" 30s 5118 "$stranger_address"; then
+  fail "extension $access_extension registered from $stranger_address, which the office's rules deny"
+fi
+refused_registers=0
+for _ in $(seq 20); do
+  refused_registers="$(compose logs --no-color siphon-sip |
+    grep -F "REGISTER $access_extension@office.test tenant=office.test from $stranger_address:" |
+    grep -c -F "refused by the organisation's access rules" || true)"
+  [ "$refused_registers" -ge 1 ] && break
+  sleep 0.5
+done
+[ "$refused_registers" -ge 1 ] ||
+  fail "siphon-sip did not refuse the REGISTER from $stranger_address for the office's access rules"
+[ "$(logged siphon-pbx "the organisation's own access rules refuse the address a phone registered from")" -ge 1 ] ||
+  fail "siphon-pbx did not log the refused registration"
+
+api_call DELETE "/settings/access/$access_rule" >/dev/null || fail "the office's access rule could not be removed"
+office_status_for DELETE "/extensions/$access_extension" >/dev/null
+access_branch DELETE "/flows/$access_flow" >/dev/null || fail "the branch's access flow could not be deleted"
 
 # Disabling refuses an organisation's calls and closes its hostnames, and keeps everything; enabling restores
 # it on the same paths. What only the live stack proves: a carrier's INVITE to its number gets the 403 the

@@ -764,6 +764,10 @@ async fn serve(
     // What places a call an API token asks for, when this process takes calls at all: it needs the
     // control-plane connection the supervisor holds, so the two are built together.
     let mut originate: Option<Arc<dyn siphon_pbx_core::originate::Originate>> = None;
+    // Each organisation's own access rules, one copy for the whole process: the API forgets an
+    // organisation's entry when its rules change, and the call resolver reads the same copy, so a rule saved
+    // on this node refuses the next call as well as the next request.
+    let access_rules: Arc<siphon_pbx_core::access_rules::AccessRules> = Arc::default();
     let supervising = match control {
         Some(settings) => {
             tracing::info!(url = %settings.url, app = %settings.app, "taking calls from siphon-sip's control plane");
@@ -808,6 +812,7 @@ async fn serve(
                     .with_teams(siphon_pbx_control::resolve::TeamsPolicy::from_config(
                         &config.teams,
                     ))
+                    .with_access_rules(Arc::clone(&access_rules))
                     // This node among the others on its database. The hop key is derived from the
                     // master key every node of one deployment shares, so there is no second secret to keep
                     // in step; without one no hop is sent or accepted.
@@ -983,7 +988,7 @@ async fn serve(
         )),
         sign_in_throttle: Arc::default(),
         trusted_proxies: config.trusted_proxy_networks().into(),
-        access_rules: Arc::default(),
+        access_rules,
         master_key,
         invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
         registration_token,

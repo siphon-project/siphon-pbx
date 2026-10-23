@@ -22,10 +22,21 @@ All notable changes to siphon-pbx are documented here. The format follows
   there is an allow rule only the allowed networks are served; with no rules everyone is, as before. A
   refused request is answered `403 access_refused`, and the page says the address is not allowed. The rules
   are checked only after a request has resolved to that organisation by its hostname, so they never touch
-  another organisation, the console or SIP. A change that would refuse the address it is made from is
+  another organisation or the console. A change that would refuse the address it is made from is
   refused (`409 access_would_refuse_you`), and an operator can read and clear an organisation's rules from
   its page in the console. An operator acting as the organisation is held to its rules too. On a deployment
   of several nodes, a change reaches the other nodes within five seconds. Migration 0072 (expanding).
+- **An organisation's access rules apply to its calls and its phones' registrations too.** A call that
+  resolves to an organisation is checked against that organisation's rules by the address it came from, and
+  a refused one is answered `403` before anything runs, logged at `info` with the organisation, the address
+  and the Call-ID, and counted as `outcome="access_refused"`. Every source is judged, carriers, Microsoft
+  Teams and an IMS core included, so denying your carrier (or allowing only your office) stops your inbound
+  calls; the Access card says so. A REGISTER whose digest has passed is checked the same way by the
+  REGISTER script and refused `403`; if siphon-pbx cannot be asked, the phone registers anyway and the script
+  logs a warning. A phone already registered from an address a new rule denies keeps its binding until it
+  expires. Only the organisation a call or registration resolved to is ever read, so one organisation's rules
+  never refuse another's calls or phones. Behind the TLS proxy the address is the phone's own, from the PROXY
+  header.
 - **A phone registered on another node rings.** With several nodes on one database, a ring, ring group,
   queue offer or divert that reaches a phone registered on another node sends that leg to the other node's
   siphon-sip with a signed hop header (HMAC-SHA256 under a key derived from the shared master key, 60-second

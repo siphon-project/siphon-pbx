@@ -19,6 +19,9 @@ pub enum CallOutcome {
     LookupFailed,
     /// The call was to or from an organisation the operator has disabled, and was refused.
     OrganisationDisabled,
+    /// The call reached an organisation whose own access rules refuse the address it came from, and was
+    /// refused.
+    AccessRefused,
     /// siphon-sip's handover could not be read.
     Unreadable,
     /// siphon-pbx reconnected and no longer had the call's flow state.
@@ -55,11 +58,12 @@ pub enum CallOutcome {
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
         Self::OrganisationDisabled,
+        Self::AccessRefused,
         Self::Unreadable,
         Self::LostOnRestart,
         Self::EndedBeforeFlow,
@@ -83,6 +87,7 @@ impl CallOutcome {
             Self::Dropped => "dropped",
             Self::LookupFailed => "lookup_failed",
             Self::OrganisationDisabled => "organisation_disabled",
+            Self::AccessRefused => "access_refused",
             Self::Unreadable => "unreadable",
             Self::LostOnRestart => "lost_on_restart",
             Self::EndedBeforeFlow => "ended_before_flow",

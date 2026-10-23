@@ -1,4 +1,5 @@
-// An organisation's own access rules, as the pages show them: which addresses may use its web interface.
+// An organisation's own access rules, as the pages show them: which addresses may use its web interface, call
+// it and register its phones.
 //
 // The server decides every request by these rules and refuses a change that would shut out the address making
 // it, so nothing here is a gate. What this adds is that an administrator reads what a list means before saving
@@ -24,10 +25,14 @@ export function describeRules(rules: AccessRule[]): string {
 /** A warning about what adding a rule with `action` does that is easy to miss, or null when there is none. */
 export function warningFor(rules: AccessRule[], action: RuleAction): string | null {
   if (action === "allow" && !rules.some((rule) => rule.action === "allow")) {
-    return "The first allow rule makes this an allow list: every address it does not name is refused, including anyone working from somewhere else.";
+    return "The first allow rule makes this an allow list: every address it does not name is refused, including anyone working from somewhere else, your carrier's calls unless you allow its addresses too, and calls through Microsoft Teams or a mobile network, which arrive from their addresses rather than yours.";
   }
   return null;
 }
+
+/** What the rules do to calls and phones, which the card says whatever the rules are. */
+export const CALLS_NOTICE =
+  "These rules apply to calls and phone registrations too. A call from a refused address is answered 403 and a phone at one cannot register. Deny your carrier's address and your inbound calls stop; calls through Microsoft Teams come from Microsoft's addresses, and calls through a mobile network from that network's.";
 
 /** Whether an error is the server refusing a change that would shut out the address making it. */
 export function wouldRefuseYou(error: unknown): boolean {

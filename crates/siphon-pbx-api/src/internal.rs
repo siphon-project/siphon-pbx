@@ -1,6 +1,6 @@
 //! The internal routes siphon-sip reaches: the carriers and trunk registrations it polls for, and, from its
-//! script over the http extension, what a SUBSCRIBE may watch and what its NOTIFY says and the third-party
-//! REGISTERs an S-CSCF sends. Registration state is not among them: it comes over the control plane
+//! script over the http extension, what a SUBSCRIBE may watch and what its NOTIFY says, whether a REGISTER's
+//! source is one its organisation's access rules allow, and the third-party REGISTERs an S-CSCF sends. Registration state is not among them: it comes over the control plane
 //! (siphon-pbx-control's `registration_sync`).
 //!
 //! These are not part of the tenant API: siphon-sip serves every organisation, so the organisation a
@@ -15,6 +15,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use siphon_pbx_core::access_rules::Decision;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::{
     TenantId, extensions, ims_lines, ims_registrations, message_waiting, password, tenants, trunks,
@@ -541,6 +542,75 @@ async fn subscription(
         Err(error) => {
             tracing::warn!(%error, "finding a subscription push's organisation failed");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+/// What siphon-sip's REGISTER handler asks once a phone's digest has passed: may the organisation the realm
+/// names take a registration from this address?
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistrationAccessQuery {
+    /// The realm the digest was verified against: an organisation's SIP domain, so the organisation the
+    /// registration is for and the only one whose rules are read.
+    realm: String,
+    /// The address the REGISTER came from, as siphon-sip saw it: the phone's own address behind the TLS
+    /// proxy, which hands it over in a PROXY header.
+    source: String,
+}
+
+/// The organisation's own access rules against a registering phone's address (`siphon_pbx_core::access_rules`).
+/// `204` the address may register, `403` the organisation's rules refuse it, `404` no organisation has the
+/// realm, `400` a body or an address that cannot be read, `500` the rules could not be read.
+///
+/// **Only the realm's own organisation's rules are read**, and the realm is the one the digest was verified
+/// under, so a phone has already proved it holds that organisation's credential: no organisation's rules can
+/// refuse a registration to another. The script treats anything but `403` as no answer and registers the
+/// phone anyway, saying so, because an outage here must not take every phone off the deployment.
+pub async fn registration_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(query) = serde_json::from_slice::<RegistrationAccessQuery>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(source) = query.source.parse::<std::net::IpAddr>() else {
+        tracing::warn!(source = %query.source, "a registration's access was asked about an address that is not one");
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(realm) = Hostname::parse(&query.realm) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let tenant = match tenants::with_sip_domain(&state.database, &realm).await {
+        Ok(Some(tenant)) => tenant,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "finding a registration's organisation failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    match state
+        .access_rules
+        .decide(&state.database, &tenant, source)
+        .await
+    {
+        Ok(Decision::Allowed) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Decision::Refused) => {
+            tracing::info!(
+                organisation = %tenant,
+                address = %source,
+                realm = %realm.as_str(),
+                "the organisation's own access rules refuse the address a phone registered from"
+            );
+            StatusCode::FORBIDDEN.into_response()
+        }
+        Err(error) => {
+            tracing::warn!(%error, organisation = %tenant, "reading the organisation's access rules for a registration failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }

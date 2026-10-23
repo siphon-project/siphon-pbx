@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use siphon_pbx_core::access_rules::{AccessRules, Decision};
 use siphon_pbx_core::call_context::{self, BotContext, ContextSources, TrunkContext};
 use siphon_pbx_core::config::UnknownServedUser;
 use siphon_pbx_core::db::Database;
@@ -86,6 +87,14 @@ pub enum Resolution {
     /// it, or one of its own phones or IMS lines calling anyone. Refused before anything runs, whatever it
     /// would otherwise have reached.
     OrganisationDisabled { tenant: TenantId },
+    /// The call reached an organisation whose own access rules refuse the address it came from
+    /// (`siphon_pbx_core::access_rules`). Refused before anything runs, and only ever for that organisation:
+    /// the rules are read for the organisation the call resolved to and for no other, so one organisation's
+    /// rules can never refuse a call to another. `address` is the source as siphon-sip's handover gave it.
+    AccessRefused {
+        tenant: TenantId,
+        address: Option<std::net::IpAddr>,
+    },
 }
 
 /// How a call handed over on ISC is treated, from the process configuration.
@@ -735,6 +744,10 @@ pub struct DatabaseResolver {
     teams: TeamsPolicy,
     /// This node among the others on its database; a single node by default.
     cluster: Arc<ClusterPolicy>,
+    /// Each organisation's own access rules, as this process keeps them. Shared with the API in a running
+    /// process, so a change saved through this node's console counts for calls at once rather than when
+    /// the copy runs out.
+    access_rules: Arc<AccessRules>,
 }
 
 impl DatabaseResolver {
@@ -753,7 +766,15 @@ impl DatabaseResolver {
             cluster: Arc::new(ClusterPolicy::alone(
                 siphon_pbx_core::instances::NodeId::default(),
             )),
+            access_rules: Arc::default(),
         }
+    }
+
+    /// The same resolver reading organisations' access rules through `access_rules`, the copy the API
+    /// forgets an organisation's entry in when its rules change.
+    pub fn with_access_rules(mut self, access_rules: Arc<AccessRules>) -> Self {
+        self.access_rules = access_rules;
+        self
     }
 
     /// The same resolver as one node of several on one database.
@@ -1452,13 +1473,32 @@ impl FlowResolver for DatabaseResolver {
             // outbound flow, an IMS line's session) comes out of `resolve_any` as `Live` naming its
             // organisation, so checking that one field here refuses all of them, including any branch added
             // later. The caller's own organisation is checked inside, where the registrar is asked.
-            match resolution {
-                Resolution::Live { tenant, .. }
-                    if tenants::is_disabled(&self.database, &tenant).await? =>
-                {
-                    Ok(Resolution::OrganisationDisabled { tenant })
-                }
-                other => Ok(other),
+            //
+            // **The organisation's own access rules are checked here too, and for the same reason.** Only once
+            // the call has resolved to its organisation, and only that organisation's rules: a call that lands
+            // in organisation B is never read against organisation A's, so no organisation can refuse calls to
+            // another. Every source is judged, a carrier's, Microsoft's and an S-CSCF's included, because the
+            // rule is the organisation's own choice about its own calls. With PROXY protocol on the TLS hop the
+            // source is the phone's own address, not the proxy's (`listen.tls[].proxy_protocol` in
+            // `siphon_pbx_core::siphon_sip`).
+            let Resolution::Live { tenant, .. } = &resolution else {
+                return Ok(resolution);
+            };
+            if tenants::is_disabled(&self.database, tenant).await? {
+                return Ok(Resolution::OrganisationDisabled {
+                    tenant: tenant.clone(),
+                });
+            }
+            match self
+                .access_rules
+                .decide_source(&self.database, tenant, source.address)
+                .await?
+            {
+                Decision::Allowed => Ok(resolution),
+                Decision::Refused => Ok(Resolution::AccessRefused {
+                    tenant: tenant.clone(),
+                    address: source.address,
+                }),
             }
         })
     }

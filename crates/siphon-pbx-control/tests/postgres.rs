@@ -187,7 +187,8 @@ fn placed_by(resolution: &Resolution) -> Option<&str> {
         Resolution::Unknown { .. }
         | Resolution::ContinueSession { .. }
         | Resolution::IscWithoutReturnRoute
-        | Resolution::OrganisationDisabled { .. } => {
+        | Resolution::OrganisationDisabled { .. }
+        | Resolution::AccessRefused { .. } => {
             panic!("expected a live resolution, got {resolution:?}")
         }
     }
@@ -4426,5 +4427,179 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
         leaves_from(&resolver_b).await,
         LeavesFrom::Nowhere { .. }
     ));
+    test.finish().await.expect("cleanup");
+}
+
+// ── an organisation's own access rules ────────────────────────────────────────────────────────────────
+
+/// **An organisation's own access rules refuse calls resolved to it, and nothing else: a source one
+/// organisation denies still reaches another.** Every refusal sits beside the same path succeeding, before the
+/// rule and for a source the rule does not name, so a gate that refused everything, or nothing, or read the
+/// wrong organisation's rules, fails here.
+///
+/// The resolver reads the rules from the database on every call (a copy that never stays fresh), so what is
+/// proven is the gate and the rules as stored, not a cached answer from before a rule was written.
+#[tokio::test]
+async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_another_organisations() {
+    use siphon_pbx_core::access_rules::{self, AccessRules, NewAccessRule, RuleAction};
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database).with_access_rules(Arc::new(AccessRules::with_lifetime(
+        std::time::Duration::ZERO,
+    )));
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("organisation");
+    publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Their line",
+        Inbound {
+            numbers: vec!["+15550177".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let denied = "sip:198.51.100.7:5060;transport=udp";
+    let allowed = "sip:203.0.113.9:5060;transport=udp";
+    let resolve = |number: &'static str, domain: Option<&'static str>, source: &'static str| {
+        resolver.resolve(number, domain, arriving_from(source), None, None, now())
+    };
+    let refused = |resolution: &Resolution, whose: &TenantId, what: &str| {
+        assert!(
+            matches!(
+                resolution,
+                Resolution::AccessRefused { tenant: refused, address: Some(address) }
+                    if refused == whose && address.to_string() == "198.51.100.7"
+            ),
+            "{what}: expected the organisation's own rules to refuse it, got {resolution:?}"
+        );
+    };
+
+    // No rules: every source reaches both organisations.
+    reaches(
+        &resolve("+15550100", None, denied).await.expect("resolve"),
+        &tenant,
+        "the source before any rule",
+    );
+    reaches(
+        &resolve("+15550177", None, denied).await.expect("resolve"),
+        &other,
+        "the source to the other organisation before any rule",
+    );
+
+    access_rules::add(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewAccessRule {
+            action: RuleAction::Deny,
+            network: "198.51.100.0/24".to_owned(),
+            note: "a test".to_owned(),
+        },
+        "203.0.113.9".parse().expect("address"),
+    )
+    .await
+    .expect("rule");
+
+    // The organisation's own calls from the denied source are refused, on a claimed number and on an
+    // extension reached by its SIP domain alike, because the gate is on the organisation the call resolved
+    // to and not on the branch that got it there.
+    refused(
+        &resolve("+15550100", None, denied).await.expect("resolve"),
+        &tenant,
+        "a number its flow claims, from the denied source",
+    );
+    refused(
+        &resolve("202", Some("office.test"), denied)
+            .await
+            .expect("resolve"),
+        &tenant,
+        "an extension by its SIP domain, from the denied source",
+    );
+    // The positive control: a source the rule does not name still reaches it.
+    reaches(
+        &resolve("+15550100", None, allowed).await.expect("resolve"),
+        &tenant,
+        "a number its flow claims, from a source the rule does not name",
+    );
+    // **The blackhole pair:** the very source this organisation denies reaches the other one.
+    reaches(
+        &resolve("+15550177", None, denied).await.expect("resolve"),
+        &other,
+        "the source one organisation denies, calling another",
+    );
+
+    // An allow list on the other organisation: only what it names may reach it, and it changes nothing for
+    // the first organisation's calls.
+    access_rules::add(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &NewAccessRule {
+            action: RuleAction::Allow,
+            network: "192.0.2.0/24".to_owned(),
+            note: String::new(),
+        },
+        "192.0.2.5".parse().expect("address"),
+    )
+    .await
+    .expect("rule");
+    assert!(
+        matches!(
+            resolve("+15550177", None, allowed).await.expect("resolve"),
+            Resolution::AccessRefused { tenant: refused, .. } if refused == other
+        ),
+        "a source outside the other organisation's allow list reached it"
+    );
+    reaches(
+        &resolve("+15550177", None, "sip:192.0.2.40:5060;transport=udp")
+            .await
+            .expect("resolve"),
+        &other,
+        "a source inside the other organisation's allow list",
+    );
+    reaches(
+        &resolve("+15550100", None, allowed).await.expect("resolve"),
+        &tenant,
+        "the first organisation, after the other one's allow list",
+    );
+    // A handover that named no source: refused by an allow list, which it cannot be shown to be inside,
+    // and not by rules of deny alone.
+    assert!(matches!(
+        resolver
+            .resolve("+15550177", None, CallSource::default(), None, None, now())
+            .await
+            .expect("resolve"),
+        Resolution::AccessRefused { address: None, .. }
+    ));
+    reaches(
+        &resolver
+            .resolve("+15550100", None, CallSource::default(), None, None, now())
+            .await
+            .expect("resolve"),
+        &tenant,
+        "a source nobody named, against rules of deny alone",
+    );
     test.finish().await.expect("cleanup");
 }

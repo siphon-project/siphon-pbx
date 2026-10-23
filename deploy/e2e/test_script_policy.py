@@ -262,6 +262,9 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
         self.script = Script()
         self.policy = self.script.module
         self.log = self.script.siphon.log
+        self.exchange = self.script.exchange
+        # The organisation's access rules allow the source unless a test says otherwise.
+        self.exchange.answers[self.policy.REGISTRATION_ACCESS_PATH] = Answer(204)
 
     def tearDown(self):
         warnings.resetwarnings()
@@ -317,6 +320,85 @@ class Registrations(unittest.IsolatedAsyncioTestCase):
         await self.policy.register(register_request(credentialed=False))
         self.assertEqual(self.logged("warn"), "")
         self.assertIn("unauthenticated", self.logged("info"))
+
+
+class RegistrationAccess(unittest.IsolatedAsyncioTestCase):
+    """The organisation's own access rules on a REGISTER: asked of siphon-pbx once the digest has passed,
+    refusing only on its `403`, and registering the phone anyway, said so, on anything else."""
+
+    def setUp(self):
+        warnings.filterwarnings("error", message="coroutine .* was never awaited")
+        self.script = Script()
+        self.policy = self.script.module
+        self.log = self.script.siphon.log
+        self.exchange = self.script.exchange
+        self.path = self.policy.REGISTRATION_ACCESS_PATH
+
+    def tearDown(self):
+        warnings.resetwarnings()
+
+    @property
+    def save(self):
+        return self.script.siphon.registrar.save
+
+    def logged(self, level):
+        return " | ".join(
+            str(call.args[0]) for call in getattr(self.log, level).call_args_list if call.args
+        )
+
+    async def test_a_source_the_rules_refuse_is_answered_403_and_never_bound(self):
+        self.exchange.answers[self.path] = Answer(403)
+        message = register_request()
+        await self.policy.register(message)
+        message.reply.assert_called_once_with(403, "Forbidden")
+        self.save.assert_not_called()
+        message.fix_nated_register.assert_not_called()
+        self.assertIn(
+            "REGISTER 201@office.test tenant=office.test from 192.0.2.20:5061/tls refused by the "
+            "organisation's access rules",
+            self.logged("warn"),
+        )
+
+    async def test_a_source_the_rules_allow_is_bound_and_the_question_names_the_digest_realm(self):
+        # The positive control beside the refusal: the same REGISTER, answered 204, is stored. And the
+        # organisation asked about is the realm the digest was verified under, the one whose credential the
+        # phone holds, so no other organisation's rules can be the ones read.
+        self.exchange.answers[self.path] = Answer(204)
+        message = register_request()
+        await self.policy.register(message)
+        self.assertEqual(
+            self.exchange.payload(self.path), {"realm": "office.test", "source": "192.0.2.20"}
+        )
+        realm = self.script.siphon.auth.require_digest.await_args.kwargs["realm"]
+        self.assertEqual(realm, "office.test")
+        self.save.assert_called_once_with(message)
+        message.reply.assert_not_called()
+        self.assertEqual(self.logged("warn"), "")
+
+    async def test_nothing_is_asked_before_the_digest_passes(self):
+        # A stranger's REGISTER costs siphon-pbx nothing: it is challenged before any question is put.
+        self.script.siphon.auth.require_digest.return_value = False
+        await self.policy.register(register_request(credentialed=False))
+        self.assertEqual(self.exchange.paths(), [])
+
+    async def test_an_unreachable_siphon_pbx_registers_the_phone_anyway_and_says_so(self):
+        # A PBX restart must not take every phone off at its next refresh: an outage is not a refusal.
+        for answer in (OSError("connection refused"), Answer(500), Answer(404)):
+            self.exchange.answers[self.path] = answer
+            self.save.reset_mock()
+            self.log.reset_mock()
+            message = register_request()
+            await self.policy.register(message)
+            self.save.assert_called_once_with(message)
+            message.reply.assert_not_called()
+            self.assertIn("could not be checked", self.logged("warn"))
+
+    async def test_without_the_token_no_question_is_asked_and_the_phone_registers(self):
+        script = Script(token=None)
+        message = register_request()
+        await script.module.register(message)
+        self.assertEqual(script.exchange.paths(), [])
+        script.siphon.registrar.save.assert_called_once_with(message)
 
 
 class RegistrationState(unittest.TestCase):
@@ -446,11 +528,14 @@ class ThirdPartyRegisters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.exchange.paths(), [])
 
     async def test_one_with_credentials_goes_through_the_digest_as_any_register(self):
+        # Asked about as any phone's REGISTER is, once its digest passes, and never handed over as a
+        # third party's.
+        self.exchange.answers[self.policy.REGISTRATION_ACCESS_PATH] = Answer(204)
         message = third_party_register()
         message.has_header = lambda name: name in ("Authorization", "To", "From")
         await self.policy.register(message)
         self.script.siphon.auth.require_digest.assert_awaited_once()
-        self.assertEqual(self.exchange.paths(), [])
+        self.assertEqual(self.exchange.paths(), [self.policy.REGISTRATION_ACCESS_PATH])
 
     async def test_without_the_token_it_is_answered_503_and_nothing_is_bound(self):
         script = Script(token=None)
