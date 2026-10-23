@@ -107,6 +107,7 @@ services:
       # renders the stock product.
       SIPHON_PBX_DATABASE_URL: ${SIPHON_PBX_DATABASE_URL:-postgresql://siphon_pbx@postgres:5432/siphon_pbx}
       SIPHON_PBX_DATABASE_PASSWORD_FILE: ${SIPHON_PBX_DATABASE_PASSWORD_FILE:-/secrets/postgres_password}
+      SIPHON_PBX_DATABASE_CA_FILE: ${SIPHON_PBX_DATABASE_CA_FILE:-}
       # Which networks the TLS proxy reaches siphon-sip from, as CIDRs: the only addresses siphon-sip
       # exempts from its abuse controls, because every phone's SIP arrives through that one address.
       # Left empty it reads the networks this container is attached to, which here is the project's own

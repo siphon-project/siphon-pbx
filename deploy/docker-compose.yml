@@ -35,6 +35,9 @@ x-logging: &logging
 x-database: &database
   SIPHON_PBX_DATABASE_URL: ${SIPHON_PBX_DATABASE_URL:-postgresql://siphon_pbx@postgres:5432/siphon_pbx}
   SIPHON_PBX_DATABASE_PASSWORD_FILE: ${SIPHON_PBX_DATABASE_PASSWORD_FILE:-/secrets/postgres_password}
+  # A PEM file of the CA a database's certificate is checked against, for a URL with sslmode=require:
+  # put it in the secrets volume. docs/configuration.md has the rest.
+  SIPHON_PBX_DATABASE_CA_FILE: ${SIPHON_PBX_DATABASE_CA_FILE:-}
 
 services:
   # One-shot: creates the stack's secrets (the database password, the control token and engine secret

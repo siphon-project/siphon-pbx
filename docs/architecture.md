@@ -1228,8 +1228,20 @@ made before it is retired too. The operator console's System view shows which se
 (as that server sees itself, `inet_server_addr()`) and how many statements it has retried. The one-shots,
 init-telephony and init-proxy read the same `SIPHON_PBX_DATABASE_URL`, so they find the primary the same way.
 siphon-sip's credential lookup is separate: it reads `SIPHON_PBX_SIP_CREDENTIALS_DATABASE`, one
-`host:port/database`, which can be a standby, since it only reads. The connections are plain TCP; TLS to
-Postgres is not supported yet.
+`host:port/database`, which can be a standby, since it only reads.
+
+**TLS.** A database reached over a network takes `sslmode=require&channel_binding=require` in its URL
+(and in `SIPHON_PBX_DATABASE_ADMIN_URL`). `sslmode=require` makes every connection the pool, init-database
+and the one-shots open use TLS (rustls, `db/tls.rs`), and verifies the server's certificate against the
+roots and against the host connected to: libpq's `verify-full`, under the one name tokio-postgres accepts.
+The roots are `SIPHON_PBX_DATABASE_CA_FILE` (a PEM file, several certificates allowed) for a private CA,
+or the compiled-in web roots without it. `channel_binding=require` makes the password exchange
+SCRAM-SHA-256-PLUS, which binds it to the certificate's `tls-server-end-point` hash (RFC 5929), so a
+party in the middle holding some other valid certificate cannot relay the login. Every other `sslmode`,
+the default `prefer` included, connects in plaintext and never asks the server for TLS, which is what the
+compose stack, with its database on the network next to siphon-pbx, has always done. A CA file with no
+`sslmode=require` beside it stops startup rather than being quietly ignored. Client certificates are not
+supported. siphon-sip's credential lookup is separate and keeps its own settings.
 
 ## Organisations
 

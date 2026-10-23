@@ -56,7 +56,7 @@ async fn ordinary_role(admin: &Database, name: &str, password: &str) {
 fn pool_as(user: &str, password: &str, database: &str) -> Database {
     let mut config = server();
     config.user(user).password(password).dbname(database);
-    Database::with_postgres_config(config, 2)
+    Database::with_postgres_config(config, 2, None).expect("pool")
 }
 
 async fn finish(test: TestDatabase, roles: &[&str]) {
@@ -484,7 +484,7 @@ async fn one_connection() -> (TestDatabase, Database) {
     let name = database_name(&test.database).await;
     let mut config = server();
     config.dbname(&name);
-    let pool = Database::with_postgres_config(config, 1);
+    let pool = Database::with_postgres_config(config, 1, None).expect("pool");
     superuser(&pool)
         .await
         .batch_execute("CREATE TABLE written (id int)")
@@ -673,7 +673,8 @@ async fn a_host_list_finds_the_writable_server_past_one_that_is_down() {
     let url = format!(
         "postgresql://{user}:{password}@127.0.0.1:1,{host}:{port}/{name}?target_session_attrs=read-write&connect_timeout=2"
     );
-    let pool = Database::with_postgres_config(url.parse().expect("a host list"), 1);
+    let pool =
+        Database::with_postgres_config(url.parse().expect("a host list"), 1, None).expect("pool");
     let found = pool.server().await.expect("the second host");
     assert!(!found.in_recovery);
     assert_eq!(found.port, Some(5432));

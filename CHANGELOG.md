@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **TLS to Postgres.** A database URL with `sslmode=require` now connects over TLS (rustls, ALPN
+  `postgresql`), for the server, init-database and the one-shots alike, and verifies the server's certificate
+  against the roots and the host connected to, as libpq's `verify-full` does. The roots are the compiled-in
+  web roots, or the PEM file `SIPHON_PBX_DATABASE_CA_FILE` names for a private CA. `channel_binding=require`
+  works too: the password exchange becomes SCRAM-SHA-256-PLUS, bound to the certificate's
+  `tls-server-end-point` hash (RFC 5929), so a database reached over a network takes
+  `?sslmode=require&channel_binding=require`. Every other `sslmode`, the default `prefer` included, connects
+  in plaintext and never asks the server for TLS, exactly as before. A CA file that cannot be read, holds no
+  certificate, or is set without `sslmode=require` stops startup. No new dependencies: the adapter is our own,
+  on the rustls and ring already in the build. Client certificates are not supported.
 - **The operator can allow and deny addresses for the whole deployment, enforced by the TLS proxy.** An
   Addresses card in the console's Security section holds deployment-wide allow and deny lists of networks
   (CIDR, or single addresses) and a list for the console alone. Caddy enforces them by the address that
@@ -546,6 +556,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **rustls-webpki is 0.103.16**, which fixes RUSTSEC-2026-0382 (distrusted intermediates); it matters now
+  that a database certificate is verified. A lockfile-only patch bump.
 - **siphon-sip no longer warns at start that the internal TLS certificate lacks the address it
   advertises.** init-sip-tls now gives that certificate `SIPHON_PBX_SIP_ADDRESS` as a subjectAltName, and
   replaces an existing one that does not cover the current address; with the Teams layer the warning is

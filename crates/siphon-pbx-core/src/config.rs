@@ -680,6 +680,11 @@ pub struct DatabaseConfig {
     /// A file holding that role's password.
     #[serde(default)]
     pub admin_password_file: Option<PathBuf>,
+    /// A PEM file of the certificates a database's certificate is verified against, for a URL with
+    /// `sslmode=require` (`crate::db`); without one, the compiled-in web roots. Read by every connection
+    /// `url` and `admin_url` make.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
 }
 
 /// Where siphon-sip's control plane is, and how this process authenticates to it.
@@ -703,6 +708,7 @@ impl Default for DatabaseConfig {
             pool_size: DEFAULT_POOL_SIZE,
             admin_url: None,
             admin_password_file: None,
+            ca_file: None,
         }
     }
 }
@@ -795,6 +801,8 @@ pub mod environment {
     pub const DATABASE_ADMIN_URL: &str = "SIPHON_PBX_DATABASE_ADMIN_URL";
     /// See `DatabaseConfig::admin_password_file`. Blank is unset.
     pub const DATABASE_ADMIN_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE";
+    /// See `DatabaseConfig::ca_file`. Blank is unset.
+    pub const DATABASE_CA_FILE: &str = "SIPHON_PBX_DATABASE_CA_FILE";
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
     pub const SIP_AUTH_PASSWORD_FILE: &str = "SIPHON_PBX_SIP_AUTH_PASSWORD_FILE";
     pub const REGISTRATION_TOKEN_FILE: &str = "SIPHON_PBX_REGISTRATION_TOKEN_FILE";
@@ -948,6 +956,11 @@ impl Config {
             lookup(environment::DATABASE_ADMIN_PASSWORD_FILE).filter(|path| !path.trim().is_empty())
         {
             config.database.admin_password_file = Some(PathBuf::from(path));
+        }
+        if let Some(path) =
+            lookup(environment::DATABASE_CA_FILE).filter(|path| !path.trim().is_empty())
+        {
+            config.database.ca_file = Some(PathBuf::from(path));
         }
         if let Some(path) = lookup(environment::MASTER_KEY_FILE) {
             config.master_key_file = Some(PathBuf::from(path));
@@ -1675,6 +1688,22 @@ mod tests {
         .expect("config");
         assert_eq!(blank.database.admin_url, None);
         assert_eq!(blank.database.admin_password_file, None);
+    }
+
+    #[test]
+    fn the_database_ca_file_is_read_only_when_set_and_blank_is_unset() {
+        let config = Config::load(
+            None,
+            environment(&[(environment::DATABASE_CA_FILE, "/secrets/database-ca.crt")]),
+        )
+        .expect("config");
+        assert_eq!(
+            config.database.ca_file,
+            Some(PathBuf::from("/secrets/database-ca.crt"))
+        );
+        let blank = Config::load(None, environment(&[(environment::DATABASE_CA_FILE, " ")]))
+            .expect("config");
+        assert_eq!(blank.database.ca_file, None);
     }
 
     #[test]

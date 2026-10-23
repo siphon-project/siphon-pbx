@@ -58,6 +58,7 @@ services:
     environment:
       SIPHON_PBX_DATABASE_URL: ${SIPHON_PBX_DATABASE_URL:-postgresql://siphon_pbx@postgres:5432/siphon_pbx}
       SIPHON_PBX_DATABASE_PASSWORD_FILE: ${SIPHON_PBX_DATABASE_PASSWORD_FILE:-/secrets/postgres_password}
+      SIPHON_PBX_DATABASE_CA_FILE: ${SIPHON_PBX_DATABASE_CA_FILE:-}
       # The console-only list is matched on the operator address's host.
       SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:?set SIPHON_PBX_PUBLIC_URL to https:// and the operator address, such as https://pbx.example.com}
     volumes:

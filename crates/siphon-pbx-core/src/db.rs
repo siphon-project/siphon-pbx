@@ -1,9 +1,16 @@
 //! A small Postgres connection pool: at most `pool_size` connections, idle ones reused.
 //!
 //! Hand-rolled on purpose. It is a semaphore over a list of clients; a pooling crate would add a
-//! dependency for forty lines. Connections are plain TCP: the database lives on the compose
-//! network next to siphon-pbx. A database reached over an untrusted network needs TLS, which is
-//! not supported yet.
+//! dependency for forty lines.
+//!
+//! # TLS
+//!
+//! A URL with `sslmode=require` connects over TLS ([`tls`]), and the server's certificate is verified
+//! against the roots and the host connected to, as libpq's `verify-full` does: the roots are the file
+//! `database.ca_file` names, or the compiled-in web roots. Any other mode connects in plaintext and never
+//! asks the server for TLS, `prefer` included, which is what every deployment did before TLS existed: the
+//! compose stack's database is on the network next to siphon-pbx. A CA file with no `sslmode=require`
+//! beside it is refused, since it would never be used.
 //!
 //! # Failover
 //!
@@ -31,13 +38,17 @@
 //! failover, the others are to the same server. The connection a retry was refused on is never pooled
 //! again.
 
+pub mod tls;
+
 use std::ops::{Deref, DerefMut};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls, Row, SimpleQueryMessage, Transaction};
@@ -55,6 +66,47 @@ pub enum DatabaseSetupError {
         path: std::path::PathBuf,
         source: std::io::Error,
     },
+    #[error(transparent)]
+    Roots(#[from] tls::RootsError),
+    #[error(
+        "a database CA file is set ({path}), but the database URL does not ask for sslmode=require, so it would never be used: add sslmode=require to the URL, or unset the CA file"
+    )]
+    CaFileWithoutTls { path: std::path::PathBuf },
+}
+
+/// How the pool's connections are made: in plaintext, or over TLS with the server verified.
+#[derive(Clone)]
+pub enum Connector {
+    Plain,
+    Tls(tls::MakeRustls),
+}
+
+impl Connector {
+    /// The connector `postgres` asks for: TLS for `sslmode=require` and nothing else, verified against
+    /// the certificates in `ca_file`, or the web roots without one. A CA file is read whenever it is set,
+    /// so one that cannot be used stops startup, and is refused when nothing would use it.
+    pub fn for_config(
+        postgres: &tokio_postgres::Config,
+        ca_file: Option<&Path>,
+    ) -> std::result::Result<Self, DatabaseSetupError> {
+        let roots = tls::roots(ca_file)?;
+        if postgres.get_ssl_mode() != SslMode::Require {
+            return match ca_file {
+                Some(path) => Err(DatabaseSetupError::CaFileWithoutTls {
+                    path: path.to_owned(),
+                }),
+                None => Ok(Connector::Plain),
+            };
+        }
+        Ok(Connector::Tls(tls::MakeRustls::new(tls::client_config(
+            roots,
+        )?)))
+    }
+
+    /// Whether connections are made over TLS.
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Connector::Tls(_))
+    }
 }
 
 /// Why a statement failed, as far as retrying it goes.
@@ -207,6 +259,7 @@ struct Pooled {
 
 struct Inner {
     config: tokio_postgres::Config,
+    connector: Connector,
     idle: Mutex<Vec<Pooled>>,
     permits: Arc<Semaphore>,
     /// Raised by every retry: a client made before it is not pooled again.
@@ -215,13 +268,26 @@ struct Inner {
 
 impl Inner {
     async fn connect(&self) -> std::result::Result<Client, tokio_postgres::Error> {
-        let (client, connection) = self.config.connect(NoTls).await?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::error!(%error, "postgres connection failed");
+        match &self.connector {
+            Connector::Plain => {
+                let (client, connection) = self.config.connect(NoTls).await?;
+                tokio::spawn(async move {
+                    if let Err(error) = connection.await {
+                        tracing::error!(%error, "postgres connection failed");
+                    }
+                });
+                Ok(client)
             }
-        });
-        Ok(client)
+            Connector::Tls(make) => {
+                let (client, connection) = self.config.connect(make.clone()).await?;
+                tokio::spawn(async move {
+                    if let Err(error) = connection.await {
+                        tracing::error!(%error, "postgres connection failed");
+                    }
+                });
+                Ok(client)
+            }
+        }
     }
 
     fn generation(&self) -> u64 {
@@ -274,21 +340,41 @@ impl Database {
             let password = read_password(path)?;
             postgres.password(password);
         }
-        Ok(Self::with_postgres_config(postgres, config.pool_size))
+        Self::with_postgres_config(postgres, config.pool_size, config.ca_file.as_deref())
     }
 
-    /// A pool over an already built Postgres configuration.
-    pub fn with_postgres_config(mut postgres: tokio_postgres::Config, pool_size: usize) -> Self {
+    /// A pool over an already built Postgres configuration, its TLS chosen by [`Connector::for_config`].
+    pub fn with_postgres_config(
+        postgres: tokio_postgres::Config,
+        pool_size: usize,
+        ca_file: Option<&Path>,
+    ) -> std::result::Result<Self, DatabaseSetupError> {
+        let connector = Connector::for_config(&postgres, ca_file)?;
+        Ok(Self::with_connector(postgres, pool_size, connector))
+    }
+
+    /// A pool over an already built Postgres configuration and connector.
+    fn with_connector(
+        mut postgres: tokio_postgres::Config,
+        pool_size: usize,
+        connector: Connector,
+    ) -> Self {
         postgres.application_name("siphon-pbx");
         postgres.connect_timeout(Duration::from_secs(10));
         Self {
             inner: Arc::new(Inner {
                 config: postgres,
+                connector,
                 idle: Mutex::new(Vec::new()),
                 permits: Arc::new(Semaphore::new(pool_size)),
                 generation: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Whether this pool's connections are made over TLS.
+    pub fn uses_tls(&self) -> bool {
+        self.inner.connector.is_tls()
     }
 
     /// Borrow a connection, waiting while all of them are in use.
@@ -648,6 +734,201 @@ impl Drop for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::io::AsyncReadExt;
+
+    /// The code a startup message carries: protocol 3.0.
+    const STARTUP: u32 = 196_608;
+    /// The code of an SSLRequest.
+    const SSL_REQUEST: u32 = 80_877_103;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/database-tls")
+            .join(name)
+    }
+
+    fn postgres(url: &str) -> tokio_postgres::Config {
+        url.parse().expect("a Postgres URL")
+    }
+
+    /// The code of the first message the pool sends a server: whether it asked for TLS or started in
+    /// plaintext. The server answers nothing, so the connection itself fails.
+    async fn first_message<S>(database: Database, accepted: S) -> u32
+    where
+        S: std::future::Future<Output = Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+    {
+        let server = async move {
+            let header = tokio::time::timeout(Duration::from_secs(5), async move {
+                let mut stream = accepted.await;
+                let mut header = [0u8; 8];
+                stream.read_exact(&mut header).await.expect("a message");
+                header
+            })
+            .await
+            .expect("the pool reached the server");
+            u32::from_be_bytes([header[4], header[5], header[6], header[7]])
+        };
+        let client = async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), database.get()).await;
+        };
+        let (code, ()) = tokio::join!(server, client);
+        code
+    }
+
+    /// `query` is the URL's query string; the server is a listener on a port of its own.
+    async fn first_message_over_tcp(query: &str) -> u32 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let database = Database::with_postgres_config(
+            postgres(&format!(
+                "postgresql://siphon_pbx:secret@127.0.0.1:{port}/siphon_pbx{query}"
+            )),
+            1,
+            None,
+        )
+        .expect("pool");
+        first_message(database, async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            Box::new(stream) as Box<dyn tokio::io::AsyncRead + Unpin + Send>
+        })
+        .await
+    }
+
+    #[test]
+    fn only_sslmode_require_connects_over_tls() {
+        for (url, tls) in [
+            ("postgresql://siphon_pbx@db.example.com/siphon_pbx", false),
+            (
+                "postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=disable",
+                false,
+            ),
+            (
+                "postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=prefer",
+                false,
+            ),
+            (
+                "postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=require",
+                true,
+            ),
+        ] {
+            let database = Database::with_postgres_config(postgres(url), 1, None).expect("pool");
+            assert_eq!(database.uses_tls(), tls, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_sslmode_require_asks_the_server_for_tls() {
+        assert_eq!(
+            first_message_over_tcp("?sslmode=require").await,
+            SSL_REQUEST
+        );
+        // Positive control above; prefer, the default, never asks.
+        assert_eq!(first_message_over_tcp("?sslmode=prefer").await, STARTUP);
+        assert_eq!(first_message_over_tcp("?sslmode=disable").await, STARTUP);
+        assert_eq!(first_message_over_tcp("").await, STARTUP);
+    }
+
+    #[tokio::test]
+    async fn a_unix_socket_with_sslmode_disable_starts_in_plaintext() {
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-socket-{}",
+            crate::password::random_hex(6).expect("random")
+        ));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let listener =
+            tokio::net::UnixListener::bind(directory.join(".s.PGSQL.5432")).expect("bind");
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host_path(&directory)
+            .port(5432)
+            .user("siphon_pbx")
+            .dbname("siphon_pbx")
+            .ssl_mode(SslMode::Disable);
+        let database = Database::with_postgres_config(config, 1, None).expect("pool");
+        assert!(!database.uses_tls());
+        let code = first_message(database, async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            Box::new(stream) as Box<dyn tokio::io::AsyncRead + Unpin + Send>
+        })
+        .await;
+        std::fs::remove_dir_all(&directory).expect("clean up");
+        assert_eq!(code, STARTUP);
+    }
+
+    #[test]
+    fn a_ca_file_without_sslmode_require_is_refused() {
+        let bundle = fixture("ca-bundle.crt");
+        for url in [
+            "postgresql://siphon_pbx@db.example.com/siphon_pbx",
+            "postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=prefer",
+            "postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=disable",
+        ] {
+            assert!(
+                matches!(
+                    Database::with_postgres_config(postgres(url), 1, Some(&bundle)),
+                    Err(DatabaseSetupError::CaFileWithoutTls { .. })
+                ),
+                "{url}"
+            );
+        }
+        // Positive control: the same file with sslmode=require is used.
+        let database = Database::with_postgres_config(
+            postgres("postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=require"),
+            1,
+            Some(&bundle),
+        )
+        .expect("pool");
+        assert!(database.uses_tls());
+    }
+
+    #[test]
+    fn a_ca_file_that_cannot_be_used_stops_startup() {
+        let url = postgres("postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=require");
+        let missing = fixture("no-such-file.crt");
+        let error = Database::with_postgres_config(url.clone(), 1, Some(&missing))
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(
+                error,
+                DatabaseSetupError::Roots(tls::RootsError::Unreadable { .. })
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("no-such-file.crt"), "{error}");
+        // A file with no certificate in it: the generator script.
+        let error = Database::with_postgres_config(url, 1, Some(&fixture("generate.sh")))
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(
+                error,
+                DatabaseSetupError::Roots(tls::RootsError::Empty { .. })
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn database_new_reads_the_ca_file_from_the_configuration() {
+        let config = DatabaseConfig {
+            url: "postgresql://siphon_pbx@db.example.com/siphon_pbx?sslmode=require".to_owned(),
+            ca_file: Some(fixture("no-such-file.crt")),
+            ..DatabaseConfig::default()
+        };
+        assert!(matches!(
+            Database::new(&config),
+            Err(DatabaseSetupError::Roots(_))
+        ));
+        let config = DatabaseConfig {
+            ca_file: Some(fixture("ca-bundle.crt")),
+            ..config
+        };
+        assert!(Database::new(&config).expect("pool").uses_tls());
+    }
 
     #[test]
     fn a_read_only_server_is_retried_for_every_kind_of_work() {

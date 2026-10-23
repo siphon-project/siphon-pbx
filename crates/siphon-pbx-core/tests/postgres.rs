@@ -14352,7 +14352,8 @@ async fn a_prompts_entity_tag_is_read_without_reading_its_audio() {
         .parse()
         .expect("url");
     config.user(&role).password(PASSWORD).dbname(&database_name);
-    let reader = siphon_pbx_core::db::Database::with_postgres_config(config, 1);
+    let reader =
+        siphon_pbx_core::db::Database::with_postgres_config(config, 1, None).expect("pool");
 
     let read = prompts::audio_entity_tag(&reader, &tenant, &prompt.id).await;
     let refused = prompts::audio(&reader, &tenant, &prompt.id).await;

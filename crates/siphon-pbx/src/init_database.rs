@@ -25,7 +25,8 @@ pub async fn run() -> Result<Vec<String>, String> {
     let login_password = config
         .sip_auth_password()
         .map_err(|error| error.to_string())?;
-    let admin = Database::with_postgres_config(plan.admin, 1);
+    let admin = Database::with_postgres_config(plan.admin, 1, config.database.ca_file.as_deref())
+        .map_err(|error| error.to_string())?;
     admin
         .wait_until_reachable(DATABASE_ATTEMPTS)
         .await

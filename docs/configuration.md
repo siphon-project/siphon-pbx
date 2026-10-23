@@ -205,6 +205,20 @@ A file holding the password of the role `SIPHON_PBX_DATABASE_ADMIN_URL` names: i
 the init-database container, so put the file in the secrets volume. Blank is unset.
 - Default: unset. Layers: base. Read by: init-database. On change: re-run init-database.
 
+### `SIPHON_PBX_DATABASE_CA_FILE`
+A PEM file of the CA certificates (one or several) a database's certificate is verified against, for a
+private CA. It applies only to a URL with `sslmode=require`, and with it every connection siphon-pbx,
+init-database and the one-shots make is TLS, with the certificate checked against these roots and against
+the host connected to (what libpq calls `verify-full`); without the file the compiled-in web roots are used.
+For a database reached over a network, ask for TLS and channel binding together:
+`postgresql://siphon_pbx@db.example.com:5432/siphon_pbx?sslmode=require&channel_binding=require`.
+A file that cannot be read or holds no certificate stops startup, and so does setting it with a URL that does
+not ask for `sslmode=require`, where it would never be used. In compose it is a path inside the containers:
+put the file in the secrets volume. Any other `sslmode` (the default `prefer` included) connects in
+plaintext, as before. Blank is unset.
+- Default: unset. Layers: base, telephony, tls. Read by: the same services as `SIPHON_PBX_DATABASE_URL`. On
+  change: siphon-pbx restarts.
+
 ### `SIPHON_PBX_SIP_CREDENTIALS_DATABASE`
 Where siphon-sip reads the SIP credentials it checks a REGISTER against, as `host:port/database`: a read
 replica, or a database server other than the compose service. The role and its password stay the stack's

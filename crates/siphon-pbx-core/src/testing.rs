@@ -59,7 +59,8 @@ impl TestDatabase {
         let mut config = server.clone();
         config.dbname(&name);
         Ok(Self {
-            database: Database::with_postgres_config(config, 8),
+            database: Database::with_postgres_config(config, 8, None)
+                .map_err(|error| error.to_string())?,
             name,
             server,
         })
