@@ -158,6 +158,10 @@ pub struct AppState {
     /// brief and reports its outcome here, naming the call by the session token the adapter minted, so
     /// this is the seam between a media peer and the call it is serving.
     pub voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
+    /// How a bot's session request that reaches this node, for a session another node holds, is handed to
+    /// that node. `None` on a node with no cluster address, which forwards nothing: a request for a session
+    /// it does not hold is answered `404`, as it always was.
+    pub voice_forwarding: Option<Arc<siphon_pbx_core::session_forwarding::Forwarding>>,
     /// Which extensions have dialogs and which phones are watching them, shared with the live adapter:
     /// the adapter is told a dialog changed and pushes, this side accepts the subscriptions. In memory,
     /// because everything in it is derived from state that cannot outlive siphon-sip's own process —
@@ -209,6 +213,34 @@ pub struct AppState {
     /// Whether this node has decided which trunks it owns yet, and the way to ask it to decide again now.
     /// Until the first beat, `/internal/registrants` answers `503` rather than an empty list.
     pub trunk_ownership: Arc<siphon_pbx_core::trunk_ownership::Ownership>,
+}
+
+/// The voice session routes a bot fetches its brief from and reports to. See the comment where
+/// [`router`] merges them for why they sit outside `/api/v1`.
+fn voice_router() -> Router<AppState> {
+    Router::new()
+        .route("/voice/sessions/{token}", get(routes::voice::brief))
+        .route(
+            "/voice/sessions/{token}/report",
+            post(routes::voice::report),
+        )
+        .layer(DefaultBodyLimit::max(routes::voice::MAX_REPORT_BYTES))
+}
+
+/// What this node serves at its cluster address, when its main listener does not already cover it: the
+/// voice session routes and nothing else, so another node can hand it a bot's request for a session it
+/// holds (`siphon_pbx_core::session_forwarding`).
+///
+/// Deliberately not the whole application. The cluster address is reachable from the other nodes' network
+/// and nothing else is meant to be served there; the routes here authenticate every request by the session
+/// token and that session's bot's own credential, exactly as they do on the main listener, and a request
+/// arriving here is never forwarded again.
+pub fn cluster_router(state: AppState) -> Router {
+    voice_router()
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(log_request))
+        .with_state(state)
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -920,13 +952,7 @@ pub fn router(state: AppState) -> Router {
     // like the provisioning link a phone fetches: the thing calling these is a service the organisation
     // runs, not our own page. Not site-resolved either — the session token says which organisation the
     // call belongs to, and a bot reaching us by any of its hostnames is still that organisation's bot.
-    let voice = Router::new()
-        .route("/voice/sessions/{token}", get(routes::voice::brief))
-        .route(
-            "/voice/sessions/{token}/report",
-            post(routes::voice::report),
-        )
-        .layer(DefaultBodyLimit::max(routes::voice::MAX_REPORT_BYTES));
+    let voice = voice_router();
 
     // What a transcriber fetches and posts to. Outside `/api/v1` and outside the X-Requested-With gate for
     // the same reason the voice routes are: the thing calling these is a service the organisation runs.

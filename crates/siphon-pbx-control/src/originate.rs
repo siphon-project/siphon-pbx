@@ -76,9 +76,6 @@ const REATTACH_GRACE: Duration = Duration::from_secs(15);
 /// How many events may wait for a placed call's driver.
 const EVENT_DEPTH: usize = 64;
 
-/// Sixteen random bytes name a voice session, as they do for a flow's voice block.
-const SESSION_TOKEN_BYTES: usize = 16;
-
 /// Who `originate` calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -801,8 +798,8 @@ impl Run<'_> {
                     }
                 }
             };
-            let token = match siphon_pbx_core::password::random_hex(SESSION_TOKEN_BYTES) {
-                Ok(token) => SessionToken::new(token),
+            let token = match services.voice_sessions.mint() {
+                Ok(token) => token,
                 Err(error) => {
                     return Ending::failed(format!("a voice session could not be opened: {error}"));
                 }

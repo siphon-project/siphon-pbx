@@ -30,6 +30,13 @@
 //! The registry is shared between the HTTP API, where a bot's report arrives, and each call's actor,
 //! which is waiting for it — the same shape [`crate::live_calls`] has, and the reason both live in this
 //! crate rather than in either of the two that use them.
+//!
+//! **Which node holds a session.** The registry is in process, so a session lives on the node whose call
+//! it serves. Where several nodes share one database behind one name, a bot's request may reach another
+//! node, so a node that others can reach (one with a cluster address) mints its tokens as
+//! `<hex>.<node id>`: the suffix says where the session is, and [`crate::session_forwarding`] uses it to
+//! hand the request on. A token without a suffix (every token a single node mints, and every token minted
+//! before the suffix existed) names a session on whichever node it reaches, as it always did.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -37,8 +44,22 @@ use std::sync::Mutex;
 use serde::Serialize;
 
 use crate::call_context::CallContext;
+use crate::error::Result as CoreResult;
+use crate::instances::NodeId;
 use crate::voice_bot_media::BotMedia;
 use crate::{TenantId, VoiceBotId};
+
+/// Random bytes in a session token, before any node suffix.
+///
+/// Sixteen, so the name is 128 bits and 32 hex characters. It is not a credential — it names one live
+/// call and grants nothing else, and the bot's own secret is what authorises a report about it — but it is
+/// guessable in principle, and a guess that landed would let a stranger answer for a call in progress. At
+/// this width a sweep is not a thing that happens. The node suffix adds nothing to that: it is public.
+pub const SESSION_TOKEN_BYTES: usize = 16;
+
+/// What separates a token's random part from the node that minted it. Never in hex, so the first one
+/// found is the separator whatever the node id holds (a node id may itself contain `.`).
+const NODE_SEPARATOR: char = '.';
 
 /// How many reports may wait for one call's actor. One is the honest number — a block waits for one
 /// report and then leaves — but a bot that says something twice must not block on the second, so the
@@ -58,6 +79,21 @@ impl SessionToken {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The node this token says holds its session, when it says one.
+    ///
+    /// `None` for a token with no suffix, and for one whose suffix is not a usable node id or whose random
+    /// part is empty: such a token names no other node, so it is looked up here and nowhere else, which is
+    /// what every token did before the suffix existed.
+    pub fn node(&self) -> Option<NodeId> {
+        let (random, node) = self.0.split_once(NODE_SEPARATOR)?;
+        if random.is_empty() || !random.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        NodeId::parse(node)
+            .ok()
+            .filter(|parsed| parsed.as_str() == node)
     }
 }
 
@@ -161,6 +197,9 @@ pub enum ReportError {
 #[derive(Default)]
 pub struct VoiceSessions {
     sessions: Mutex<HashMap<SessionToken, Session>>,
+    /// The node this instance names in the tokens it mints, when other nodes can reach it. `None` on a
+    /// node nothing else reaches, whose tokens carry no suffix, exactly as before nodes existed.
+    node: Option<NodeId>,
 }
 
 impl std::fmt::Debug for VoiceSessions {
@@ -181,6 +220,25 @@ impl Session {
 }
 
 impl VoiceSessions {
+    /// A registry whose tokens name `node`, or no node at all. Only a node with a cluster address names
+    /// itself: a token naming a node nothing can reach would point a request at nowhere.
+    pub fn for_node(node: Option<NodeId>) -> Self {
+        Self {
+            sessions: Mutex::default(),
+            node,
+        }
+    }
+
+    /// A fresh token for a session about to be opened: [`SESSION_TOKEN_BYTES`] random bytes in hex, and
+    /// this node's id after a `.` when it names one.
+    pub fn mint(&self) -> CoreResult<SessionToken> {
+        let random = crate::password::random_hex(SESSION_TOKEN_BYTES)?;
+        Ok(SessionToken(match &self.node {
+            Some(node) => format!("{random}{NODE_SEPARATOR}{node}"),
+            None => random,
+        }))
+    }
+
     /// Open a session for one call, and the receiver its reports arrive on.
     ///
     /// The caller mints the token; this takes it so the whole of "what the bot is told" is decided in
@@ -755,5 +813,58 @@ mod tests {
         let text = serde_json::to_string(&read).expect("serialize");
         assert!(text.contains(elsewhere.as_str()), "{text}");
         assert!(!text.contains(office.as_str()), "{text}");
+    }
+
+    #[test]
+    fn a_node_others_reach_names_itself_in_every_token_it_mints() {
+        let sessions =
+            VoiceSessions::for_node(Some(NodeId::parse("node-a.example").expect("node")));
+        let token = sessions.mint().expect("minted");
+        let (random, node) = token.as_str().split_once('.').expect("a suffix");
+        assert_eq!(random.len(), 2 * SESSION_TOKEN_BYTES);
+        assert!(
+            random.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{token}"
+        );
+        // The first `.` is the separator, so a node id holding dots of its own comes back whole.
+        assert_eq!(node, "node-a.example");
+        assert_eq!(
+            token.node(),
+            Some(NodeId::parse("node-a.example").expect("node"))
+        );
+        assert_ne!(sessions.mint().expect("minted"), token, "two tokens alike");
+    }
+
+    #[test]
+    fn a_node_nothing_else_reaches_mints_tokens_naming_no_node_as_before() {
+        for sessions in [VoiceSessions::default(), VoiceSessions::for_node(None)] {
+            let token = sessions.mint().expect("minted");
+            assert_eq!(token.as_str().len(), 2 * SESSION_TOKEN_BYTES, "{token}");
+            assert!(!token.as_str().contains('.'), "{token}");
+            assert_eq!(token.node(), None);
+        }
+    }
+
+    #[test]
+    fn a_token_names_a_node_only_when_both_halves_are_well_formed() {
+        // The positive control first: a hex part and a usable node id.
+        assert_eq!(
+            SessionToken::new("00ff.e2e-node-b").node(),
+            Some(NodeId::parse("e2e-node-b").expect("node"))
+        );
+        // A token minted before suffixes existed, and every malformed shape, names no node: such a token
+        // is looked up where it arrived and nowhere else.
+        for token in [
+            "0123456789abcdef",
+            ".node-b",
+            "00ff.",
+            "00ff. node-b",
+            "00ff.node b",
+            "00ff.-node",
+            "not-hex.node-b",
+            "00ff.node/../b",
+        ] {
+            assert_eq!(SessionToken::new(token).node(), None, "{token}");
+        }
     }
 }

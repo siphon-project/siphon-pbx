@@ -20,6 +20,12 @@
 //! A request that fails either is answered `404` with nothing in it. Not `401` and not `403`: a bot that
 //! could tell "no such session" from "wrong secret" from "that session belongs to somebody else" could
 //! enumerate the live calls of every organisation on the instance by guessing tokens.
+//!
+//! **A session on another node.** Sessions live in the process whose call they serve, so where several
+//! nodes share one database behind one name a bot's request may reach a node that does not hold its session.
+//! Such a node hands the request, once and unchanged, to the node the token names
+//! ([`siphon_pbx_core::session_forwarding`] has the rules and why a forward needs no signature of its own),
+//! and relays only whether it was served: the owning node authenticates it exactly as above.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -34,6 +40,9 @@ use siphon_pbx_core::call_context::{self, ContextDescription};
 use siphon_pbx_core::deployment_voice_bot::{
     self, DeploymentVoiceBot, DeploymentVoiceBotSettings, ProvidedVoiceBot,
 };
+use siphon_pbx_core::https;
+use siphon_pbx_core::instances;
+use siphon_pbx_core::session_forwarding::{FORWARDED_HEADER, NotForwarded};
 use siphon_pbx_core::voice_bot_media::{self, MediaDescription};
 use siphon_pbx_core::voice_bots::{
     self, BotAuthentication, HostedRuntime, Role, VoiceBot, VoiceBotSettings,
@@ -311,6 +320,126 @@ fn from_a_browser(headers: &HeaderMap) -> bool {
     headers.contains_key(axum::http::header::ORIGIN)
 }
 
+/// How long a forward to the node holding a session may take, in all. The bot is waiting on the request,
+/// and the owning node answers from memory and one database read.
+const FORWARD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The largest answer a forward relays: a brief, which for a bot this deployment runs carries its providers'
+/// settings. Far over any real one.
+const FORWARD_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Which of the two session routes a request was for.
+#[derive(Debug, Clone, Copy)]
+enum SessionRoute {
+    Brief,
+    Report,
+}
+
+/// The answer from the node holding this session, when the session is not here and the token names a live
+/// node to hand the request to; `None` when the request is to be answered here, as it always was.
+///
+/// Answered here (and so, for a session this node does not hold, with the same `404` as any other miss)
+/// whenever this node has no cluster address, holds the session itself, the request comes from a page or
+/// presents no credential, the token names no other node, or the request was already forwarded once. A
+/// forward that is refused after that — the node is not a live member, its address is outside the cluster
+/// network, it cannot be reached, or it does not serve the request — is answered `404` too, and logged.
+async fn answered_elsewhere(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &SessionToken,
+    route: SessionRoute,
+    body: &Bytes,
+) -> Option<Response> {
+    let forwarding = state.voice_forwarding.as_deref()?;
+    if state.voice_sessions.owner(token).is_some() || from_a_browser(headers) {
+        return None;
+    }
+    let presented = bearer(headers)?;
+    let forwarded_by = headers
+        .get(FORWARDED_HEADER)
+        .map(|value| value.to_str().unwrap_or_default());
+    let node = match forwarding.candidate(token, forwarded_by) {
+        Ok(node) => node,
+        Err(reason @ NotForwarded::AlreadyForwarded { .. }) => {
+            tracing::info!(%reason, "a forwarded voice session request missed here too; not forwarding it again");
+            return None;
+        }
+        Err(reason) => {
+            tracing::debug!(%reason, "a voice session request missed here");
+            return None;
+        }
+    };
+    let members = match instances::live(&state.database).await {
+        Ok(members) => members,
+        Err(error) => {
+            tracing::error!(
+                %node,
+                %error,
+                "a voice session request names another node, and the membership could not be read"
+            );
+            return Some(nothing());
+        }
+    };
+    let target = match forwarding.target(&node, &members) {
+        Ok(target) => target,
+        Err(reason) => {
+            tracing::warn!(%reason, "a voice session request names another node it cannot be handed to");
+            return Some(nothing());
+        }
+    };
+    // The token was checked by `candidate` to be hex and a node id, so it is safe in a path as it stands.
+    let url = match route {
+        SessionRoute::Brief => format!("http://{target}/voice/sessions/{token}"),
+        SessionRoute::Report => format!("http://{target}/voice/sessions/{token}/report"),
+    };
+    let request = match route {
+        SessionRoute::Brief => https::Request::get(&url),
+        SessionRoute::Report => https::Request::post(&url, "application/json", body.to_vec()),
+    }
+    .and_then(|request| request.secret_header("authorization", &format!("Bearer {presented}")))
+    .and_then(|request| request.header(FORWARDED_HEADER, forwarding.node().as_str()))
+    .map(https::Request::on_the_cluster_network);
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            tracing::warn!(%node, %error, "a voice session request could not be handed to its node");
+            return Some(nothing());
+        }
+    };
+    let limits = https::Limits {
+        deadline: FORWARD_DEADLINE,
+        max_response_bytes: FORWARD_MAX_RESPONSE_BYTES,
+    };
+    match https::send(request, limits).await {
+        Ok(answer) if answer.status == 200 && matches!(route, SessionRoute::Brief) => Some(
+            (
+                no_store(),
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                answer.body,
+            )
+                .into_response(),
+        ),
+        Ok(answer) if answer.status == 204 && matches!(route, SessionRoute::Report) => {
+            Some(StatusCode::NO_CONTENT.into_response())
+        }
+        Ok(answer) => {
+            tracing::debug!(
+                %node,
+                status = answer.status,
+                "the node a voice session request was handed to did not serve it"
+            );
+            Some(nothing())
+        }
+        Err(error) => {
+            tracing::warn!(%node, %error, "the node a voice session request names could not be reached");
+            Some(nothing())
+        }
+    }
+}
+
 /// The bearer credential a request presents, if it presents one.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
@@ -430,6 +559,11 @@ pub async fn brief(
     Path(token): Path<String>,
 ) -> Response {
     let token = SessionToken::new(token);
+    if let Some(answer) =
+        answered_elsewhere(&state, &headers, &token, SessionRoute::Brief, &Bytes::new()).await
+    {
+        return answer;
+    }
     let Some(authorised) = authorised(&state, &headers, &token).await else {
         return nothing();
     };
@@ -478,6 +612,11 @@ pub async fn report(
     body: Bytes,
 ) -> Response {
     let token = SessionToken::new(token);
+    if let Some(answer) =
+        answered_elsewhere(&state, &headers, &token, SessionRoute::Report, &body).await
+    {
+        return answer;
+    }
     let Some(owner) = authorised(&state, &headers, &token).await.map(|a| a.owner) else {
         return nothing();
     };

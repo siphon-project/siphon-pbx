@@ -98,14 +98,6 @@ const DIAL_ANSWERED: &str = "has answered and is being bridged";
 /// feature must not produce.
 const HELD_FAILOVER_SLACK: Duration = Duration::from_secs(5);
 
-/// How many random bytes name one voice session.
-///
-/// Sixteen, so the name is 128 bits and 32 hex characters. It is not a credential — it names one live
-/// call and grants nothing else, and the organisation's own secret is what authorises a report about it
-/// — but it is guessable in principle, and a guess that landed would let a stranger answer for a call in
-/// progress. At this width a sweep is not a thing that happens.
-const SESSION_TOKEN_BYTES: usize = 16;
-
 /// Something that happened to a call, delivered to its actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallInput {
@@ -4272,8 +4264,10 @@ impl Calling<'_> {
                 }
             }
         };
-        let token = match siphon_pbx_core::password::random_hex(SESSION_TOKEN_BYTES) {
-            Ok(token) => SessionToken::new(token),
+        // Minted by the registry, which names this node in it when other nodes can reach it, so a bot's
+        // request that lands on another node is handed back here (`session_forwarding`).
+        let token = match services.voice_sessions.mint() {
+            Ok(token) => token,
             Err(error) => {
                 tracing::error!(
                     sip_call_id = self.sip_call_id,

@@ -111,6 +111,9 @@ impl App {
             provisioning_refresh: Arc::default(),
             credential_cache: Arc::default(),
             voice_sessions: Arc::default(),
+            // No cluster address, so no forwarding: a session this server does not hold is a 404, as on a
+            // single node. The tests that need a second node build it with `as_a_node`.
+            voice_forwarding: None,
             dialog_presence: Arc::default(),
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.
@@ -22135,5 +22138,423 @@ async fn a_registration_is_refused_by_its_own_organisations_rules_and_never_by_a
         StatusCode::BAD_REQUEST,
         "a request naming its own organisation is refused rather than believed"
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── voice sessions held by another node ─────────────────────────────────────────────────────────────────
+
+/// The cluster network of the forwarding tests: loopback, where every node of these tests listens.
+const CLUSTER_NETWORK: &str = "127.0.0.0/8";
+
+impl App {
+    /// This browser, at a server that runs as node `node` with a cluster address: its tokens name it, and a
+    /// session request it does not hold is handed to the node the token names, on `peer_port` at that
+    /// node's registered address, provided it is inside `network`.
+    fn as_a_node(&self, node: &str, peer_port: u16, network: &str) -> Self {
+        let node = siphon_pbx_core::instances::NodeId::parse(node).expect("a node id");
+        let state = AppState {
+            voice_sessions: Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::for_node(
+                Some(node.clone()),
+            )),
+            voice_forwarding: Some(Arc::new(
+                siphon_pbx_core::session_forwarding::Forwarding::new(
+                    node.clone(),
+                    peer_port,
+                    vec![
+                        siphon_pbx_core::trunks::SourceNetwork::parse_deployment_network(network)
+                            .expect("a network"),
+                    ],
+                ),
+            )),
+            node,
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// A session request as a bot sends it, with `forwarded_by` as the forwarded header when given.
+    async fn session_request(
+        &mut self,
+        path: &str,
+        credential: &str,
+        body: Option<Value>,
+        forwarded_by: Option<&str>,
+    ) -> Reply {
+        let mut builder = Request::builder()
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header(header::HOST, &self.host)
+            .header(header::AUTHORIZATION, format!("Bearer {credential}"));
+        if let Some(by) = forwarded_by {
+            builder = builder.header(siphon_pbx_core::session_forwarding::FORWARDED_HEADER, by);
+        }
+        let body = match body {
+            Some(body) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        self.send(builder.body(body).unwrap()).await
+    }
+}
+
+/// Register `node` as a live member reached at `address`.
+async fn a_live_member(test: &TestDatabase, node: &str, address: &str) {
+    siphon_pbx_core::instances::register(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::parse(node).expect("a node id"),
+        &siphon_pbx_core::instances::Role {
+            registers_trunks: true,
+            cluster_address: Some(address.parse().expect("an address")),
+        },
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+}
+
+/// A session of `bot` on `app`, under a token `app` minted, as the live adapter opens one.
+fn a_minted_session(
+    app: &App,
+    organisation: &str,
+    bot: &str,
+) -> (
+    String,
+    tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport>,
+) {
+    let token = app.state.voice_sessions.mint().expect("minted");
+    let reports = open_a_session(app, token.as_str(), organisation, bot);
+    (token.as_str().to_owned(), reports)
+}
+
+/// Serve `router` on a loopback port of its own, as a node's listener does; its port.
+async fn listening(router: Router) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    port
+}
+
+/// A node that answers every session request with `status` and records what it was sent: the method, the
+/// path and every header, so a test can see what a forward carries and count whether one was made at all.
+#[derive(Clone, Default)]
+struct RecordingPeer {
+    seen: Arc<std::sync::Mutex<Vec<SeenRequest>>>,
+}
+
+/// One request a [`RecordingPeer`] was sent: its method, path, headers and body.
+type SeenRequest = (String, String, header::HeaderMap, String);
+
+impl RecordingPeer {
+    async fn serving(&self) -> u16 {
+        let seen = Arc::clone(&self.seen);
+        let answer = move |request: Request<Body>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                let headers = request.headers().clone();
+                let body = to_bytes(request.into_body(), 64 * 1024)
+                    .await
+                    .expect("body");
+                seen.lock().unwrap().push((
+                    method.clone(),
+                    path,
+                    headers,
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                if method == "POST" {
+                    axum::response::Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(Body::empty())
+                        .unwrap()
+                } else {
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"call_id":"held-by-the-peer"}"#))
+                        .unwrap()
+                }
+            }
+        };
+        listening(Router::new().fallback(answer)).await
+    }
+
+    fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+#[tokio::test]
+async fn a_bots_request_reaching_the_wrong_node_is_served_by_the_node_holding_its_session() {
+    // Two nodes on one database. Node A holds the call's session and is reached at its cluster address on a
+    // listener of its own, serving what a node serves the others there; node B is where the bot's request
+    // lands. Nothing is faked between them: B reads the membership from the database and sends A the
+    // request over the network, and A authenticates it as it would a direct one.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let mut office = office;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+
+    let node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+
+    let (token, mut reports) = a_minted_session(&node_a, &office_id, &bot);
+    assert!(token.ends_with(".node-a"), "{token}");
+    assert!(
+        node_b
+            .state
+            .voice_sessions
+            .owner(&siphon_pbx_core::voice_sessions::SessionToken::new(&token))
+            .is_none()
+    );
+
+    // The brief, from node A, through node B.
+    let brief = node_b
+        .session_request(
+            &format!("/voice/sessions/{token}"),
+            "the-organisations-bot-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(brief.status, StatusCode::OK, "{}", brief.body);
+    assert_eq!(brief.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(brief.body["instructions"], "Ask what the caller wants.");
+    assert_eq!(
+        brief.body["call_id"],
+        format!("b2b-{token}@example.invalid")
+    );
+
+    // The report, to node A's waiting call, through node B.
+    let reported = node_b
+        .session_request(
+            &format!("/voice/sessions/{token}/report"),
+            "the-organisations-bot-secret",
+            Some(json!({ "outcome": "chose", "option": "sales" })),
+            None,
+        )
+        .await;
+    assert_eq!(reported.status, StatusCode::NO_CONTENT, "{}", reported.body);
+    assert_eq!(
+        reports
+            .try_recv()
+            .expect("the report reached node A's call"),
+        siphon_pbx_core::voice_sessions::VoiceReport::Chose {
+            option: "sales".to_owned()
+        }
+    );
+
+    // **Node A still authorises.** A wrong secret through node B is refused by node A, the way it is
+    // refused there directly, and says nothing more than an unknown token does.
+    let wrong = node_b
+        .session_request(
+            &format!("/voice/sessions/{token}"),
+            "not-the-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND, "{}", wrong.body);
+    assert_eq!(wrong.body, Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_forward_carries_the_bots_credential_names_its_sender_and_happens_once_to_a_live_member()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let peer = RecordingPeer::default();
+    let port = peer.serving().await;
+    let mut node_a = office.as_a_node("node-a", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let elsewhere = "0123456789abcdef0123456789abcdef.node-b";
+
+    // THE POSITIVE CONTROL: a token naming node B, a live member, is handed to it once, with the bot's own
+    // credential and this node's name, and its answer comes back.
+    let brief = node_a
+        .session_request(
+            &format!("/voice/sessions/{elsewhere}"),
+            "the-bots-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(brief.status, StatusCode::OK, "{}", brief.body);
+    assert_eq!(brief.body["call_id"], "held-by-the-peer");
+    assert_eq!(brief.cache_control.as_deref(), Some("no-store"));
+    let reported = node_a
+        .session_request(
+            &format!("/voice/sessions/{elsewhere}/report"),
+            "the-bots-secret",
+            Some(json!({ "outcome": "finished" })),
+            None,
+        )
+        .await;
+    assert_eq!(reported.status, StatusCode::NO_CONTENT, "{}", reported.body);
+    {
+        let seen = peer.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let (method, path, headers, _) = &seen[0];
+        assert_eq!(method, "GET");
+        assert_eq!(path, &format!("/voice/sessions/{elsewhere}"));
+        assert_eq!(headers[header::AUTHORIZATION], "Bearer the-bots-secret");
+        assert_eq!(
+            headers[siphon_pbx_core::session_forwarding::FORWARDED_HEADER],
+            "node-a"
+        );
+        let (method, path, headers, body) = &seen[1];
+        assert_eq!(method, "POST");
+        assert_eq!(path, &format!("/voice/sessions/{elsewhere}/report"));
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            serde_json::from_str::<Value>(body).expect("json"),
+            json!({ "outcome": "finished" })
+        );
+    }
+
+    // **The loop guard.** The same request, already forwarded once, is answered here and never sent on.
+    let looped = node_a
+        .session_request(
+            &format!("/voice/sessions/{elsewhere}"),
+            "the-bots-secret",
+            None,
+            Some("node-b"),
+        )
+        .await;
+    assert_eq!(looped.status, StatusCode::NOT_FOUND, "{}", looped.body);
+    assert_eq!(peer.count(), 2, "a forwarded request was forwarded again");
+
+    // A token naming no node, this node, or a node that is not a member is answered here.
+    for token in [
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef.node-a",
+        "0123456789abcdef0123456789abcdef.node-c",
+    ] {
+        let missed = node_a
+            .session_request(
+                &format!("/voice/sessions/{token}"),
+                "the-bots-secret",
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(missed.status, StatusCode::NOT_FOUND, "{token}");
+        assert_eq!(peer.count(), 2, "{token} was forwarded");
+    }
+
+    // A member whose cluster address is outside the cluster network is not sent the bot's credential.
+    let mut narrow = office.as_a_node("node-a", port, "198.51.100.0/24");
+    let outside = narrow
+        .session_request(
+            &format!("/voice/sessions/{elsewhere}"),
+            "the-bots-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(outside.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        peer.count(),
+        2,
+        "a credential was sent outside the cluster network"
+    );
+
+    // A node without a cluster address forwards nothing, as a single node never did.
+    let mut single = office;
+    let alone = single
+        .session_request(
+            &format!("/voice/sessions/{elsewhere}"),
+            "the-bots-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(alone.status, StatusCode::NOT_FOUND);
+    assert_eq!(peer.count(), 2, "a node with no cluster address forwarded");
+
+    // **The live-member check, on the database's own clock.** Node B stops beating: its row ages out of
+    // membership, and the same request that was handed to it above is now answered here.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE node_id = 'node-b'",
+            &[],
+        )
+        .await
+        .expect("aged");
+    let lapsed = node_a
+        .session_request(
+            &format!("/voice/sessions/{elsewhere}"),
+            "the-bots-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(lapsed.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        peer.count(),
+        2,
+        "a node that is no longer a member was forwarded to"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_minted_before_node_suffixes_existed_still_opens_its_session_on_a_clustered_node() {
+    // A rolling upgrade: a call answered by the old release holds a token with no suffix. The node that holds
+    // it serves it as it always did, and a node that does not answers 404 without asking anybody.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let mut office = office;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let peer = RecordingPeer::default();
+    let port = peer.serving().await;
+    let mut node_a = office.as_a_node("node-a", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    let _session = open_a_session(&node_a, "0123456789abcdef", &office_id, &bot);
+    let served = node_a
+        .session_request(
+            "/voice/sessions/0123456789abcdef",
+            "the-organisations-bot-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let missed = node_a
+        .session_request(
+            "/voice/sessions/fedcba9876543210",
+            "the-organisations-bot-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(missed.status, StatusCode::NOT_FOUND);
+    assert_eq!(peer.count(), 0);
     test.finish().await.expect("cleanup");
 }

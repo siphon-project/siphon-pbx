@@ -299,6 +299,34 @@ default) has its calls out leave from its owner instead.
   takes no Contact host for the leg it dials, which a leg to another node needs, so that trunk is skipped for
   a transfer and the flow's next trunk is tried.
 
+### Several nodes on one database: a voice bot asking the node that does not hold its session
+
+Voice sessions live in the process whose call they serve. With several nodes behind one name (DNS
+round-robin, nothing in front choosing a node per call), a bot fetching its brief
+(`/voice/sessions/{token}`) or posting its report (`/voice/sessions/{token}/report`) reaches whichever node
+the name resolved to. So the request is handed to the node that holds the session.
+
+- **The token says where.** A node with a cluster address mints tokens as `<32 hex>.<node id>`
+  (`VoiceSessions::mint`). A node without one mints bare hex as before, and a bare token (one minted before
+  this, during a rolling upgrade) is served by whichever node holds it and is never forwarded.
+- **Forwarded once.** A node that does not hold the session, given a token naming another node, reads the
+  live membership and sends the request unchanged (path, body, `Authorization`) to that node's cluster
+  address on the HTTP port, adding `x-siphon-pbx-forwarded: <its own node id>`. A request already carrying
+  that header is never forwarded again, so two nodes that disagree about where a session is answer `404`
+  instead of passing it between them. Only `200` (brief) and `204` (report) are relayed; anything else,
+  including a node that cannot be reached within 5 s, is the usual `404`.
+- **Who is trusted with what.** The owning node authenticates a forwarded request exactly as a direct one:
+  the session's own bot's secret, or the runtime token for a bot this deployment runs. A forward therefore
+  grants nothing a direct request would not, and the forwarded header can only cause a refusal, so it
+  carries no signature. The other direction is what needs care, since a forward carries the bot's
+  credential (and a hosted bot's brief carries its providers' keys back) over plain HTTP: a node forwards
+  only to a **live member's** registered cluster address that lies **inside `SIPHON_PBX_CLUSTER_NETWORK`**,
+  the network the signed SIP hops already cross. Every node needs the same HTTP port.
+- **The listener.** When the HTTP server binds a single address that is not the cluster address (the
+  host-network shape binds `SIPHON_PBX_TELEPHONY_ADDRESS`), a second listener at `<cluster address>:<HTTP
+  port>` serves the two session routes and nothing else (`cluster_router`). `/internal/*` and the rest of the
+  application are not served there. A wildcard bind already covers it.
+
 ### The telephony stack
 
 siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback:

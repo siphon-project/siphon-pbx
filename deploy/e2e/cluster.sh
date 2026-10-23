@@ -32,6 +32,11 @@
 #                                        node, its digest answered; with it, from the first node, and never
 #                                        from the second. Asserted on what the carrier saw. Run after B
 #                                        because it needs 202 registered on the second node.
+#   V1  a voice bot asks the wrong      a call on the first node hands the caller to a stub bot, which
+#       node                             fetches its brief from and posts its report to the SECOND node's
+#                                        address: the second node hands both to the first, which holds the
+#                                        session, and the call leaves the bot's block by the option the bot
+#                                        chose. Asserted on the call record and its path.
 #
 # **What A3 cannot assert: that the carrier then holds one contact.** siphon-sip (v1.15.1) sends the
 # de-REGISTER for a registration it was told to drop fire-and-forget and without credentials
@@ -90,7 +95,7 @@ mkdir "$work/scenarios" "$work/registrars"
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap \
-  invite_final_uac.xml; do
+  invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -712,3 +717,88 @@ done
 set_via_owner false
 
 step "a call out through a trunk another node registers leaves from that node: passed"
+
+# ── V1: a voice bot's requests reaching the node that does not hold its session ──────────────────────────
+
+step "V1: a call on the first node hands the caller to a bot, which asks the second node for everything"
+# The stub bot listens at an address of its own in the first /24, which the first node's engine dials over
+# loopback (the only place a caller's audio may go in the clear without a named private network).
+bot_address="$first_prefix.4"
+bot_port=9001
+bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$bot_address:$bot_port/stream" \
+  --arg secret "$bot_secret" '{name: "Assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
+[ -n "$bot_id" ] && [ "$bot_id" != null ] || fail "the voice bot was not configured"
+voice_flow="$(api_call POST /flows '{"name": "Spoken menu"}' | jq -r .id)"
+api_call PUT "/flows/$voice_flow/draft" "$(jq -cn --arg bot "$bot_id" '{revision: 1, flow: {
+  name: "Spoken menu",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550112"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu", bot: $bot,
+      instructions: "Ask what the caller is calling about, and report which option fits.", max_secs: 30,
+      options: [{port: "sales", description: "buying something new"},
+                {port: "support", description: "a problem with something they already have"}]}},
+    {id: "chose-sales", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "chose-support", position: {x: 400, y: 100}, block: {type: "hang_up"}},
+    {id: "not-offered", position: {x: 400, y: 200}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 300}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "chose-sales"},
+    {from: "ask", port: "support", to: "chose-support"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the spoken menu flow does not validate"
+api_call POST "/flows/$voice_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the spoken menu flow was not published"
+# The bot reports `support`, not the first option, so a call that took the first port by default could not
+# pass for one that took the bot's choice.
+bot_container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$bot_address" --port "$bot_port" \
+  --pbx "http://$second_address:$port" --secret "$bot_secret" \
+  --report support --listen-secs 3 --linger-secs 1 --calls 1)"
+phone_containers+=("$bot_container")
+listening=""
+for _ in $(seq 40); do
+  # A count rather than `grep -q`, which under pipefail fails the pipeline exactly when it matches.
+  [ "$(docker logs "$bot_container" 2>&1 | grep -c "is listening on" || true)" -ge 1 ] && listening=1 && break
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+call_id="cluster-v1-$(date +%s%N)@example.invalid"
+sipp -sf /scenarios/invite_voice_bot_uac.xml -i "$first_address" -p 5091 -mi "$first_address" -mp 6091 \
+  -s +15550112 -cid_str "$call_id" -m 1 -timeout 60s -timeout_error "$first_address:5060" \
+  >"$work/sipp-v1.log" 2>&1 || {
+  tail -n 40 "$work/sipp-v1.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  fail "the call to the spoken menu on the first node did not complete"
+}
+timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
+seen="$(docker logs "$bot_container" 2>&1 | sed -n 's/^served: //p' | tail -n 1)"
+[ -n "$seen" ] || {
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub bot said nothing about the call it served"
+}
+# The session token in the address the first node's engine dialled names the first node, and the second
+# node, which the bot asked, served both requests.
+jq -e --arg node "$first_node" '(.target | test("[?&]session=[0-9a-f]+[.]" + $node + "([&]|$)"))
+  and .brief_status == 200 and .report_status == 204
+  and (.brief.options | map(.option)) == ["sales", "support"]' <<<"$seen" >/dev/null ||
+  fail "the bot's requests to the second node were not served from the first node's session: $seen"
+# The call is the first node's, and it left the bot's block by the option the bot reported to the second.
+record=""
+for _ in $(seq 20); do
+  record="$(api_call GET "/calls?call_id=$(jq -rn --arg value "$call_id" '$value | @uri')" | jq -c '.[0] // empty')"
+  [ -n "$record" ] && break
+  sleep 0.5
+done
+[ -n "$record" ] || fail "the first node kept no record of the spoken menu call"
+jq -e --arg flow "$voice_flow" '.flow_id == $flow and .outcome.outcome == "hung_up"
+  and .outcome.node == "chose-support"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "support"))' <<<"$record" >/dev/null ||
+  fail "the spoken menu call was kept as $record"
+printf '   (the bot asked the second node; the call on the first left by %s)\n' \
+  "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
+
+step "a voice bot is served whichever node it asks: passed"

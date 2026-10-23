@@ -17,6 +17,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   network; the two share it through group 10001, which both containers are given. What is rendered is
   today's configuration plus that admin option, so nothing a deployment serves changes. Deploying it
   recreates Caddy once.
+- **A voice bot is served by whichever node it asks.** With several nodes behind one name, a bot's brief
+  and report requests may reach a node that does not hold the call's session. A node with
+  `SIPHON_PBX_CLUSTER_ADDRESS` now mints session tokens as `<hex>.<node id>`, and a node that misses hands
+  the request once, unchanged, to the live member the token names at its cluster address (inside
+  `SIPHON_PBX_CLUSTER_NETWORK` only), marking it `x-siphon-pbx-forwarded` so it is never forwarded twice.
+  The owning node authenticates it as it always did. Where the HTTP server binds another address, the
+  cluster address gets a listener serving the two session routes and nothing else. A single node, and a
+  token minted before the upgrade, behave exactly as before. No migration.
 - **A voice bot can run its own turns.** Each bot has a `media` setting: `engine_turns` (the default, what
   every bot had: noise suppression, echo cancellation, the engine's speech events and barge-in), `bot_turns`
   (echo cancellation and the 16 kHz wire stay, the suppressor, speech events and barge-in go, for a model

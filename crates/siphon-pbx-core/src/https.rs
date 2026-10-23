@@ -98,6 +98,9 @@ pub struct Request {
     headers: Vec<(HeaderName, HeaderValue)>,
     secret_headers: Vec<(HeaderName, HeaderValue)>,
     body: Vec<u8>,
+    /// Whether the caller has checked that the host is another node's address on the cluster network the
+    /// operator declared, which is the one non-loopback place a secret may go over plain HTTP.
+    on_the_cluster_network: bool,
 }
 
 /// A request's `Debug` names its secret headers without their values, so a request can be logged whole.
@@ -124,6 +127,7 @@ impl fmt::Debug for Request {
                     .collect::<Vec<_>>(),
             )
             .field("body_bytes", &self.body.len())
+            .field("on_the_cluster_network", &self.on_the_cluster_network)
             .finish()
     }
 }
@@ -179,6 +183,7 @@ impl Request {
             headers: Vec::new(),
             secret_headers: Vec::new(),
             body: Vec::new(),
+            on_the_cluster_network: false,
         })
     }
 
@@ -199,14 +204,25 @@ impl Request {
         Ok(self)
     }
 
+    /// Say that the host is another siphon-pbx node, at the address it registered as its cluster address,
+    /// which the caller has checked lies inside the cluster network the operator declared
+    /// (`SIPHON_PBX_CLUSTER_NETWORK`). That network is the nodes' own, the one their signed SIP hops already
+    /// cross unencrypted, so a secret may cross it over plain HTTP as it may to a loopback address. Nothing
+    /// else may say it: every other caller is held to TLS or loopback.
+    pub fn on_the_cluster_network(mut self) -> Self {
+        self.on_the_cluster_network = true;
+        self
+    }
+
     /// The host as it will be reached, for a message that names where a request went.
     pub fn host(&self) -> &str {
         self.uri.host().unwrap_or("")
     }
 
-    /// Whether this request may carry a credential: over TLS, or to a loopback address.
+    /// Whether this request may carry a credential: over TLS, to a loopback address, or to another node on
+    /// the cluster network.
     fn may_carry_a_secret(&self) -> bool {
-        if self.uri.scheme_str() == Some("https") {
+        if self.uri.scheme_str() == Some("https") || self.on_the_cluster_network {
             return true;
         }
         is_loopback(self.host())
@@ -763,6 +779,18 @@ mod tests {
         assert!(!carries("http://speech.example.com/tts"));
         // A name that usually resolves to loopback is still a name, so it is not trusted as one.
         assert!(!carries("http://localhost:8000/v1/audio/speech"));
+    }
+
+    #[test]
+    fn a_secret_crosses_plain_http_to_a_private_address_only_when_the_caller_says_it_is_a_node() {
+        let to_a_node = || {
+            Request::get("http://198.51.100.7:8080/voice/sessions/00ff.node-b")
+                .expect("a request")
+                .secret_header("authorization", &format!("Bearer {KEY}"))
+                .expect("a secret header")
+        };
+        assert!(!to_a_node().may_carry_a_secret());
+        assert!(to_a_node().on_the_cluster_network().may_carry_a_secret());
     }
 
     #[test]

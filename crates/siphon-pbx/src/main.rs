@@ -791,7 +791,20 @@ async fn serve(
     let live_calls = Arc::new(LiveCalls::default());
     // Shared with the API, which is where a voice bot's report arrives: a bot is a media peer and
     // reports to siphon-pbx over its own HTTP API, never to siphon-sip's control plane.
-    let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
+    //
+    // A node others can reach (one with a cluster address) names itself in every token it mints, so a bot
+    // whose request lands on another node of the deployment is handed back here; a node nothing else
+    // reaches mints tokens naming no node, exactly as before nodes existed.
+    let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::for_node(
+        config.cluster_address.map(|_| config.node_id.clone()),
+    ));
+    let voice_forwarding = config.cluster_address.map(|_| {
+        Arc::new(siphon_pbx_core::session_forwarding::Forwarding::new(
+            config.node_id.clone(),
+            config.listen.port(),
+            config.cluster_networks(),
+        ))
+    });
     // Shared with the API for the same reason, in the other direction: the API accepts a phone's
     // subscription to an extension's dialog state, and the live adapter is what pushes to it when
     // siphon-sip reports that state changing.
@@ -1042,6 +1055,7 @@ async fn serve(
         sip_notifier,
         trunk_hosts,
         voice_sessions,
+        voice_forwarding,
         dialog_presence,
         voice_runtime,
         voice_bot_private_networks,
@@ -1059,6 +1073,13 @@ async fn serve(
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
+        None => None,
+    };
+    let serving_the_cluster = match siphon_pbx_core::session_forwarding::cluster_http_listen(
+        config.listen,
+        config.cluster_address,
+    ) {
+        Some(address) => Some(serve_cluster(address, state.clone()).await?),
         None => None,
     };
     let collecting = match config.hep_listen {
@@ -1114,6 +1135,9 @@ async fn serve(
     if let Some(metrics) = metrics {
         metrics.abort();
     }
+    if let Some(serving_the_cluster) = serving_the_cluster {
+        serving_the_cluster.abort();
+    }
     heartbeat.abort();
     if let Some(owning_trunks) = owning_trunks {
         owning_trunks.abort();
@@ -1146,6 +1170,24 @@ async fn serve_metrics(
     Ok(tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, siphon_pbx_api::metrics_router(state)).await {
             tracing::error!(%error, "the metrics server failed");
+        }
+    }))
+}
+
+/// Serve the voice session routes, and nothing else, at this node's cluster address, where another node
+/// hands it a bot's request for a session it holds. Only when the main listener does not already cover that
+/// address; see `session_forwarding::cluster_http_listen`.
+async fn serve_cluster(
+    address: std::net::SocketAddr,
+    state: AppState,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot listen for the other nodes on {address}: {error}"))?;
+    tracing::info!("voice sessions for the other nodes on {address}");
+    Ok(tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, siphon_pbx_api::cluster_router(state)).await {
+            tracing::error!(%error, "the server for the other nodes failed");
         }
     }))
 }

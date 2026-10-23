@@ -66,6 +66,7 @@ pub mod registrations;
 pub mod schedules;
 pub mod seal;
 pub mod second_factor;
+pub mod session_forwarding;
 pub mod sessions;
 pub mod setup;
 pub mod sip_credentials;

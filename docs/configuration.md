@@ -77,7 +77,10 @@ the media engine holds and reattaches this node's calls under, so keep it stable
 The address the other nodes on one database reach this node at, as an IP address without a port. Recorded
 on the node's registry row and shown in the System view beside its node id. Blank counts as unset, which
 is right for a single node. init-telephony reads it too: when SIP binds a single address that is not this
-one, siphon-sip gets an extra TCP listener on it, where the other nodes' hops arrive.
+one, siphon-sip gets an extra TCP listener on it, where the other nodes' hops arrive. siphon-pbx reads it for
+voice sessions too: with it set, session tokens name this node, a bot's request for a session another node
+holds is forwarded there, and when `SIPHON_PBX_LISTEN` binds a single address that is not this one, a second
+HTTP listener on this address (same port) serves the voice session routes and nothing else.
 - Default: unset. Layers: base, telephony. Read by: siphon-pbx, init-telephony. On change: siphon-pbx
   restarts and siphon-sip re-renders.
 
