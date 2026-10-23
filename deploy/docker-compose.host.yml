@@ -78,6 +78,10 @@ services:
   # would change what a deployment brings up for reasons that have nothing to do with addressing.
   init-sip-tls:
     network_mode: host
+    environment:
+      # The hop binds the internal address here (init-telephony below), which siphon-sip advertises on it
+      # when SIPHON_PBX_SIP_ADDRESS is of the other family, so the certificate carries it too.
+      SIPHON_PBX_SIP_TLS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:5062
 
   init-telephony:
     network_mode: host

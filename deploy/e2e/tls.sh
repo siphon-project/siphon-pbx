@@ -512,6 +512,28 @@ if [ "$result" != HUNGUP ]; then
 fi
 printf 'the proxied phone ended its own call: siphon-sip answered the BYE it sent up the reused connection\n'
 
+step "siphon-sip found the address its internal listener advertises in that listener's certificate"
+# siphon-sip warns at start for a TLS listener whose advertised IP literal tls.certificate carries no
+# iPAddress subjectAltName for. The hop works without it, because the phone reuses its connection, but the
+# warning reads like a missing setting, so init-sip-tls puts the advertised address in the certificate
+# (deploy/siphon-sip/internal-certificate.sh). The phone just registered and was rung through this very
+# listener, which is what shows the certificate swap did not cost the hop anything, and it is also the
+# positive control here: the log being read is the one that recorded that REGISTER.
+#
+# Not with TEAMS=1: an SBC makes its own certificate siphon-sip's tls.certificate, and the warning is
+# checked against that one, which no certificate of this hop's can change.
+sip_log="$(compose logs --no-color siphon-sip 2>&1)"
+grep -qF 'REGISTER 201@sip.office.test' <<<"$sip_log" ||
+  fail "siphon-sip's log does not hold the REGISTER this run made, so it is not the log to read"
+if [ "$teams" != 1 ]; then
+  warned="$(grep -F 'iPAddress subjectAltName' <<<"$sip_log" || true)"
+  [ -z "$warned" ] || {
+    printf '%s\n' "$warned" >&2
+    fail "siphon-sip still warns that the internal TLS certificate does not carry the address it advertises"
+  }
+  printf 'siphon-sip raised no subjectAltName warning for the internal listener\n'
+fi
+
 if [ "$teams" = 1 ]; then
   step "the Teams listener presents the SBC certificate for the base, a derived trunk, and no server name at all"
   # No server name is the case that matters: siphon-sip's default is what such a client gets, and the

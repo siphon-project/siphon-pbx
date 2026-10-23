@@ -411,6 +411,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **siphon-sip no longer warns at start that the internal TLS certificate lacks the address it
+  advertises.** init-sip-tls now gives that certificate `SIPHON_PBX_SIP_ADDRESS` as a subjectAltName, and
+  replaces an existing one that does not cover the current address; with the Teams layer the warning is
+  checked against the SBC certificate instead, so it can still appear there.
+- `docs/configuration.md` lists `SIPHON_PBX_CLUSTER_ADDRESS`, which its drift test found missing.
 - **A divert or dial out no longer fails every call in an organisation with no dialling plan.** Without
   a plan, the number was never written at all, whatever form the trunk asked for, so a Divert to an
   outside number ended every call as a flow error and a Dial out always took `no_route`. Now only the

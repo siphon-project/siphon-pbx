@@ -149,7 +149,9 @@ services:
     restart: "no"
 
   # One-shot: generates the self-signed certificate for the internal Caddy->siphon-sip TLS hop into a
-  # volume siphon-sip mounts, once (kept if it already exists). siphon-sip always renders a listen.tls
+  # volume siphon-sip mounts. It is kept while it covers the address siphon-sip advertises on that
+  # listener, and replaced when it does not (./siphon-sip/internal-certificate.sh says why it has to
+  # carry that address, and what it keeps and replaces). siphon-sip always renders a listen.tls
   # backed by this certificate, because it is what lets a phone behind the TLS proxy be rung: the proxy
   # re-encrypts onto that listener instead of forwarding plain TCP, so siphon-sip registers the inbound
   # connection and can send the INVITE back down it. That is true in the base telephony stack as well
@@ -163,12 +165,13 @@ services:
       dockerfile: Dockerfile
     image: siphon-pbx:local
     user: "0:0"
-    entrypoint:
-      - sh
-      - -c
-      - test -f /certs/tls.crt || openssl req -x509 -newkey rsa:2048 -nodes -keyout /certs/tls.key -out /certs/tls.crt -days 3650 -subj "/CN=siphon-sip-internal"
+    entrypoint: ["sh", "/usr/local/lib/siphon-pbx/internal-certificate.sh", "/certs"]
+    environment:
+      # What siphon-sip advertises on the internal listener, so the certificate carries it.
+      SIPHON_PBX_SIP_ADDRESS: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
     volumes:
       - sip-tls:/certs
+      - ./siphon-sip/internal-certificate.sh:/usr/local/lib/siphon-pbx/internal-certificate.sh:ro
     restart: "no"
 
   # Holds the network namespace the three share, and publishes their ports. A container that joins

@@ -73,6 +73,12 @@ the media engine holds and reattaches this node's calls under, so keep it stable
   siphon-pbx restarts and siphon-sip re-render. Changing it on a running node orphans the calls the engine
   holds under the old one.
 
+### `SIPHON_PBX_CLUSTER_ADDRESS`
+The address the other nodes on one database reach this node at, as an IP address without a port. Recorded
+on the node's registry row and shown in the System view beside its node id. Blank counts as unset, which
+is right for a single node.
+- Default: unset. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ### `SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`
 How many calls placed through the API one organisation may have up at once. At least 1.
 - Default: `5`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.
@@ -184,10 +190,11 @@ The token the voice runtime presents when it reads a call's brief. Required with
 The address phones and trunks reach this machine at, without a port. Required by `telephony`. siphon-sip
 advertises it, siphon-rtp advertises it in SDP (`--advertise-ip`), and siphon-pbx uses it as its own host on
 ISC. On a NAT'd host it is the public address. Give an IP literal: siphon-rtp takes nothing else.
+init-sip-tls puts it in the internal hop's certificate, since that listener advertises it.
 `deploy/deploy-remote.sh` documents it for the server's `.env`.
-- Default: none, required. Layers: telephony, host. Read by: init-telephony, siphon-rtp and siphon-pbx. On
-  change: siphon-sip re-render (a restart, since the address is one a reload cannot take) and siphon-rtp
-  restarts.
+- Default: none, required. Layers: telephony, host. Read by: init-telephony, init-sip-tls, siphon-rtp and
+  siphon-pbx. On change: siphon-sip re-render (a restart, since the address is one a reload cannot take),
+  a new internal certificate, and siphon-rtp restarts.
 
 ### `SIPHON_PBX_SIP_PORT`
 The host port SIP (UDP and TCP 5060) is published on, or `127.0.0.1:` for loopback only.
@@ -212,8 +219,9 @@ runtime, and in `host` the database, Prometheus and the internal TLS hop. Loopba
 ### `SIPHON_PBX_SIP_TLS_LISTEN`
 Where siphon-sip's TLS listener for the proxy's re-encrypted hop binds, as `address:port`. Moved only in
 `host`, where the proxy holds 5061 on the machine itself.
-- Default: `0.0.0.0:5061`; the internal address on 5062 in `host`. Layers: host. Read by: init-telephony.
-  On change: siphon-sip re-render (a restart). Move `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT` with it.
+- Default: `0.0.0.0:5061`; the internal address on 5062 in `host`. Layers: host. Read by: init-telephony,
+  and init-sip-tls, which puts a concrete bind address in the hop's certificate. On change: siphon-sip
+  re-render (a restart). Move `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT` with it.
 
 ### `SIPHON_PBX_SIP_TLS_PROXY_CIDR`
 The networks the TLS proxy reaches siphon-sip's TLS listener from, comma-separated CIDRs. siphon-sip
