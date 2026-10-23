@@ -27,6 +27,11 @@
 #   B3  forged hops                     a hop header from outside the cluster network, and one with a bad MAC
 #                                        from inside it, are both dropped without an answer and counted; the
 #                                        valid hops of B1 and B2 beside them are the positive control
+#   A4  202 on the second node calls    through a trunk the first node registers: without the trunk's
+#       out                              outbound_via_owner the INVITE reaches the carrier from the second
+#                                        node, its digest answered; with it, from the first node, and never
+#                                        from the second. Asserted on what the carrier saw. Run after B
+#                                        because it needs 202 registered on the second node.
 #
 # **What A3 cannot assert: that the carrier then holds one contact.** siphon-sip (v1.15.1) sends the
 # de-REGISTER for a registration it was told to drop fire-and-forget and without credentials
@@ -84,7 +89,8 @@ work="$(mktemp -d)"
 mkdir "$work/scenarios" "$work/registrars"
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
-  phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap; do
+  phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap \
+  invite_final_uac.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -611,3 +617,98 @@ second_pbx_log() { second logs --no-color siphon-pbx | sed "s/$(printf '\033')\[
   fail "the hop with a bad MAC was not refused for its signature"
 
 step "both nodes ring each other's phones, and refuse forged hops: passed"
+
+# ── A4: a call out through a trunk another node registers ─────────────────────────────────────────────────
+
+step "A4: 202 on the second node calls out through a trunk the first node registers"
+# A trunk the first node owns now, and its id.
+owned_index="$(estate | awk -v node="$first_node" '$2 == node && $3 == "-" { print $1 }' | head -n 1)"
+[ -n "$owned_index" ] || {
+  estate >&2
+  fail "the first node owns no trunk to call out through"
+}
+owned_trunk="$(api_call GET /trunks | jq -r --arg name "Carrier $owned_index" '.[] | select(.name == $name) | .id')"
+[ -n "$owned_trunk" ] && [ "$owned_trunk" != null ] || fail "carrier $owned_index's trunk has no id"
+out_flow="$(api_call POST /flows '{"name": "Calls going out"}' | jq -r .id)"
+api_call PUT "/flows/$out_flow/draft" "$(jq -cn --arg trunk "$owned_trunk" '{revision: 1, flow: {
+  name: "Calls going out",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 20}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]}}')" | jq -e '.validation.issues == []' >/dev/null ||
+  fail "the outbound flow does not validate"
+api_call POST "/flows/$out_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the outbound flow was not published"
+api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$out_flow" '{flow_id: $flow}')" >/dev/null
+sed 's/EXPECTED_STATUS/486/' "$here/invite_final_uac.xml" >"$work/scenarios/invite_out_refused.xml"
+# set_via_owner <true|false>: the trunk's setting, everything else as it was created. Its password stays.
+set_via_owner() {
+  api_call PUT "/trunks/$owned_trunk" "$(jq -cn --arg host "$carrier_address" \
+    --argjson port "${registrar_ports[$((owned_index - 1))]}" --arg index "$owned_index" \
+    --argjson interval "$registration_interval" --argjson via "$1" '{
+    name: ("Carrier " + $index), direction: "both", host: $host, port: $port, transport: "udp",
+    authentication: "digest", username: ("trunk-" + $index), realm: "carrier.example", registers: true,
+    registration_interval_secs: $interval, source_networks: [], outbound_via_owner: $via}')" |
+    jq -e --argjson via "$1" '.outbound_via_owner == $via' >/dev/null || fail "the trunk did not take outbound_via_owner $1"
+}
+# call_out <name>: 202 calls a number out from the port it registered on, so the second node knows the
+# caller as its phone; the carrier's final refusal comes back to it. Prints the carrier's INVITE lines for
+# that call, one "<digest> <source>" per INVITE.
+call_out() {
+  local call_id lines
+  call_id="cluster-$1-$(date +%s%N)@example.invalid"
+  sipp -sf /scenarios/invite_out_refused.xml -i "$second_address" -p 5081 -mi "$second_address" -mp 6082 \
+    -s +15550188 -cid_str "$call_id" -m 1 -timeout 60s -timeout_error "$second_address:5060" \
+    >"$work/sipp-$1.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$1.log" >&2
+    docker logs "${registrar_containers[$((owned_index - 1))]}" 2>&1 | grep '^invite' | tail -n 10 >&2 || true
+    fail "202's call out ($1) did not end in the carrier's refusal"
+  }
+  printf '%s\n' "$call_id" >"$work/$1.call-id"
+}
+# carrier_saw <since line>: every INVITE the carrier logged after that line, as "<digest> <source>".
+carrier_saw() {
+  docker logs "${registrar_containers[$((owned_index - 1))]}" 2>&1 | tail -n "+$(($1 + 1))" |
+    awk '$1 == "invite" { digest = ""; source = "";
+      for (field = 2; field <= NF; field++) {
+        if ($field ~ /^digest=/) digest = substr($field, 8);
+        if ($field ~ /^source=/) source = substr($field, 8) }
+      print digest, source }'
+}
+
+step "A4 without outbound_via_owner: the INVITE reaches the carrier from the second node, its digest answered"
+set_via_owner false
+since="$(registrar_lines "$owned_index")"
+call_out a4-direct
+seen="$(carrier_saw "$since")"
+printf '   (the carrier saw: %s)\n' "$(tr '\n' ';' <<<"$seen")"
+grep -qx "ok $second_address" <<<"$seen" ||
+  fail "the call out did not reach the carrier from the second node with its digest answered: $seen"
+! grep -q " $first_address\$" <<<"$seen" || fail "the call out reached the carrier from the first node: $seen"
+
+step "A4 with outbound_via_owner: the INVITE reaches the carrier from the first node, which owns the trunk"
+set_via_owner true
+since="$(registrar_lines "$owned_index")"
+call_out a4-via-owner
+seen="$(carrier_saw "$since")"
+printf '   (the carrier saw: %s)\n' "$(tr '\n' ';' <<<"$seen")"
+grep -qx "ok $first_address" <<<"$seen" ||
+  fail "the call out did not reach the carrier from the first node with its digest answered: $seen"
+! grep -q " $second_address\$" <<<"$seen" ||
+  fail "the call out still reached the carrier from the second node: $seen"
+# The second node keeps the record, and the first node's leg to the carrier joins it.
+via_call_id="$(cat "$work/a4-via-owner.call-id")"
+record=""
+for _ in $(seq 45); do
+  record="$(api_call GET "/calls?call_id=$(jq -rn --arg value "$via_call_id" '$value | @uri')" | jq -c '.[0] // empty')"
+  [ -n "$record" ] && [ "$(jq '.legs | length' <<<"$record")" -ge 2 ] && break
+  sleep 1
+done
+[ -n "$record" ] || fail "the second node kept no record of the call out through the first node"
+[ "$(jq '.legs | length' <<<"$record")" -ge 2 ] ||
+  fail "the first node's leg to the carrier never joined the record: $(jq -c .legs <<<"$record")"
+set_via_owner false
+
+step "a call out through a trunk another node registers leaves from that node: passed"

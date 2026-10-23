@@ -1449,6 +1449,8 @@ fn outbound_profile(
 /// fix (by splitting the flow, or by settling the two trunks on one setting), and a carrier being offered
 /// the wrong transport fails as audio that does not arrive, which is the worst thing to have to guess at.
 fn carrier_media_of(legs: &[OutboundLeg]) -> trunks::CarrierMedia {
+    // A leg to the node that owns its trunk names a profile of its own, so it has no say here.
+    let legs: Vec<&OutboundLeg> = legs.iter().filter(|leg| leg.relay.is_none()).collect();
     let Some(first) = legs.first() else {
         // No legs is refused before this by the caller of `outbound_arguments`; plain RTP is what every
         // carrier leg took before this was a setting, so it is the answer that changes nothing.
@@ -1490,6 +1492,18 @@ fn outbound_arguments(
                 "next_hop": leg.next_hop,
                 "headers": header_object(&leg.headers),
             });
+            // A leg to the node that owns its trunk faces that node's engine, plain RTP, and presents this
+            // node's cluster address as its Contact host, exactly as a phone rung on another node does
+            // ([`node_target`]). Its profile is its own, so a hunt that also leaves from here offers each
+            // carrier what its trunk wants.
+            if let Some(relay) = &leg.relay {
+                target["profile"] = serde_json::json!(outbound_profile(
+                    caller,
+                    trunks::CarrierMedia::Plain,
+                    teams_caller
+                ));
+                target["contact_host"] = serde_json::json!(relay.contact_host);
+            }
             for (field, value) in [
                 ("from", leg.from.as_ref()),
                 ("p_asserted_identity", leg.p_asserted_identity.as_ref()),
@@ -1521,6 +1535,64 @@ mod tests {
         RingTarget::Aor(text.to_owned())
     }
 
+    /// A leg to the node that owns its trunk names its own profile, plain RTP toward that node's engine,
+    /// and this node's cluster address as its Contact host, while a leg leaving from here beside it keeps
+    /// the dial's profile, chosen from its own carrier alone.
+    #[test]
+    fn a_leg_to_a_trunks_owner_faces_that_nodes_engine_and_presents_this_nodes_cluster_address() {
+        let relayed = OutboundLeg {
+            carrier_media: trunks::CarrierMedia::Plain,
+            uri: "sip:+15550100@carrier.test".to_owned(),
+            next_hop: "sip:198.51.100.2:5060;transport=tcp".to_owned(),
+            from: Some("sip:account@carrier.test".to_owned()),
+            p_asserted_identity: None,
+            headers: vec![(
+                siphon_pbx_core::cluster_hop::HEADER.to_owned(),
+                "v1;signed".to_owned(),
+            )],
+            relay: Some(crate::control::NodeRelay {
+                node: "node-a".to_owned(),
+                contact_host: "198.51.100.3".to_owned(),
+            }),
+        };
+        let here = OutboundLeg {
+            carrier_media: trunks::CarrierMedia::Srtp,
+            uri: "sip:+15550100@other.test".to_owned(),
+            next_hop: "sip:other.test:5061;transport=tls".to_owned(),
+            from: None,
+            p_asserted_identity: None,
+            headers: Vec::new(),
+            relay: None,
+        };
+        let arguments = outbound_arguments(
+            &[relayed, here],
+            CallerOrigin::RegisteredPhone,
+            false,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        let relayed = &arguments["targets"][0];
+        assert_eq!(relayed["next_hop"], "sip:198.51.100.2:5060;transport=tcp");
+        assert_eq!(relayed["uri"], "sip:+15550100@carrier.test");
+        assert_eq!(relayed["contact_host"], "198.51.100.3");
+        assert_eq!(
+            relayed["profile"],
+            siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE
+        );
+        assert_eq!(
+            relayed["headers"][siphon_pbx_core::cluster_hop::HEADER],
+            "v1;signed"
+        );
+        let here = &arguments["targets"][1];
+        assert!(here.get("contact_host").is_none(), "{here}");
+        assert!(here.get("profile").is_none(), "{here}");
+        // The dial's own profile is the leg leaving from here's carrier's: the relayed leg has no say in it.
+        assert_eq!(
+            arguments["profile"],
+            siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_SRTP_PROFILE
+        );
+    }
+
     #[test]
     fn a_call_out_presents_the_trunks_own_identity_as_its_from() {
         // The carrier looks its account up by the From user. Left to the framework that is the
@@ -1528,6 +1600,7 @@ mod tests {
         let arguments = outbound_arguments(
             &[OutboundLeg {
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+                relay: None,
                 uri: "sip:+15550100@carrier.test".to_owned(),
                 next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
                 from: Some("sip:account@carrier.test".to_owned()),
@@ -1551,6 +1624,7 @@ mod tests {
         // number, or a carrier routing on To is handed the national form the trunk was told to avoid.
         let leg = |host: &str| OutboundLeg {
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+            relay: None,
             uri: format!("sip:+15550100@{host}"),
             next_hop: format!("sip:{host}:5060;transport=udp"),
             from: None,
@@ -1613,6 +1687,7 @@ mod tests {
         // silence for the whole call while the SDP, the ladder and every other counter read healthy.
         let leg = OutboundLeg {
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+            relay: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             from: Some("sip:account@carrier.test".to_owned()),
@@ -1654,6 +1729,7 @@ mod tests {
             p_asserted_identity: None,
             headers: Vec::new(),
             carrier_media,
+            relay: None,
         }
     }
 
@@ -1771,6 +1847,7 @@ mod tests {
     fn each_branch_of_a_hunt_presents_its_own_carriers_identity() {
         let leg = |host: &str, account: &str| OutboundLeg {
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+            relay: None,
             uri: format!("sip:+15550100@{host}"),
             next_hop: format!("sip:{host}:5060;transport=udp"),
             from: Some(format!("sip:{account}@{host}")),
@@ -1795,6 +1872,7 @@ mod tests {
         let arguments = outbound_arguments(
             &[OutboundLeg {
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+                relay: None,
                 uri: "sip:+15550100@carrier.test".to_owned(),
                 next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
                 from: None,
@@ -2090,6 +2168,7 @@ mod tests {
         // does: one leg placed, bridged onto the anchor when it answers.
         let legs = [OutboundLeg {
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+            relay: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             from: Some("sip:account@carrier.test".to_owned()),
@@ -2733,6 +2812,7 @@ mod tests {
     fn a_transfer_out_presents_the_trunks_own_identity_and_leaves_by_the_trunk() {
         let leg = OutboundLeg {
             carrier_media: trunks::CarrierMedia::Plain,
+            relay: None,
             uri: "sip:+15550199@carrier.test".to_owned(),
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             from: Some("sip:account@carrier.test".to_owned()),

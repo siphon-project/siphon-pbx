@@ -173,5 +173,45 @@ class BindingsTest(unittest.TestCase):
         self.assertEqual(fake_registrar.contact_uri(bare), "sip:other@127.0.0.1")
 
 
+def invite(authorization: str | None = None) -> str:
+    lines = [
+        "INVITE sip:+15550188@carrier.example:5092 SIP/2.0",
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK0002",
+        "From: <sip:office-pbx@carrier.example>;tag=5678",
+        "To: <sip:+15550188@carrier.example>",
+        "Call-ID: call-out-1@127.0.0.1",
+        "CSeq: 1 INVITE",
+    ]
+    if authorization is not None:
+        lines.append(f"Authorization: {authorization}")
+    lines.append("Content-Length: 0")
+    return "\r\n".join(lines) + "\r\n\r\n"
+
+
+class AnInvite(unittest.TestCase):
+    def test_an_invite_without_credentials_is_challenged(self):
+        self.assertEqual(
+            fake_registrar.invite_status(invite(), USERNAME, PASSWORD, REALM),
+            ("401 Unauthorized", "none"),
+        )
+
+    def test_an_invite_with_the_right_credentials_is_refused_finally_and_one_with_wrong_ones_forbidden(self):
+        right = digest("INVITE", URI, USERNAME, PASSWORD, REALM, NONCE, qop="auth")
+        self.assertEqual(
+            fake_registrar.invite_status(
+                invite(authorization(right, qop="auth")), USERNAME, PASSWORD, REALM
+            ),
+            (fake_registrar.INVITE_FINAL, "ok"),
+        )
+        # The digest is over the INVITE method: the same response computed for a REGISTER is wrong here.
+        over_register = digest("REGISTER", URI, USERNAME, PASSWORD, REALM, NONCE, qop="auth")
+        self.assertEqual(
+            fake_registrar.invite_status(
+                invite(authorization(over_register, qop="auth")), USERNAME, PASSWORD, REALM
+            ),
+            ("403 Forbidden", "bad"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -155,6 +155,8 @@ export interface TrunkForm {
   sourceNetworks: string;
   /** The node to register it from whenever that node runs; blank for any. */
   preferredNode: string;
+  /** Whether calls out leave from the node that registers it. */
+  outboundViaOwner: boolean;
 }
 
 /** A host with a port after it: a name or an IPv4 address, or an IPv6 address in brackets. */
@@ -185,6 +187,7 @@ export function blankTrunkForm(): TrunkForm {
     registrationInterval: String(DEFAULT_REGISTRATION_INTERVAL_SECS),
     sourceNetworks: "",
     preferredNode: "",
+    outboundViaOwner: false,
   };
 }
 
@@ -208,6 +211,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     registrationInterval: String(trunk.registration_interval_secs),
     sourceNetworks: trunk.source_networks.join("\n"),
     preferredNode: trunk.preferred_node ?? "",
+    outboundViaOwner: trunk.outbound_via_owner,
   };
 }
 
@@ -275,6 +279,8 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     source_networks: sourceNetworkLines(form.sourceNetworks),
     // Only a trunk that registers is registered from a node, and the server refuses a pin on any other.
     preferred_node: registers ? filled(form.preferredNode) : null,
+    // Only a trunk that registers has a node that registers it, and the server refuses this on any other.
+    outbound_via_owner: registers && form.outboundViaOwner,
   };
 }
 

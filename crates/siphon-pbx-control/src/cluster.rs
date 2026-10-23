@@ -1,5 +1,5 @@
 //! Serving another siphon-pbx node's signed hop: ringing a phone registered on this node for a call that
-//! node owns.
+//! node owns, or placing a call out through a trunk this node registers.
 //!
 //! **There is no flow here, and that is the point.** The calling node resolved the number, ran its flow,
 //! chose to ring an extension, found that one of its phones is registered here, and placed a leg to this
@@ -16,6 +16,15 @@
 //! - **No call record of this node's own.** The calling node owns the call and writes its record and its
 //!   flow's trace. What this node adds is its leg to the phone, appended to that record with this node's id
 //!   on it, so the record names the phone that took the call and the Call-ID its traffic is filed under.
+//! - **A call out through a trunk this node owns is one leg through this node's own siphon-sip**, for a
+//!   carrier that accepts a call only from the address that registered (`trunks.outbound_via_owner`). The
+//!   leg is built by the same `outbound_leg` a call out placed here is, from this node's own route to the
+//!   trunk and from the number and caller-ID decision the calling node's flow made and signed into the hop,
+//!   so the carrier sees what it would have seen had the call been placed here. Its final response is
+//!   relayed back the same way, the carrier's own code included, so the calling node's hunt moves on to its
+//!   next trunk. A hop for a trunk this node does not own now, or one the organisation it names does not
+//!   have, is answered `503` and counted with the refused hops: it is a node's, so answering tells nobody
+//!   anything, and leaving it unanswered would hold the calling node's hunt for the whole INVITE timeout.
 //! - **A transfer the remote phone asks for is refused, out loud.** Its REFER reaches this node's
 //!   controller, which holds no flow and no directory for the call, and carrying it out here would
 //!   transfer a call this node does not own. It is declined at once rather than left to siphon-sip's
@@ -30,7 +39,7 @@ use crate::actor::{CallInput, CallSummary, Ending, Handover, Services};
 use crate::control::{
     CallControl, CallerOrigin, PresentedCaller, RingTarget, VerbError, WhenAnswered,
 };
-use crate::resolve::HopVerdict;
+use crate::resolve::{HopCallOut, HopVerdict};
 
 /// How long this node rings the phone for a hop at most. The calling node owns the ring's timeout and
 /// CANCELs the leg when it gives up, so this only bounds a hop whose calling node went away mid-ring.
@@ -45,7 +54,8 @@ const APPEND_INTERVAL: Duration = Duration::from_secs(2);
 /// this release cannot carry out gets (`transfer::Refusal::Unserved`).
 pub const TRANSFER_FROM_A_HOP: (u16, &str) = (603, "Transfer Not Available");
 
-/// Serve the call carrying `header`: refuse it if it is not a node's, ring the phone it names if it is.
+/// Serve the call carrying `header`: refuse it if it is not a node's; if it is, ring the phone it names, or
+/// place the call out it names through a trunk this node owns.
 pub async fn serve(
     header: &str,
     handover: &Handover,
@@ -69,6 +79,18 @@ pub async fn serve(
             from,
             contact_host,
         }) => (aor, from, contact_host),
+        Ok(HopVerdict::CallOut(placing)) => {
+            return call_out(*placing, handover, control, mailbox, services).await;
+        }
+        Ok(HopVerdict::Declined { reason }) => {
+            tracing::warn!(
+                sip_call_id,
+                source = ?handover.call.source_address,
+                reason,
+                "another node's hop asks for a call out this node cannot place; refusing it 503"
+            );
+            return reject(control, sip_call_id, 503, Ending::ClusterHopRefused).await;
+        }
         Ok(HopVerdict::Refused { reason }) => {
             // Every one is counted; the warning names the source so a forger can be found.
             tracing::warn!(
@@ -128,6 +150,107 @@ pub async fn serve(
         }
     }
     let extension = siphon_pbx_core::registrations::parse_aor(&aor).map(|(number, _)| number);
+    follow(sip_call_id, extension, control, mailbox, services).await
+}
+
+/// Place the one leg a trunk hop asks for, through this node's own siphon-sip, and relay its outcome.
+async fn call_out(
+    placing: HopCallOut,
+    handover: &Handover,
+    control: &dyn CallControl,
+    mailbox: mpsc::Receiver<CallInput>,
+    services: &Services,
+) -> CallSummary {
+    let sip_call_id = handover.sip_call_id.as_str();
+    let HopCallOut {
+        tenant,
+        route,
+        call,
+        from,
+        contact_host,
+    } = placing;
+    // Unknown, the leg names the presented number at the carrier, as a call out placed here would.
+    let local_domain = match services.resolver.sip_domain(&tenant).await {
+        Ok(domain) => domain,
+        Err(error) => {
+            tracing::warn!(
+                sip_call_id,
+                %error,
+                "the organisation's SIP domain could not be read; a call out for another node will name \
+                 its number at the carrier instead"
+            );
+            None
+        }
+    };
+    let caller_id = crate::actor::caller_id_of(&call);
+    // The caller's own number is not needed: the calling node settled the presented number already, and
+    // signed it.
+    let mut leg = match crate::actor::outbound_leg(
+        &call.number,
+        route,
+        &caller_id,
+        "",
+        local_domain.as_deref(),
+    ) {
+        Ok(leg) => leg,
+        Err(reason) => {
+            // Cannot happen for a route this node reaches itself; answered all the same.
+            tracing::error!(
+                sip_call_id,
+                reason,
+                "a call out for another node could not be built"
+            );
+            return reject(control, sip_call_id, 500, Ending::ClusterHop).await;
+        }
+    };
+    // A diverted call's history rides the hop as the calling node wrote it for this trunk's carrier.
+    let diverted = &handover.call.diverted;
+    for (name, values) in [
+        ("History-Info", &diverted.history_info),
+        ("Diversion", &diverted.diversion),
+    ] {
+        if !values.is_empty() {
+            leg.headers.push((name.to_owned(), values.join(", ")));
+        }
+    }
+    tracing::info!(
+        sip_call_id,
+        %from,
+        trunk = call.trunk,
+        "placing a call out through a trunk this node registers, for another node's call"
+    );
+    if let Some(host) = contact_host {
+        control.caller_reaches_us_at(host);
+    }
+    match control
+        .dial_out(
+            vec![leg],
+            // The calling node's engine signals the address its media really leaves.
+            CallerOrigin::Elsewhere,
+            HOP_RING_TIMEOUT_MS,
+            WhenAnswered::ConnectTheWaitingCaller,
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(VerbError::Gone) => return summary(Ending::EndedBeforeFlow, None),
+        Err(error) => {
+            tracing::warn!(sip_call_id, %error, "a call out for another node could not be placed");
+            return reject(control, sip_call_id, 503, Ending::ClusterHop).await;
+        }
+    }
+    follow(sip_call_id, None, control, mailbox, services).await
+}
+
+/// Follow the one dial a hop placed to its end, relaying its outcome as the hop's final response and
+/// keeping its legs on the calling node's record. `extension` is the phone's, for a ring.
+async fn follow(
+    sip_call_id: &str,
+    extension: Option<String>,
+    control: &dyn CallControl,
+    mut mailbox: mpsc::Receiver<CallInput>,
+    services: &Services,
+) -> CallSummary {
     let mut legs = crate::legs::Legs::default();
     let mut final_code = None;
     loop {

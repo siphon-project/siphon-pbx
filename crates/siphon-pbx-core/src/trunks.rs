@@ -452,6 +452,10 @@ pub struct Trunk {
     pub handoff_node: Option<String>,
     /// The node it is pinned to: that node registers it whenever it is running.
     pub preferred_node: Option<String>,
+    /// Whether a call out through it leaves from the node that registers it ([`Self::owner_node`]), for a
+    /// carrier that accepts a call only from the address that registered. A node that does not own it then
+    /// sends the leg to the owner over the signed cluster hop ([`crate::cluster_hop`]).
+    pub outbound_via_owner: bool,
 }
 
 /// A trunk as created or changed.
@@ -500,6 +504,10 @@ pub struct TrunkSettings {
     /// given. A node id ([`crate::instances::NodeId`]).
     #[serde(default)]
     pub preferred_node: Option<String>,
+    /// Whether calls out leave from the node that registers the trunk. Only a trunk that registers has such
+    /// a node. Off if not given: every node places its own calls out, as before this was a setting.
+    #[serde(default)]
+    pub outbound_via_owner: bool,
 }
 
 /// A host as typed: a DNS name or an IPv4 address, kept as [`Hostname`] keeps them, or an IPv6
@@ -677,6 +685,7 @@ struct Checked<'a> {
     registration_interval_secs: i32,
     source_networks: Vec<String>,
     preferred_node: Option<String>,
+    outbound_via_owner: bool,
 }
 
 /// Check every setting on its own, then that they fit together: a trunk by IP has no credentials and
@@ -697,6 +706,13 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
     if preferred_node.is_some() && !settings.registers {
         return Err(Error::Invalid(
             "only a trunk that registers is registered from a node, so only one that registers can prefer one"
+                .to_owned(),
+        ));
+    }
+    if settings.outbound_via_owner && !settings.registers {
+        return Err(Error::Invalid(
+            "only a trunk that registers is registered from a node, so only one that registers can send its \
+             calls out from that node"
                 .to_owned(),
         ));
     }
@@ -747,6 +763,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
             .map_err(|_| out_of_range())?,
         source_networks: source_networks.iter().map(ToString::to_string).collect(),
         preferred_node,
+        outbound_via_owner: settings.outbound_via_owner,
     })
 }
 
@@ -811,7 +828,7 @@ const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.ho
             AND trunk_source_networks.trunk_id = trunks.id
           ORDER BY trunk_source_networks.network),
     trunks.created_at, trunks.updated_at, trunks.owner_node, trunks.handoff_node,
-    trunks.preferred_node";
+    trunks.preferred_node, trunks.outbound_via_owner";
 
 fn from_row(row: &Row) -> Result<Trunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -847,6 +864,7 @@ fn from_row(row: &Row) -> Result<Trunk> {
         owner_node: row.get(19),
         handoff_node: row.get(20),
         preferred_node: row.get(21),
+        outbound_via_owner: row.get(22),
     })
 }
 
@@ -1483,9 +1501,9 @@ pub async fn create(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
                                  authentication, carrier_identifies_us_by, diversion_headers,
                                  media, username, password, realm, registers, registration_interval,
-                                 preferred_node)
+                                 preferred_node, outbound_via_owner)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14, $15, $16, $17)",
+                     $14, $15, $16, $17, $18)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1504,6 +1522,7 @@ pub async fn create(
                 &checked.registers,
                 &checked.registration_interval_secs,
                 &checked.preferred_node,
+                &checked.outbound_via_owner,
             ],
         )
         .await
@@ -1559,7 +1578,7 @@ pub async fn update(
                  media = $11, username = $12,
                  password = CASE WHEN $13::boolean THEN password ELSE $14::bytea END,
                  realm = $15, registers = $16, registration_interval = $17, preferred_node = $18,
-                 updated_at = now()
+                 outbound_via_owner = $19, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1580,6 +1599,7 @@ pub async fn update(
                 &checked.registers,
                 &checked.registration_interval_secs,
                 &checked.preferred_node,
+                &checked.outbound_via_owner,
             ],
         )
         .await
@@ -1712,6 +1732,7 @@ mod tests {
     fn settings(authentication: Authentication) -> TrunkSettings {
         TrunkSettings {
             preferred_node: None,
+            outbound_via_owner: false,
             name: "Carrier".to_owned(),
             direction: Direction::Both,
             host: "sip.example.com".to_owned(),

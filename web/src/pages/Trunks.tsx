@@ -280,6 +280,12 @@ function TrunkDetail({
                   <dd className="mono">{trunk.preferred_node}</dd>
                 </>
               ) : null}
+              {trunk.outbound_via_owner ? (
+                <>
+                  <dt>Calls out</dt>
+                  <dd>leave from the node that registers this trunk</dd>
+                </>
+              ) : null}
               {registration?.expires_at ? (
                 <>
                   <dt>Expires</dt>
@@ -605,6 +611,14 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
                     onChange={(event) => update({ preferredNode: event.target.value })}
                   />
                 </Field>
+              ) : null}
+              {form.registers ? (
+                <SwitchRow
+                  label="Calls out leave from the node that registers this trunk"
+                  hint="For a carrier that accepts calls only from the address that registered. Where siphon-pbx runs as several nodes, the other nodes send their calls out through that node."
+                  on={form.outboundViaOwner}
+                  onChange={(on) => update({ outboundViaOwner: on })}
+                />
               ) : null}
             </>
           ) : null}

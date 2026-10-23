@@ -64,6 +64,7 @@ const storedRegistrar: Trunk = {
   owner_node: "pbx-node-a",
   handoff_node: null,
   preferred_node: "pbx-node-a",
+  outbound_via_owner: true,
 };
 
 describe("a trunk form as settings", () => {
@@ -92,7 +93,16 @@ describe("a trunk form as settings", () => {
       registration_interval_secs: 3600,
       source_networks: ["198.51.100.0/24"],
       preferred_node: null,
+      outbound_via_owner: false,
     });
+  });
+
+  it("sends calls out from the registering node only for a trunk that registers", () => {
+    expect(trunkSettings({ ...digestForm, outboundViaOwner: true }).outbound_via_owner).toBe(true);
+    expect(trunkSettings({ ...digestForm, outboundViaOwner: false }).outbound_via_owner).toBe(false);
+    expect(trunkSettings({ ...digestForm, registers: false, outboundViaOwner: true }).outbound_via_owner).toBe(false);
+    expect(trunkForm(storedRegistrar).outboundViaOwner).toBe(true);
+    expect(trunkForm({ ...storedRegistrar, outbound_via_owner: false }).outboundViaOwner).toBe(false);
   });
 
   it("sends a preferred node only for a trunk that registers", () => {
@@ -174,6 +184,7 @@ describe("a stored trunk as a form", () => {
       registrationInterval: "600",
       sourceNetworks: "203.0.113.0/24\n2001:db8:10::/48",
       preferredNode: "pbx-node-a",
+      outboundViaOwner: true,
     });
   });
 
@@ -227,6 +238,7 @@ describe("a stored trunk as a form", () => {
       registration_interval_secs: 600,
       source_networks: ["203.0.113.0/24", "2001:db8:10::/48"],
       preferred_node: "pbx-node-a",
+      outbound_via_owner: true,
     });
   });
 

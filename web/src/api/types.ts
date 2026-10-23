@@ -837,6 +837,9 @@ export interface TrunkSettings {
   source_networks: string[];
   /** The node a registering trunk is registered from whenever that node runs; any node when null. */
   preferred_node: string | null;
+  /** Whether calls out leave from the node that registers it. Only a registering trunk may; false when
+   *  left out. */
+  outbound_via_owner?: boolean;
 }
 
 /** A trunk as read back: whether it has a password, never the password. */
@@ -868,6 +871,9 @@ export interface Trunk {
   handoff_node: string | null;
   /** The node it is pinned to. */
   preferred_node: string | null;
+  /** Whether calls out leave from the node that registers it, for a carrier that accepts a call only from
+   *  the address that registered. */
+  outbound_via_owner: boolean;
 }
 
 export type TrunkRegistrationState = "registered" | "failed" | "deregistered";

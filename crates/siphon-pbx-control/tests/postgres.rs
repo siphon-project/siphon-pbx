@@ -1277,6 +1277,7 @@ async fn carrier_on(
         Some(&MasterKey::new([7; 32])),
         &TrunkSettings {
             preferred_node: None,
+            outbound_via_owner: false,
             name: name.to_owned(),
             direction: Direction::Both,
             host: host.to_owned(),
@@ -1574,6 +1575,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         Some(&key),
         &TrunkSettings {
             preferred_node: None,
+            outbound_via_owner: false,
             name: "Carrier by network".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.com".to_owned(),
@@ -1609,6 +1611,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         Some(&key),
         &TrunkSettings {
             preferred_node: None,
+            outbound_via_owner: false,
             name: "Carrier by address".to_owned(),
             direction: Direction::Both,
             host: "192.0.2.50".to_owned(),
@@ -1810,6 +1813,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
         Some(&key),
         &TrunkSettings {
             preferred_node: None,
+            outbound_via_owner: false,
             name: "Carrier by name".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.test".to_owned(),
@@ -1989,6 +1993,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     let by = Actor::User(&administrator);
     let settings = |carrier_identifies_us_by| TrunkSettings {
         preferred_node: None,
+        outbound_via_owner: false,
         name: "Registrar".to_owned(),
         direction: Direction::Outbound,
         host: "registrar.example.com".to_owned(),
@@ -2030,7 +2035,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
         .await
         .expect("update");
         let route = resolver
-            .trunk_route(&tenant, trunk.id.as_str())
+            .trunk_route(&tenant, trunk.id.as_str(), jiff::Timestamp::now())
             .await
             .expect("look the trunk up")
             .expect("a trunk that exists");
@@ -4134,5 +4139,292 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
             reason: "the hop names a node that is not a live member",
         }
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// **A call out through a trunk set to leave from its owner goes to the owner, and only the owner places
+/// it.**
+///
+/// Node A owns a registering trunk set to `outbound_via_owner`; node B does not. B's route to it is A's
+/// cluster address with a hop signed for it, A accepts that hop and is told to place exactly the call B's
+/// flow decided, and every way the decision or the acceptance could go wrong is checked beside its positive
+/// control: the flag off, the owner itself, no owner, an owner that stopped beating, a hop for a trunk the
+/// receiving node does not own, and one naming an organisation the trunk is not one of.
+#[tokio::test]
+async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alone() {
+    use siphon_pbx_control::resolve::{ClusterPolicy, HopVerdict, LeavesFrom};
+    use siphon_pbx_core::cluster_hop::{HopKey, TrunkCall, TrunkHopSigner};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node_a = instances::NodeId::parse("pbx-node-a").expect("node id");
+    let node_b = instances::NodeId::parse("pbx-node-b").expect("node id");
+    let address_a: std::net::IpAddr = "198.51.100.2".parse().expect("address");
+    let address_b: std::net::IpAddr = "198.51.100.3".parse().expect("address");
+    let network = || {
+        vec![trunks::SourceNetwork::parse_deployment_network("198.51.100.0/24").expect("network")]
+    };
+    let master = || MasterKey::new([5; 32]);
+    let mut registered = Vec::new();
+    for (node, address) in [(&node_a, address_a), (&node_b, address_b)] {
+        registered.push(
+            instances::register(
+                database,
+                node,
+                &instances::Role {
+                    registers_trunks: true,
+                    cluster_address: Some(address),
+                },
+                "test",
+                siphon_pbx_core::migrate::latest_version(),
+            )
+            .await
+            .expect("register"),
+        );
+    }
+    let administrator = SessionUser {
+        user_id: UserId::new("00000000-0000-4000-8000-000000000201"),
+        tenant_id: tenant.clone(),
+        name: "Office Administrator".to_owned(),
+        email: "admin@example.com".to_owned(),
+        role: Role::Admin,
+    };
+    let settings = |outbound_via_owner| TrunkSettings {
+        preferred_node: None,
+        outbound_via_owner,
+        name: "Registered carrier".to_owned(),
+        direction: Direction::Both,
+        host: "carrier.example.com".to_owned(),
+        port: None,
+        transport: Transport::Udp,
+        authentication: Authentication::Digest,
+        carrier_identifies_us_by: Identification::TrunkAccount,
+        diversion_headers: DiversionHeaders::Both,
+        media: TrunkMedia::default(),
+        username: Some("office-pbx".to_owned()),
+        password: Some(Password::new("carrier secret for the office")),
+        realm: None,
+        registers: true,
+        registration_interval_secs: None,
+        source_networks: Vec::new(),
+    };
+    let trunk = trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&master()),
+        &settings(true),
+    )
+    .await
+    .expect("trunk");
+    let set_owner = async |owner: Option<&str>| {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "UPDATE trunks SET owner_node = $2, owner_expires_at = now() + interval '1 minute'
+                 WHERE id = $1::text::uuid",
+                &[&trunk.id.as_str(), &owner],
+            )
+            .await
+            .expect("ownership");
+    };
+    set_owner(Some("pbx-node-a")).await;
+    let resolver_a = resolver_for(database).with_cluster(ClusterPolicy::new(
+        node_a.clone(),
+        Some(address_a),
+        network(),
+        Some(HopKey::derive(&master())),
+    ));
+    let resolver_b = resolver_for(database).with_cluster(ClusterPolicy::new(
+        node_b.clone(),
+        Some(address_b),
+        network(),
+        Some(HopKey::derive(&master())),
+    ));
+    let leaves_from = async |resolver: &siphon_pbx_control::resolve::DatabaseResolver| {
+        resolver
+            .trunk_route(&tenant, trunk.id.as_str(), now())
+            .await
+            .expect("route")
+            .expect("a trunk that exists")
+            .leaves_from
+    };
+
+    // ── The decision. B goes to A, which owns the trunk; the carrier's own route is untouched underneath.
+    let route_b = resolver_b
+        .trunk_route(&tenant, trunk.id.as_str(), now())
+        .await
+        .expect("route")
+        .expect("a trunk that exists");
+    assert_eq!(
+        route_b.next_hop,
+        "sip:carrier.example.com:5060;transport=udp"
+    );
+    let LeavesFrom::Owner(owner) = route_b.leaves_from else {
+        panic!("B sends the leg to the owner: {:?}", route_b.leaves_from);
+    };
+    assert_eq!(owner.node, "pbx-node-a");
+    assert_eq!(owner.next_hop, "sip:198.51.100.2:5060;transport=tcp");
+    assert_eq!(owner.contact_host, "198.51.100.3");
+    // The owner itself places it as any call out.
+    assert_eq!(leaves_from(&resolver_a).await, LeavesFrom::Here);
+
+    // ── The acceptance. A takes B's hop and is told to place exactly the call B's flow decided.
+    let from_b = CallSource {
+        binding: None,
+        address: Some(address_b),
+    };
+    let hop = owner.signer.sign("+15550100", Some("+15550123"), false);
+    let HopVerdict::CallOut(placing) = resolver_a
+        .classify_hop(&hop, from_b, now())
+        .await
+        .expect("verdict")
+    else {
+        panic!("the owner accepts the hop");
+    };
+    let siphon_pbx_control::resolve::HopCallOut {
+        tenant: placed_for,
+        route,
+        call,
+        from,
+        contact_host,
+    } = *placing;
+    assert_eq!(placed_for, tenant);
+    assert_eq!(route.leaves_from, LeavesFrom::Here);
+    assert_eq!(route.next_hop, "sip:carrier.example.com:5060;transport=udp");
+    assert_eq!(route.identity.as_deref(), Some("office-pbx"));
+    assert_eq!(
+        call,
+        TrunkCall {
+            organisation: tenant.as_str().to_owned(),
+            trunk: trunk.id.as_str().to_owned(),
+            number: "+15550100".to_owned(),
+            presented: Some("+15550123".to_owned()),
+            withheld: false,
+        }
+    );
+    assert_eq!(from, node_b);
+    assert_eq!(contact_host.as_deref(), Some("198.51.100.2"));
+
+    // ── A node that does not own the trunk declines the same kind of hop: A's hop, sent to B.
+    let from_a = CallSource {
+        binding: None,
+        address: Some(address_a),
+    };
+    let signed_by = |node: &instances::NodeId, organisation: &str| {
+        TrunkHopSigner::new(
+            std::sync::Arc::new(HopKey::derive(&master())),
+            node,
+            organisation,
+            trunk.id.as_str(),
+            now().as_second(),
+        )
+        .expect("a signer")
+        .sign("+15550100", None, false)
+    };
+    assert_eq!(
+        resolver_b
+            .classify_hop(&signed_by(&node_a, tenant.as_str()), from_a, now())
+            .await
+            .expect("verdict"),
+        HopVerdict::Declined {
+            reason: "the hop names a trunk this node does not own",
+        }
+    );
+    // The control: the same hop, from B to A, is accepted.
+    assert!(matches!(
+        resolver_a
+            .classify_hop(&signed_by(&node_b, tenant.as_str()), from_b, now())
+            .await
+            .expect("verdict"),
+        HopVerdict::CallOut(_)
+    ));
+
+    // ── A hop naming an organisation the trunk is not one of is declined by the owner too.
+    assert_eq!(
+        resolver_a
+            .classify_hop(
+                &signed_by(&node_b, "00000000-0000-4000-8000-0000000000ff"),
+                from_b,
+                now()
+            )
+            .await
+            .expect("verdict"),
+        HopVerdict::Declined {
+            reason: "the hop names a trunk the organisation it names does not have",
+        }
+    );
+
+    // The ownership check itself answers only within the organisation it is asked about: the trunk lookup
+    // behind the owner's leg refuses another organisation's too, so without this the check's own scoping
+    // could be lost unnoticed behind it.
+    let stranger = TenantId::new("00000000-0000-4000-8000-0000000000ff");
+    assert_eq!(
+        siphon_pbx_core::trunk_ownership::owns(database, &stranger, &trunk.id, &node_a)
+            .await
+            .expect("ownership"),
+        None
+    );
+    assert_eq!(
+        siphon_pbx_core::trunk_ownership::owns(database, &tenant, &trunk.id, &node_a)
+            .await
+            .expect("ownership"),
+        Some(true)
+    );
+
+    // ── The flag off: B places it itself, owner or not.
+    trunks::update(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&master()),
+        &trunk.id,
+        &settings(false),
+    )
+    .await
+    .expect("flag off");
+    set_owner(Some("pbx-node-a")).await;
+    assert_eq!(leaves_from(&resolver_b).await, LeavesFrom::Here);
+    trunks::update(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&master()),
+        &trunk.id,
+        &settings(true),
+    )
+    .await
+    .expect("flag on");
+    set_owner(Some("pbx-node-a")).await;
+    assert!(matches!(
+        leaves_from(&resolver_b).await,
+        LeavesFrom::Owner(_)
+    ));
+
+    // ── No owner: skipped, never placed from a node the carrier would refuse.
+    set_owner(None).await;
+    assert!(matches!(
+        leaves_from(&resolver_b).await,
+        LeavesFrom::Nowhere { .. }
+    ));
+
+    // ── An owner that stopped beating: skipped too.
+    set_owner(Some("pbx-node-a")).await;
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE instances SET last_seen = now() - interval '1 hour' WHERE id = $1::text::uuid",
+            &[&registered[0].id],
+        )
+        .await
+        .expect("node A stops beating");
+    assert!(matches!(
+        leaves_from(&resolver_b).await,
+        LeavesFrom::Nowhere { .. }
+    ));
     test.finish().await.expect("cleanup");
 }

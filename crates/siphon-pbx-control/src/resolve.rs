@@ -253,8 +253,29 @@ pub enum HopVerdict {
         /// this node has none configured, and then siphon-sip's advertised address is shown.
         contact_host: Option<String>,
     },
+    /// A live member asked this node to place a call out through a trunk this node owns now.
+    CallOut(Box<HopCallOut>),
     /// Not a node's, for this reason. Static text, naming no part of what the sender wrote.
     Refused { reason: &'static str },
+    /// A node's, signed and fresh, asking for something this node cannot do for it: a call out through a
+    /// trunk it does not own (ownership moved since the calling node looked), or one the organisation the
+    /// hop names does not have. Answered, unlike [`Self::Refused`], so the calling node's hunt moves on to
+    /// its next trunk at once rather than waiting out the INVITE; counted with the refusals.
+    Declined { reason: &'static str },
+}
+
+/// A call out another node asked this one to place, through a trunk this node owns now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopCallOut {
+    /// The organisation the trunk is one of, which the signed hop named and the trunk was found in.
+    pub tenant: TenantId,
+    /// The trunk, which this node reaches directly ([`LeavesFrom::Here`]).
+    pub route: TrunkRoute,
+    /// The number, the presented caller and the privacy, as the calling node's flow decided them.
+    pub call: siphon_pbx_core::cluster_hop::TrunkCall,
+    pub from: siphon_pbx_core::instances::NodeId,
+    /// As for [`HopVerdict::Ring`].
+    pub contact_host: Option<String>,
 }
 
 /// How this node takes part in a cluster of siphon-pbx nodes on one database: who it is, where the others
@@ -263,7 +284,7 @@ pub struct ClusterPolicy {
     node: siphon_pbx_core::instances::NodeId,
     address: Option<std::net::IpAddr>,
     networks: Vec<trunks::SourceNetwork>,
-    key: Option<siphon_pbx_core::cluster_hop::HopKey>,
+    key: Option<siphon_pbx_core::cluster_hop::SharedHopKey>,
     /// The nonces of the hops accepted within the skew window, with when each was signed, so a captured
     /// header cannot be replayed inside it. Held under a std mutex that is never held across an await.
     seen: std::sync::Mutex<std::collections::HashMap<String, i64>>,
@@ -294,8 +315,70 @@ impl ClusterPolicy {
             node,
             address,
             networks,
-            key,
+            key: key.map(Arc::new),
             seen: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Where a call out through `trunk` of `tenant` leaves from, given what the database says about its
+    /// owner, signed at `now` when it goes to the owner. Split out of [`DatabaseResolver::trunk_route`] so
+    /// the decision and the signing are tested without a database.
+    fn leaves_from(
+        &self,
+        tenant: &TenantId,
+        trunk: &str,
+        from: siphon_pbx_core::trunk_ownership::CallOutFrom,
+        now: Timestamp,
+    ) -> LeavesFrom {
+        use siphon_pbx_core::trunk_ownership::CallOutFrom;
+        let (node, peer) = match from {
+            CallOutFrom::Here => return LeavesFrom::Here,
+            CallOutFrom::Nowhere { reason } => return LeavesFrom::Nowhere { reason },
+            CallOutFrom::Owner {
+                node,
+                cluster_address,
+            } => (node, cluster_address),
+        };
+        let (key, own, peer) = match (&self.key, self.address, peer.parse::<std::net::IpAddr>()) {
+            (Some(key), Some(own), Ok(peer)) => (key, own, peer),
+            (None, _, _) => {
+                return LeavesFrom::Nowhere {
+                    reason: "the trunk's calls leave from the node that owns it, and this node has no \
+                             master key to sign the hop with",
+                };
+            }
+            (_, None, _) => {
+                return LeavesFrom::Nowhere {
+                    reason: "the trunk's calls leave from the node that owns it, and this node has no \
+                             cluster address (SIPHON_PBX_CLUSTER_ADDRESS)",
+                };
+            }
+            (_, _, Err(_)) => {
+                return LeavesFrom::Nowhere {
+                    reason: "the node that owns the trunk records a cluster address that is not an \
+                             address",
+                };
+            }
+        };
+        match siphon_pbx_core::cluster_hop::TrunkHopSigner::new(
+            Arc::clone(key),
+            &self.node,
+            tenant.as_str(),
+            trunk,
+            now.as_second(),
+        ) {
+            Ok(signer) => LeavesFrom::Owner(OwnerHop {
+                node,
+                next_hop: crate::control::cluster_next_hop(peer),
+                contact_host: own.to_string(),
+                signer,
+            }),
+            Err(error) => {
+                tracing::error!(%error, trunk, "a hop to the node that owns a trunk could not be signed");
+                LeavesFrom::Nowhere {
+                    reason: "the hop to the node that owns the trunk could not be signed",
+                }
+            }
         }
     }
 
@@ -466,6 +549,37 @@ pub struct TrunkRoute {
     /// signalling transport. Resolved in core so the rule lives in one place rather than being
     /// re-derived wherever a profile is chosen.
     pub carrier_media: trunks::CarrierMedia,
+    /// Which node the call leaves from: this one, the node that owns the trunk, or none that the carrier
+    /// would accept it from.
+    pub leaves_from: LeavesFrom,
+}
+
+/// Which node a call out through a trunk leaves from.
+///
+/// Anything but [`Self::Here`] only for a trunk set to send its calls out from the node that registers it
+/// (`outbound_via_owner`), for a carrier that accepts a call only from the address that registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeavesFrom {
+    /// This node sends the INVITE to the carrier itself.
+    Here,
+    /// The node that owns the trunk sends it: this node sends the leg there with a signed hop.
+    Owner(OwnerHop),
+    /// No node the carrier would accept it from can be reached, for this reason: the leg is skipped and the
+    /// call out hunts on.
+    Nowhere { reason: &'static str },
+}
+
+/// The way to the node that owns a trunk, for a call out through that trunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerHop {
+    /// The node that owns the trunk.
+    pub node: String,
+    /// `sip:<its cluster address>:5060;transport=tcp`.
+    pub next_hop: String,
+    /// This node's cluster address, presented as its Contact host on the leg.
+    pub contact_host: String,
+    /// What signs the hop once the number and the caller are known.
+    pub signer: siphon_pbx_core::cluster_hop::TrunkHopSigner,
 }
 
 /// Finds the flow a dialled number enters, and how to reach an extension.
@@ -544,7 +658,15 @@ pub trait FlowResolver: Send + Sync + 'static {
     ) -> HopFuture<'a>;
     /// Where a call placed through this trunk is sent, and the identity it presents. The request
     /// URI keeps the dialled number's shape. `None` when the trunk no longer exists.
-    fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a>;
+    ///
+    /// `now` signs the hop when the trunk's calls leave from another node that owns it
+    /// ([`LeavesFrom::Owner`]).
+    fn trunk_route<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        trunk: &'a str,
+        now: Timestamp,
+    ) -> TrunkRouteFuture<'a>;
     /// The organisation's published outbound flow, for routing a call out that no INVITE of its own
     /// arrived for: a transfer to a number outside the organisation.
     ///
@@ -644,6 +766,74 @@ impl DatabaseResolver {
     pub fn with_teams(mut self, teams: TeamsPolicy) -> Self {
         self.teams = teams;
         self
+    }
+
+    /// How this node reaches `trunk` of `tenant` itself, whoever owns it. `None` when the organisation has
+    /// no such trunk.
+    async fn direct_route(
+        &self,
+        tenant: &TenantId,
+        trunk: &TrunkId,
+    ) -> Result<Option<TrunkRoute>, siphon_pbx_core::Error> {
+        match trunks::get(&self.database, tenant, trunk).await {
+            Ok(trunk) => Ok(Some(TrunkRoute {
+                next_hop: format!(
+                    "sip:{}:{};transport={}",
+                    trunk.host,
+                    trunk.port,
+                    trunk.transport.as_str()
+                ),
+                identity: trunk.username,
+                carrier_identifies_us_by: trunk.carrier_identifies_us_by,
+                carrier_media: trunk.media.toward_the_carrier(trunk.transport),
+                diversion_headers: trunk.diversion_headers,
+                leaves_from: LeavesFrom::Here,
+            })),
+            // A trunk deleted while a flow still names it is a route that no longer exists, not
+            // an error to end the call on: the flow takes its no-route port and says so.
+            Err(siphon_pbx_core::Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What a verified trunk hop from `from` asks of this node: the call out it names, when this node owns
+    /// that trunk now and the trunk is one of the organisation the hop names.
+    async fn classify_trunk_hop(
+        &self,
+        call: siphon_pbx_core::cluster_hop::TrunkCall,
+        from: siphon_pbx_core::instances::NodeId,
+    ) -> Result<HopVerdict, siphon_pbx_core::Error> {
+        let not_theirs = HopVerdict::Declined {
+            reason: "the hop names a trunk the organisation it names does not have",
+        };
+        let tenant = TenantId::new(call.organisation.as_str());
+        let trunk = TrunkId::new(call.trunk.as_str());
+        match siphon_pbx_core::trunk_ownership::owns(
+            &self.database,
+            &tenant,
+            &trunk,
+            &self.cluster.node,
+        )
+        .await?
+        {
+            None => return Ok(not_theirs),
+            Some(false) => {
+                return Ok(HopVerdict::Declined {
+                    reason: "the hop names a trunk this node does not own",
+                });
+            }
+            Some(true) => {}
+        }
+        let Some(route) = self.direct_route(&tenant, &trunk).await? else {
+            return Ok(not_theirs);
+        };
+        Ok(HopVerdict::CallOut(Box::new(HopCallOut {
+            tenant,
+            route,
+            call,
+            from,
+            contact_host: self.cluster.address.map(|address| address.to_string()),
+        })))
     }
 
     /// A call from Microsoft Teams for the organisation whose derived-trunk label is `label`, placed by
@@ -1388,12 +1578,16 @@ impl FlowResolver for DatabaseResolver {
                     reason: "the hop names a node that is not a live member",
                 });
             }
-            let siphon_pbx_core::cluster_hop::HopKind::Extension { aor } = hop.kind;
-            Ok(HopVerdict::Ring {
-                aor,
-                from: hop.from,
-                contact_host: self.cluster.address.map(|address| address.to_string()),
-            })
+            match hop.kind {
+                siphon_pbx_core::cluster_hop::HopKind::Extension { aor } => Ok(HopVerdict::Ring {
+                    aor,
+                    from: hop.from,
+                    contact_host: self.cluster.address.map(|address| address.to_string()),
+                }),
+                siphon_pbx_core::cluster_hop::HopKind::Trunk(call) => {
+                    self.classify_trunk_hop(call, hop.from).await
+                }
+            }
         })
     }
 
@@ -1480,26 +1674,30 @@ impl FlowResolver for DatabaseResolver {
         })
     }
 
-    fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a> {
+    fn trunk_route<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        trunk: &'a str,
+        now: Timestamp,
+    ) -> TrunkRouteFuture<'a> {
         Box::pin(async move {
-            match trunks::get(&self.database, tenant, &TrunkId::new(trunk)).await {
-                Ok(trunk) => Ok(Some(TrunkRoute {
-                    next_hop: format!(
-                        "sip:{}:{};transport={}",
-                        trunk.host,
-                        trunk.port,
-                        trunk.transport.as_str()
-                    ),
-                    identity: trunk.username,
-                    carrier_identifies_us_by: trunk.carrier_identifies_us_by,
-                    carrier_media: trunk.media.toward_the_carrier(trunk.transport),
-                    diversion_headers: trunk.diversion_headers,
-                })),
-                // A trunk deleted while a flow still names it is a route that no longer exists, not
-                // an error to end the call on: the flow takes its no-route port and says so.
-                Err(siphon_pbx_core::Error::NotFound(_)) => Ok(None),
-                Err(error) => Err(error),
-            }
+            let id = TrunkId::new(trunk);
+            let Some(mut route) = self.direct_route(tenant, &id).await? else {
+                return Ok(None);
+            };
+            // Read after the trunk itself: a trunk deleted in between is gone either way.
+            let Some(from) = siphon_pbx_core::trunk_ownership::call_out_from(
+                &self.database,
+                tenant,
+                &id,
+                &self.cluster.node,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            route.leaves_from = self.cluster.leaves_from(tenant, trunk, from, now);
+            Ok(Some(route))
         })
     }
 }
@@ -1737,6 +1935,100 @@ mod tests {
                 ],
                 Some(key()),
             )
+        }
+
+        fn tenant() -> TenantId {
+            TenantId::new("00000000-0000-4000-8000-00000000000a")
+        }
+
+        fn owned_by(node: &str) -> siphon_pbx_core::trunk_ownership::CallOutFrom {
+            siphon_pbx_core::trunk_ownership::CallOutFrom::Owner {
+                node: node.to_owned(),
+                cluster_address: "198.51.100.3".to_owned(),
+            }
+        }
+
+        #[test]
+        fn a_trunk_owned_elsewhere_leaves_from_its_owner_with_a_hop_that_owner_can_verify() {
+            let leaves = policy("node-b").leaves_from(
+                &tenant(),
+                "trunk-1",
+                owned_by("node-a"),
+                Timestamp::from_second(NOW).expect("time"),
+            );
+            let LeavesFrom::Owner(owner) = leaves else {
+                panic!("to the owner: {leaves:?}");
+            };
+            assert_eq!(owner.node, "node-a");
+            assert_eq!(owner.next_hop, "sip:198.51.100.3:5060;transport=tcp");
+            assert_eq!(owner.contact_host, "198.51.100.2");
+            let hop = cluster_hop::verify(&key(), &owner.signer.sign("+15550100", None, true), NOW)
+                .expect("verifies under the deployment's key");
+            assert_eq!(hop.from, node("node-b"));
+            assert_eq!(
+                hop.kind,
+                cluster_hop::HopKind::Trunk(cluster_hop::TrunkCall {
+                    organisation: tenant().as_str().to_owned(),
+                    trunk: "trunk-1".to_owned(),
+                    number: "+15550100".to_owned(),
+                    presented: None,
+                    withheld: true,
+                })
+            );
+        }
+
+        #[test]
+        fn a_trunk_left_here_or_owned_by_nobody_reachable_is_passed_through() {
+            let now = Timestamp::from_second(NOW).expect("time");
+            assert_eq!(
+                policy("node-b").leaves_from(
+                    &tenant(),
+                    "trunk-1",
+                    siphon_pbx_core::trunk_ownership::CallOutFrom::Here,
+                    now
+                ),
+                LeavesFrom::Here
+            );
+            assert_eq!(
+                policy("node-b").leaves_from(
+                    &tenant(),
+                    "trunk-1",
+                    siphon_pbx_core::trunk_ownership::CallOutFrom::Nowhere { reason: "gone" },
+                    now
+                ),
+                LeavesFrom::Nowhere { reason: "gone" }
+            );
+        }
+
+        #[test]
+        fn a_node_that_cannot_sign_or_be_reached_sends_nothing_to_a_trunks_owner() {
+            let now = Timestamp::from_second(NOW).expect("time");
+            let keyless = ClusterPolicy::new(
+                node("node-b"),
+                Some("198.51.100.2".parse().expect("address")),
+                Vec::new(),
+                None,
+            );
+            let addressless = ClusterPolicy::new(node("node-b"), None, Vec::new(), Some(key()));
+            for unable in [keyless, addressless] {
+                assert!(matches!(
+                    unable.leaves_from(&tenant(), "trunk-1", owned_by("node-a"), now),
+                    LeavesFrom::Nowhere { .. }
+                ));
+            }
+            let unparsable = siphon_pbx_core::trunk_ownership::CallOutFrom::Owner {
+                node: "node-a".to_owned(),
+                cluster_address: "not an address".to_owned(),
+            };
+            assert!(matches!(
+                policy("node-b").leaves_from(&tenant(), "trunk-1", unparsable, now),
+                LeavesFrom::Nowhere { .. }
+            ));
+            // The positive control: the policy able to sign and be reached sends it to the owner.
+            assert!(matches!(
+                policy("node-b").leaves_from(&tenant(), "trunk-1", owned_by("node-a"), now),
+                LeavesFrom::Owner(_)
+            ));
         }
 
         fn now() -> Timestamp {

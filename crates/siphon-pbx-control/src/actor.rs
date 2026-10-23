@@ -1980,16 +1980,40 @@ impl Calling<'_> {
         // only try the head of, and it says so rather than appearing to try them all.
         let mut placed = None;
         for trunk in &trunks {
-            match services.resolver.trunk_route(tenant, trunk.as_str()).await {
+            match services
+                .resolver
+                .trunk_route(tenant, trunk.as_str(), services.clock.now())
+                .await
+            {
                 Ok(Some(route)) => {
-                    placed = Some(outbound_leg(
+                    match outbound_leg(
                         &number_out,
                         route,
                         &caller_id,
                         survivor,
                         local_domain.as_deref(),
-                    ));
-                    break;
+                    ) {
+                        // siphon-sip's transfer takes no Contact host for the leg it dials (`accept_refer`
+                        // refuses `contact_host`), and a leg to another node has to present this node's
+                        // cluster address or that node's in-dialog requests go where it may not reach.
+                        Ok(leg) if leg.relay.is_some() => tracing::warn!(
+                            sip_call_id = self.sip_call_id,
+                            trunk = trunk.as_str(),
+                            "a transfer out names a trunk whose calls leave from another node, and a \
+                             transfer cannot be sent there; skipping it"
+                        ),
+                        Ok(leg) => {
+                            placed = Some(leg);
+                            break;
+                        }
+                        Err(reason) => tracing::warn!(
+                            sip_call_id = self.sip_call_id,
+                            trunk = trunk.as_str(),
+                            reason,
+                            "a transfer out's trunk sends its calls out from the node that owns it, \
+                             and that node cannot be reached; skipping it"
+                        ),
+                    }
                 }
                 Ok(None) => tracing::warn!(
                     sip_call_id = self.sip_call_id,
@@ -3591,14 +3615,28 @@ impl Calling<'_> {
                 };
                 let mut legs = Vec::with_capacity(trunks.len());
                 for trunk in &trunks {
-                    match services.resolver.trunk_route(tenant, trunk.as_str()).await {
-                        Ok(Some(route)) => legs.push(outbound_leg(
+                    match services
+                        .resolver
+                        .trunk_route(tenant, trunk.as_str(), services.clock.now())
+                        .await
+                    {
+                        Ok(Some(route)) => match outbound_leg(
                             &number,
                             route,
                             &caller_id,
                             &self.caller_number,
                             local_domain.as_deref(),
-                        )),
+                        ) {
+                            Ok(leg) => legs.push(leg),
+                            // Sent from here, the carrier would refuse it: the next trunk is worth more.
+                            Err(reason) => tracing::warn!(
+                                sip_call_id = self.sip_call_id,
+                                trunk = trunk.as_str(),
+                                reason,
+                                "a dial out's trunk sends its calls out from the node that owns it, and \
+                                 that node cannot be reached; skipping it"
+                            ),
+                        },
                         // A trunk a flow still names but storage no longer has is one route gone,
                         // not the end of the call: the others are still worth trying.
                         Ok(None) => tracing::warn!(
@@ -3816,17 +3854,33 @@ impl Calling<'_> {
                     };
                     let mut legs = Vec::with_capacity(trunks.len());
                     for trunk in &trunks {
-                        match services.resolver.trunk_route(tenant, trunk.as_str()).await {
+                        match services
+                            .resolver
+                            .trunk_route(tenant, trunk.as_str(), services.clock.now())
+                            .await
+                        {
                             Ok(Some(route)) => {
                                 let which = route.diversion_headers;
                                 let carrier = hostname_of(&route.next_hop).to_owned();
-                                let mut leg = outbound_leg(
+                                let mut leg = match outbound_leg(
                                     &number,
                                     route,
                                     &caller_id,
                                     &self.caller_number,
                                     local_domain.as_deref(),
-                                );
+                                ) {
+                                    Ok(leg) => leg,
+                                    Err(reason) => {
+                                        tracing::warn!(
+                                            sip_call_id = self.sip_call_id,
+                                            trunk = trunk.as_str(),
+                                            reason,
+                                            "a divert's trunk sends its calls out from the node that \
+                                             owns it, and that node cannot be reached; skipping it"
+                                        );
+                                        continue;
+                                    }
+                                };
                                 // Per branch, because the history names where the call is being sent and
                                 // a hunt down two trunks sends it to two different hosts — and because
                                 // which of the two headers a carrier takes is that carrier's own setting.
@@ -5118,13 +5172,19 @@ fn hostname_of(next_hop: &str) -> &str {
 /// address has no account, and a flow can choose to present no number of ours. With neither, the
 /// branch names no identity at all — naming an empty one would be refused as a malformed URI before
 /// anything rang.
+///
+/// **A trunk whose calls leave from the node that owns it** ([`crate::resolve::LeavesFrom::Owner`]) gets
+/// the same leg, identity and all, sent to that node instead of to the carrier, with the number and the
+/// caller-ID decision signed into the hop so the owning node places exactly this leg. Its carrier media is
+/// plain RTP, because what it faces is the other node's engine, which faces the carrier. One that can leave
+/// from no node the carrier would accept it from is no leg at all: `Err` says why, and the caller skips it.
 pub(crate) fn outbound_leg(
     number: &str,
     route: crate::resolve::TrunkRoute,
     caller_id: &CallerId,
     caller_number: &str,
     local_domain: Option<&str>,
-) -> OutboundLeg {
+) -> Result<OutboundLeg, &'static str> {
     let host = host_of(&route.next_hop).to_owned();
     let hostname = hostname_of(&route.next_hop).to_owned();
     let presented = presented_number(caller_id, caller_number)
@@ -5138,13 +5198,47 @@ pub(crate) fn outbound_leg(
         Identification::PresentedNumber => presented.clone().or(account),
         Identification::TrunkAccount => account.or_else(|| presented.clone()),
     };
-    OutboundLeg {
+    let mut leg = OutboundLeg {
         uri: format!("sip:{number}@{host}"),
         from,
         p_asserted_identity: presented,
         headers: caller_id_headers(caller_id),
         carrier_media: route.carrier_media,
         next_hop: route.next_hop,
+        relay: None,
+    };
+    match route.leaves_from {
+        crate::resolve::LeavesFrom::Here => {}
+        crate::resolve::LeavesFrom::Nowhere { reason } => return Err(reason),
+        crate::resolve::LeavesFrom::Owner(owner) => {
+            let hop = owner.signer.sign(
+                number,
+                presented_number(caller_id, caller_number),
+                matches!(caller_id, CallerId::Withheld),
+            );
+            leg.headers
+                .push((siphon_pbx_core::cluster_hop::HEADER.to_owned(), hop));
+            leg.next_hop = owner.next_hop;
+            leg.carrier_media = siphon_pbx_core::trunks::CarrierMedia::Plain;
+            leg.relay = Some(crate::control::NodeRelay {
+                node: owner.node,
+                contact_host: owner.contact_host,
+            });
+        }
+    }
+    Ok(leg)
+}
+
+/// The caller-ID policy a call out another node's flow decided comes to, read back from the hop it signed:
+/// the number it presents, or none of ours, or withheld. [`outbound_leg`] built from it on the owning node
+/// presents exactly what the calling node's own leg would have.
+pub(crate) fn caller_id_of(call: &siphon_pbx_core::cluster_hop::TrunkCall) -> CallerId {
+    match (&call.presented, call.withheld) {
+        (_, true) => CallerId::Withheld,
+        (Some(number), false) => CallerId::Fixed {
+            number: number.clone(),
+        },
+        (None, false) => CallerId::Trunk,
     }
 }
 
@@ -5349,6 +5443,7 @@ mod tests {
             identity: Some("account".to_owned()),
             carrier_identifies_us_by: Identification::PresentedNumber,
             diversion_headers: DiversionHeaders::Both,
+            leaves_from: crate::resolve::LeavesFrom::Here,
         }
     }
 
@@ -5373,7 +5468,8 @@ mod tests {
             },
             "203",
             Some("office.test"),
-        );
+        )
+        .expect("a leg");
         assert_eq!(
             leg.from.as_deref(),
             Some("sip:+15550123@office.test"),
@@ -5394,7 +5490,8 @@ mod tests {
             &CallerId::Caller,
             "+15550199",
             Some("office.test"),
-        );
+        )
+        .expect("a leg");
         assert_eq!(leg.from.as_deref(), Some("sip:+15550199@office.test"));
     }
 
@@ -5411,7 +5508,8 @@ mod tests {
             },
             "203",
             Some("office.test"),
-        );
+        )
+        .expect("a leg");
         assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
         assert_eq!(
             leg.p_asserted_identity.as_deref(),
@@ -5432,7 +5530,8 @@ mod tests {
                 &CallerId::Trunk,
                 "203",
                 Some("office.test"),
-            );
+            )
+            .expect("a leg");
             assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
             assert_eq!(leg.p_asserted_identity, None);
         }
@@ -5455,7 +5554,8 @@ mod tests {
             },
             "203",
             Some("office.test"),
-        );
+        )
+        .expect("a leg");
         assert_eq!(leg.from.as_deref(), Some("sip:+15550123@office.test"));
     }
 
@@ -5469,7 +5569,8 @@ mod tests {
             &CallerId::Trunk,
             "203",
             Some("office.test"),
-        );
+        )
+        .expect("a leg");
         assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
         assert_eq!(leg.p_asserted_identity, None);
     }
@@ -5487,7 +5588,8 @@ mod tests {
             &CallerId::Trunk,
             "203",
             Some("office.test"),
-        );
+        )
+        .expect("a leg");
         assert_eq!(leg.from, None);
     }
 
@@ -5501,7 +5603,8 @@ mod tests {
             },
             "203",
             None,
-        );
+        )
+        .expect("a leg");
         assert_eq!(leg.from.as_deref(), Some("sip:+15550123@carrier.test"));
     }
 
@@ -5513,7 +5616,8 @@ mod tests {
             &CallerId::Withheld,
             "203",
             Some("office.test"),
-        );
+        )
+        .expect("a leg");
         assert_eq!(
             leg.headers,
             vec![("Privacy".to_owned(), "id".to_owned())],
@@ -5655,6 +5759,8 @@ mod tests {
         Busy,
         Unavailable,
         NoAnswer,
+        /// Refused by the far end with this code: a carrier's own final response.
+        RefusedWith(u16),
     }
 
     impl RingResult {
@@ -5663,6 +5769,7 @@ mod tests {
                 RingResult::Answered => CallInput::RingAnswered,
                 RingResult::Busy => CallInput::RingBusy,
                 RingResult::Unavailable => CallInput::RingUnavailable { code: None },
+                RingResult::RefusedWith(code) => CallInput::RingUnavailable { code: Some(code) },
                 RingResult::NoAnswer => CallInput::RingNoAnswer,
             }
         }
@@ -6791,6 +6898,8 @@ mod tests {
         hop: Option<crate::resolve::HopVerdict>,
         /// `{trunk}` stands for the trunk's own id, so one fixture serves any of them.
         trunk_route: Option<String>,
+        /// Which node a call out through each trunk leaves from, by trunk id; this node for any other.
+        trunk_leaves_from: Vec<(&'static str, crate::resolve::LeavesFrom)>,
         /// The user the trunk authenticates as, which a call out may present as its `From`.
         trunk_identity: Option<String>,
         /// What the trunk's carrier recognises a call out by.
@@ -6835,6 +6944,7 @@ mod tests {
                 node_targets: Vec::new(),
                 hop: None,
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
+                trunk_leaves_from: Vec::new(),
                 trunk_identity: Some("account".to_owned()),
                 carrier_identifies_us_by: Identification::PresentedNumber,
                 diversion_headers: DiversionHeaders::Both,
@@ -7216,8 +7326,14 @@ mod tests {
             &'a self,
             _tenant: &'a TenantId,
             trunk: &'a str,
+            _now: jiff::Timestamp,
         ) -> crate::resolve::TrunkRouteFuture<'a> {
             let known = self.trunk_route.clone();
+            let leaves_from = self
+                .trunk_leaves_from
+                .iter()
+                .find(|(id, _)| *id == trunk)
+                .map_or(crate::resolve::LeavesFrom::Here, |(_, from)| from.clone());
             let identity = self.trunk_identity.clone();
             let carrier_identifies_us_by = self.carrier_identifies_us_by;
             let diversion_headers = self.diversion_headers;
@@ -7228,6 +7344,7 @@ mod tests {
                     identity,
                     carrier_identifies_us_by,
                     diversion_headers,
+                    leaves_from,
                 }))
             })
         }
@@ -14482,5 +14599,368 @@ mod tests {
             declines(&finished),
             vec![crate::cluster::TRANSFER_FROM_A_HOP]
         );
+    }
+
+    // ── A call out through a trunk another node owns ───────────────────────────────────────────────────
+
+    const ORGANISATION: &str = "00000000-0000-4000-8000-00000000000a";
+
+    fn hop_key() -> siphon_pbx_core::cluster_hop::SharedHopKey {
+        Arc::new(siphon_pbx_core::cluster_hop::HopKey::derive(
+            &siphon_pbx_core::seal::MasterKey::new([5; 32]),
+        ))
+    }
+
+    /// The way to node A, which owns trunk `trunk`, as node B's resolver hands it back.
+    fn owned_by_node_a(trunk: &str) -> crate::resolve::LeavesFrom {
+        crate::resolve::LeavesFrom::Owner(crate::resolve::OwnerHop {
+            node: "node-a".to_owned(),
+            next_hop: "sip:198.51.100.2:5060;transport=tcp".to_owned(),
+            contact_host: "198.51.100.3".to_owned(),
+            signer: siphon_pbx_core::cluster_hop::TrunkHopSigner::new(
+                hop_key(),
+                &siphon_pbx_core::instances::NodeId::parse("node-b").expect("node"),
+                ORGANISATION,
+                trunk,
+                1_700_000_000,
+            )
+            .expect("a signer"),
+        })
+    }
+
+    fn hop_of(leg: &OutboundLeg) -> Option<siphon_pbx_core::cluster_hop::Hop> {
+        leg.headers
+            .iter()
+            .find(|(name, _)| name == siphon_pbx_core::cluster_hop::HEADER)
+            .map(|(_, value)| {
+                siphon_pbx_core::cluster_hop::verify(&hop_key(), value, 1_700_000_000)
+                    .expect("the hop verifies")
+            })
+    }
+
+    /// A trunk owned by another node gets the same leg a call out from here would, sent to that node with
+    /// the number and the caller-ID decision signed into the hop, facing that node's engine with plain RTP.
+    /// The same trunk left here is the positive control: no hop, the carrier's own next hop.
+    #[test]
+    fn a_call_out_through_a_trunk_another_node_owns_goes_there_with_the_call_signed() {
+        let caller_id = CallerId::Fixed {
+            number: "+15550123".to_owned(),
+        };
+        let here = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &caller_id,
+            "201",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(here.next_hop, "sip:carrier.test:5060;transport=udp");
+        assert_eq!(here.relay, None);
+        assert!(hop_of(&here).is_none());
+
+        let relayed = outbound_leg(
+            "+15550100",
+            crate::resolve::TrunkRoute {
+                leaves_from: owned_by_node_a("trunk-1"),
+                carrier_media: siphon_pbx_core::trunks::CarrierMedia::Srtp,
+                ..carrier_route()
+            },
+            &caller_id,
+            "201",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(relayed.next_hop, "sip:198.51.100.2:5060;transport=tcp");
+        // The carrier is still who the leg is for, and what it presents is unchanged.
+        assert_eq!(relayed.uri, here.uri);
+        assert_eq!(relayed.from, here.from);
+        assert_eq!(relayed.p_asserted_identity, here.p_asserted_identity);
+        assert_eq!(
+            relayed.carrier_media,
+            siphon_pbx_core::trunks::CarrierMedia::Plain
+        );
+        assert_eq!(
+            relayed.relay,
+            Some(crate::control::NodeRelay {
+                node: "node-a".to_owned(),
+                contact_host: "198.51.100.3".to_owned(),
+            })
+        );
+        let hop = hop_of(&relayed).expect("a hop");
+        assert_eq!(hop.from.as_str(), "node-b");
+        assert_eq!(
+            hop.kind,
+            siphon_pbx_core::cluster_hop::HopKind::Trunk(siphon_pbx_core::cluster_hop::TrunkCall {
+                organisation: ORGANISATION.to_owned(),
+                trunk: "trunk-1".to_owned(),
+                number: "+15550100".to_owned(),
+                presented: Some("+15550123".to_owned()),
+                withheld: false,
+            })
+        );
+    }
+
+    /// A trunk no node the carrier accepts calls from can be reached through is no leg at all.
+    #[test]
+    fn a_call_out_through_a_trunk_no_reachable_node_owns_is_no_leg() {
+        let route = crate::resolve::TrunkRoute {
+            leaves_from: crate::resolve::LeavesFrom::Nowhere {
+                reason: "no node owns the trunk now",
+            },
+            ..carrier_route()
+        };
+        assert_eq!(
+            outbound_leg("+15550100", route, &CallerId::Trunk, "201", None),
+            Err("no node owns the trunk now")
+        );
+    }
+
+    /// **The owning node places exactly the leg the calling node built.** For every caller-ID policy and
+    /// both ways a carrier recognises a call, the leg the owner builds from the signed hop and its own route
+    /// presents what the calling node's leg would have presented had it left from there.
+    #[test]
+    fn the_owning_node_presents_exactly_what_the_calling_node_decided() {
+        for route in [carrier_route(), carrier_route_keyed_on_the_account()] {
+            for (caller_id, caller_number) in [
+                (
+                    CallerId::Fixed {
+                        number: "+15550123".to_owned(),
+                    },
+                    "201",
+                ),
+                (CallerId::Caller, "+15550142"),
+                (CallerId::Caller, ""),
+                (CallerId::Trunk, "201"),
+                (CallerId::Withheld, "201"),
+            ] {
+                let direct = outbound_leg(
+                    "+15550100",
+                    route.clone(),
+                    &caller_id,
+                    caller_number,
+                    Some("office.test"),
+                )
+                .expect("a leg");
+                let relayed = outbound_leg(
+                    "+15550100",
+                    crate::resolve::TrunkRoute {
+                        leaves_from: owned_by_node_a("trunk-1"),
+                        ..route.clone()
+                    },
+                    &caller_id,
+                    caller_number,
+                    Some("office.test"),
+                )
+                .expect("a leg");
+                let siphon_pbx_core::cluster_hop::HopKind::Trunk(call) =
+                    hop_of(&relayed).expect("a hop").kind
+                else {
+                    panic!("a trunk hop");
+                };
+                let at_the_owner = outbound_leg(
+                    &call.number,
+                    route.clone(),
+                    &caller_id_of(&call),
+                    "",
+                    Some("office.test"),
+                )
+                .expect("a leg");
+                assert_eq!(at_the_owner, direct, "{caller_id:?} {caller_number:?}");
+            }
+        }
+    }
+
+    /// A dial out hunts past a trunk that can leave from no node its carrier accepts, and sends the next,
+    /// owned by another node, there with its hop.
+    #[tokio::test]
+    async fn a_dial_out_skips_a_trunk_no_reachable_node_owns_and_relays_one_another_node_owns() {
+        let mut flow = dial_out_flow(CallerId::Trunk);
+        if let Some(node) = flow
+            .nodes
+            .iter_mut()
+            .find(|node| node.id.as_str() == "carrier")
+            && let Block::DialOut(dial) = &mut node.block
+        {
+            dial.trunks = vec![TrunkId::from("unowned"), TrunkId::from("owned")];
+        }
+        let mut resolver = FakeResolver::new(Lookup::Live(flow)).placed_by("201");
+        resolver.trunk_leaves_from = vec![
+            (
+                "unowned",
+                crate::resolve::LeavesFrom::Nowhere {
+                    reason: "no node owns the trunk now",
+                },
+            ),
+            ("owned", owned_by_node_a("owned")),
+        ];
+        let finished = run_call_with(
+            resolver,
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs: Vec<&OutboundLeg> = finished.dials_out.iter().flatten().collect();
+        assert_eq!(legs.len(), 1, "{legs:?}");
+        assert_eq!(legs[0].next_hop, "sip:198.51.100.2:5060;transport=tcp");
+        assert!(legs[0].relay.is_some());
+        assert!(hop_of(legs[0]).is_some());
+    }
+
+    fn trunk_hop_handover() -> Handover {
+        let mut handover = handover(Some("+15550100"));
+        handover.call.cluster_hop = Some(
+            "v1;from=node-b;kind=trunk;org=a;trunk=b;num=1;as=;priv=0;ts=1;n=2;mac=00".to_owned(),
+        );
+        handover
+    }
+
+    fn a_valid_trunk_hop(presented: Option<&str>) -> FakeResolver {
+        let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()));
+        resolver.hop = Some(crate::resolve::HopVerdict::CallOut(Box::new(
+            crate::resolve::HopCallOut {
+                tenant: TenantId::new(ORGANISATION),
+                route: carrier_route_keyed_on_the_account(),
+                call: siphon_pbx_core::cluster_hop::TrunkCall {
+                    organisation: ORGANISATION.to_owned(),
+                    trunk: "trunk-1".to_owned(),
+                    number: "+15550100".to_owned(),
+                    presented: presented.map(str::to_owned),
+                    withheld: false,
+                },
+                from: siphon_pbx_core::instances::NodeId::parse("node-b").expect("node"),
+                contact_host: Some("198.51.100.2".to_owned()),
+            },
+        )));
+        resolver
+    }
+
+    /// The owning node places the one leg the hop names through its own route to the carrier: connecting,
+    /// from a caller whose engine signals its own address, presenting what the calling node decided, its
+    /// cluster address as the Contact host, and no record of its own, its leg appended to the calling
+    /// node's.
+    #[tokio::test]
+    async fn a_valid_trunk_hop_is_placed_through_this_nodes_own_route_to_the_carrier() {
+        let mut handover = trunk_hop_handover();
+        handover.call.diverted.history_info =
+            vec!["<sip:+15550177@office.test>;index=1".to_owned()];
+        let finished = run_call_with(
+            a_valid_trunk_hop(Some("+15550123")),
+            handover,
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![CallInput::Branch(crate::legs::Branch {
+                    leg_id: "leg-1".to_owned(),
+                    sip_call_id: "carrier-leg@example.invalid".to_owned(),
+                    target: "sip:+15550100@carrier.test:5060".to_owned(),
+                    aor: None,
+                    ended: None,
+                })],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished
+                .verbs
+                .contains(&Verb::ReachedAt("198.51.100.2".to_owned())),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.dial_out_callers, vec![CallerOrigin::Elsewhere]);
+        assert_eq!(
+            finished.dial_answer_handling,
+            vec![WhenAnswered::ConnectTheWaitingCaller]
+        );
+        let legs: Vec<&OutboundLeg> = finished.dials_out.iter().flatten().collect();
+        assert_eq!(legs.len(), 1, "{legs:?}");
+        assert_eq!(legs[0].next_hop, "sip:carrier.test:5060;transport=udp");
+        assert_eq!(legs[0].uri, "sip:+15550100@carrier.test:5060");
+        assert_eq!(legs[0].from.as_deref(), Some("sip:account@carrier.test"));
+        assert_eq!(
+            legs[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test")
+        );
+        assert_eq!(legs[0].relay, None);
+        assert!(hop_of(legs[0]).is_none(), "a hop is never passed on");
+        assert!(
+            legs[0]
+                .headers
+                .iter()
+                .any(|(name, _)| name == "History-Info"),
+            "{:?}",
+            legs[0].headers
+        );
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        assert_eq!(finished.summary.ending, Ending::ClusterHop);
+        assert_eq!(finished.summary.final_code, Some(200));
+        assert!(finished.records.is_empty(), "{:?}", finished.records);
+        assert_eq!(finished.hop_legs.len(), 1);
+        assert_eq!(finished.hop_legs[0].1[0].extension_number, None);
+    }
+
+    /// The carrier's own refusal is relayed back as the hop's final response, so the calling node's hunt
+    /// moves on; a busy as `486`.
+    #[tokio::test]
+    async fn a_trunk_hops_outcome_is_relayed_back_with_the_carriers_code() {
+        for (ring, code) in [
+            (RingResult::RefusedWith(403), 403),
+            (RingResult::RefusedWith(503), 503),
+            (RingResult::Busy, 486),
+            (RingResult::NoAnswer, 480),
+        ] {
+            let finished = run_call_with(
+                a_valid_trunk_hop(None),
+                trunk_hop_handover(),
+                Plan {
+                    ring: Some(ring),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished
+                    .rejects
+                    .iter()
+                    .map(|(code, _)| *code)
+                    .collect::<Vec<_>>(),
+                vec![code],
+                "{ring:?}"
+            );
+            assert_eq!(finished.summary.ending, Ending::ClusterHop);
+        }
+    }
+
+    /// A node's trunk hop this node cannot place is answered `503` at once and counted with the refusals,
+    /// and nothing is dialled for it. The valid trunk hop above is the positive control.
+    #[tokio::test]
+    async fn a_trunk_hop_for_a_trunk_this_node_does_not_own_is_declined_and_places_nothing() {
+        let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()));
+        resolver.hop = Some(crate::resolve::HopVerdict::Declined {
+            reason: "the hop names a trunk this node does not own",
+        });
+        let finished = run_call_with(
+            resolver,
+            trunk_hop_handover(),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::ClusterHopRefused);
+        assert_eq!(
+            finished
+                .rejects
+                .iter()
+                .map(|(code, _)| *code)
+                .collect::<Vec<_>>(),
+            vec![503]
+        );
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
     }
 }

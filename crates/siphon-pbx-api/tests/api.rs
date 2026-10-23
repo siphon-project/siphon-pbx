@@ -9321,6 +9321,53 @@ async fn a_registering_trunk_can_prefer_a_node_and_a_pin_that_means_nothing_is_r
     test.finish().await.expect("cleanup");
 }
 
+/// A registering trunk can send its calls out from the node that registers it; the setting is off unless
+/// asked for, read back as set, and refused on a trunk that does not register, which no node owns.
+#[tokio::test]
+async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_trunk_can() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let plain = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_account("Default", "office-pbx"),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+    assert_eq!(plain.body["outbound_via_owner"], false);
+
+    let mut via_owner = registering_account("Carrier", "office-pbx-2");
+    via_owner["outbound_via_owner"] = json!(true);
+    let created = office
+        .json("POST", "/api/v1/trunks", via_owner.clone())
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["outbound_via_owner"], true);
+    let id = created.body["id"].as_str().expect("an id").to_owned();
+    let read = office.get(&format!("/api/v1/trunks/{id}")).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["outbound_via_owner"], true, "{}", read.body);
+
+    let mut not_registering = via_owner;
+    not_registering["name"] = json!("Not registering");
+    not_registering["registers"] = json!(false);
+    let refused = office
+        .json("POST", "/api/v1/trunks", not_registering.clone())
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    // The control: the same trunk without the setting is fine.
+    not_registering["outbound_via_owner"] = json!(false);
+    let created = office.json("POST", "/api/v1/trunks", not_registering).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    test.finish().await.expect("cleanup");
+}
+
 /// A stack that cannot open its sealed passwords answers `503`, never an empty list: siphon-sip
 /// reconciles an empty `200` by de-registering every trunk it holds, so an outage served as "no
 /// trunks" would take the carriers down with it.

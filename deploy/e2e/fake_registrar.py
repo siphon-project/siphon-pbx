@@ -17,6 +17,12 @@ prove the feature rather than the plumbing: the password reaches siphon-sip only
 forever and the trunk never registers. A registrar that answered 200 to anything would pass with the
 provisioning endpoint serving nonsense.
 
+**It is the carrier's INVITE side too, for a cluster test that asks where a call out came from.** An
+INVITE is challenged, its digest verified like a REGISTER's, and one this carrier accepts the credentials of
+is answered with a final refusal (``486 Busy Here``): what such a test asserts is the address the INVITE
+came from, which the line logged for it names, and a refusal needs no media. Its ACK is taken in silence, as
+a UAS must (an ACK is never answered).
+
 Standard library only, like every other Python in this directory: no pip install, ever.
 """
 
@@ -101,6 +107,21 @@ def verdict(
     if parameters.get("response", "").lower() != expected.lower():
         return "bad", parameters
     return "ok", parameters
+
+
+#: What an INVITE whose credentials this carrier accepts is answered with.
+INVITE_FINAL = "486 Busy Here"
+
+
+def invite_status(message: str, username: str, password: str, realm: str) -> tuple[str, str]:
+    """The final status an INVITE is answered with, and the verdict on its credentials: a challenge for
+    none, a refusal for wrong ones, and [`INVITE_FINAL`] for the right ones."""
+    state, _ = verdict(message, "INVITE", username, password, realm)
+    if state == "ok":
+        return INVITE_FINAL, state
+    if state == "none":
+        return "401 Unauthorized", state
+    return "403 Forbidden", state
 
 
 def granted_expires(message: str) -> int:
@@ -205,6 +226,32 @@ def serve(arguments: argparse.Namespace) -> None:
         if method == "OPTIONS":
             # A health probe, answered so a probing peer never reads this registrar as down.
             listener.sendto(response(message, "200 OK", [], None), source)
+            continue
+        if method == "ACK":
+            # The end of an INVITE's transaction: never answered.
+            continue
+        if method == "INVITE":
+            status, state = invite_status(
+                message, arguments.username, arguments.password, arguments.realm
+            )
+            say(
+                "invite",
+                f"status={status.split(' ', 1)[0]}",
+                f"digest={state}",
+                f"uri={request.split(' ')[1] if ' ' in request else ''}",
+                f"call_id={header(message, 'Call-ID') or ''}",
+                # Last, as on a REGISTER's line: which node sent it, in a cluster test.
+                f"source={source[0]}",
+            )
+            extra = (
+                [
+                    f'WWW-Authenticate: Digest realm="{arguments.realm}", nonce="{NONCE}", '
+                    'algorithm=MD5, qop="auth"'
+                ]
+                if state == "none"
+                else []
+            )
+            listener.sendto(response(message, status, extra, None), source)
             continue
         if method != "REGISTER":
             say(f"other method={method}")

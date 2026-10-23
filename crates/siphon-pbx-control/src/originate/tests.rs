@@ -212,7 +212,12 @@ impl FlowResolver for FakeResolver {
         })
     }
 
-    fn trunk_route<'a>(&'a self, _tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a> {
+    fn trunk_route<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        trunk: &'a str,
+        _now: jiff::Timestamp,
+    ) -> TrunkRouteFuture<'a> {
         let host = if trunk == FIRST_TRUNK {
             "first.carrier.test"
         } else {
@@ -225,6 +230,7 @@ impl FlowResolver for FakeResolver {
                 carrier_identifies_us_by: siphon_pbx_core::trunks::Identification::PresentedNumber,
                 diversion_headers: siphon_pbx_core::trunks::DiversionHeaders::Both,
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
+                leaves_from: crate::resolve::LeavesFrom::Here,
             }))
         })
     }

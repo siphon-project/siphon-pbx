@@ -246,8 +246,8 @@ leg to B's siphon-sip and B's controller rings the phone (`cluster` in siphon-pb
   `SIPHON_PBX_CLUSTER_NETWORK`, the MAC verifies, the timestamp is within 60 seconds of its own clock, the
   nonce has not been acted on before, the sender is not itself, and the sender is a live member. Anything
   else is dropped without an answer and counted as `siphon_pbx_calls_ended_total{outcome="cluster_hop_refused"}`.
-  A call carrying the header is never routed any other way. Only `kind=ext` is acted on; any other kind is
-  refused like a malformed header.
+  A call carrying the header is never routed any other way. `kind=ext` and `kind=trunk` (below) are acted
+  on; any other kind is refused like a malformed header.
 - **The receiving node runs no flow.** It rings the one AoR the signature covers, with a connecting dial
   under the phone profile, showing the phone the caller exactly as the calling node presented it, and relays
   the outcome as the hop's final response (`486` busy, `480` no answer, otherwise the phone's own code). It
@@ -266,6 +266,38 @@ leg to B's siphon-sip and B's controller rings the phone (`cluster` in siphon-pb
   another node finds nothing ringing to pick up). A transfer *to* an extension registered only on another
   node is not carried out either (refused `480`). Every node needs the same master key, a cluster address
   (`SIPHON_PBX_CLUSTER_ADDRESS`) and the cluster network (`SIPHON_PBX_CLUSTER_NETWORK`).
+
+### Several nodes on one database: a call out from the node that registers the trunk
+
+Some carriers accept a call only from the address that registered the account. With several nodes, only the
+trunk's owner registered it, so a call out placed on any other node reaches such a carrier from an address it
+never saw register and is refused. A trunk set to `outbound_via_owner` (a registering trunk only; off by
+default) has its calls out leave from its owner instead.
+
+- **The calling node decides per leg** (`trunk_ownership::decide_call_out`, read in the trunk's route). Flag
+  off, or this node the owner: the leg is the ordinary one. Owned by another live member with a cluster
+  address: the leg keeps the carrier's Request-URI, identity and headers, goes over TCP to the owner's cluster
+  address on 5060 with this node's cluster address as its Contact host, faces the other engine with plain RTP
+  under its own per-target profile, and carries a signed hop. No owner now, or an owner that stopped beating
+  or records no cluster address: the leg is skipped and the hunt moves on to the next trunk, since sending it
+  from here is a call the carrier refuses.
+- **The hop signs the call, not only the trunk.**
+  `v1;from=<node>;kind=trunk;org=<organisation>;trunk=<trunk>;num=<number>;as=<presented>;priv=<0|1>;ts=…;n=…;mac=…`.
+  The number in the form the carrier is to be sent it, the number the caller is presented as (empty for none
+  of ours) and whether the caller withheld it are the calling flow's decisions, and nothing on the path can
+  rewrite them. It is checked exactly as a `kind=ext` hop is (source, MAC, age, nonce, sender, membership).
+- **The owner places that one leg and nothing else.** It honours the hop only while it owns the trunk now,
+  by its lease, and only when the trunk is one of the organisation the hop names; otherwise it answers `503`
+  at once (so the calling node's hunt moves on rather than waiting out the INVITE) and counts it as
+  `cluster_hop_refused`. Honoured, it builds the leg with the same `outbound_leg` a call out placed there
+  uses, from its own route to the carrier and the signed decisions, so the carrier sees what it would have
+  seen had the call started there; a diverted call's history headers ride along. It dials through its own
+  siphon-sip, relays the carrier's final response (its own code, `486` for busy, `480` for no answer), and
+  appends its leg to the calling node's record. A hop is never passed on.
+- **Media:** caller → the calling node's engine → plain RTP → the owner's engine → carrier.
+- **Known limits.** A transfer out through such a trunk is not sent to the owner: siphon-sip's `accept_refer`
+  takes no Contact host for the leg it dials, which a leg to another node needs, so that trunk is skipped for
+  a transfer and the flow's next trunk is tried.
 
 ### The telephony stack
 

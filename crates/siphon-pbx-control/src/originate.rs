@@ -103,6 +103,10 @@ pub struct Placement {
     pub next_hop: Option<String>,
     pub headers: Vec<(String, String)>,
     pub timeout_secs: u64,
+    /// The host of the Contact the leg presents, when it goes to another node of this deployment rather
+    /// than to a carrier: this node's cluster address, so that node's in-dialog requests reach this one.
+    /// `None` presents siphon-sip's advertised Contact.
+    pub contact_host: Option<String>,
 }
 
 /// What a placed call says about itself, in order.
@@ -204,8 +208,9 @@ impl Placer for LivePlacer {
                 on_lost: Some("hangup".to_owned()),
                 vars: Vec::new(),
                 session_timer: None,
-                // siphon-sip's own Contact as it advertises it: no host or user of our choosing.
-                contact_host: None,
+                // siphon-sip's own Contact as it advertises it, unless the leg goes to another node, which
+                // reaches this one at its cluster address instead. No user of our choosing.
+                contact_host: placement.contact_host.clone(),
                 contact_user: None,
             };
             let call = match &placement.target {
@@ -691,19 +696,25 @@ impl Run<'_> {
         for trunk in &trunks {
             match services
                 .resolver
-                .trunk_route(self.tenant(), trunk.as_str())
+                .trunk_route(self.tenant(), trunk.as_str(), now)
                 .await
             {
-                Ok(Some(route)) => legs.push((
-                    trunk.clone(),
-                    crate::actor::outbound_leg(
-                        &number,
-                        route,
-                        &caller_id,
-                        caller_number,
-                        local_domain.as_deref(),
+                Ok(Some(route)) => match crate::actor::outbound_leg(
+                    &number,
+                    route,
+                    &caller_id,
+                    caller_number,
+                    local_domain.as_deref(),
+                ) {
+                    Ok(leg) => legs.push((trunk.clone(), leg)),
+                    Err(reason) => tracing::warn!(
+                        organisation = %self.tenant(),
+                        trunk = trunk.as_str(),
+                        reason,
+                        "the outbound flow names a trunk whose calls leave from the node that owns it, \
+                         and that node cannot be reached; skipping it"
                     ),
-                )),
+                },
                 Ok(None) => tracing::warn!(
                     organisation = %self.tenant(),
                     trunk = trunk.as_str(),
@@ -817,6 +828,7 @@ impl Run<'_> {
                 next_hop: Some(leg.next_hop.clone()),
                 headers: leg.headers.clone(),
                 timeout_secs: routing.ring_secs,
+                contact_host: leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
             };
             let attempt = self
                 .attempt_with_a_bot(placement, &token, &mut reports, &routing.number)
@@ -1070,6 +1082,7 @@ impl Run<'_> {
             next_hop: None,
             headers: Vec::new(),
             timeout_secs: EXTENSION_RING_SECS,
+            contact_host: None,
         };
         self.context.reattachments.own(&channel);
         let mut placed = match self.context.placer.place(placement).await {

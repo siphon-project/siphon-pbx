@@ -524,6 +524,140 @@ pub async fn keep_owned(
     }
 }
 
+/// Where a call out through one trunk has to leave from, as the node placing it sees it.
+///
+/// Only a trunk set to send its calls out from its owner (`trunks.outbound_via_owner`) can be anything but
+/// [`Self::Here`]: for a carrier that accepts a call only from the address that registered the account, a
+/// leg placed from any other node is a leg the carrier refuses, so it is better sent to the owner, or not
+/// sent at all, than sent from here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallOutFrom {
+    /// From this node: the trunk is not set to leave from its owner, or this node owns it.
+    Here,
+    /// From `node`, which owns the trunk now and is reached at `cluster_address`.
+    Owner {
+        node: String,
+        cluster_address: String,
+    },
+    /// From nowhere that would be accepted, for this reason: no node owns the trunk now, or the one that
+    /// does is no longer a member or records no address the others reach it at. The leg is skipped and a
+    /// call out hunts on to its next trunk.
+    Nowhere { reason: &'static str },
+}
+
+/// What [`call_out_from`] reads about one trunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerFacts<'a> {
+    /// Whether the trunk is set to send its calls out from its owner.
+    pub outbound_via_owner: bool,
+    /// The node that owns it, while its lease is good by the database's clock.
+    pub owner: Option<&'a str>,
+    /// Whether that node is a member now.
+    pub owner_live: bool,
+    /// The address the others reach that node at, as its live registration records it.
+    pub cluster_address: Option<&'a str>,
+}
+
+/// Decide where a call out through a trunk leaves from, for node `me`, from what is known about the trunk's
+/// owner. No I/O, so every case is tested without a database.
+pub fn decide_call_out(me: &NodeId, facts: &OwnerFacts<'_>) -> CallOutFrom {
+    if !facts.outbound_via_owner {
+        return CallOutFrom::Here;
+    }
+    let Some(owner) = facts.owner else {
+        return CallOutFrom::Nowhere {
+            reason: "no node owns the trunk now, so no node registered it",
+        };
+    };
+    if owner == me.as_str() {
+        return CallOutFrom::Here;
+    }
+    if !facts.owner_live {
+        return CallOutFrom::Nowhere {
+            reason: "the node that owns the trunk is no longer a member",
+        };
+    }
+    match facts.cluster_address {
+        Some(address) if !address.is_empty() => CallOutFrom::Owner {
+            node: owner.to_owned(),
+            cluster_address: address.to_owned(),
+        },
+        _ => CallOutFrom::Nowhere {
+            reason: "the node that owns the trunk records no cluster address (SIPHON_PBX_CLUSTER_ADDRESS)",
+        },
+    }
+}
+
+/// Where a call out through `trunk` of `tenant` leaves from, for node `me`. `None` when the organisation
+/// has no such trunk.
+pub async fn call_out_from(
+    database: &Database,
+    tenant: &crate::TenantId,
+    trunk: &TrunkId,
+    me: &NodeId,
+) -> Result<Option<CallOutFrom>> {
+    if !crate::is_uuid(trunk.as_str()) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let Some(row) = connection
+        .query_opt(
+            &format!(
+                "SELECT trunks.outbound_via_owner,
+                        CASE WHEN trunks.owner_expires_at > now() THEN trunks.owner_node END,
+                        EXISTS (SELECT 1 FROM instances AS member
+                                WHERE member.node_id = trunks.owner_node AND {live}),
+                        (SELECT member.cluster_address FROM instances AS member
+                          WHERE member.node_id = trunks.owner_node AND {live}
+                            AND member.cluster_address IS NOT NULL
+                          ORDER BY member.last_seen DESC LIMIT 1)
+                 FROM trunks
+                 WHERE trunks.tenant_id = $1::text::uuid AND trunks.id = $2::text::uuid",
+                live = instances::is_live("member")
+            ),
+            &[&tenant.as_str(), &trunk.as_str()],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let owner: Option<String> = row.get(1);
+    let cluster_address: Option<String> = row.get(3);
+    Ok(Some(decide_call_out(
+        me,
+        &OwnerFacts {
+            outbound_via_owner: row.get(0),
+            owner: owner.as_deref(),
+            owner_live: row.get(2),
+            cluster_address: cluster_address.as_deref(),
+        },
+    )))
+}
+
+/// Whether node `me` owns `trunk` of `tenant` now, by its lease and the database's clock: what a node
+/// receiving another node's signed hop for a call out through that trunk checks before placing it. `None`
+/// when the organisation has no such trunk, which a hop is refused for as well.
+pub async fn owns(
+    database: &Database,
+    tenant: &crate::TenantId,
+    trunk: &TrunkId,
+    me: &NodeId,
+) -> Result<Option<bool>> {
+    if !crate::is_uuid(trunk.as_str()) || !crate::is_uuid(tenant.as_str()) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT trunks.owner_node IS NOT DISTINCT FROM $3 AND trunks.owner_expires_at > now()
+             FROM trunks
+             WHERE trunks.tenant_id = $1::text::uuid AND trunks.id = $2::text::uuid",
+            &[&tenant.as_str(), &trunk.as_str(), &me.as_str()],
+        )
+        .await?;
+    Ok(row.map(|row| row.get::<_, Option<bool>>(0).unwrap_or(false)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,5 +881,70 @@ mod tests {
     #[test]
     fn the_lease_outlasts_more_than_one_missed_heartbeat() {
         assert!(LEASE >= HEARTBEAT_EVERY * 2);
+    }
+
+    fn me() -> NodeId {
+        NodeId::parse("node-b").expect("a node id")
+    }
+
+    fn owned_by(owner: Option<&'static str>) -> OwnerFacts<'static> {
+        OwnerFacts {
+            outbound_via_owner: true,
+            owner,
+            owner_live: true,
+            cluster_address: Some("192.0.2.10"),
+        }
+    }
+
+    #[test]
+    fn a_call_out_through_a_trunk_not_set_to_leave_from_its_owner_leaves_from_here() {
+        // Owned elsewhere and reachable, so the flag alone is what keeps the leg here.
+        let facts = OwnerFacts {
+            outbound_via_owner: false,
+            ..owned_by(Some("node-a"))
+        };
+        assert_eq!(decide_call_out(&me(), &facts), CallOutFrom::Here);
+        // The positive control: the same trunk with the flag set goes to its owner.
+        assert_eq!(
+            decide_call_out(&me(), &owned_by(Some("node-a"))),
+            CallOutFrom::Owner {
+                node: "node-a".to_owned(),
+                cluster_address: "192.0.2.10".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_call_out_through_a_trunk_this_node_owns_leaves_from_here() {
+        assert_eq!(
+            decide_call_out(&me(), &owned_by(Some("node-b"))),
+            CallOutFrom::Here
+        );
+    }
+
+    #[test]
+    fn a_call_out_through_a_trunk_no_reachable_node_owns_is_skipped() {
+        assert!(matches!(
+            decide_call_out(&me(), &owned_by(None)),
+            CallOutFrom::Nowhere { .. }
+        ));
+        let gone = OwnerFacts {
+            owner_live: false,
+            ..owned_by(Some("node-a"))
+        };
+        assert!(matches!(
+            decide_call_out(&me(), &gone),
+            CallOutFrom::Nowhere { .. }
+        ));
+        for address in [None, Some("")] {
+            let addressless = OwnerFacts {
+                cluster_address: address,
+                ..owned_by(Some("node-a"))
+            };
+            assert!(matches!(
+                decide_call_out(&me(), &addressless),
+                CallOutFrom::Nowhere { .. }
+            ));
+        }
     }
 }

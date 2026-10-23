@@ -666,6 +666,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0072_tenant_access_rules.sql"),
     },
+    // Expanding: a defaulted column on `trunks`, which an older release neither selects nor writes. Such a
+    // release places every call out from its own node, as it always did. It carries 67 from the contracting
+    // migration 67.
+    Migration {
+        version: 73,
+        name: "outbound via owner",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0073_outbound_via_owner.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

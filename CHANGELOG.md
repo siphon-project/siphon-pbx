@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A call out can leave from the node that registers its trunk.** For a carrier that accepts calls only
+  from the address that registered, a registering trunk can be set to `outbound_via_owner` ("Calls out
+  leave from the node that registers this trunk" on the Trunks page; off by default). A node that does not
+  own the trunk then sends that leg to the owner over the signed cluster hop (`kind=trunk`, which signs the
+  number and the caller-ID decision too), and the owner places it through its own siphon-sip, built exactly
+  as a call out placed there would be, relaying the carrier's own final response. With no reachable owner
+  the trunk is skipped and the hunt moves on. A hop for a trunk the receiving node does not own, or one of
+  another organisation, is answered `503` and counted as `cluster_hop_refused`. A transfer out does not use
+  it yet (siphon-sip's `accept_refer` takes no Contact host). Migration 0073, expanding.
 - **An organisation can say which addresses may use its web interface.** Its administrator adds allow and
   deny rules (a network or one address, with a note) under Settings > Access. A deny rule always wins; once
   there is an allow rule only the allowed networks are served; with no rules everyone is, as before. A

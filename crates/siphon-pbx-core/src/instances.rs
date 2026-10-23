@@ -233,7 +233,7 @@ pub async fn deregister(database: &Database, registration: &Registration) -> Res
 /// The SQL condition that the `instances` row aliased `table` is a member: its heartbeat was seen within
 /// [`INSTANCE_LIVENESS`] by the database's clock. [`live`] reads membership through it, and so does
 /// [`live_nodes`], so a node is a member by one rule whichever asks.
-fn is_live(table: &str) -> String {
+pub(crate) fn is_live(table: &str) -> String {
     format!(
         "{table}.last_seen > now() - interval '{} seconds'",
         INSTANCE_LIVENESS.as_secs()

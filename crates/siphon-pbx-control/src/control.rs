@@ -577,19 +577,24 @@ impl NodeLeg {
         own: std::net::IpAddr,
         hop: String,
     ) -> Self {
-        let host = |address: std::net::IpAddr| match address {
-            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
-            std::net::IpAddr::V4(v4) => v4.to_string(),
-        };
         Self {
             aor: aor.to_owned(),
             node: node.to_owned(),
             uri: format!("{aor};x-siphon-node={node}"),
-            next_hop: format!("sip:{}:5060;transport=tcp", host(peer)),
+            next_hop: cluster_next_hop(peer),
             hop,
             contact_host: own.to_string(),
         }
     }
+}
+
+/// Where a leg to another siphon-pbx node's siphon-sip goes: TCP to port 5060 of its cluster address.
+pub fn cluster_next_hop(peer: std::net::IpAddr) -> String {
+    let host = match peer {
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+    };
+    format!("sip:{host}:5060;transport=tcp")
 }
 
 /// One Microsoft Teams user to ring: their number, the ways to them through Microsoft's proxies in the order
@@ -822,6 +827,20 @@ pub struct OutboundLeg {
     /// What this branch's carrier takes for its media, from its own trunk. It decides half of the
     /// media profile the dial names; the caller's origin decides the other half.
     pub carrier_media: siphon_pbx_core::trunks::CarrierMedia,
+    /// The node that owns the trunk, when the branch goes there to leave from it rather than to the
+    /// carrier (`outbound_via_owner`). [`Self::next_hop`] is then that node's siphon-sip, [`Self::headers`]
+    /// carry the signed hop, and [`Self::uri`] still names the carrier, which the owning node sends it on to.
+    pub relay: Option<NodeRelay>,
+}
+
+/// A branch of a call out sent through the node that owns its trunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRelay {
+    /// The node that owns the trunk.
+    pub node: String,
+    /// This node's own cluster address, presented as the host of its Contact on the leg, so the owning
+    /// node sends its in-dialog requests where this node is reachable from it.
+    pub contact_host: String,
 }
 
 #[cfg(test)]

@@ -1720,14 +1720,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, and an organisation's own address rules. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, and whether a call out leaves from a trunk's owner. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72,
+            67, 68, 69, 70, 71, 72, 73,
         ]
     );
     drop(connection);
@@ -3783,14 +3783,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, and an organisation's own address rules, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, and whether a call out leaves from a trunk's owner, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72,
+                69, 70, 71, 72, 73,
             ]
         );
     }
@@ -12657,6 +12657,7 @@ async fn an_existing_tls_trunk_keeps_the_plain_media_it_was_already_being_offere
 fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
     TrunkSettings {
         preferred_node: None,
+        outbound_via_owner: false,
         name: name.to_owned(),
         direction: Direction::Both,
         host: "sip.example.com".to_owned(),
@@ -28349,6 +28350,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
         Some(&key),
         &TrunkSettings {
             preferred_node: Some("pbx-node-b".to_owned()),
+            outbound_via_owner: false,
             ..registering_as("Pinned", "account-pinned")
         },
     )
@@ -28384,6 +28386,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
         Some(&key),
         &TrunkSettings {
             preferred_node: Some("pbx-node-b".to_owned()),
+            outbound_via_owner: false,
             ..registering_as("Also pinned", "account-also")
         },
     )
