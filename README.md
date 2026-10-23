@@ -83,11 +83,10 @@ From source, against a Postgres of your own:
 cargo run --release -- --config siphon-pbx.yaml
 ```
 
-Configuration is a small YAML file, or environment variables on top of it: `SIPHON_PBX_LISTEN`,
-`SIPHON_PBX_PUBLIC_URL`, `SIPHON_PBX_DATABASE_URL`, `SIPHON_PBX_DATABASE_PASSWORD_FILE`,
-`SIPHON_PBX_MASTER_KEY_FILE`, `SIPHON_PBX_METRICS_LISTEN`, `SIPHON_PBX_HEP_LISTEN`, and for live calls
-`SIPHON_PBX_CONTROL_URL`, `SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`. Everything about
-the PBX itself lives in the database and is edited in the UI.
+Configuration is a small YAML file, or environment variables on top of it.
+[docs/configuration.md](docs/configuration.md) lists every variable: what it does, its default, which
+compose layer passes it, who reads it, and what has to restart when it changes. Everything about the PBX
+itself lives in the database and is edited in the UI.
 
 ### The master key
 

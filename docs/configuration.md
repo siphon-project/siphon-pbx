@@ -1,0 +1,476 @@
+# Configuration reference
+
+Every `SIPHON_PBX_*` environment variable siphon-pbx, its compose stack and its test harness read, one
+entry each. `deploy/e2e/test_configuration_reference.py` fails when the code or a compose layer names a
+variable this page does not list, or when this page lists one nothing reads.
+
+How to read an entry:
+
+- **Default** is what applies when the variable is unset. Where the compose layer and the binary have
+  different defaults, both are given: the compose one is what a `docker compose` deployment gets.
+- **Layers** are the files under `deploy/` that pass or use it. `base` is `docker-compose.yml`,
+  `telephony` is `docker-compose.telephony.yml`, `tls` is `docker-compose.tls.yml`, `host` is
+  `docker-compose.host.yml`, `tls-host`, `teams` and `voice` likewise. "None" means no layer passes it:
+  set it in a YAML file named by `SIPHON_PBX_CONFIG`, or in an override file of your own.
+- **Read by** is the service (and, inside it, the program) that acts on it.
+- **On change** is what has to happen before a new value takes effect. Run `docker compose up -d` in every
+  case below; this says what that then does.
+  - *siphon-pbx restarts*: compose recreates siphon-pbx. Calls in progress are re-owned on reconnect.
+  - *siphon-sip re-render*: init-telephony writes a new `siphon.yaml`, and apply-telephony has siphon-sip
+    reload it, or restarts siphon-sip when the change is one a reload cannot take (a listener, the SIP
+    address, the header policy). A restart drops the registrations siphon-sip holds in memory until each
+    phone refreshes.
+  - *the shared namespace is recreated*: the variable changes a port `telephony-net` publishes, so compose
+    recreates it and with it siphon-sip, siphon-rtp and siphon-pbx, which share its namespace.
+
+Most server settings also have a YAML key of the same name in lower case (`SIPHON_PBX_LISTEN` is
+`listen`); `crates/siphon-pbx-core/src/config.rs` has them all. The environment wins over the file.
+
+## Core and HTTP
+
+### `SIPHON_PBX_CONFIG`
+A YAML configuration file to read before the environment. Optional; the compose stack uses environment
+variables only.
+- Default: none. Layers: none. Read by: siphon-pbx (the server and every one-shot command). On change:
+  siphon-pbx restarts.
+
+### `SIPHON_PBX_LISTEN`
+The address and port of the HTTP server (the API and the web UI).
+- Default: `127.0.0.1:8080` in the binary; `0.0.0.0:8080` in `base`, and the internal address on port
+  8080 in `host`. Layers: base, host. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_PORT`
+The host port `base` publishes the HTTP server on, or `127.0.0.1:` to publish it on loopback only.
+Under `telephony` it is published by `telephony-net` instead.
+- Default: `8080`. Layers: base, telephony, tls. Read by: Docker Compose. On change: the shared namespace
+  is recreated (under telephony), otherwise siphon-pbx restarts.
+
+### `SIPHON_PBX_PUBLIC_URL`
+The address people open in a browser, such as `https://pbx.example.com`. It is the operator console's
+host, the base of every link siphon-pbx writes (setup, invites, provisioning), and an `https://` address
+makes the session cookies secure. `tls` requires it. `deploy/deploy-remote.sh` reads it from the server's
+`.env` to check the deployment afterwards.
+- Default: unset in the binary; `http://localhost:8080` in `base`; required in `tls`. Layers: base, tls.
+  Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_METRICS_LISTEN`
+Where Prometheus metrics and the health check are served. Kept off the API's address so only the monitoring
+stack needs to reach it.
+- Default: unset (not served) in the binary; `0.0.0.0:9109` in `base`, the internal address on 9109 in
+  `host`. Layers: base, host. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_PROMETHEUS_URL`
+Where the stack's Prometheus is. The operator console's System view reads its rates from it; unset, the
+graphs say they are unavailable.
+- Default: unset in the binary; `http://prometheus:9090` in `base`. Layers: base (host maps the name).
+  Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_NODE_ID`
+Which siphon-pbx node this is when more than one runs on one database: letters, digits, `.`, `_` and `-`.
+It is recorded on the node's registry row and rendered as siphon-sip's `server.instance_id`, the identity
+the media engine holds and reattaches this node's calls under, so keep it stable. Blank counts as unset.
+- Default: `siphon-pbx`. Layers: base, telephony. Read by: siphon-pbx and init-telephony. On change:
+  siphon-pbx restarts and siphon-sip re-render. Changing it on a running node orphans the calls the engine
+  holds under the old one.
+
+### `SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS`
+How many calls placed through the API one organisation may have up at once. At least 1.
+- Default: `5`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_ORIGINATE_CALLS_PER_MINUTE`
+How many calls one organisation may place through the API in a minute. At least 1.
+- Default: `20`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_PROMPTS_DIR`
+The prompt store siphon-pbx writes and the media engine reads prompts from.
+- Default: `/prompts` (the `prompts` volume in `telephony`). Layers: none. Read by: siphon-pbx. On change:
+  siphon-pbx restarts; the engine must see the same directory.
+
+### `SIPHON_PBX_RECORDINGS_DIR`
+Where the media engine writes voicemail and call recordings before siphon-pbx moves them into the database.
+- Default: `/recordings` (the `recordings` volume in `telephony`). Layers: none. Read by: siphon-pbx. On
+  change: siphon-pbx restarts; the engine must write to the same directory.
+
+### `SIPHON_PBX_RECORDING_RETENTION_DAYS`
+How long a recorded call's audio is kept, in days, 1 to 366. Recordings are about 960 KB a minute.
+- Default: `30`. Layers: none, so a compose deployment gets 30 unless an override passes it. Read by:
+  siphon-pbx. On change: siphon-pbx restarts.
+
+## Capture
+
+### `SIPHON_PBX_HEP_LISTEN`
+Where captured SIP and RTCP arrive over HEP from siphon-sip and siphon-rtp. Unset, nothing is captured.
+- Default: unset in the binary; `0.0.0.0:9060` in `base`, the internal address on 9060 in `host`. Layers:
+  base, host. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_HEP_PORT`
+The host port the HEP collector is published on, or `127.0.0.1:` for loopback only.
+- Default: `9060`. Layers: base, telephony. Read by: Docker Compose. On change: the shared namespace is
+  recreated (under telephony).
+
+### `SIPHON_PBX_HEP_KEY`
+A HEP authenticate key a sender must carry. Nothing in the stack sends one, so it is for a collector fed
+from outside the stack.
+- Default: unset (no key required). Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_CAPTURE_RETENTION_DAYS`
+How long captured SIP and RTCP are kept, in days, 1 to 366. A day is one partition, dropped whole.
+- Default: `7`. Layers: base. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+## Database
+
+### `SIPHON_PBX_DATABASE_URL`
+The `postgresql://` URL siphon-pbx connects with. It may carry the password, but
+`SIPHON_PBX_DATABASE_PASSWORD_FILE` is preferred.
+- Default: `postgresql://siphon_pbx@localhost:5432/siphon_pbx` in the binary;
+  `postgresql://siphon_pbx@postgres:5432/siphon_pbx` in every compose service. Layers: base, telephony.
+  Read by: siphon-pbx, init-telephony and the one-shots (brand-apply, voice-bot-apply, operator-token).
+  On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_DATABASE_PASSWORD_FILE`
+A file holding the database password, as the secrets volume provides it.
+- Default: unset in the binary; `/secrets/postgres_password` in compose. Layers: base, telephony. Read by:
+  the same services as `SIPHON_PBX_DATABASE_URL`. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_SIP_CREDENTIALS_DATABASE`
+Where siphon-sip reads the SIP credentials it checks a REGISTER against, as `host:port/database`: a read
+replica, or a database server other than the compose service. The role and its password stay the stack's
+own, and the connection is plaintext.
+- Default: `postgres:5432/siphon_pbx`. Layers: telephony. Read by: init-telephony. On change: siphon-sip
+  re-render.
+
+## Secrets
+
+`init` creates each of these files on the `secrets` volume. The variables name where to find them; there is
+rarely a reason to change one.
+
+### `SIPHON_PBX_MASTER_KEY_FILE`
+The master key that secrets kept in the database (trunk passwords, provider keys) are sealed under, as 64
+hexadecimal characters. Back it up with the database: nothing sealed can be read back without it.
+- Default: unset (nothing sealed can be stored); `/secrets/master_key` in compose. Layers: base. Read by:
+  siphon-pbx and voice-bot-apply. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_SIP_AUTH_PASSWORD_FILE`
+The password siphon-pbx sets on the `siphon_sip` login role, which siphon-sip's credential backend uses.
+- Default: unset; `/secrets/sip_auth_password` in telephony. Layers: telephony. Read by: siphon-pbx. On
+  change: siphon-pbx restarts.
+
+### `SIPHON_PBX_REGISTRATION_TOKEN_FILE`
+The token siphon-sip's REGISTER script presents on siphon-pbx's internal routes, and siphon-pbx presents
+back when it pushes a NOTIFY. When siphon-pbx has none, those routes are not served.
+- Default: unset in the binary, `/secrets/registration_token` in the script; that file in telephony.
+  Layers: telephony. Read by: siphon-pbx and siphon-sip (`pbx_register.py`). On change: both restart.
+
+### `SIPHON_PBX_CONTROL_TOKEN_FILE`
+The bearer token siphon-pbx presents to siphon-sip's control plane. Required with `SIPHON_PBX_CONTROL_URL`.
+- Default: unset; `/secrets/control_token` in telephony. Layers: telephony. Read by: siphon-pbx. On
+  change: siphon-pbx restarts.
+
+### `SIPHON_PBX_ADMIN_TOKEN_FILE`
+The bearer token siphon-sip's admin API requires; init-telephony renders the same secret into siphon-sip's
+configuration. Required with `SIPHON_PBX_SIP_ADMIN_URL`, and one without the other is refused at start.
+- Default: unset; `/secrets/admin_token` in telephony. Layers: telephony. Read by: siphon-pbx. On change:
+  siphon-pbx restarts.
+
+### `SIPHON_PBX_VOICE_RUNTIME_TOKEN_FILE`
+The token the voice runtime presents when it reads a call's brief. Required with
+`SIPHON_PBX_VOICE_RUNTIME_URL`.
+- Default: unset; `/secrets/voice_runtime_token` in voice. Layers: voice. Read by: siphon-pbx. On change:
+  siphon-pbx restarts.
+
+## Telephony and SIP
+
+### `SIPHON_PBX_SIP_ADDRESS`
+The address phones and trunks reach this machine at, without a port. Required by `telephony`. siphon-sip
+advertises it, siphon-rtp advertises it in SDP (`--advertise-ip`), and siphon-pbx uses it as its own host on
+ISC. On a NAT'd host it is the public address. Give an IP literal: siphon-rtp takes nothing else.
+`deploy/deploy-remote.sh` documents it for the server's `.env`.
+- Default: none, required. Layers: telephony, host. Read by: init-telephony, siphon-rtp and siphon-pbx. On
+  change: siphon-sip re-render (a restart, since the address is one a reload cannot take) and siphon-rtp
+  restarts.
+
+### `SIPHON_PBX_SIP_PORT`
+The host port SIP (UDP and TCP 5060) is published on, or `127.0.0.1:` for loopback only.
+- Default: `5060`. Layers: telephony. Read by: Docker Compose. On change: the shared namespace is
+  recreated.
+
+### `SIPHON_PBX_SIP_BIND`
+The address siphon-sip binds SIP and its Prometheus listener to, and in `host` the address siphon-rtp
+relays media on and the Teams listener binds. Set only where a stack shares a network namespace with
+another, as two host-namespace test runs do.
+- Default: `0.0.0.0`. Layers: host, teams. Read by: init-telephony and siphon-rtp (host). On change:
+  siphon-sip re-render (a restart) and, in host, siphon-rtp restarts.
+
+### `SIPHON_PBX_TELEPHONY_ADDRESS`
+The address the stack's internal listeners bind and reach each other at: siphon-sip's control plane and
+admin API, siphon-rtp's control and metrics, the HEP collector, siphon-pbx's internal routes, the voice
+runtime, and in `host` the database, Prometheus and the internal TLS hop. Loopback in the shared namespace.
+- Default: `127.0.0.1`. Layers: telephony, host, tls-host, voice. Read by: init-telephony, and through
+  compose every telephony service. On change: siphon-sip re-render, and every service that derives an
+  address from it restarts.
+
+### `SIPHON_PBX_SIP_TLS_LISTEN`
+Where siphon-sip's TLS listener for the proxy's re-encrypted hop binds, as `address:port`. Moved only in
+`host`, where the proxy holds 5061 on the machine itself.
+- Default: `0.0.0.0:5061`; the internal address on 5062 in `host`. Layers: host. Read by: init-telephony.
+  On change: siphon-sip re-render (a restart). Move `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT` with it.
+
+### `SIPHON_PBX_SIP_TLS_PROXY_CIDR`
+The networks the TLS proxy reaches siphon-sip's TLS listener from, comma-separated CIDRs. siphon-sip
+accepts a PROXY header from these alone and exempts them from its abuse controls. Unset, init-telephony
+reads the networks its own container is attached to (the project's bridge). Set it to narrow to the
+proxy's own address.
+- Default: unset (read from the routing table); the internal address `/32` in `host`. Layers: telephony,
+  host. Read by: init-telephony. On change: siphon-sip re-render.
+
+### `SIPHON_PBX_APIBAN_KEY`
+The APIBAN community blocklist's key. Set, siphon-sip polls the feed and refuses the addresses on it;
+configured carriers are never refused by it. One key for the whole machine.
+- Default: unset (no `security.apiban` block). Layers: telephony. Read by: init-telephony. On change:
+  siphon-sip re-render (a reload).
+
+### `SIPHON_PBX_CONTROL_URL`
+siphon-sip's control-plane WebSocket, `ws://` or `wss://`. Unset, the API, the UI and capture work and no
+call is handed to siphon-pbx.
+- Default: unset; `ws://<internal address>:9092/control/ws` in telephony. Layers: telephony. Read by:
+  siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_CONTROL_APP`
+The application name siphon-sip hands calls to; siphon-sip's configuration names the same one.
+- Default: `pbx`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts, and the name
+  init-telephony renders (always `pbx`) has to match, so leave it unset in the compose stack.
+
+### `SIPHON_PBX_SIP_ADMIN_URL`
+Where siphon-sip serves its admin API, which the System view reads registrations, live calls, bans and
+warnings through, and which siphon-pbx asks to refresh trunks. Needs `SIPHON_PBX_ADMIN_TOKEN_FILE`.
+- Default: unset (the System view says siphon-sip is not configured for it);
+  `http://<internal address>:9093` in telephony. Layers: telephony. Read by: siphon-pbx. On change:
+  siphon-pbx restarts.
+
+### `SIPHON_PBX_MEDIA_METRICS_URL`
+Where siphon-rtp serves `--metrics-addr` (`/metrics`, `/healthz`, `/readyz`), for the System view.
+- Default: unset; `http://<internal address>:9091` in telephony. Layers: telephony. Read by: siphon-pbx.
+  On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_SIP_HTTP_LISTEN`
+Where siphon-sip's REGISTER script serves the route siphon-pbx pushes NOTIFYs to (message-waiting), as
+`address:port`. One value for both sides: siphon-sip binds it through `siphon-sip/http.yaml`, and compose
+builds `SIPHON_PBX_SIP_NOTIFY_URL` from it.
+- Default: `<internal address>:8090`. Layers: telephony. Read by: siphon-sip (`http.yaml`) and Docker
+  Compose. On change: siphon-sip and siphon-pbx restart.
+
+### `SIPHON_PBX_SIP_NOTIFY_URL`
+Where siphon-pbx sends a NOTIFY when a mailbox changes, so a phone's message-waiting light follows it.
+Derived from `SIPHON_PBX_SIP_HTTP_LISTEN` in compose; set that instead.
+- Default: `http://127.0.0.1:8090`. Layers: telephony. Read by: siphon-pbx. On change: siphon-pbx
+  restarts.
+
+### `SIPHON_PBX_INTERNAL_URL`
+Where siphon-sip's REGISTER script reaches siphon-pbx's internal routes.
+- Default: `http://127.0.0.1:8080` in the script; `http://<internal address>:8080` in telephony. Layers:
+  telephony. Read by: siphon-sip (`pbx_register.py`). On change: siphon-sip restarts.
+
+## Media
+
+### `SIPHON_PBX_MEDIA_PORT_MIN`
+The first UDP port of the window siphon-rtp relays media on. Two ports per leg. Under `telephony` the
+window is published as is.
+- Default: `30000`. Layers: telephony, host. Read by: siphon-rtp and Docker Compose. On change: the shared
+  namespace is recreated.
+
+### `SIPHON_PBX_MEDIA_PORT_MAX`
+The last UDP port of that window.
+- Default: `30063` in telephony (64 ports, 16 relayed calls), `30999` in host. Layers: telephony, host.
+  Read by: siphon-rtp and Docker Compose. On change: the shared namespace is recreated.
+
+### `SIPHON_PBX_MEDIA_BIND`
+A host address prefix for the published media window, such as `127.0.0.1:`, to publish it on one address
+only. Test runs set it; a deployment leaves it empty.
+- Default: empty (every address). Layers: telephony. Read by: Docker Compose. On change: the shared
+  namespace is recreated.
+
+## TLS proxy (Caddy)
+
+### `SIPHON_PBX_CERTIFICATE_ISSUER`
+Which authority Caddy issues certificates from: `acme` (Let's Encrypt), `internal` (Caddy's own, for a
+network without one), or a whole issuer directive such as a staging ACME directory.
+- Default: `acme`. Layers: tls. Read by: caddy (`caddy/Caddyfile`). On change: caddy restarts.
+
+### `SIPHON_PBX_HTTP_PORT`
+The host port Caddy's plain HTTP (redirects and ACME challenges) is published on.
+- Default: `80`. Layers: tls. Read by: Docker Compose. On change: caddy restarts.
+
+### `SIPHON_PBX_HTTPS_PORT`
+The host port Caddy's HTTPS is published on.
+- Default: `443`. Layers: tls. Read by: Docker Compose. On change: caddy restarts.
+
+### `SIPHON_PBX_SIPS_PORT`
+The host port Caddy takes phones' SIP over TLS on.
+- Default: `5061`. Layers: tls. Read by: Docker Compose. On change: caddy restarts.
+
+### `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT`
+The port of siphon-sip's internal TLS listener Caddy re-encrypts phones' SIP onto. It must match the port
+in `SIPHON_PBX_SIP_TLS_LISTEN`.
+- Default: `5061`; `5062` in tls-host. Layers: tls-host. Read by: caddy (`caddy/Caddyfile`). On change:
+  caddy restarts.
+
+## Voice runtime
+
+### `SIPHON_PBX_VOICE_RUNTIME_URL`
+Where the deployment's own voice runtime serves its media WebSocket. Set by `voice` and nothing else, which
+is what makes the deployment's own bots opt in. Needs `SIPHON_PBX_VOICE_RUNTIME_TOKEN_FILE`.
+- Default: unset (no hosted bot can be created); `ws://<internal address>:<runtime port>/voice` in voice.
+  Layers: voice. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_VOICE_RUNTIME_PORT`
+The port the voice runtime listens on.
+- Default: `9101`. Layers: voice. Read by: voice-runtime, siphon-pbx and telephony-ready, through compose.
+  On change: voice-runtime and siphon-pbx restart.
+
+### `SIPHON_PBX_VOICE_RUNTIME_LOG_LEVEL`
+The voice runtime's log level.
+- Default: `info`. Layers: voice. Read by: voice-runtime. On change: voice-runtime restarts.
+
+### `SIPHON_PBX_VOICE_LOCAL_MODELS`
+`1` builds the voice runtime image with the speech and language models that run on the machine itself; `0`
+leaves them out, so bots need hosted providers. `deploy/deploy-remote.sh` reads it from the server's `.env`
+to build the matching image.
+- Default: `0`. Layers: voice (a build argument). Read by: the voice-runtime image build. On change: rebuild
+  the voice-runtime image.
+
+## Microsoft Teams Direct Routing
+
+The `teams` layer turns these on. Without it they are unset and nothing about the deployment changes.
+
+### `SIPHON_PBX_TEAMS_SBC_FQDN`
+The SBC's base FQDN: the carrier trunk Microsoft probes, and what every organisation's derived trunk is a
+subdomain of. Setting it makes the deployment a Direct Routing SBC.
+- Default: unset (off); required in teams. Layers: teams. Read by: siphon-pbx and init-telephony. On
+  change: siphon-pbx restarts and siphon-sip re-render (a restart).
+
+### `SIPHON_PBX_TEAMS_CERTIFICATE_DIR`
+The directory holding `fullchain.pem` and `privkey.pem` for the base FQDN and its wildcard, mounted into
+siphon-sip at the same path.
+- Default: none; required in teams. Layers: teams. Read by: siphon-pbx, init-telephony, and Docker Compose
+  (the mount). On change: siphon-sip re-render (a restart).
+
+### `SIPHON_PBX_TEAMS_PORT`
+The port of the Teams listener, which is the trunk's `-SIPSignalingPort`. Published as is.
+- Default: `5068`. Layers: teams. Read by: siphon-pbx, init-telephony and Docker Compose. On change: the
+  shared namespace is recreated.
+
+### `SIPHON_PBX_TEAMS_BIND`
+A host address prefix for the published Teams port, such as `127.0.0.1:`. Test runs set it; a deployment
+leaves it empty, because Microsoft reaches the port from outside.
+- Default: empty. Layers: teams. Read by: Docker Compose. On change: the shared namespace is recreated.
+
+### `SIPHON_PBX_TEAMS_SIGNALLING_NETWORKS`
+The networks Microsoft's SIP proxies send from, comma-separated: trusted, and exempt from the abuse
+controls.
+- Default: Microsoft's published ranges, `52.112.0.0/14`, `52.120.0.0/14`, `2603:1063:400::/40`. Layers:
+  teams. Read by: siphon-pbx and init-telephony. On change: siphon-sip re-render.
+
+### `SIPHON_PBX_TEAMS_PROXIES`
+Microsoft's SIP proxies as comma-separated `host:port`, in the order they are tried. Overridden only to
+point the end-to-end test at a fake.
+- Default: Microsoft's three published Direct Routing proxies on 5061 (`TEAMS_PROXIES` in
+  `crates/siphon-pbx-core/src/config.rs`). Layers: teams. Read by: siphon-pbx and init-telephony. On change:
+  siphon-pbx restarts and siphon-sip re-render.
+
+### `SIPHON_PBX_TEAMS_SERVER_CA`
+A PEM bundle of the authorities Microsoft's proxies' certificates chain to, as siphon-sip sees it. Set,
+siphon-sip verifies every proxy it dials or probes; unset, those connections are encrypted but not
+authenticated.
+- Default: unset. Layers: teams. Read by: siphon-pbx and init-telephony. On change: siphon-sip re-render.
+
+## IMS (ISC)
+
+### `SIPHON_PBX_ISC_TRUSTED_SOURCES`
+The addresses or networks the S-CSCFs send from, comma-separated. A call's `P-Served-User` is believed only
+from these; they are also exempt from the abuse controls. Needs `SIPHON_PBX_SIP_ADDRESS`. Unset, there is
+no S-CSCF.
+- Default: unset. Layers: telephony. Read by: siphon-pbx and init-telephony. On change: siphon-pbx restarts
+  and siphon-sip re-render.
+
+### `SIPHON_PBX_ISC_UNKNOWN_SERVED_USER`
+What a call an S-CSCF hands over for a served user no organisation has bound becomes: `reject` (404) or
+`continue` (sent back to the S-CSCF unchanged).
+- Default: `reject`. Layers: telephony. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
+## Branding, voice bot and operator tokens (one-shots)
+
+These are read by compose services that never start with `up`; each is run by name with
+`docker compose run --rm <service>`. Nothing needs restarting afterwards except where noted.
+
+### `SIPHON_PBX_BRAND_DIR`
+The host directory holding `brand.yaml` and the files it names, mounted read-only into brand-apply.
+- Default: `./brand` beside the compose files. Layers: base. Read by: Docker Compose (brand-apply).
+
+### `SIPHON_PBX_BRAND_OPERATOR`
+The email of the operator the brand change is recorded against. Must already exist.
+- Default: none, required. Layers: base. Read by: brand-apply. When the SIP product changes, run
+  `docker compose up -d` again so siphon-sip re-render carries it.
+
+### `SIPHON_PBX_VOICE_BOT_DIR`
+The host directory holding `voice-bot.yaml` and the secret file it names, mounted read-only into
+voice-bot-apply.
+- Default: `./voice-bot` beside the compose files. Layers: base. Read by: Docker Compose
+  (voice-bot-apply).
+
+### `SIPHON_PBX_VOICE_BOT_OPERATOR`
+The email of the operator the voice-bot change is recorded against. Must already exist.
+- Default: none, required. Layers: base. Read by: voice-bot-apply.
+
+### `SIPHON_PBX_OPERATOR_TOKEN_OPERATOR`
+The email of the operator an issued token acts as.
+- Default: none, required. Layers: base. Read by: operator-token.
+
+### `SIPHON_PBX_OPERATOR_TOKEN_SCOPES`
+The token's scopes, comma-separated, such as `organisations:read,organisations:write`.
+- Default: none, required. Layers: base. Read by: operator-token.
+
+### `SIPHON_PBX_OPERATOR_TOKEN_DAYS`
+The token's lifetime in days, at most 365.
+- Default: `90`. Layers: base. Read by: operator-token.
+
+### `SIPHON_PBX_OPERATOR_TOKEN_DIR`
+The host directory the token file is written into.
+- Default: `./operator-token` beside the compose files. Layers: base. Read by: Docker Compose
+  (operator-token).
+
+### `SIPHON_PBX_OPERATOR_TOKEN_FILE`
+The token file's name in that directory, created with mode 0600. An existing file is refused.
+- Default: `operator-token`. Layers: base. Read by: operator-token.
+
+## Tests and end-to-end runs only
+
+None of these belongs in a deployment.
+
+### `SIPHON_PBX_TEST_DATABASE_URL`
+A Postgres URL for a role allowed to create databases, for the tests behind the `postgres-tests` feature.
+- Default: unset (those tests cannot run). Read by: `cargo test` (siphon-pbx-core, -control, -api).
+
+### `SIPHON_PBX_WRITE_FIXTURES`
+Set, the contract tests rewrite the generated fixtures they compare against instead of failing.
+- Default: unset. Read by: `cargo test` (siphon-pbx-flow and siphon-pbx-api contract tests).
+
+### `SIPHON_PBX_E2E_PROJECT`
+The compose project name, and image tag, an end-to-end script uses, so runs can share a Docker host.
+- Default: per script (`siphon-pbx-e2e`, `siphon-pbx-tls-e2e`, `siphon-pbx-teams-e2e`,
+  `siphon-pbx-ims-e2e`). Read by: `deploy/e2e/*.sh`, set per run by CI.
+
+### `SIPHON_PBX_E2E_ADDRESS`
+Forces the /24 of `127.0.0.0/8` a host-namespace `telephony.sh` run takes, instead of picking a free one.
+- Default: unset (picked). Read by: `deploy/e2e/telephony.sh`.
+
+### `SIPHON_PBX_E2E_SIPHON_SIP_IMAGE`
+A siphon-sip image for `ims.sh` to run instead of the pinned one.
+- Default: unset (the pinned image). Read by: `deploy/e2e/ims.sh`.
+
+### `SIPHON_PBX_E2E_STALE_AFTER`
+How old an end-to-end project must be before `teardown.sh` removes it as abandoned.
+- Default: `2h`. Read by: `deploy/e2e/teardown.sh`.
+
+### `SIPHON_PBX_BINARY`
+The siphon-pbx binary `mcp.sh` starts.
+- Default: `target/debug/siphon-pbx`. Read by: `deploy/e2e/mcp.sh`.

@@ -8,6 +8,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A configuration reference, `docs/configuration.md`, for every `SIPHON_PBX_*` variable**: what it does,
+  its default, the compose layer that passes it, who reads it and what restarts when it changes, kept
+  complete by a test.
 - **siphon-sip caches SIP credential lookups again, for five minutes, and every credential change flushes
   it.** Issuing, resetting or revoking a phone's password, deleting an extension, giving or changing an
   organisation's SIP domain, and deleting an organisation each record which credentials they changed, in
