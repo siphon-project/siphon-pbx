@@ -148,11 +148,34 @@ export function isProtected(endpoint: string): boolean {
   return host !== null && isLoopback(host);
 }
 
+/**
+ * Whether `host` is an IP address written out: dotted IPv4, or IPv6 in its brackets. A name is not one.
+ *
+ * Coarse on purpose: the server parses the address and checks it against the operator's private networks,
+ * which the console is not told. This only tells an address apart from a name, which is the one thing the
+ * console can say while the administrator types.
+ */
+export function isAddressWrittenOut(host: string): boolean {
+  if (host.startsWith("[") && host.endsWith("]")) return /^[0-9a-f:.]+$/i.test(host.slice(1, -1));
+  const parts = host.split(".");
+  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
 /** The longest identifier of a model the runtime loads itself. Matches the server and the column. */
 export const MAX_LOCAL_MODEL_LENGTH = 128;
 
-/** What is wrong with the form, in the order an administrator would fix it. Empty when it may be saved. */
-export function voiceBotProblems(form: VoiceBotForm, hasStoredSecret: boolean): string[] {
+/**
+ * What is wrong with the form, in the order an administrator would fix it. Empty when it may be saved.
+ *
+ * `plainWsOnPrivateNetworks` is whether the operator named private networks a bot may be reached on over
+ * plain ws:// (`VoiceRuntimeHosting.plain_ws_on_private_networks`). Then a ws:// address written out is left
+ * for the server to check against those networks, and only a name is refused here.
+ */
+export function voiceBotProblems(
+  form: VoiceBotForm,
+  hasStoredSecret: boolean,
+  plainWsOnPrivateNetworks = false,
+): string[] {
   const problems: string[] = [];
   const name = form.name.trim();
   if (!name) {
@@ -174,9 +197,16 @@ export function voiceBotProblems(form: VoiceBotForm, hasStoredSecret: boolean): 
   } else if (endpointHost(endpoint) === null) {
     problems.push("The address names no host.");
   } else if (!isProtected(endpoint)) {
-    problems.push(
-      "That is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text. Use wss://, or run the bot on this machine and reach it over loopback.",
-    );
+    const host = endpointHost(endpoint) ?? "";
+    if (!plainWsOnPrivateNetworks) {
+      problems.push(
+        "That is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text. Use wss://, or run the bot on this machine and reach it over loopback.",
+      );
+    } else if (!isAddressWrittenOut(host)) {
+      problems.push(
+        "Plain ws:// to a private network takes an IP address written out, not a name: what a name resolves to can change after it is checked. Use wss://, or the bot's address on this deployment's private network.",
+      );
+    }
   }
   if (endpoint.includes("?") || endpoint.includes("#")) {
     problems.push("Leave off any query string: the call's own parameters are added to it.");

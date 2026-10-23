@@ -11,6 +11,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **A configuration reference, `docs/configuration.md`, for every `SIPHON_PBX_*` variable**: what it does,
   its default, the compose layer that passes it, who reads it and what restarts when it changes, kept
   complete by a test.
+- **A voice bot may be reached over plain `ws://` on a private network the operator names.**
+  `SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS` takes comma-separated CIDRs inside `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`; anything else (a public range, `/0`, link-local, a typo)
+  stops siphon-pbx and `voice-bot apply` at start. Inside a named network, `ws://` to an IP address written
+  out is accepted for the operator's bot and for an organisation's, by the console, the API and
+  `voice-bot apply` through one shared check; a name is refused, since what it resolves to can change after
+  the check. **Over `ws://` every caller's voice and the bot's secret (`Authorization: Bearer` on the
+  upgrade) cross that network in clear text.** Unset, as by default, nothing changes. Migration 0070
+  (expanding) widens the organisation bot table's plain-ws check from loopback to those private ranges.
 - **siphon-sip caches SIP credential lookups again, for five minutes, and every credential change flushes
   it.** Issuing, resetting or revoking a phone's password, deleting an extension, giving or changing an
   organisation's SIP domain, and deleting an organisation each record which credentials they changed, in
@@ -59,7 +68,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   other nodes reach this one, shown in the System view. `/internal/registrants` now answers `503` until the
   node has decided which trunks it owns, and the gateway route always carries each trunk's own credential.
   A single-node deployment renders the same siphon-sip configuration as before and owns every trunk, so
-  nothing re-registers on upgrade. Every node needs the same master key. Migration 0069, expanding.
+  nothing re-registers on upgrade. Every node needs the same master key. Migration 0070, expanding.
   **Known limit:** a node that lets a trunk go leaves its contact at a carrier that challenges the
   de-REGISTER, until it expires, because siphon-sip sends that de-REGISTER without credentials.
 - **An operator can disable, enable and delete an organisation**, from its page in the operator console or

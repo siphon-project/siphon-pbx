@@ -566,6 +566,20 @@ async fn serve(
             environment::VOICE_RUNTIME_URL
         ),
     }
+    // The private networks a voice bot may be reached on over plain ws://. Checked when the configuration
+    // was loaded, so a public range named by mistake has already stopped the process; said here so an
+    // operator reading the log knows the weaker rule is in force, and where.
+    let voice_bot_private_networks = Arc::new(
+        config
+            .voice_bot_private_networks()
+            .map_err(|error| format!("cannot use the voice bot private networks: {error}"))?,
+    );
+    if !voice_bot_private_networks.is_empty() {
+        tracing::warn!(
+            networks = %voice_bot_private_networks,
+            "a voice bot may be reached over plain ws:// at an address written out in these private networks; every caller's voice and the bot's secret cross them in clear text"
+        );
+    }
     // How a mailbox that changed reaches the phones watching it: the route siphon-sip's script serves to
     // send a NOTIFY, presenting the same shared token. Without the token there is no telephony stack and
     // nothing can have subscribed, so there is nothing to push either. A URL that is not an address and
@@ -948,6 +962,7 @@ async fn serve(
         voice_sessions,
         dialog_presence,
         voice_runtime,
+        voice_bot_private_networks,
         sip_admin,
         provisioning_refresh,
         credential_cache,

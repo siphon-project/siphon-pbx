@@ -1472,6 +1472,34 @@ SIPHON_PBX_VOICE_BOT_DIR=/srv/voice-bot SIPHON_PBX_VOICE_BOT_OPERATOR=operator@e
 
 No restart is needed: the next call reads it.
 
+### A bot on a private network, over plain ws://
+
+A bot's address is `wss://`, or `ws://` to a loopback address written out. A deployment whose bot runs on
+another machine of its own, on a private subnet with no public certificate, can name that subnet in
+`SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS` (comma-separated CIDRs, unset by default). Then `ws://` to an IP
+address **written out** inside one of those networks is accepted too, for the operator's bot and for an
+organisation's, by the console, the API and `voice-bot apply` alike: all three call one check
+(`voice_bots::check_bot_endpoint`), and the compose file passes the variable to `siphon-pbx` and to the
+`voice-bot-apply` one-shot so both read the same setting.
+
+- **Over ws:// nothing is encrypted.** Every caller's voice crosses that network in clear text, and so does
+  the bot's secret, which the media engine sends as `Authorization: Bearer` on the WebSocket upgrade. Naming
+  the network is the operator saying that is acceptable on it. siphon-pbx logs a warning naming the networks
+  at start whenever any are set, and the bot's row in the console still reads "in the clear".
+- **Private ranges only.** Each network must lie inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+  (RFC 1918), `100.64.0.0/10` (RFC 6598) or `fc00::/7` (RFC 4193). A public range, `/0`, link-local
+  (`169.254.0.0/16`, `fe80::/10`: one link rather than a subnet, an IPv6 one needs a zone identifier a bot
+  address cannot carry, and `169.254.169.254` is cloud instance metadata) or a typo stops siphon-pbx and
+  `voice-bot apply` at start, naming the variable, rather than quietly weakening the check.
+- **An address, never a name.** `ws://bot.internal.example` is refused even if it resolves into a named
+  network today, because what it resolves to can change after the check and the audio would follow it in
+  clear text. An address outside every named network is refused with the networks named.
+- **The database's own check widens to the same ceiling** (migration 0070, expanding): an organisation's bot
+  row may hold `ws://` to a loopback address or to an address written out in one of those private ranges,
+  and nothing else. Whether it is in a network the operator actually named is checked in Rust, since the
+  constraint cannot read the process's setting. Unsetting the variable later leaves stored bots as they are
+  (a call reads the address and does not re-check it); saving one again is then refused.
+
 ### A new organisation can start with a flow to it
 
 `default_flow_for_new_organisations`, off by default, on the console's Voice bot page, in the operator API's

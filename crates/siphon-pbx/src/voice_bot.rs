@@ -34,8 +34,12 @@ pub fn parse_apply(arguments: &[String]) -> Result<Apply, String> {
 /// Apply the voice bot: the lines to print when it is done, or why it was not, in which case nothing was
 /// written.
 pub async fn run(apply: &Apply) -> Result<Vec<String>, String> {
-    // The directory first: a refused file is reported without the database being reachable.
-    let prepared = voice_bot_apply::prepare(&apply.directory).map_err(|error| error.to_string())?;
+    // The private networks as the server reads them, from the same configuration, so this accepts an
+    // endpoint exactly when the console would. Then the directory: a refused file is reported without the
+    // database being reachable.
+    let private_networks = one_shot::voice_bot_private_networks()?;
+    let prepared = voice_bot_apply::prepare(&apply.directory, &private_networks)
+        .map_err(|error| error.to_string())?;
     let key = one_shot::master_key()?;
     let database = one_shot::database_for("apply the voice bot").await?;
     let operator = one_shot::operator(&database, &apply.operator).await?;
@@ -155,5 +159,43 @@ mod tests {
             report(&applied(&["name", "endpoint", "secret"]), Mode::Check),
             ["voice-bot: would change (name, endpoint, secret)"]
         );
+    }
+
+    /// The lines of one service's block in `deploy/docker-compose.yml`: from `  <service>:` to the next
+    /// line at the same indentation.
+    fn service_block<'a>(compose: &'a str, service: &str) -> Vec<&'a str> {
+        let heading = format!("  {service}:");
+        compose
+            .lines()
+            .skip_while(|line| *line != heading)
+            .skip(1)
+            .take_while(|line| {
+                line.is_empty() || line.starts_with("   ") || line.trim_start().starts_with('#')
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_server_and_the_one_shot_both_read_the_voice_bot_private_networks() {
+        // The one wiring mistake a unit test can catch and a running stack would hide: the console and
+        // `voice-bot apply` checking a bot's address against different settings because only one service
+        // passes the variable through.
+        let compose = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/docker-compose.yml"),
+        )
+        .expect("the compose file");
+        let variable = siphon_pbx_core::config::environment::VOICE_BOT_PRIVATE_NETWORKS;
+        let line = format!("{variable}: ${{{variable}:-}}");
+        for service in ["siphon-pbx", "voice-bot-apply"] {
+            let block = service_block(&compose, service);
+            assert!(
+                !block.is_empty(),
+                "no {service} service in the compose file"
+            );
+            assert!(
+                block.iter().any(|entry| entry.trim() == line),
+                "{variable} is not passed into {service}"
+            );
+        }
     }
 }

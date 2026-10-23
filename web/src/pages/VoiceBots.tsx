@@ -95,7 +95,7 @@ export function VoiceBots() {
     try {
       setHosting(await api.voiceRuntime.get());
     } catch {
-      setHosting({ runs_bots: false, roles: [] });
+      setHosting({ runs_bots: false, plain_ws_on_private_networks: false, roles: [] });
     }
     try {
       setProvided(await api.providedVoiceBot.get());
@@ -403,7 +403,11 @@ function BotEditor({
     };
   }, []);
   const update = (changes: Partial<VoiceBotForm>) => setForm((current) => ({ ...current, ...changes }));
-  const problems = voiceBotProblems(form, stored?.has_secret ?? false);
+  const problems = voiceBotProblems(
+    form,
+    stored?.has_secret ?? false,
+    hosting?.plain_ws_on_private_networks ?? false,
+  );
   const viewing = useViewing();
   const readOnly = whyReadOnly(viewing, stored?.has_secret ?? false);
   const host = endpointHost(form.endpoint);
@@ -477,7 +481,13 @@ function BotEditor({
             canBeLocal={canBeLocal}
           />
         ) : (
-          <EndpointFields form={form} update={update} host={host} storedHasSecret={stored?.has_secret ?? false} />
+          <EndpointFields
+            form={form}
+            update={update}
+            host={host}
+            storedHasSecret={stored?.has_secret ?? false}
+            plainWsOnPrivateNetworks={hosting?.plain_ws_on_private_networks ?? false}
+          />
         )}
         {/* Closed to an operator acting as the organisation, as the server closes it: who called and on which
             number is the organisation's to disclose. Shown either way, so the setting is visible to them. */}
@@ -520,11 +530,13 @@ function EndpointFields({
   update,
   host,
   storedHasSecret,
+  plainWsOnPrivateNetworks,
 }: {
   form: VoiceBotForm;
   update: (changes: Partial<VoiceBotForm>) => void;
   host: string | null;
   storedHasSecret: boolean;
+  plainWsOnPrivateNetworks: boolean;
 }) {
   return (
     <>
@@ -536,6 +548,8 @@ function EndpointFields({
                 Everything a caller says on a call that reaches this bot goes to{" "}
                 <span className="mono">{host}</span>.
               </>
+            ) : plainWsOnPrivateNetworks ? (
+              "What the media engine dials. wss://, ws:// to a loopback address, or ws:// to an IP address on a private network this deployment names. Over ws:// a caller's voice and the bot's secret cross that network in clear text."
             ) : (
               "What the media engine dials. wss://, or ws:// only to a loopback address — a caller's voice must not cross a network in clear text."
             )

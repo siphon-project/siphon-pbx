@@ -102,6 +102,8 @@ impl App {
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.
             voice_runtime: None,
+            // No private networks named: a bot is reached over wss:// or loopback, today's rule.
+            voice_bot_private_networks: Arc::default(),
             // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
             // server configures none of them: every panel then reports "not configured", which is one of
             // the three states those endpoints have to answer in and the one this suite can assert on
@@ -163,6 +165,23 @@ impl App {
                 siphon_pbx_core::voice_bots::VoiceRuntime::new(endpoint, token)
                     .expect("a voice runtime"),
             )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server whose operator lets a voice bot be reached over plain ws:// on `networks`.
+    fn allowing_voice_bots_on(&self, networks: &[&str]) -> Self {
+        let state = AppState {
+            voice_bot_private_networks: Arc::new(
+                siphon_pbx_core::voice_bots::PrivateNetworks::parse(networks)
+                    .expect("private networks"),
+            ),
             ..self.state.clone()
         };
         Self {
@@ -12493,6 +12512,116 @@ async fn what_a_bot_is_told_is_the_organisations_own_decision_and_not_an_operato
     assert_eq!(untold.body["context"], "none");
     // The refused changes left the bot as the organisation set it.
     assert_eq!(office.get(&bot_path).await.body["context"], "full");
+    test.finish().await.expect("cleanup");
+}
+
+/// A bot on the operator's own private network, reached over plain ws:// at an address written out: refused
+/// by both routes while no network is named, accepted by both once the operator names it, and still refused
+/// outside it or by name. Both routes reach the one check, so the verdicts and the words agree.
+#[tokio::test]
+async fn a_bot_on_a_named_private_network_is_accepted_by_both_routes_and_refused_without_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    const PRIVATE: &str = "ws://10.20.30.40:9001/stream";
+    let organisation_bot = |endpoint: &str| json!({ "name": "Assistant", "endpoint": endpoint, "secret": "the-assistants-own-secret" });
+    let operators_bot = |endpoint: &str| json!({ "name": "Receptionist", "endpoint": endpoint, "secret": "the-operators-own-secret" });
+
+    // Nothing named: today's refusal on both routes, pointing at the setting.
+    let mut refusing_office = office.allowing_voice_bots_on(&[]);
+    let mut refusing_operator = operator.allowing_voice_bots_on(&[]);
+    let refused = refusing_office
+        .json("POST", "/api/v1/voice-bots", organisation_bot(PRIVATE))
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let organisation_reason = refused.body["error"]["message"]
+        .as_str()
+        .expect("a reason")
+        .to_owned();
+    assert!(
+        organisation_reason.contains("clear text"),
+        "{organisation_reason}"
+    );
+    assert!(
+        organisation_reason.contains("SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS"),
+        "{organisation_reason}"
+    );
+    let refused = refusing_operator
+        .json("PUT", "/api/v1/operator/voice-bot", operators_bot(PRIVATE))
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert_eq!(
+        refused.body["error"]["message"].as_str(),
+        Some(organisation_reason.as_str()),
+        "the same words from both routes"
+    );
+
+    // The console is told whether the weaker rule is in force, and not which networks it names.
+    let told = refusing_office.get("/api/v1/voice-runtime").await;
+    assert_eq!(
+        told.body["plain_ws_on_private_networks"], false,
+        "{}",
+        told.body
+    );
+
+    // Named: the same endpoint is accepted by both.
+    let mut office = office.allowing_voice_bots_on(&["10.20.0.0/16"]);
+    let told = office.get("/api/v1/voice-runtime").await;
+    assert_eq!(
+        told.body["plain_ws_on_private_networks"], true,
+        "{}",
+        told.body
+    );
+    assert!(!told.body.to_string().contains("10.20"), "{}", told.body);
+    let mut operator = operator.allowing_voice_bots_on(&["10.20.0.0/16"]);
+    let accepted = office
+        .json("POST", "/api/v1/voice-bots", organisation_bot(PRIVATE))
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(accepted.body["endpoint"], PRIVATE);
+    let accepted = operator
+        .json("PUT", "/api/v1/operator/voice-bot", operators_bot(PRIVATE))
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(accepted.body["endpoint"], PRIVATE);
+
+    // Outside the named network, or by name, still refused on both.
+    for endpoint in [
+        "ws://10.99.0.1:9001/stream",
+        "ws://bot.internal.example:9001/stream",
+    ] {
+        let refused = operator
+            .json("PUT", "/api/v1/operator/voice-bot", operators_bot(endpoint))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{endpoint}: {}",
+            refused.body
+        );
+        let refused = office
+            .json(
+                "POST",
+                "/api/v1/voice-bots",
+                json!({ "name": "Spare", "endpoint": endpoint }),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{endpoint}: {}",
+            refused.body
+        );
+    }
     test.finish().await.expect("cleanup");
 }
 

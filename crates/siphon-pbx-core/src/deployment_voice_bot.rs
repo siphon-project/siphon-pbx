@@ -32,7 +32,9 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::SessionOperator;
 use crate::seal::{self, Context, MasterKey, SealError};
-use crate::voice_bots::{BotSecret, Endpoint, Reach, Reached, checked_secret};
+use crate::voice_bots::{
+    BotSecret, Endpoint, PrivateNetworks, Reach, Reached, check_bot_endpoint, checked_secret,
+};
 use crate::{VoiceBotId, clean_name};
 
 /// Where the secret is sealed: the table and the column, with the row's id as the row.
@@ -113,12 +115,14 @@ pub(crate) enum Field {
 }
 
 /// Check each setting, with the rules an organisation's endpoint bot is held to: a name, an address a
-/// caller's voice may cross (TLS, or loopback written out), and a secret long and printable enough to be one.
+/// caller's voice may cross ([`check_bot_endpoint`]: TLS, loopback written out, or an address written out
+/// inside one of the operator's `private_networks`), and a secret long and printable enough to be one.
 ///
 /// Every refusal is gathered, each by its field, so `voice-bot apply` can name all of them at once; the
 /// console takes the first. One implementation for both, so the two cannot come to accept different bots.
 pub(crate) fn check_each(
     settings: &DeploymentVoiceBotSettings,
+    private_networks: &PrivateNetworks,
 ) -> std::result::Result<Checked, Vec<(Field, Error)>> {
     let mut refused = Vec::new();
     let name = clean_name("voice bot", &settings.name)
@@ -134,16 +138,7 @@ pub(crate) fn check_each(
         .map_err(|error| refused.push((Field::Name, error)))
         .ok();
     let endpoint = Endpoint::parse(&settings.endpoint)
-        .and_then(|endpoint| {
-            if endpoint.is_protected() {
-                Ok(endpoint)
-            } else {
-                Err(Error::Invalid(format!(
-                    "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the bot over wss://, or run it on this machine and reach it over loopback",
-                    endpoint.as_str()
-                )))
-            }
-        })
+        .and_then(|endpoint| check_bot_endpoint(&endpoint, private_networks).map(|()| endpoint))
         .map_err(|error| refused.push((Field::Endpoint, error)))
         .ok();
     let secret = checked_secret(settings.secret.as_ref())
@@ -162,8 +157,11 @@ pub(crate) fn check_each(
 }
 
 /// [`check_each`], answering with the first refusal: what the console shows.
-pub(crate) fn check(settings: &DeploymentVoiceBotSettings) -> Result<Checked> {
-    check_each(settings).map_err(|refused| {
+pub(crate) fn check(
+    settings: &DeploymentVoiceBotSettings,
+    private_networks: &PrivateNetworks,
+) -> Result<Checked> {
+    check_each(settings, private_networks).map_err(|refused| {
         refused.into_iter().next().map_or_else(
             || Error::Invalid("the voice bot was refused".to_owned()),
             |(_, error)| error,
@@ -419,9 +417,10 @@ pub async fn set(
     database: &Database,
     by: &SessionOperator,
     key: Option<&MasterKey>,
+    private_networks: &PrivateNetworks,
     settings: &DeploymentVoiceBotSettings,
 ) -> Result<DeploymentVoiceBot> {
-    let checked = check(settings)?;
+    let checked = check(settings, private_networks)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     lock(&transaction).await?;
@@ -517,6 +516,12 @@ mod tests {
         }
     }
 
+    /// The check with no private networks named, which is the rule every deployment had before the
+    /// setting existed and the one most of these tests are about.
+    fn check(settings: &DeploymentVoiceBotSettings) -> Result<Checked> {
+        super::check(settings, &PrivateNetworks::none())
+    }
+
     fn invalid(result: Result<Checked>) -> String {
         match result {
             Err(Error::Invalid(message)) => message,
@@ -554,6 +559,24 @@ mod tests {
         .expect("accepted");
         assert_eq!(checked.endpoint.as_str(), "wss://bot.example.com/stream");
         assert!(check(&settings("ws://127.0.0.1:9001/stream", None)).is_ok());
+    }
+
+    #[test]
+    fn the_operators_bot_takes_a_private_address_only_where_the_network_is_named() {
+        let at = settings("ws://10.20.30.40:9001/stream", Some("a-long-enough-secret"));
+        let message = invalid(check(&at));
+        assert!(message.contains("clear text"), "{message}");
+        let named = PrivateNetworks::parse(&["10.20.0.0/16"]).expect("private networks");
+        let checked = super::check(&at, &named).expect("accepted inside the named network");
+        assert_eq!(checked.endpoint.as_str(), "ws://10.20.30.40:9001/stream");
+        // A name inside the same setting is still refused.
+        assert!(
+            super::check(
+                &settings("ws://bot.internal.example:9001/stream", None),
+                &named
+            )
+            .is_err()
+        );
     }
 
     #[test]

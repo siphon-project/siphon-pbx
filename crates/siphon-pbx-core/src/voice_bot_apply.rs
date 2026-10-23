@@ -42,7 +42,7 @@ use crate::deployment_voice_bot::{self, Checked, DeploymentVoiceBotSettings, Fie
 use crate::error::Error;
 use crate::operators::SessionOperator;
 use crate::seal::MasterKey;
-use crate::voice_bots::BotSecret;
+use crate::voice_bots::{BotSecret, PrivateNetworks};
 
 /// The file in the voice-bot directory that describes the bot.
 pub const VOICE_BOT_FILE: &str = "voice-bot.yaml";
@@ -145,7 +145,14 @@ fn key_of(field: &Field) -> &'static str {
 
 /// Read the voice-bot directory: `voice-bot.yaml`, then the secret file it names, and check the three.
 /// Every refusal is gathered, so one run names all of them.
-pub fn prepare(directory: &Path) -> Result<Prepared, ApplyError> {
+///
+/// `private_networks` is the operator's setting as the server reads it
+/// ([`crate::config::Config::voice_bot_private_networks`]), so this accepts an endpoint exactly when the
+/// console's own save would.
+pub fn prepare(
+    directory: &Path,
+    private_networks: &PrivateNetworks,
+) -> Result<Prepared, ApplyError> {
     let directory: PathBuf = directory.canonicalize().map_err(|error| {
         ApplyError::Unusable(format!(
             "cannot open the voice-bot directory {}: {error}",
@@ -210,7 +217,7 @@ pub fn prepare(directory: &Path) -> Result<Prepared, ApplyError> {
         default_flow_for_new_organisations: file.default_flow_for_new_organisations,
         context: file.context,
     };
-    match deployment_voice_bot::check_each(&settings) {
+    match deployment_voice_bot::check_each(&settings, private_networks) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
         Ok(_) => Err(ApplyError::Refused(refusals)),
         Err(refused) => {
@@ -473,7 +480,7 @@ mod tests {
         };
         // The positive control: a secret file inside the directory, with the line ending a tool leaves.
         write(&directory, VOICE_BOT_FILE, yaml("secret").as_bytes());
-        let prepared = prepare(&directory).expect("prepared");
+        let prepared = prepare(&directory, &PrivateNetworks::none()).expect("prepared");
         assert!(
             prepared
                 .checked
@@ -491,7 +498,7 @@ mod tests {
             ("short", "at least"),
         ] {
             write(&directory, VOICE_BOT_FILE, yaml(path).as_bytes());
-            let refused = refusals(prepare(&directory));
+            let refused = refusals(prepare(&directory, &PrivateNetworks::none()));
             assert_eq!(refused.len(), 1, "{path}: {refused:?}");
             assert_eq!(refused[0].what, "secret_file");
             assert!(refused[0].reason.contains(reason), "{path}: {}", refused[0]);
@@ -514,13 +521,63 @@ mod tests {
             VOICE_BOT_FILE,
             b"name: \"  \"\nendpoint: ws://bot.example.com/stream\nsecret_file: secret\n",
         );
-        let refused = refusals(prepare(&directory));
+        let refused = refusals(prepare(&directory, &PrivateNetworks::none()));
         let named: Vec<&str> = refused
             .iter()
             .map(|refusal| refusal.what.as_str())
             .collect();
         assert_eq!(named, ["name", "endpoint", "secret_file"], "{refused:?}");
         assert!(refused[1].reason.contains("clear text"), "{}", refused[1]);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn apply_and_the_console_give_the_same_verdict_on_a_private_address() {
+        let directory = scratch("private-networks");
+        write(&directory, "secret", b"a-long-enough-secret-for-the-bot\n");
+        let named = PrivateNetworks::parse(&["10.20.0.0/16"]).expect("private networks");
+        for (endpoint, private_networks, accepted) in [
+            ("ws://10.20.30.40:9001/stream", &named, true),
+            (
+                "ws://10.20.30.40:9001/stream",
+                &PrivateNetworks::none(),
+                false,
+            ),
+            ("ws://10.99.0.1:9001/stream", &named, false),
+            ("ws://bot.internal.example:9001/stream", &named, false),
+            (
+                "wss://bot.example.com/stream",
+                &PrivateNetworks::none(),
+                true,
+            ),
+        ] {
+            write(
+                &directory,
+                VOICE_BOT_FILE,
+                format!("name: Receptionist\nendpoint: {endpoint}\nsecret_file: secret\n")
+                    .as_bytes(),
+            );
+            let applied = prepare(&directory, private_networks);
+            let console = deployment_voice_bot::check(
+                &DeploymentVoiceBotSettings {
+                    name: "Receptionist".to_owned(),
+                    endpoint: endpoint.to_owned(),
+                    secret: Some(BotSecret::new("a-long-enough-secret-for-the-bot")),
+                    default_flow_for_new_organisations: None,
+                    context: None,
+                },
+                private_networks,
+            );
+            assert_eq!(applied.is_ok(), accepted, "{endpoint}: {applied:?}");
+            assert_eq!(console.is_ok(), accepted, "{endpoint}: {console:?}");
+            if let (Err(ApplyError::Refused(refused)), Err(Error::Invalid(reason))) =
+                (&applied, &console)
+            {
+                assert_eq!(refused.len(), 1, "{refused:?}");
+                assert_eq!(refused[0].what, "endpoint");
+                assert_eq!(&refused[0].reason, reason, "the same words on both paths");
+            }
+        }
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -533,7 +590,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("elsewhere.yaml"), directory.join(VOICE_BOT_FILE))
             .expect("link");
         assert!(matches!(
-            prepare(&directory),
+            prepare(&directory, &PrivateNetworks::none()),
             Err(ApplyError::Unusable(message)) if message.contains("through a link")
         ));
         let _ = std::fs::remove_dir_all(&root);

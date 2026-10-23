@@ -153,6 +153,11 @@ pub struct AppState {
     /// there is none to accept. Set by the voice overlay and by nothing else, which is what keeps an
     /// air-gapped stack exactly as it was.
     pub voice_runtime: Option<Arc<siphon_pbx_core::voice_bots::VoiceRuntime>>,
+    /// The private networks a voice bot may be reached on over plain `ws://`, as the operator named them
+    /// (`SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS`). Empty, as it is by default, a bot is reached over `wss://`
+    /// or `ws://` to loopback written out, and nothing else. Read by every route that saves a bot's
+    /// address, through `voice_bots::check_bot_endpoint`.
+    pub voice_bot_private_networks: Arc<siphon_pbx_core::voice_bots::PrivateNetworks>,
     /// siphon-sip's admin API, when this deployment configured one, which is how the operator console's
     /// System view reads siphon-sip's registrations, live calls, bans and recent warnings. `None` means
     /// the System view says siphon-sip is not configured for it rather than that siphon-sip is down.

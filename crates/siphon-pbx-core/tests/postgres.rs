@@ -1720,14 +1720,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, and which node registers each trunk. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, and a voice bot's wider plain-ws check. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69,
+            67, 68, 69, 70,
         ]
     );
     drop(connection);
@@ -3783,14 +3783,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, and which node registers each trunk, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, and a voice bot's wider plain-ws check, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69,
+                69, 70,
             ]
         );
     }
@@ -18717,6 +18717,7 @@ async fn a_model_or_voice_a_hosted_bot_uses_cannot_be_deleted_and_one_nothing_us
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &hosted_bot("Hosted assistant", &model, &recogniser, &voice),
     )
     .await
@@ -18813,6 +18814,7 @@ async fn migration_0042_is_contracting_because_an_older_release_reads_the_endpoi
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &hosted_bot("Hosted assistant", &model, &recogniser, &voice),
     )
     .await
@@ -18823,6 +18825,7 @@ async fn migration_0042_is_contracting_because_an_older_release_reads_the_endpoi
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &endpoint_bot("Theirs", "wss://bot.example.com/stream", None),
     )
     .await
@@ -18887,6 +18890,7 @@ async fn a_hosted_bots_brief_names_each_role_with_the_providers_own_key_opened()
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &hosted_bot("Hosted assistant", &model, &recogniser, &voice),
     )
     .await
@@ -18943,6 +18947,7 @@ async fn a_hosted_bots_brief_names_each_role_with_the_providers_own_key_opened()
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &endpoint_bot("Theirs", "wss://bot.example.com/stream", None),
     )
     .await
@@ -18979,6 +18984,7 @@ async fn a_hosted_bot_cannot_name_a_model_set_up_for_another_job_or_another_orga
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &hosted_bot("Wrong way round", &recogniser, &recogniser, &voice),
     )
     .await
@@ -18996,6 +19002,7 @@ async fn a_hosted_bot_cannot_name_a_model_set_up_for_another_job_or_another_orga
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &hosted_bot(
             "Nobody's model",
             "aaaaaaaa-0000-4000-8000-000000000001",
@@ -19017,10 +19024,107 @@ async fn a_hosted_bot_cannot_name_a_model_set_up_for_another_job_or_another_orga
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &hosted_bot("Right way round", &model, &recogniser, &voice),
     )
     .await
     .expect("each role doing the job it is set up for");
+    test.finish().await.expect("cleanup");
+}
+
+/// An organisation's bot at an address written out in a network the operator named is stored, through the
+/// code path and past the database's own coarse check (0070); and that check still refuses, on its own, a
+/// plain ws:// row naming a host, a public address or link-local, whatever wrote it.
+#[tokio::test]
+async fn a_bot_on_a_named_private_network_is_stored_and_the_database_still_refuses_a_public_plain_ws_row()
+ {
+    use siphon_pbx_core::voice_bots::{self, PrivateNetworks};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let named = PrivateNetworks::parse(&["10.20.0.0/16"]).expect("private networks");
+    let at = endpoint_bot("Assistant", "ws://10.20.30.40:9001/stream", None);
+
+    // The positive control beside the refusal: nothing named refuses it, naming the network stores it.
+    match voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        false,
+        &PrivateNetworks::none(),
+        &at,
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => assert!(message.contains("clear text"), "{message}"),
+        other => panic!("a private address was stored with nothing named: {other:?}"),
+    }
+    let bot = voice_bots::create(database, by, &tenant, Some(&key), false, &named, &at)
+        .await
+        .expect("stored inside the named network");
+    assert_eq!(
+        bot.endpoint.as_deref(),
+        Some("ws://10.20.30.40:9001/stream")
+    );
+
+    // The database's own half, written past the code path.
+    let connection = database.get().await.expect("connection");
+    let write = |endpoint: &'static str| {
+        let connection = &connection;
+        let id = bot.id.as_str().to_owned();
+        async move {
+            connection
+                .execute(
+                    "UPDATE voice_bots SET endpoint = $1 WHERE id = $2::text::uuid",
+                    &[&endpoint, &id],
+                )
+                .await
+        }
+    };
+    for accepted in [
+        "ws://127.0.0.1:9001/stream",
+        "ws://[::1]:9001",
+        "ws://10.1.2.3:9001",
+        "ws://172.16.0.1",
+        "ws://172.31.255.254:9001/stream",
+        "ws://192.168.1.10:9001",
+        "ws://100.64.0.1:9001",
+        "ws://100.127.255.254",
+        "ws://[fd12:3456::7]:9001",
+        "ws://[FC00::1]",
+        "wss://bot.example.com/stream",
+    ] {
+        write(accepted)
+            .await
+            .unwrap_or_else(|error| panic!("{accepted} was refused: {error}"));
+    }
+    for refused in [
+        "ws://bot.example.com/stream",
+        "ws://10.example.com/stream",
+        "ws://198.51.100.7:9001",
+        "ws://172.15.0.1",
+        "ws://172.32.0.1",
+        "ws://100.63.0.1",
+        "ws://100.128.0.1",
+        "ws://169.254.169.254",
+        "ws://[fe80::1]",
+        "ws://[fc::1]",
+        "ws://[2001:db8::1]",
+    ] {
+        let error = write(refused)
+            .await
+            .expect_err(&format!("{refused} was stored"));
+        assert_eq!(
+            error.as_db_error().map(|database| database.constraint()),
+            Some(Some("voice_bots_plain_ws_is_loopback_or_private")),
+            "{refused}: {error}"
+        );
+    }
+    drop(connection);
     test.finish().await.expect("cleanup");
 }
 
@@ -19041,6 +19145,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot("Assistant", "ws://127.0.0.1:9001/stream"),
     )
     .await
@@ -19052,6 +19157,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot("After hours", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -19062,6 +19168,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot("Assistant", "ws://127.0.0.1:9003/stream"),
     )
     .await;
@@ -19082,6 +19189,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
             &tenant,
             Some(&key),
             false,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
             &after_hours.id,
             &bot("Assistant", "ws://127.0.0.1:9002/stream"),
         )
@@ -19100,6 +19208,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
         &other,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot("Assistant", "ws://127.0.0.1:9004/stream"),
     )
     .await
@@ -19129,6 +19238,7 @@ async fn deleting_a_bot_a_flow_names_is_refused_and_the_refusal_says_which_flow(
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &settings("Assistant", "ws://127.0.0.1:9001/stream"),
     )
     .await
@@ -19139,6 +19249,7 @@ async fn deleting_a_bot_a_flow_names_is_refused_and_the_refusal_says_which_flow(
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &settings("Spare", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -19222,6 +19333,7 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &settings("Assistant", "ws://127.0.0.1:9001/stream"),
     )
     .await
@@ -19265,6 +19377,7 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &settings("After hours", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -19308,6 +19421,7 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &settings("After hours", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -19443,6 +19557,7 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &endpoint_bot(
             "Assistant",
             "wss://bot.example.com/calls",
@@ -19459,6 +19574,7 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
             &tenant,
             Some(&key),
             false,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
             &bot.id,
             &moved_bot,
         )
@@ -19479,6 +19595,7 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot.id,
         &moved_bot,
     )
@@ -23140,6 +23257,7 @@ async fn the_operators_voice_bot_needs_a_secret_once_keeps_it_and_is_recorded_as
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot("ws://127.0.0.1:9001/stream", None),
     )
     .await
@@ -23157,6 +23275,7 @@ async fn the_operators_voice_bot_needs_a_secret_once_keeps_it_and_is_recorded_as
             database,
             &operator,
             None,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
             &deployment_bot("ws://127.0.0.1:9001/stream", Some("the-operators-bot-secret")),
         )
         .await,
@@ -23167,6 +23286,7 @@ async fn the_operators_voice_bot_needs_a_secret_once_keeps_it_and_is_recorded_as
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot(
             "ws://127.0.0.1:9001/stream/",
             Some("the-operators-bot-secret"),
@@ -23188,6 +23308,7 @@ async fn the_operators_voice_bot_needs_a_secret_once_keeps_it_and_is_recorded_as
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot("wss://bot.example.com/stream", None),
     )
     .await
@@ -23264,6 +23385,7 @@ async fn the_operators_voice_bot_is_no_row_of_any_organisation_and_no_organisati
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot(
             "ws://127.0.0.1:9001/stream",
             Some("the-operators-bot-secret"),
@@ -23298,6 +23420,7 @@ async fn the_operators_voice_bot_is_no_row_of_any_organisation_and_no_organisati
             &tenant,
             Some(&key),
             false,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
             &provided.id,
             &endpoint_bot("Mine now", "ws://127.0.0.1:9009/stream", None),
         )
@@ -23325,6 +23448,7 @@ async fn the_operators_voice_bot_is_no_row_of_any_organisation_and_no_organisati
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &endpoint_bot(
             "Assistant",
             "ws://127.0.0.1:9002/stream",
@@ -23402,6 +23526,7 @@ async fn a_block_naming_no_bot_reaches_the_operators_bot_only_while_the_organisa
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot(
             "ws://127.0.0.1:9001/stream",
             Some("the-operators-bot-secret"),
@@ -23450,6 +23575,7 @@ async fn a_block_naming_no_bot_reaches_the_operators_bot_only_while_the_organisa
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &endpoint_bot(
             "Assistant",
             "ws://127.0.0.1:9002/stream",
@@ -23504,6 +23630,7 @@ async fn the_operators_bot_and_an_organisations_bot_each_open_only_their_own_ses
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot(
             "ws://127.0.0.1:9001/stream",
             Some("the-operators-bot-secret"),
@@ -23517,6 +23644,7 @@ async fn the_operators_bot_and_an_organisations_bot_each_open_only_their_own_ses
         &tenant,
         Some(&key),
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &endpoint_bot(
             "Assistant",
             "ws://127.0.0.1:9002/stream",
@@ -23607,7 +23735,11 @@ async fn a_voice_bot_applied_from_a_directory_is_written_once_and_then_unchanged
             .filter(|entry| entry.action == "deployment_voice_bot.set")
             .count()
     };
-    let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+    let prepared = voice_bot_apply::prepare(
+        &directory,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+    )
+    .expect("prepared");
 
     // --check first: says what would change and writes nothing.
     let checked = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Check)
@@ -23653,7 +23785,11 @@ async fn a_voice_bot_applied_from_a_directory_is_written_once_and_then_unchanged
         "ws://127.0.0.1:9001/stream",
         "a-rotated-operators-secret",
     );
-    let prepared = voice_bot_apply::prepare(&rotated).expect("prepared");
+    let prepared = voice_bot_apply::prepare(
+        &rotated,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+    )
+    .expect("prepared");
     let changed = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
         .await
         .expect("applied");
@@ -23677,7 +23813,11 @@ async fn a_voice_bot_applied_from_a_directory_is_written_once_and_then_unchanged
         "wss://bot.example.com/stream",
         "a-rotated-operators-secret",
     );
-    let prepared = voice_bot_apply::prepare(&moved).expect("prepared");
+    let prepared = voice_bot_apply::prepare(
+        &moved,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+    )
+    .expect("prepared");
     assert!(matches!(
         voice_bot_apply::apply(database, &operator, None, &prepared, Mode::Write).await,
         Err(voice_bot_apply::ApplyError::Database(Error::Conflict(message))) if message.contains("master key")
@@ -23707,6 +23847,7 @@ async fn set_operator_bot(
         database,
         operator,
         Some(key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
             default_flow_for_new_organisations: flow,
             ..deployment_bot(
@@ -24067,7 +24208,11 @@ async fn voice_bot_apply_sets_the_new_organisation_setting_and_a_file_without_it
         format!("{base}default_flow_for_new_organisations: false\n"),
     ] {
         std::fs::write(&file, text).expect("voice-bot.yaml");
-        let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+        let prepared = voice_bot_apply::prepare(
+            &directory,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        )
+        .expect("prepared");
         let result =
             voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
                 .await
@@ -24381,9 +24526,17 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
     };
 
     // A new bot is told nothing unless it is created otherwise.
-    let bot = voice_bots::create(database, user, &tenant, None, false, &settings(None))
-        .await
-        .expect("created");
+    let bot = voice_bots::create(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        &settings(None),
+    )
+    .await
+    .expect("created");
     assert_eq!(bot.context, BotContext::None);
     let bot = voice_bots::update(
         database,
@@ -24391,6 +24544,7 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
         &tenant,
         None,
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot.id,
         &settings(Some(BotContext::Full)),
     )
@@ -24403,6 +24557,7 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
         &tenant,
         None,
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot.id,
         &settings(None),
     )
@@ -24420,6 +24575,7 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
                 &tenant,
                 None,
                 false,
+                &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
                 &bot.id,
                 &settings(Some(context))
             )
@@ -24434,6 +24590,7 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
             &tenant,
             None,
             false,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
             &voice_bots::VoiceBotSettings {
                 name: "Night line".to_owned(),
                 ..settings(Some(BotContext::Organisation))
@@ -24450,6 +24607,7 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
         &tenant,
         None,
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot.id,
         &settings(Some(BotContext::Full)),
     )
@@ -24461,6 +24619,7 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
         &tenant,
         None,
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &bot.id,
         &settings(None),
     )
@@ -24472,6 +24631,7 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
         &tenant,
         None,
         false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &voice_bots::VoiceBotSettings {
             name: "Night line".to_owned(),
             ..settings(Some(BotContext::None))
@@ -24510,6 +24670,7 @@ async fn the_operators_bot_is_told_what_the_operator_sets_from_the_console_or_fr
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot(
             "ws://127.0.0.1:9001/stream",
             Some("the-operators-bot-secret"),
@@ -24522,6 +24683,7 @@ async fn the_operators_bot_is_told_what_the_operator_sets_from_the_console_or_fr
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
             context: Some(BotContext::Organisation),
             ..deployment_bot("ws://127.0.0.1:9001/stream", None)
@@ -24534,6 +24696,7 @@ async fn the_operators_bot_is_told_what_the_operator_sets_from_the_console_or_fr
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &deployment_bot("ws://127.0.0.1:9001/stream", None),
     )
     .await
@@ -24555,7 +24718,11 @@ async fn the_operators_bot_is_told_what_the_operator_sets_from_the_console_or_fr
         "ws://127.0.0.1:9001/stream",
         "the-operators-bot-secret",
     );
-    let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+    let prepared = voice_bot_apply::prepare(
+        &directory,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+    )
+    .expect("prepared");
     let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
         .await
         .expect("applied");
@@ -24566,7 +24733,11 @@ async fn the_operators_bot_is_told_what_the_operator_sets_from_the_console_or_fr
         "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\ncontext: full\n",
     )
     .expect("voice-bot.yaml");
-    let prepared = voice_bot_apply::prepare(&directory).expect("prepared");
+    let prepared = voice_bot_apply::prepare(
+        &directory,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+    )
+    .expect("prepared");
     let checked = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Check)
         .await
         .expect("checked");

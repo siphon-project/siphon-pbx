@@ -85,6 +85,10 @@ pub struct RoleDescription {
 pub struct Hosting {
     /// Whether a bot of the hosted kind can be created here at all.
     runs_bots: bool,
+    /// Whether the operator named private networks a bot somebody else runs may be reached on over plain
+    /// `ws://`, at an address written out inside one. Which networks they are is the operator's and is not
+    /// said: the save is checked against them and its refusal says when an address falls outside.
+    plain_ws_on_private_networks: bool,
     roles: Vec<RoleDescription>,
 }
 
@@ -95,6 +99,7 @@ pub struct Hosting {
 pub async fn hosting(State(state): State<AppState>, _acting: Acting) -> ApiResult<Json<Hosting>> {
     Ok(Json(Hosting {
         runs_bots: state.voice_runtime.is_some(),
+        plain_ws_on_private_networks: !state.voice_bot_private_networks.is_empty(),
         roles: Role::ALL
             .into_iter()
             .map(|role| RoleDescription {
@@ -140,6 +145,7 @@ pub async fn create(
         acting.organisation(),
         state.master_key.as_deref(),
         state.voice_runtime.is_some(),
+        &state.voice_bot_private_networks,
         &body,
     )
     .await?;
@@ -164,6 +170,7 @@ pub async fn update(
         acting.organisation(),
         state.master_key.as_deref(),
         state.voice_runtime.is_some(),
+        &state.voice_bot_private_networks,
         &VoiceBotId::new(id),
         &body,
     )
@@ -235,6 +242,7 @@ pub async fn operator_set(
         &state.database,
         &operator,
         state.master_key.as_deref(),
+        &state.voice_bot_private_networks,
         &body,
     )
     .await?;

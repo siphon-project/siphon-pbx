@@ -37,6 +37,7 @@
 //! call. See [`crate::voice_sessions`].
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,7 @@ use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
 use crate::seal::{self, Context, MasterKey, SealError};
+use crate::trunks::SourceNetwork;
 use crate::{AiModelId, AiProviderId, AiVoiceId, TenantId, VoiceBotId, clean_name, is_uuid};
 
 /// The longest endpoint accepted, matching the column.
@@ -230,10 +232,158 @@ impl Endpoint {
 
 /// Whether `host` is a loopback address written out.
 fn is_loopback(host: &str) -> bool {
+    written_out_address(host).is_some_and(|address| address.is_loopback())
+}
+
+/// `host` as an IP address, when it is one written out (an IPv6 one in its brackets), and `None` for a name.
+fn written_out_address(host: &str) -> Option<IpAddr> {
     host.trim_start_matches('[')
         .trim_end_matches(']')
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
+        .parse::<IpAddr>()
+        .ok()
+}
+
+/// The variable naming the private networks a voice bot may be reached on over plain `ws://`.
+pub const PRIVATE_NETWORKS_VARIABLE: &str = environment::VOICE_BOT_PRIVATE_NETWORKS;
+
+/// The ranges an operator may name in [`PRIVATE_NETWORKS_VARIABLE`], and nothing else.
+///
+/// **Why these four and why not link-local.** Each is a range no one can be routed to from the internet,
+/// so a network inside one is a network the operator runs (or rents, privately): RFC 1918's three IPv4
+/// ranges, RFC 6598's shared address space (`100.64.0.0/10`, which carrier-grade NAT and several overlay
+/// and cloud private networks use), and IPv6 unique local addresses (RFC 4193, `fc00::/7`). Link-local
+/// (`169.254.0.0/16`, `fe80::/10`) is refused even though it is not routed either: it is one link, not a
+/// subnet a bot is deployed on, its addresses are self-assigned rather than planned, an IPv6 one needs a
+/// zone identifier no bot address can carry, and `169.254.169.254` is where cloud machines serve their
+/// instance metadata, which is not somewhere a caller's audio should be pointed by a typo. Loopback needs
+/// no listing: it is allowed already, written out.
+///
+/// Anything outside these is refused when the configuration is loaded, so naming a public range by mistake
+/// stops the process with a reason rather than quietly letting a caller's voice cross the internet in
+/// clear text.
+const PRIVATE_RANGES: [(SourceNetwork, &str); 5] = [
+    (
+        SourceNetwork::written_out(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+        "RFC 1918",
+    ),
+    (
+        SourceNetwork::written_out(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+        "RFC 1918",
+    ),
+    (
+        SourceNetwork::written_out(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+        "RFC 1918",
+    ),
+    (
+        SourceNetwork::written_out(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10),
+        "RFC 6598",
+    ),
+    (
+        SourceNetwork::written_out(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+        "RFC 4193",
+    ),
+];
+
+/// The private networks the operator says a voice bot may be reached on over plain `ws://`
+/// ([`PRIVATE_NETWORKS_VARIABLE`]). Empty, which is the default, changes nothing: a bot is reached over
+/// `wss://`, or over `ws://` to a loopback address written out, exactly as before the setting existed.
+///
+/// A deployment setting rather than an organisation's, deliberately: which networks are private to this
+/// machine is a fact about where the machine runs, which only whoever runs it knows, and an organisation
+/// that could widen it could point every one of its callers' voices anywhere in clear text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrivateNetworks(Vec<SourceNetwork>);
+
+impl PrivateNetworks {
+    /// None listed: today's rule exactly.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Each entry as a network, or why one is refused. A network must lie wholly inside one of the
+    /// private ranges (RFC 1918, RFC 6598 and RFC 4193; not link-local); a prefix of zero cannot, so it is refused
+    /// too, with the deployment-network parser's own reason.
+    pub fn parse<S: AsRef<str>>(entries: &[S]) -> Result<Self> {
+        let mut networks = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let entry = entry.as_ref().trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let network = SourceNetwork::parse_deployment_network(entry)?;
+            if !PRIVATE_RANGES
+                .iter()
+                .any(|(range, _)| network.lies_within(range))
+            {
+                return Err(Error::Invalid(format!(
+                    "{network} is not a private network: a voice bot reached over plain ws:// carries every caller's voice and the bot's secret in clear text, so only a network inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16 (RFC 1918), 100.64.0.0/10 (RFC 6598) or fc00::/7 (RFC 4193) may be named. Serve a bot anywhere else over wss://"
+                )));
+            }
+            networks.push(network);
+        }
+        Ok(Self(networks))
+    }
+
+    /// Whether nothing is listed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `address` is in one of the listed networks.
+    fn contains(&self, address: IpAddr) -> bool {
+        self.0.iter().any(|network| network.contains(address))
+    }
+}
+
+impl fmt::Display for PrivateNetworks {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, network) in self.0.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str(", ")?;
+            }
+            write!(formatter, "{network}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a caller's voice and a bot's secret may cross `endpoint`: the one check every path that accepts
+/// a bot's address goes through — an organisation's bot saved in the console or the API, the operator's bot
+/// saved in the console, and `siphon-pbx voice-bot apply`. One function, so the three cannot come to accept
+/// different addresses.
+///
+/// Allowed: `wss://` anywhere; `ws://` to a loopback address written out; and `ws://` to an IP address
+/// **written out** inside one of the operator's [`PrivateNetworks`]. A name is refused even where it
+/// resolves into a listed network today, because what it resolves to can change after this check, and then
+/// the audio would go wherever the name points next, in clear text, with nothing having said so.
+///
+/// Over such a `ws://` endpoint the bot's secret, which travels as `Authorization: Bearer` on the
+/// WebSocket upgrade, crosses that private network in clear text too. That is what naming the network
+/// accepts.
+pub fn check_bot_endpoint(endpoint: &Endpoint, private_networks: &PrivateNetworks) -> Result<()> {
+    if endpoint.is_protected() {
+        return Ok(());
+    }
+    let refused = |reason: String| {
+        Error::Invalid(format!(
+            "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the bot over wss://, or run it on this machine and reach it over loopback. {reason}",
+            endpoint.as_str()
+        ))
+    };
+    if private_networks.is_empty() {
+        return Err(refused(format!(
+            "For a bot on a private network this deployment runs, name that network in {PRIVATE_NETWORKS_VARIABLE} and give the bot's address as an IP address inside it; the bot's secret then crosses that network in clear text too"
+        )));
+    }
+    match written_out_address(endpoint.host()) {
+        Some(address) if private_networks.contains(address) => Ok(()),
+        Some(_) => Err(refused(format!(
+            "Its address is outside the private networks {PRIVATE_NETWORKS_VARIABLE} names ({private_networks})"
+        ))),
+        None => Err(refused(format!(
+            "Plain ws:// to a private network takes an IP address written out, not a name: what a name resolves to can change after this check, and the audio would follow it in clear text ({PRIVATE_NETWORKS_VARIABLE} names {private_networks})"
+        ))),
+    }
 }
 
 /// How a bot is reached, which is the one thing 0041 deliberately left unsaid.
@@ -913,7 +1063,13 @@ fn not_for_this_kind(kind: BotKind, field: &str, instead: &str) -> Error {
 /// `runs_bots` is whether this deployment has a voice runtime at all. A hosted bot on a deployment that
 /// runs none would be a bot whose every call takes the unavailable port, so it is refused at the door
 /// rather than accepted and then silently useless.
-fn checked(settings: &VoiceBotSettings, runs_bots: bool) -> Result<Checked> {
+///
+/// `private_networks` is the operator's [`PrivateNetworks`], which [`check_bot_endpoint`] reads.
+fn checked(
+    settings: &VoiceBotSettings,
+    runs_bots: bool,
+    private_networks: &PrivateNetworks,
+) -> Result<Checked> {
     let name = clean_name("voice bot", &settings.name)?;
     match settings.kind.unwrap_or(BotKind::Endpoint) {
         BotKind::Endpoint => {
@@ -946,12 +1102,7 @@ fn checked(settings: &VoiceBotSettings, runs_bots: bool) -> Result<Checked> {
             };
             let endpoint = Endpoint::parse(endpoint)?;
             let secret = checked_secret(settings.secret.as_ref())?;
-            if !endpoint.is_protected() {
-                return Err(Error::Invalid(format!(
-                    "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the bot over wss://, or run it on this machine and reach it over loopback",
-                    endpoint.as_str()
-                )));
-            }
+            check_bot_endpoint(&endpoint, private_networks)?;
             Ok(Checked::Endpoint {
                 name,
                 endpoint,
@@ -1167,9 +1318,10 @@ pub async fn create(
     tenant: &TenantId,
     key: Option<&MasterKey>,
     runs_bots: bool,
+    private_networks: &PrivateNetworks,
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
-    let checked = checked(settings, runs_bots)?;
+    let checked = checked(settings, runs_bots, private_networks)?;
     let context = settings.context.unwrap_or_default();
     by.may_change_a_disclosure(context != BotContext::None)?;
     let sealing = match &checked {
@@ -1319,11 +1471,12 @@ pub async fn update(
     tenant: &TenantId,
     key: Option<&MasterKey>,
     runs_bots: bool,
+    private_networks: &PrivateNetworks,
     id: &VoiceBotId,
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
     check_id(id)?;
-    let checked = checked(settings, runs_bots)?;
+    let checked = checked(settings, runs_bots, private_networks)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let stored = transaction
@@ -1755,7 +1908,7 @@ mod tests {
 
     /// `checked` on a deployment that runs bots, which is what the hosted tests are about.
     fn checked_here(settings: &VoiceBotSettings) -> Result<Checked> {
-        checked(settings, true)
+        checked(settings, true, &PrivateNetworks::none())
     }
 
     #[test]
@@ -2030,7 +2183,7 @@ mod tests {
         // The positive control matters here more than usual: the refusal is about the deployment and not
         // about the settings, so the same settings have to be accepted with the runtime configured or this
         // test would pass against a `checked` that refused every hosted bot.
-        match checked(&hosted(), false) {
+        match checked(&hosted(), false, &PrivateNetworks::none()) {
             Err(Error::Conflict(message)) => {
                 assert!(message.contains("runs no voice bots"), "{message}");
                 assert!(
@@ -2040,10 +2193,17 @@ mod tests {
             }
             other => panic!("expected a conflict, got {other:?}"),
         }
-        assert!(checked(&hosted(), true).is_ok());
+        assert!(checked(&hosted(), true, &PrivateNetworks::none()).is_ok());
         // And an endpoint bot is unaffected by the deployment's own configuration, which is the whole of
         // "the overlay not deployed behaves exactly as before".
-        assert!(checked(&settings("wss://bot.example.com/s", None), false).is_ok());
+        assert!(
+            checked(
+                &settings("wss://bot.example.com/s", None),
+                false,
+                &PrivateNetworks::none()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2159,5 +2319,173 @@ mod tests {
                 role.sends_when_local()
             );
         }
+    }
+
+    /// The operator's private networks, parsed as the configuration parses them.
+    fn networks(entries: &[&str]) -> PrivateNetworks {
+        PrivateNetworks::parse(entries).expect("private networks")
+    }
+
+    /// The verdict of the one shared check on `uri`.
+    fn verdict(uri: &str, private_networks: &PrivateNetworks) -> Result<()> {
+        check_bot_endpoint(
+            &Endpoint::parse(uri).expect("an endpoint"),
+            private_networks,
+        )
+    }
+
+    fn refusal(result: Result<()>) -> String {
+        match result {
+            Err(Error::Invalid(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_private_ranges_are_written_out_as_the_networks_they_name() {
+        let written: Vec<String> = PRIVATE_RANGES
+            .iter()
+            .map(|(range, _)| range.to_string())
+            .collect();
+        assert_eq!(
+            written,
+            [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "100.64.0.0/10",
+                "fc00::/7"
+            ]
+        );
+        // Each constant is what the parser itself makes of it, so none has a bit set after its prefix.
+        for (range, _) in PRIVATE_RANGES {
+            assert_eq!(
+                SourceNetwork::parse_deployment_network(&range.to_string()).expect("parses"),
+                range
+            );
+        }
+    }
+
+    #[test]
+    fn a_ws_endpoint_at_an_address_inside_a_named_private_network_is_accepted() {
+        let named = networks(&["10.20.0.0/16", "fd12:3456::/32"]);
+        assert!(verdict("ws://10.20.30.40:9001/stream", &named).is_ok());
+        assert!(verdict("ws://[fd12:3456::7]:9001/stream", &named).is_ok());
+        // The positive control: the very same endpoints with nothing named are refused, with today's
+        // reason and a pointer to the setting.
+        for uri in [
+            "ws://10.20.30.40:9001/stream",
+            "ws://[fd12:3456::7]:9001/stream",
+        ] {
+            let message = refusal(verdict(uri, &PrivateNetworks::none()));
+            assert!(message.contains("clear text"), "{message}");
+            assert!(message.contains(PRIVATE_NETWORKS_VARIABLE), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_ws_endpoint_outside_the_named_networks_is_refused() {
+        let named = networks(&["10.20.0.0/16"]);
+        // Its control: an address inside is accepted under the same setting.
+        assert!(verdict("ws://10.20.0.1:9001", &named).is_ok());
+        for uri in [
+            "ws://10.21.0.1:9001",
+            "ws://192.168.1.1:9001",
+            "ws://192.0.2.7:9001",
+            "ws://[fd00::1]:9001",
+        ] {
+            let message = refusal(verdict(uri, &named));
+            assert!(message.contains("outside"), "{uri}: {message}");
+            assert!(message.contains("10.20.0.0/16"), "{uri}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_refused_even_inside_a_named_network_because_resolution_can_change() {
+        let named = networks(&["10.0.0.0/8"]);
+        // Its control: the address the name might resolve to is accepted.
+        assert!(verdict("ws://10.0.0.5:9001", &named).is_ok());
+        let message = refusal(verdict("ws://bot.internal.example:9001", &named));
+        assert!(message.contains("not a name"), "{message}");
+        assert!(message.contains("resolves"), "{message}");
+        // A name that usually resolves to loopback is still a name.
+        assert!(verdict("ws://localhost:9001", &named).is_err());
+    }
+
+    #[test]
+    fn wss_and_loopback_are_unaffected_by_the_setting() {
+        for private_networks in [PrivateNetworks::none(), networks(&["10.0.0.0/8"])] {
+            assert!(verdict("wss://bot.example.com/stream", &private_networks).is_ok());
+            assert!(verdict("wss://203.0.113.9/stream", &private_networks).is_ok());
+            assert!(verdict("ws://127.0.0.1:9001", &private_networks).is_ok());
+            assert!(verdict("ws://[::1]:9001", &private_networks).is_ok());
+        }
+    }
+
+    #[test]
+    fn only_a_network_inside_a_private_range_may_be_named() {
+        // The controls: one network inside each range, and a single address, are accepted.
+        for accepted in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "172.31.255.0/24",
+            "192.168.10.0/24",
+            "100.64.0.0/10",
+            "100.127.0.0/16",
+            "fc00::/7",
+            "fd00:1::/48",
+            "10.1.2.3",
+        ] {
+            assert!(
+                PrivateNetworks::parse(&[accepted]).is_ok(),
+                "{accepted} should be accepted"
+            );
+        }
+        for refused in [
+            "198.51.100.0/24",
+            "8.8.8.0/24",
+            "2001:db8::/32",
+            // Wider than the private range it starts in.
+            "10.0.0.0/7",
+            "172.0.0.0/8",
+            "100.0.0.0/8",
+            // Link-local, deliberately: see PRIVATE_RANGES.
+            "169.254.0.0/16",
+            "fe80::/10",
+            // Loopback needs no listing and is not a network a bot is deployed on.
+            "127.0.0.0/8",
+        ] {
+            let message = match PrivateNetworks::parse(&[refused]) {
+                Err(Error::Invalid(message)) => message,
+                other => panic!("{refused} should be refused, got {other:?}"),
+            };
+            assert!(message.contains("not a private network"), "{message}");
+        }
+        for unusable in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.1/8",
+            "not-a-network",
+            "10.0.0.0/33",
+        ] {
+            assert!(
+                PrivateNetworks::parse(&[unusable]).is_err(),
+                "{unusable} should be refused"
+            );
+        }
+        // Blank entries are nothing, which is the unset compose variable.
+        assert!(
+            PrivateNetworks::parse(&["", " "])
+                .expect("blank")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_organisations_bot_takes_a_private_address_only_where_the_network_is_named() {
+        let at = settings("ws://10.20.30.40:9001/stream", Some("a-long-enough-secret"));
+        let message = invalid_message(checked(&at, true, &PrivateNetworks::none()));
+        assert!(message.contains("clear text"), "{message}");
+        assert!(checked(&at, true, &networks(&["10.20.0.0/16"])).is_ok());
     }
 }

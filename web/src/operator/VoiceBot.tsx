@@ -165,7 +165,7 @@ function VoiceBotForm({
               Every caller who reaches it goes to <span className="mono">{host}</span>.
             </>
           ) : (
-            "A wss:// address, or ws:// to a loopback address written out for a bot on this machine."
+            "A wss:// address, or ws:// to a loopback address written out for a bot on this machine. A bot on a private network of this deployment's may be ws:// to its IP address once that network is named in SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS; its secret then crosses that network in clear text."
           )
         }
       >

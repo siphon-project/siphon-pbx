@@ -693,6 +693,7 @@ async fn a_bot_this_deployment_runs_is_reached_at_its_runtime_and_one_somebody_e
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &endpoint_bot("Theirs", "wss://bot.example.com/stream", None),
     )
     .await
@@ -704,6 +705,7 @@ async fn a_bot_this_deployment_runs_is_reached_at_its_runtime_and_one_somebody_e
         &tenant,
         Some(&key),
         true,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &hosted_bot("Ours", &language_model, &recogniser, &voice),
     )
     .await
@@ -3183,6 +3185,7 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
         database,
         &operator,
         Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
         &DeploymentVoiceBotSettings {
             name: "Receptionist".to_owned(),
             endpoint: "ws://127.0.0.1:9001/stream".to_owned(),

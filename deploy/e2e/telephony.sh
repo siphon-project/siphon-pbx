@@ -1631,7 +1631,7 @@ serve_one_bot_call() {
   # the cross-bot refusal on the wire, on a token only a served call ever knows.
   bot_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$python_image" \
-    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    python /scenarios/stub_bot.py --host "${stub_bot_host:-$stack_address}" --port "$BOT_PORT" \
     --pbx "http://$stack_address:8080" --secret "$bot_secret" \
     --other-secret "$second_bot_secret" \
     --report "$reported" $flags --listen-secs 4 --linger-secs 1 --calls 1)"
@@ -1720,6 +1720,121 @@ printf '   (the bot heard %s frames and spoke %s, at %s Hz; the call left by %s)
   "$(jq -r '.audio_frames_out' <<<"$seen")" \
   "$(jq -r '.start.media.sampleRate' <<<"$seen")" \
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
+
+step "a bot on a private network the operator names is reached over plain ws://, and refused while none is named"
+# A deployment whose bot runs on another machine on its own private subnet, with no certificate, names that
+# subnet in SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS. Proved here with the stub bot listening on the shared
+# namespace's own address on the compose network (a private address Docker assigned, read rather than
+# written down), so the media engine dials a ws:// address that is not loopback.
+#
+# The refusal goes first, with nothing named, so the acceptance after is the setting and not a check that
+# lets everything through. siphon-pbx is recreated with the variable and then without it, so no later step
+# runs under the weaker rule. In the host-namespace shape there is no compose network address in the
+# namespace to listen on, so that shape proves the accept and the refusals on the API and the one-shot
+# against a network written out, and places no call; the bridge shape places the call.
+office_response() {
+  local method="$1" path="$2" body="$3"
+  curl --silent --cookie "$office_cookies" --resolve "office.test:$port:$stack_address" \
+    --request "$method" --header "x-requested-with: siphon-pbx" \
+    --header "content-type: application/json" --data "$body" \
+    --write-out '\n%{http_code}' "http://office.test:$port/api/v1$path"
+}
+# Recreate siphon-pbx with the private networks set to $1 (empty for none), and wait for the control plane.
+with_private_networks() {
+  export SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS="$1"
+  compose up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 ||
+    fail "siphon-pbx could not be recreated with SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS=$1"
+  wait_until_connected
+}
+if [ "$host_network" = 1 ]; then
+  private_address=10.123.45.67
+  private_network=10.123.0.0/16
+else
+  private_interface="$(docker inspect --format \
+    '{{range .NetworkSettings.Networks}}{{.IPAddress}}/{{.IPPrefixLen}}{{"\n"}}{{end}}' \
+    "$(compose ps --quiet telephony-net)" | sed -n '/./{p;q}')"
+  [ -n "$private_interface" ] || fail "the shared namespace has no address on the compose network"
+  private_address="${private_interface%/*}"
+  private_network="$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' \
+    "$private_interface")"
+fi
+# An address in another private range, outside the one named: refused while that one is named.
+case "$private_network" in
+  10.*) outside_address=192.168.254.1 ;;
+  *) outside_address=10.254.254.1 ;;
+esac
+private_endpoint="ws://$private_address:$BOT_PORT/stream"
+private_body="$(jq -cn --arg endpoint "$private_endpoint" --arg secret "$bot_secret" \
+  '{name: "Assistant", endpoint: $endpoint, secret: $secret}')"
+printf '   (the bot at %s, the network named %s)\n' "$private_endpoint" "$private_network"
+
+# The one-shot, in --check, against the same endpoint: it must give the server's verdict on both settings.
+private_bot_dir="$work/voice-bot-private"
+mkdir -p "$private_bot_dir"
+printf '%s\n' "$bot_secret" >"$private_bot_dir/secret"
+chmod 0600 "$private_bot_dir/secret"
+printf 'name: Operator receptionist\nendpoint: %s\nsecret_file: secret\n' "$private_endpoint" \
+  >"$private_bot_dir/voice-bot.yaml"
+apply_private_check() {
+  SIPHON_PBX_VOICE_BOT_DIR="$private_bot_dir" compose --profile voice-bot run --rm --no-deps -T \
+    voice-bot-apply voice-bot apply /voice-bot --as operator@example.com --check 2>&1
+}
+
+# 1. Nothing named: refused by the console route and by the one-shot, each pointing at the setting.
+unset SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS
+response="$(office_response PUT "/voice-bots/$bot_id" "$private_body")"
+[ "$(tail -n 1 <<<"$response")" = 422 ] ||
+  fail "a ws:// bot at a private address was not refused with no network named: $response"
+grep -q "SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS" <<<"$response" ||
+  fail "the refusal does not say how to allow a private network: $response"
+if applied="$(apply_private_check)"; then
+  fail "voice-bot apply accepted a ws:// private address with no network named: $applied"
+fi
+grep -q "clear text" <<<"$applied" || fail "voice-bot apply refused it for another reason: $applied"
+
+# 2. The network named: the same request is accepted by both, and the bot reads back as in the clear.
+with_private_networks "$private_network"
+response="$(office_response PUT "/voice-bots/$bot_id" "$private_body")"
+[ "$(tail -n 1 <<<"$response")" = 200 ] ||
+  fail "a ws:// bot inside the named network was refused: $response"
+sed '$d' <<<"$response" | jq -e --arg endpoint "$private_endpoint" \
+  '.endpoint == $endpoint and .is_protected == false' >/dev/null ||
+  fail "the private bot did not read back as stored and in the clear: $response"
+applied="$(apply_private_check)" ||
+  fail "voice-bot apply refused what the console accepted: $applied"
+grep -q "^voice-bot: would change" <<<"$applied" ||
+  fail "voice-bot apply did not say it would set the private bot: $applied"
+
+# 3. Still refused under the same setting: an address outside it, and a name.
+for refused_endpoint in "ws://$outside_address:$BOT_PORT/stream" "ws://bot.internal.example:$BOT_PORT/stream"; do
+  response="$(office_response PUT "/voice-bots/$bot_id" \
+    "$(jq -cn --arg endpoint "$refused_endpoint" '{name: "Assistant", endpoint: $endpoint}')")"
+  [ "$(tail -n 1 <<<"$response")" = 422 ] ||
+    fail "$refused_endpoint was accepted with only $private_network named: $response"
+done
+
+# 4. The call: the engine dials the private address over plain ws:// and the bot routes the call.
+if [ "$host_network" != 1 ]; then
+  call_id="e2e-voice-private-$run@example.invalid"
+  seen="$(stub_bot_host="$private_address" serve_one_bot_call sales "$call_id" "")"
+  [ -n "$seen" ] || {
+    cat "$work/bot-$call_id.log" >&2
+    fail "the stub bot on the private address said nothing about the call it served"
+  }
+  jq -e --arg id "$call_id" '.brief_status == 200 and .report_status == 204 and .call_id == $id
+    and .audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null ||
+    fail "the bot on the private address saw $seen"
+  record="$(call_record "$call_id")"
+  jq -e '.final_code == 200 and .outcome.node == "chose-sales"' <<<"$record" >/dev/null ||
+    fail "the call to the bot on the private address was kept as $record"
+else
+  printf '   (host-namespace shape: the call half runs in the bridge shape only)\n'
+fi
+
+# Back to loopback and to no network named, so every later step runs under today's rule.
+configure_stub_bots
+with_private_networks ""
+unset SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS
 
 step "a flow naming one of two configured bots reaches that bot and not the other"
 # **The assertion that routing is by name rather than by luck.** Both bots listen at once, at ports of their

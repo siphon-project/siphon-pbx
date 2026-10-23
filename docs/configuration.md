@@ -417,6 +417,15 @@ voice-bot-apply.
 - Default: `./voice-bot` beside the compose files. Layers: base. Read by: Docker Compose
   (voice-bot-apply).
 
+### `SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS`
+Private networks a voice bot may be reached on over plain `ws://`, as comma-separated CIDRs, each inside
+`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`. A bot's address must then
+be an IP address written out inside one of them, never a name. Anything else (a public range, `/0`,
+link-local, a typo) stops siphon-pbx and voice-bot-apply at start. Over `ws://` every caller's voice and
+the bot's secret cross that network in clear text. See docs/architecture.md (A bot on a private network).
+- Default: unset (a bot needs `wss://`, or `ws://` to loopback). Layers: base. Read by: siphon-pbx and
+  voice-bot-apply, the same value for both. On change: siphon-pbx restarts.
+
 ### `SIPHON_PBX_VOICE_BOT_OPERATOR`
 The email of the operator the voice-bot change is recorded against. Must already exist.
 - Default: none, required. Layers: base. Read by: voice-bot-apply.

@@ -359,6 +359,19 @@ impl SourceNetwork {
         }
     }
 
+    /// A network written out in this crate's own source, such as the private ranges
+    /// [`crate::voice_bots::PrivateNetworks`] is held to. Not a parser: the caller states a masked address
+    /// and a prefix that fits its family, and a test beside each such constant proves it.
+    pub(crate) const fn written_out(address: IpAddr, prefix: u8) -> Self {
+        Self { address, prefix }
+    }
+
+    /// Whether every address in this network is also in `wider`: the same family, a prefix at least as
+    /// long, and this network's first address inside `wider`.
+    pub fn lies_within(&self, wider: &Self) -> bool {
+        self.prefix >= wider.prefix && wider.contains(self.address)
+    }
+
     /// Whether some address is in both networks.
     fn overlaps(&self, other: &Self) -> bool {
         let shorter = self.prefix.min(other.prefix);

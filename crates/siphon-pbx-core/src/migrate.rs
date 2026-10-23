@@ -640,6 +640,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0069_trunk_ownership.sql"),
     },
+    // Expanding: an organisation's voice bot's plain-ws CHECK widens from loopback to an address written out
+    // in a private range. An older release reads such a row as any other and refuses to save one, as it
+    // always did. It carries 67 from the contracting migration 67.
+    Migration {
+        version: 70,
+        name: "voice bot private networks",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0070_voice_bot_private_networks.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

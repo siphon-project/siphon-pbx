@@ -1182,6 +1182,11 @@ export interface VoiceBotRoleDescription {
 export interface VoiceRuntimeHosting {
   /** False where the voice overlay is not deployed: a bot then has to be one somebody else runs. */
   runs_bots: boolean;
+  /**
+   * Whether the operator named private networks a bot may be reached on over plain ws://, at an IP address
+   * written out inside one. Which networks is not said; the server refuses an address outside them.
+   */
+  plain_ws_on_private_networks: boolean;
   roles: VoiceBotRoleDescription[];
 }
 

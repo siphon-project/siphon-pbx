@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::hostnames::PublicAddress;
 use crate::seal::MasterKey;
-use crate::voice_bots::VoiceRuntime;
+use crate::voice_bots::{PrivateNetworks, VoiceRuntime};
 
 /// Where siphon-pbx listens when nothing says otherwise: loopback, so a bare binary is not reachable
 /// from the network until someone decides it should be.
@@ -222,6 +222,12 @@ pub struct Config {
     /// creates one, and the overlay hands the same file to the runtime.
     #[serde(default)]
     pub voice_runtime_token_file: Option<PathBuf>,
+    /// Private networks a voice bot may be reached on over plain `ws://`, as CIDRs, for a bot that runs on
+    /// a machine of the operator's own without a certificate. Empty, as it is by default, a bot is reached
+    /// over `wss://` or over `ws://` to a loopback address written out and nothing else. Each must lie
+    /// inside a private range and is checked at load; see [`crate::voice_bots::PrivateNetworks`].
+    #[serde(default)]
+    pub voice_bot_private_networks: Vec<String>,
     /// siphon-pbx as an application server on an IMS core's Service Control interface (ISC). Empty, as
     /// it is by default, no call is treated as one an S-CSCF handed over, whatever headers it carries.
     #[serde(default)]
@@ -661,6 +667,7 @@ impl Default for Config {
             registration_token_file: None,
             voice_runtime_url: None,
             voice_runtime_token_file: None,
+            voice_bot_private_networks: Vec::new(),
             sip_notify_url: default_sip_notify_url(),
             sip_admin_url: None,
             admin_token_file: None,
@@ -734,6 +741,9 @@ pub mod environment {
     pub const PROMETHEUS_URL: &str = "SIPHON_PBX_PROMETHEUS_URL";
     pub const VOICE_RUNTIME_URL: &str = "SIPHON_PBX_VOICE_RUNTIME_URL";
     pub const VOICE_RUNTIME_TOKEN_FILE: &str = "SIPHON_PBX_VOICE_RUNTIME_TOKEN_FILE";
+    /// Comma-separated private networks a voice bot may be reached on over plain `ws://`. See
+    /// `crate::voice_bots::PrivateNetworks`.
+    pub const VOICE_BOT_PRIVATE_NETWORKS: &str = "SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS";
     /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
@@ -881,6 +891,13 @@ impl Config {
         if let Some(path) = lookup(environment::VOICE_RUNTIME_TOKEN_FILE) {
             config.voice_runtime_token_file = Some(PathBuf::from(path));
         }
+        // Blank is unset, as for the Teams lists below: the compose layer passes the variable through.
+        if let Some(networks) = lookup(environment::VOICE_BOT_PRIVATE_NETWORKS)
+            .as_deref()
+            .and_then(listed)
+        {
+            config.voice_bot_private_networks = networks;
+        }
         if let Some(sources) = lookup(environment::ISC_TRUSTED_SOURCES) {
             config.isc.trusted_sources = sources
                 .split(',')
@@ -1023,6 +1040,10 @@ impl Config {
             }
         }
         self.teams.check()?;
+        // Refused rather than dropped, like a trusted source: a public range named by mistake must stop
+        // the process, not quietly let a caller's voice cross the internet in clear text, and a typo must
+        // not quietly leave the bot unreachable either.
+        self.voice_bot_private_networks()?;
         if self.database.pool_size == 0 {
             return Err(ConfigError::Invalid(
                 "database.pool_size must be at least 1".to_owned(),
@@ -1195,6 +1216,21 @@ impl Config {
             )));
         }
         Ok(Some(token.to_owned()))
+    }
+
+    /// The private networks a voice bot may be reached on over plain `ws://`: none unless the operator
+    /// named some. The same answer for the server and for `siphon-pbx voice-bot apply`, which both read it
+    /// from here, so the one-shot accepts exactly the bots the console does.
+    pub fn voice_bot_private_networks(&self) -> Result<PrivateNetworks, ConfigError> {
+        PrivateNetworks::parse(&self.voice_bot_private_networks).map_err(|error| {
+            ConfigError::Environment {
+                variable: environment::VOICE_BOT_PRIVATE_NETWORKS,
+                reason: match error {
+                    crate::error::Error::Invalid(reason) => reason,
+                    other => other.to_string(),
+                },
+            }
+        })
     }
 
     /// The deployment's own voice runtime, or `None` where it runs no bots of its own.
@@ -1775,6 +1811,62 @@ mod tests {
                 Err(error) => error.to_string(),
             };
             assert!(message.contains(variable), "{variable}={value}: {message}");
+        }
+    }
+
+    #[test]
+    fn voice_bot_private_networks_are_none_unless_named_and_a_public_one_stops_the_load() {
+        // Unset, and blank as an unset compose variable arrives: none, which is today's rule.
+        for variables in [
+            vec![],
+            vec![(environment::VOICE_BOT_PRIVATE_NETWORKS, "")],
+            vec![(environment::VOICE_BOT_PRIVATE_NETWORKS, " , ")],
+        ] {
+            let config = Config::load(None, environment(&variables)).expect("loads");
+            assert!(
+                config
+                    .voice_bot_private_networks()
+                    .expect("networks")
+                    .is_empty()
+            );
+        }
+        // Named: each one, read as the networks the check uses.
+        let config = Config::load(
+            None,
+            environment(&[(
+                environment::VOICE_BOT_PRIVATE_NETWORKS,
+                "10.20.0.0/16, fd12:3456::/32",
+            )]),
+        )
+        .expect("loads");
+        assert_eq!(
+            config
+                .voice_bot_private_networks()
+                .expect("networks")
+                .to_string(),
+            "10.20.0.0/16, fd12:3456::/32"
+        );
+        // A public range, the whole internet, link-local or a typo stops the load, naming the variable.
+        for value in [
+            "198.51.100.0/24",
+            "10.0.0.0/8,203.0.113.0/24",
+            "0.0.0.0/0",
+            "::/0",
+            "169.254.0.0/16",
+            "10.0.0.0/33",
+            "ten.zero",
+        ] {
+            let message = match Config::load(
+                None,
+                environment(&[(environment::VOICE_BOT_PRIVATE_NETWORKS, value)]),
+            ) {
+                Ok(_) => panic!("{value} was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                message.contains(environment::VOICE_BOT_PRIVATE_NETWORKS),
+                "{value}: {message}"
+            );
         }
     }
 

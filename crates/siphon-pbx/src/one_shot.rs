@@ -10,6 +10,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::migrate::{latest_version, schema_version};
 use siphon_pbx_core::operators::{self, SessionOperator};
 use siphon_pbx_core::seal::MasterKey;
+use siphon_pbx_core::voice_bots::PrivateNetworks;
 
 /// How long to keep trying to reach Postgres: ten seconds, since the server is expected to be running.
 const DATABASE_ATTEMPTS: u32 = 5;
@@ -52,6 +53,15 @@ pub fn master_key() -> Result<Option<MasterKey>, String> {
     config()?
         .master_key()
         .map_err(|error| format!("cannot read the master key: {error}"))
+}
+
+/// The private networks a voice bot may be reached on over plain `ws://`, as the server reads them, for
+/// `voice-bot apply`: none unless `SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS` (or the configuration file) names
+/// some.
+pub fn voice_bot_private_networks() -> Result<PrivateNetworks, String> {
+    config()?
+        .voice_bot_private_networks()
+        .map_err(|error| error.to_string())
 }
 
 /// The operator a change is recorded against, who must already exist.

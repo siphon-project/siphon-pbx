@@ -57,6 +57,24 @@ describe("a voice-bot endpoint", () => {
     expect(voiceBotProblems({ ...good, endpoint: "wss://bot.example.com/s" }, false)).toEqual([]);
   });
 
+  it("leaves a plain address written out to the server once the operator names private networks", () => {
+    const at = { ...good, endpoint: "ws://10.20.30.40:9001/s" };
+    // The control: with nothing named, today's refusal.
+    expect(voiceBotProblems(at, false).join(" ")).toContain("clear text");
+    expect(voiceBotProblems(at, false, false).join(" ")).toContain("clear text");
+    // Named: the address written out is the server's to check, IPv6 too.
+    expect(voiceBotProblems(at, false, true)).toEqual([]);
+    expect(voiceBotProblems({ ...good, endpoint: "ws://[fd12:3456::7]:9001/s" }, false, true)).toEqual([]);
+    // A name is still refused here, and says why.
+    const named = voiceBotProblems({ ...good, endpoint: "ws://bot.internal.example:9001/s" }, false, true);
+    expect(named.join(" ")).toContain("not a name");
+    expect(voiceBotProblems({ ...good, endpoint: "ws://localhost:9001/s" }, false, true).join(" ")).toContain(
+      "not a name",
+    );
+    // TLS is unaffected either way.
+    expect(voiceBotProblems({ ...good, endpoint: "wss://bot.example.com/s" }, false, true)).toEqual([]);
+  });
+
   it("refuses what the media engine would choke on", () => {
     const withBraces = voiceBotProblems({ ...good, endpoint: "ws://127.0.0.1:9001/{callid}" }, false);
     expect(withBraces.join(" ")).toContain("placeholder");
