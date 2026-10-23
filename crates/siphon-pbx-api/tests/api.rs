@@ -104,6 +104,9 @@ impl App {
                 .into(),
             access_rules: Arc::default(),
             geo: Arc::default(),
+            // No proxy directory: the address rules can be read and not changed. The tests that change them
+            // build a server with a stand-in for Caddy, `with_a_proxy`.
+            proxy: None,
             master_key,
             invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
             registration_token: None,
@@ -264,6 +267,23 @@ impl App {
                 databases,
                 std::time::Duration::ZERO,
             )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, with its cookie, at a server that loads the deployment's address rules into `caddy`.
+    fn with_a_proxy(&self, caddy: &StandInCaddy) -> Self {
+        let state = AppState {
+            proxy: Some(Arc::new(siphon_pbx_core::proxy_rules::Proxy {
+                directory: caddy.directory.clone(),
+                console: self.state.public_address.host().clone(),
+            })),
             ..self.state.clone()
         };
         Self {
@@ -23006,5 +23026,368 @@ async fn a_geo_rule_saved_here_counts_at_once_though_this_server_keeps_a_copy_of
             .status,
         StatusCode::OK
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── the deployment's own address rules, which the TLS proxy enforces ──────────────────────────────────────
+
+/// A stand-in for Caddy's admin API on the socket of a scratch proxy directory: it answers every load with
+/// the status it is told to, and keeps what each load posted.
+struct StandInCaddy {
+    directory: siphon_pbx_core::caddy::ProxyDirectory,
+    status: Arc<std::sync::atomic::AtomicU16>,
+    loads: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl StandInCaddy {
+    fn start(name: &str) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let path =
+            std::env::temp_dir().join(format!("pbx-api-proxy-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("scratch directory");
+        let directory = siphon_pbx_core::caddy::ProxyDirectory::new(path).expect("a plain path");
+        let listener =
+            tokio::net::UnixListener::bind(directory.admin_socket()).expect("bind the socket");
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (answering, keeping) = (status.clone(), loads.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 8192];
+                while let Ok(count) = stream.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length: usize = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                keeping.lock().unwrap().push(body.to_owned());
+                let status = answering.load(std::sync::atomic::Ordering::SeqCst);
+                let reply = if status == 200 {
+                    String::new()
+                } else {
+                    r#"{"error":"loading new config: refused by the stand-in"}"#.to_owned()
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        Self {
+            directory,
+            status,
+            loads,
+        }
+    }
+
+    fn answer(&self, status: u16) {
+        self.status
+            .store(status, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn loads(&self) -> Vec<String> {
+        self.loads.lock().unwrap().clone()
+    }
+}
+
+impl Drop for StandInCaddy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.directory.path());
+    }
+}
+
+fn address_rules(allow: &[&str], deny: &[&str], console_allow: &[&str]) -> Value {
+    json!({ "allow": allow, "deny": deny, "console_allow": console_allow })
+}
+
+const ADDRESSES: &str = "/api/v1/operator/security/addresses";
+
+#[tokio::test]
+async fn the_deployments_address_rules_are_loaded_into_the_proxy_as_they_are_saved() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("saved");
+    let mut console = operator.with_a_proxy(&caddy);
+    let operator_address = "192.0.2.10";
+
+    let before = get_from(&mut console, ADDRESSES, operator_address).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body["configured"], true);
+    assert_eq!(before.body["console_host"], "pbx.test");
+    assert_eq!(before.body["your_address"], operator_address);
+    assert_eq!(
+        before.body["rules"],
+        json!({ "allow": [], "deny": [], "console_allow": [] })
+    );
+    assert!(caddy.loads().is_empty());
+
+    let saved = json_from(
+        &mut console,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["203.0.113.0/24"], &["192.0.2.0/24"]),
+        operator_address,
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        saved.body["rules"],
+        json!({ "allow": [], "deny": ["203.0.113.0/24"], "console_allow": ["192.0.2.0/24"] })
+    );
+    // What the proxy was given: the deny everywhere, and the console's list at the operator host.
+    let loads = caddy.loads();
+    assert_eq!(loads.len(), 1);
+    assert!(
+        loads[0].contains("\t@address_denied remote_ip 203.0.113.0/24\n"),
+        "{}",
+        loads[0]
+    );
+    assert!(
+        loads[0].contains("\t\thost pbx.test\n\t\tnot remote_ip 192.0.2.0/24\n"),
+        "{}",
+        loads[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(caddy.directory.config_file()).expect("the file"),
+        loads[0]
+    );
+
+    // A network that holds every address is refused before the proxy is touched.
+    let everything = json_from(
+        &mut console,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["0.0.0.0/0"], &[]),
+        operator_address,
+    )
+    .await;
+    assert!(
+        everything.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("holds every address")),
+        "{}",
+        everything.body
+    );
+    assert_eq!(
+        everything.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        everything.body
+    );
+    assert_eq!(caddy.loads().len(), 1);
+
+    // Reloading loads the stored rules again.
+    let reloaded = json_from(
+        &mut console,
+        "POST",
+        "/api/v1/operator/security/addresses/apply",
+        json!({}),
+        operator_address,
+    )
+    .await;
+    assert_eq!(reloaded.status, StatusCode::OK, "{}", reloaded.body);
+    assert_eq!(caddy.loads().len(), 2);
+    assert_eq!(caddy.loads()[1], loads[0]);
+
+    // Cleared, the proxy is given the default render.
+    let cleared = delete_from(&mut console, ADDRESSES, operator_address).await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.body);
+    assert_eq!(
+        caddy.loads().last().map(String::as_str),
+        Some(
+            include_str!("../../../deploy/caddy/Caddyfile")
+                .replace(
+                    "unix//proxy/",
+                    &format!("unix/{}/", caddy.directory.path().display())
+                )
+                .as_str()
+        )
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn address_rules_the_proxy_refuses_are_not_kept_and_say_why() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("refused");
+    let mut console = operator.with_a_proxy(&caddy);
+    let kept = address_rules(&[], &["203.0.113.0/24"], &[]);
+    let saved = json_from(&mut console, "PUT", ADDRESSES, kept, "192.0.2.10").await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+
+    caddy.answer(400);
+    let refused = json_from(
+        &mut console,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["198.51.100.0/24"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_GATEWAY, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "proxy_refused");
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("refused by the stand-in")),
+        "{}",
+        refused.body
+    );
+    let state = get_from(&mut console, ADDRESSES, "192.0.2.10").await;
+    assert_eq!(state.body["rules"]["deny"], json!(["203.0.113.0/24"]));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn address_rules_that_would_shut_the_operator_out_of_the_console_are_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("lockout");
+    let mut console = operator.with_a_proxy(&caddy);
+    let from = "198.51.100.7";
+    let mut first_refusal = None;
+    for shutting_out in [
+        address_rules(&[], &["198.51.100.0/24"], &[]),
+        address_rules(&["192.0.2.0/24"], &[], &[]),
+        address_rules(&[], &[], &["192.0.2.10"]),
+    ] {
+        let refused = json_from(&mut console, "PUT", ADDRESSES, shutting_out.clone(), from).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::CONFLICT,
+            "{shutting_out}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"]["code"], "access_would_refuse_you");
+        first_refusal.get_or_insert(refused);
+    }
+    assert!(caddy.loads().is_empty());
+    // The positive control: the console list that names the operator's own address is taken from it.
+    let taken = json_from(
+        &mut console,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["203.0.113.0/24"], &["198.51.100.0/24"]),
+        from,
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    assert_eq!(caddy.loads().len(), 1);
+
+    // What the console's tests read, from what was answered here.
+    let refused = first_refusal.expect("a refusal");
+    let fixture = json!({ "status": taken.body, "refused": { "status": refused.status.as_u16(), "error": refused.body["error"] } });
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/addresses.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/addresses.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn without_a_proxy_the_address_rules_are_read_and_not_changed() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let state = get_from(&mut operator, ADDRESSES, "192.0.2.10").await;
+    assert_eq!(state.status, StatusCode::OK, "{}", state.body);
+    assert_eq!(state.body["configured"], false);
+    for (method, path, body) in [
+        (
+            "PUT",
+            ADDRESSES,
+            Some(address_rules(&[], &["203.0.113.0/24"], &[])),
+        ),
+        ("DELETE", ADDRESSES, None),
+        (
+            "POST",
+            "/api/v1/operator/security/addresses/apply",
+            Some(json!({})),
+        ),
+    ] {
+        let answer = match body {
+            Some(body) => json_from(&mut operator, method, path, body, "192.0.2.10").await,
+            None => delete_from(&mut operator, path, "192.0.2.10").await,
+        };
+        assert_eq!(
+            answer.status,
+            StatusCode::CONFLICT,
+            "{method} {path}: {}",
+            answer.body
+        );
+        assert_eq!(answer.body["error"]["code"], "proxy_not_configured");
+    }
+    // The positive control: the same write is taken by a server with a proxy.
+    let caddy = StandInCaddy::start("none");
+    let mut with = operator.with_a_proxy(&caddy);
+    let taken = json_from(
+        &mut with,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["203.0.113.0/24"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_cannot_read_or_change_the_deployments_address_rules() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("tenant");
+    let mut office = office.with_a_proxy(&caddy);
+    let refused = json_from(
+        &mut office,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["203.0.113.0/24"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert!(caddy.loads().is_empty());
+    // The positive control, the same path on the same server: at the console it is taken.
+    let mut console = operator.with_a_proxy(&caddy);
+    let taken = json_from(
+        &mut console,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["203.0.113.0/24"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    assert_eq!(caddy.loads().len(), 1);
     test.finish().await.expect("cleanup");
 }

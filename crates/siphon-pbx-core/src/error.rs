@@ -60,6 +60,16 @@ pub enum Error {
         "no {0} is loaded from the geo directory, so a rule that needs it would decide nothing; put the database there (it is reloaded within a minute) and try again"
     )]
     GeoDatabaseMissing(&'static str),
+    /// The TLS proxy refused the configuration rendered for a change, could not be reached, or its file could
+    /// not be written. The change was not kept, and the proxy is still on what it ran.
+    #[error("{0}")]
+    Proxy(#[from] crate::caddy::ProxyError),
+    /// A change to the proxy's address rules was asked of a siphon-pbx that has no proxy directory, so the
+    /// rules could reach no proxy.
+    #[error(
+        "this siphon-pbx has no proxy directory (SIPHON_PBX_PROXY_DIR), so the address rules could reach no proxy; they need the TLS layer, docker-compose.tls.yml"
+    )]
+    ProxyNotConfigured,
 }
 
 /// A core result.

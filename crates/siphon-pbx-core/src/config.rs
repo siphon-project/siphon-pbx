@@ -234,6 +234,13 @@ pub struct Config {
     /// and a rule is refused. Read at start and whenever a file changes.
     #[serde(default)]
     pub geoip_dir: Option<PathBuf>,
+    /// The TLS proxy's directory, the volume this process shares with Caddy (`deploy/docker-compose.tls.yml`
+    /// mounts it at `/proxy`): where the rendered Caddyfile and Caddy's admin socket are. Set, the
+    /// deployment's address rules ([`crate::proxy_rules`]) can be changed from the console and are loaded
+    /// into the proxy as they are saved. Unset, as it is by default, they can be read but not changed.
+    /// Checked at load to be a path the render can name.
+    #[serde(default)]
+    pub proxy_dir: Option<PathBuf>,
     /// siphon-pbx as an application server on an IMS core's Service Control interface (ISC). Empty, as
     /// it is by default, no call is treated as one an S-CSCF handed over, whatever headers it carries.
     #[serde(default)]
@@ -711,6 +718,7 @@ impl Default for Config {
             voice_runtime_token_file: None,
             voice_bot_private_networks: Vec::new(),
             geoip_dir: None,
+            proxy_dir: None,
             sip_notify_url: default_sip_notify_url(),
             sip_admin_url: None,
             admin_token_file: None,
@@ -791,6 +799,8 @@ pub mod environment {
     pub const VOICE_BOT_PRIVATE_NETWORKS: &str = "SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS";
     /// The directory the geo databases are read from. Blank is unset. See `Config::geoip_dir`.
     pub const GEOIP_DIR: &str = "SIPHON_PBX_GEOIP_DIR";
+    /// The TLS proxy's directory. Blank is unset. See `Config::proxy_dir`.
+    pub const PROXY_DIR: &str = "SIPHON_PBX_PROXY_DIR";
     /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
@@ -957,6 +967,12 @@ impl Config {
         {
             config.geoip_dir = Some(PathBuf::from(directory));
         }
+        if let Some(directory) = lookup(environment::PROXY_DIR)
+            .map(|directory| directory.trim().to_owned())
+            .filter(|directory| !directory.is_empty())
+        {
+            config.proxy_dir = Some(PathBuf::from(directory));
+        }
         if let Some(sources) = lookup(environment::ISC_TRUSTED_SOURCES) {
             config.isc.trusted_sources = sources
                 .split(',')
@@ -1060,6 +1076,11 @@ impl Config {
     }
 
     fn check(&self) -> Result<(), ConfigError> {
+        if let Some(directory) = &self.proxy_dir {
+            crate::caddy::ProxyDirectory::new(directory.clone()).map_err(|error| {
+                ConfigError::Invalid(format!("{}: {error}", environment::PROXY_DIR))
+            })?;
+        }
         if self.capture_retention_days == 0 {
             return Err(ConfigError::Invalid(
                 "capture_retention_days must be at least 1; capture is turned off by leaving hep_listen unset".to_owned(),
@@ -2399,6 +2420,34 @@ mod tests {
                 .geoip_dir,
             None
         );
+    }
+
+    #[test]
+    fn the_proxy_directory_comes_from_the_environment_and_must_be_one_the_render_can_name() {
+        assert_eq!(
+            Config::load(None, environment(&[(environment::PROXY_DIR, "/proxy")]))
+                .expect("load")
+                .proxy_dir,
+            Some(PathBuf::from("/proxy"))
+        );
+        assert_eq!(
+            Config::load(None, environment(&[(environment::PROXY_DIR, " ")]))
+                .expect("load")
+                .proxy_dir,
+            None
+        );
+        assert_eq!(
+            Config::load(None, environment(&[]))
+                .expect("defaults")
+                .proxy_dir,
+            None
+        );
+        for refused in ["proxy", "/proxy dir", "/proxy/../etc"] {
+            assert!(
+                Config::load(None, environment(&[(environment::PROXY_DIR, refused)])).is_err(),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]

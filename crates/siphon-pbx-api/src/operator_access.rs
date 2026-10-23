@@ -12,7 +12,7 @@
 //! issuing and revoking tokens (a token must not mint one that outlives it); entering an organisation to act
 //! as it, which is an organisation's whole configuration and its call content behind one link; the
 //! deployment's mail server, whose password a write sets; the brand; the deployment's country and network
-//! rules, which apply to every organisation at once; the System view, which lists and ends
+//! rules and address rules, which apply to every organisation at once; the System view, which lists and ends
 //! every organisation's live calls; the audit log; and the captures, which are every organisation's SIP.
 //!
 //! A token is never accepted on an organisation's own hostname at all: those routes resolve who is asking
@@ -180,6 +180,11 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/security/geo", SESSION),
     route("PUT", "/operator/security/geo", SESSION),
     route("DELETE", "/operator/security/geo", SESSION),
+    // The deployment's own address rules, which the TLS proxy enforces for every site, and reloading it.
+    route("GET", "/operator/security/addresses", SESSION),
+    route("PUT", "/operator/security/addresses", SESSION),
+    route("DELETE", "/operator/security/addresses", SESSION),
+    route("POST", "/operator/security/addresses/apply", SESSION),
     // The System view, which reads and ends every organisation's live calls.
     route("GET", "/operator/system", SESSION),
     route("GET", "/operator/system/sip", SESSION),
@@ -470,6 +475,8 @@ mod tests {
             ("GET", "/operator/captures/exchange.pcap"),
             ("GET", "/operator/audit"),
             ("PUT", "/operator/security/geo"),
+            ("PUT", "/operator/security/addresses"),
+            ("POST", "/operator/security/addresses/apply"),
         ] {
             assert_eq!(access(method, path), Access::Session, "{method} {path}");
         }

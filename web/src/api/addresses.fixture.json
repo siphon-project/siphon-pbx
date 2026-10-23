@@ -1,0 +1,23 @@
+{
+  "refused": {
+    "error": {
+      "code": "access_would_refuse_you",
+      "message": "these access rules would refuse 198.51.100.7, the address this change was made from, so nobody here could undo it: allow that address first, or make the change from an address the rules still allow"
+    },
+    "status": 409
+  },
+  "status": {
+    "configured": true,
+    "console_host": "pbx.test",
+    "rules": {
+      "allow": [],
+      "console_allow": [
+        "198.51.100.0/24"
+      ],
+      "deny": [
+        "203.0.113.0/24"
+      ]
+    },
+    "your_address": "198.51.100.7"
+  }
+}

@@ -8,6 +8,20 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator can allow and deny addresses for the whole deployment, enforced by the TLS proxy.** An
+  Addresses card in the console's Security section holds deployment-wide allow and deny lists of networks
+  (CIDR, or single addresses) and a list for the console alone. Caddy enforces them by the address that
+  connects to it: a refused address is answered `403` on every organisation's site and on the console before
+  it reaches siphon-pbx, and its SIP over TLS connection on 5061 is closed before the handshake; the console
+  list applies at the operator address only. Deny wins; an allow list admits only what it names. Saving
+  loads the rules into Caddy at once and keeps them only if Caddy took them, with Caddy's own reason when it
+  did not. Rules that would shut out the address you save them from are refused. `init-proxy` now reads the
+  stored rules, so it needs the database (the TLS layer gives it the database settings and the operator
+  address). `siphon-pbx proxy reset --as <operator>` clears the rules for an operator locked out of the
+  console, and a "Reload proxy" button loads what is stored again. `GET`, `PUT`, `DELETE
+  /operator/security/addresses` and `POST /operator/security/addresses/apply`, console sessions only.
+  `SIPHON_PBX_PROXY_DIR` (set by the TLS layer) is where siphon-pbx finds the proxy. With no rules the
+  proxy's configuration is exactly what it was. Migration 0076, expanding.
 - **The operator can allow and deny countries and networks for the whole deployment.** A new Security
   section in the console holds country (ISO 3166 alpha-2) and network (ASN) allow and deny lists, with `UNK`
   for an address the database cannot place. They apply to every organisation's web interface, the console,

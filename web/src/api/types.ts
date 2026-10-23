@@ -2063,3 +2063,21 @@ export interface GeoStatus {
   rules: GeoRules;
   ignored: GeoDimension[];
 }
+
+/** The deployment's address rules, which the TLS proxy enforces: networks in CIDR form. A deny wins, a
+ *  non-empty `allow` admits only what it names on every site and on SIP over TLS, and a non-empty
+ *  `console_allow` admits only what it names at the operator console. */
+export interface AddressRules {
+  allow: string[];
+  deny: string[];
+  console_allow: string[];
+}
+
+/** `GET /operator/security/addresses`. `configured` is whether this server has a proxy to load rules into;
+ *  `your_address` is the address the request came from as the proxy saw it, which a rule may not refuse. */
+export interface AddressStatus {
+  configured: boolean;
+  console_host: string;
+  rules: AddressRules;
+  your_address: string;
+}

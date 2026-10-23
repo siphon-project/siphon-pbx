@@ -16,6 +16,10 @@
 #   a phone registers over SIP/TLS through the proxy and is rung back down that connection
 #   siphon-sip records the phone's own address for that REGISTER, not the proxy's (PROXY protocol on the
 #     hop), and takes a header from — and exempts — the proxy's network alone
+#   the deployment's address rules: a denied address, or one outside an allow list, is answered 403 on a
+#     tenant site and on the console and closed on 5061 while the run's own address is served; the console's
+#     own list refuses at the console alone; rules that would shut the operator out are refused; init-proxy
+#     and a restarted Caddy start on the stored rules; `proxy reset` clears them
 #
 # TEAMS=1 runs all of it with docker-compose.teams.yml on top, with a throwaway SBC certificate, and then
 # asserts that the Teams listener presents that certificate to a client naming the SBC, a derived trunk,
@@ -102,6 +106,9 @@ finish() {
   local status=$?
   if [ -n "${phone_pid:-}" ]; then
     kill "$phone_pid" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${stranger_container:-}" ]; then
+    docker rm --force "$stranger_container" >/dev/null 2>&1 || true
   fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
@@ -625,6 +632,153 @@ if [ "$teams" != 1 ]; then
     fail "siphon-sip still warns that the internal TLS certificate does not carry the address it advertises"
   }
   printf 'siphon-sip raised no subjectAltName warning for the internal listener\n'
+fi
+
+# The deployment's address rules, which siphon-pbx renders into this proxy. Two addresses, both read from
+# Docker: the run's own, which reaches the proxy through a published port, so the proxy sees the network's
+# gateway (the phone's address in the step above), and a stranger, a throwaway container on the stack's own
+# network, which the proxy sees at that container's address. Every refusal below stands beside the same
+# request from the run's own address being served, in the same step; and before any rule, the stranger is
+# served too, so a refusal can only be the rules'.
+if [ "$host_network" = 1 ]; then
+  printf 'the address rules steps need the stack network to place a second address on; skipped with HOST_NETWORK=1\n'
+else
+  # status_from_here <host> <path>: the HTTP status the proxy answers this machine with.
+  status_from_here() {
+    curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$root" \
+      --resolve "$1:$https_port:127.0.0.1" "https://$1:$https_port$2" || true
+  }
+  stranger="$(docker run --detach --rm --network "$stack_network" --entrypoint sleep "$image" 600)" ||
+    fail "could not start the stranger's container"
+  stranger_container="$stranger"
+  stranger_address="$(docker inspect \
+    --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$stranger" | grep -m 1 '\.')"
+  [ -n "$stranger_address" ] && [ "$stranger_address" != "$phone_address" ] ||
+    fail "the stranger has no address of its own ($stranger_address, the run's is $phone_address)"
+  # stranger_response <host> <path>: the status line and body the proxy answers the stranger with.
+  stranger_response() {
+    docker exec "$stranger" sh -c 'printf "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" "$2" "$1" |
+      timeout 10 openssl s_client -quiet -connect "$3:443" -servername "$1" 2>/dev/null' \
+      sh "$1" "$2" "$caddy_address" | tr -d '\r' || true
+  }
+  stranger_status() { stranger_response "$@" | sed -n '1s|^HTTP/1.1 \([0-9]*\).*|\1|p'; }
+  # stranger_sip_tls <sip domain>: whether the stranger completes a TLS handshake on 5061.
+  stranger_sip_tls() {
+    docker exec "$stranger" sh -c 'echo | timeout 10 openssl s_client -connect "$2:5061" -servername "$1" >/dev/null 2>&1' \
+      sh "$1" "$caddy_address"
+  }
+  # addresses_put <json>: the operator saves the rules; prints the HTTP status, the body goes to a file.
+  addresses_put() {
+    curl --silent --output "$work/addresses.json" --write-out '%{http_code}' --cacert "$root" \
+      --cookie "$operator_cookies" --cookie-jar "$operator_cookies" --resolve "pbx.test:$https_port:127.0.0.1" \
+      --request PUT --header "x-requested-with: siphon-pbx" --header "content-type: application/json" \
+      --data "$1" "https://pbx.test:$https_port/api/v1/operator/security/addresses" || true
+  }
+  # rules <allow> <deny> <console allow>, each a space-separated list.
+  rules() {
+    jq -cn --arg allow "$1" --arg deny "$2" --arg console "$3" \
+      '{allow: ($allow | split(" ") | map(select(. != ""))), deny: ($deny | split(" ") | map(select(. != ""))),
+        console_allow: ($console | split(" ") | map(select(. != "")))}'
+  }
+  # what_caddy_runs_adapts: the file Caddy restarts on is one its own adapter takes, and holds `$1`.
+  what_caddy_runs_adapts() {
+    compose exec -T caddy caddy adapt --config /proxy/Caddyfile --adapter caddyfile --validate \
+      >"$work/adapt.log" 2>&1 || { cat "$work/adapt.log" >&2; fail "Caddy's adapter refuses the render it runs"; }
+    compose exec -T caddy cat /proxy/Caddyfile | grep -qF "$1" ||
+      fail "the file Caddy restarts on does not hold: $1"
+  }
+  # served_everywhere_from_here: the run's own address is served on the tenant site, the console and 5061.
+  served_everywhere_from_here() {
+    [ "$(status_from_here office.test /api/v1/status)" = 200 ] || fail "office.test refused the run's own address $1"
+    [ "$(status_from_here pbx.test /api/v1/status)" = 200 ] || fail "the console refused the run's own address $1"
+    sip_tls_certificate sip.office.test || fail "5061 refused the run's own address $1"
+  }
+
+  step "before any address rule, the stranger is served on a tenant site, on the console and on 5061"
+  [ "$(stranger_status office.test /api/v1/status)" = 200 ] ||
+    fail "the stranger at $stranger_address is not served on office.test before any rule: $(stranger_response office.test /api/v1/status | head -n 1)"
+  [ "$(stranger_status pbx.test /api/v1/status)" = 200 ] || fail "the stranger is not served on the console before any rule"
+  stranger_sip_tls sip.office.test || fail "the stranger completes no handshake on 5061 before any rule"
+  # The address the proxy sees for this machine is the one siphon-pbx checks a write against.
+  seen="$(operator_call GET /operator/security/addresses | jq -r '.your_address + " " + (.configured | tostring)')"
+  [ "$seen" = "$phone_address true" ] ||
+    fail "siphon-pbx reads this machine as \"$seen\", not the proxy's $phone_address with a proxy configured"
+
+  step "address rules that would shut the operator out are refused, and nothing reaches the proxy"
+  before_rules="$(compose exec -T caddy cat /proxy/Caddyfile)"
+  status="$(addresses_put "$(rules "" "$phone_address" "")")"
+  [ "$status" = 409 ] && jq -e '.error.code == "access_would_refuse_you"' "$work/addresses.json" >/dev/null ||
+    fail "denying the operator's own address answered $status: $(cat "$work/addresses.json")"
+  [ "$(compose exec -T caddy cat /proxy/Caddyfile)" = "$before_rules" ] || fail "a refused write changed the proxy's file"
+  served_everywhere_from_here "after a refused write"
+
+  step "a denied address is answered 403 on a tenant site and on the console and closed on 5061, and the run's own is served"
+  status="$(addresses_put "$(rules "" "$stranger_address" "")")"
+  [ "$status" = 200 ] || fail "denying $stranger_address answered $status: $(cat "$work/addresses.json")"
+  what_caddy_runs_adapts "@address_denied remote_ip $stranger_address/32"
+  for host in office.test pbx.test; do
+    response="$(stranger_response "$host" /api/v1/status)"
+    case "$response" in
+      "HTTP/1.1 403"*"not available from the address you are connecting from"*) ;;
+      *) fail "the denied stranger on $host was answered: $(head -n 1 <<<"$response")" ;;
+    esac
+  done
+  if stranger_sip_tls sip.office.test; then fail "the denied stranger completed a handshake on 5061"; fi
+  served_everywhere_from_here "with a deny for the stranger"
+
+  step "an allow list refuses every address it does not name, on the sites and on 5061"
+  status="$(addresses_put "$(rules "$phone_address" "" "")")"
+  [ "$status" = 200 ] || fail "allowing only $phone_address answered $status: $(cat "$work/addresses.json")"
+  what_caddy_runs_adapts "@address_not_allowed not remote_ip $phone_address/32"
+  [ "$(stranger_status office.test /api/v1/status)" = 403 ] || fail "the stranger was served on office.test past an allow list"
+  [ "$(stranger_status pbx.test /api/v1/status)" = 403 ] || fail "the stranger was served on the console past an allow list"
+  if stranger_sip_tls sip.office.test; then fail "the stranger completed a handshake on 5061 past an allow list"; fi
+  served_everywhere_from_here "inside the allow list"
+
+  step "the console's own list refuses at the console alone: the stranger keeps the tenant site and 5061"
+  status="$(addresses_put "$(rules "" "203.0.113.0/24" "$phone_address")")"
+  [ "$status" = 200 ] || fail "the console list answered $status: $(cat "$work/addresses.json")"
+  what_caddy_runs_adapts "not remote_ip $phone_address/32"
+  [ "$(stranger_status pbx.test /api/v1/status)" = 403 ] || fail "the stranger was served on the console past its own list"
+  [ "$(stranger_status office.test /api/v1/status)" = 200 ] || fail "the console's list refused the stranger on a tenant site"
+  stranger_sip_tls sip.office.test || fail "the console's list closed the stranger's SIP over TLS"
+  served_everywhere_from_here "inside the console's list"
+
+  step "init-proxy renders the stored rules, and a restarted Caddy starts on them"
+  # Run again now, it renders what the database holds: the file Caddy runs is already exactly that, which a
+  # render without the rules would not be.
+  rendered_again="$(compose run --rm --no-deps init-proxy 2>&1)" || { printf '%s\n' "$rendered_again" >&2; fail "init-proxy failed"; }
+  grep -q 'is up to date' <<<"$rendered_again" ||
+    fail "init-proxy did not render the rules the proxy runs: $rendered_again"
+  compose restart caddy >/dev/null
+  published="$(compose port caddy 443)"
+  https_port="${published##*:}"
+  published="$(compose port caddy 5061)"
+  sips_port="${published##*:}"
+  caddy_address="$(docker inspect \
+    --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$(compose ps --quiet caddy)" |
+    grep -m 1 '\.')"
+  for _ in $(seq 30); do
+    [ "$(status_from_here pbx.test /api/v1/status)" = 200 ] && break
+    sleep 1
+  done
+  served_everywhere_from_here "after a restart"
+  [ "$(stranger_status pbx.test /api/v1/status)" = 403 ] || fail "a restarted Caddy served the stranger on the console"
+
+  step "proxy reset clears the rules and opens the console again, and Reload proxy loads what is stored"
+  reset="$(compose exec -T siphon-pbx siphon-pbx proxy reset --as operator@example.com 2>&1)" ||
+    { printf '%s\n' "$reset" >&2; fail "proxy reset failed"; }
+  printf '%s\n' "$reset"
+  [ "$(stranger_status pbx.test /api/v1/status)" = 200 ] || fail "the stranger is still refused on the console after proxy reset"
+  operator_call GET /operator/security/addresses |
+    jq -e '.rules == {allow: [], deny: [], console_allow: []}' >/dev/null || fail "proxy reset left rules stored"
+  compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$deploy/caddy/Caddyfile" ||
+    fail "after proxy reset the proxy's file is not the default render"
+  operator_call POST /operator/security/addresses/apply '{}' | jq -e '.configured == true' >/dev/null ||
+    fail "Reload proxy was not taken"
+  served_everywhere_from_here "after proxy reset"
+  docker rm --force "$stranger" >/dev/null 2>&1 || true
+  stranger_container=""
 fi
 
 if [ "$teams" = 1 ]; then

@@ -141,6 +141,9 @@ pub struct AppState {
     /// site middleware decides every request to any site by, before an organisation's own rules. Shared
     /// with the call resolver and the registration check, so a change counts for all three at once.
     pub geo: Arc<siphon_pbx_core::geo::Geo>,
+    /// The TLS proxy the deployment's address rules are loaded into, when this siphon-pbx has one
+    /// (`SIPHON_PBX_PROXY_DIR`). `None`, the rules can be read but not changed: they would reach no proxy.
+    pub proxy: Option<Arc<siphon_pbx_core::proxy_rules::Proxy>>,
     /// The key authenticator apps' secrets and trunk passwords are sealed under, when one is
     /// configured. Without it no second factor is turned on, an account that has one cannot finish
     /// signing in, and a trunk password is refused rather than stored.
@@ -533,6 +536,17 @@ pub fn router(state: AppState) -> Router {
             get(routes::security::geo_status)
                 .put(routes::security::set_geo_rules)
                 .delete(routes::security::clear_geo_rules),
+        )
+        // The deployment's own address rules, which the TLS proxy enforces, and reloading the proxy.
+        .route(
+            "/operator/security/addresses",
+            get(routes::security::addresses)
+                .put(routes::security::set_addresses)
+                .delete(routes::security::clear_addresses),
+        )
+        .route(
+            "/operator/security/addresses/apply",
+            post(routes::security::reload_proxy),
         )
         .route("/operator/system", get(routes::system::operator_system))
         // The System view. Mounted per component rather than as one endpoint, so a siphon-sip that is

@@ -19,6 +19,11 @@
 #   docker compose exec siphon-pbx siphon-pbx proxy apply /proxy
 #
 # A render Caddy refuses is reported and leaves Caddy, and the file it would restart on, as they were.
+#
+# The render carries the deployment's address rules, set in the console's Security section and loaded into
+# Caddy as they are saved. An operator they shut out of the console clears them with
+#
+#   docker compose exec siphon-pbx siphon-pbx proxy reset --as operator@example.com
 
 # Every container's log is bounded. Nothing bounded them before, on a disk that also holds Postgres and
 # the capture: a `json-file` log grows without limit by default, and siphon-sip alone writes a line per
@@ -37,6 +42,11 @@ services:
   # also makes the volume's directory root's and the proxy group's (siphon-pbx-core's caddy::PROXY_GROUP)
   # with the setgid bit, which is what lets Caddy (root, without CAP_DAC_OVERRIDE) and siphon-pbx (uid
   # 10001) share the socket and the file through that one group and no one else.
+  #
+  # The render carries the deployment's address rules, so it reads them from the database: a Caddy started
+  # on a render without rules that exist would let in every address they refuse until the next change. A
+  # database whose migrations have not made the table yet has none to read; one that cannot be read at all
+  # stops this, and Caddy with it, rather than starting the proxy open.
   init-proxy:
     logging: *logging
     build:
@@ -45,8 +55,17 @@ services:
     image: siphon-pbx:local
     user: "0:0"
     command: ["init-proxy", "/proxy"]
+    environment:
+      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
+      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      # The console-only list is matched on the operator address's host.
+      SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:?set SIPHON_PBX_PUBLIC_URL to https:// and the operator address, such as https://pbx.example.com}
     volumes:
       - proxy:/proxy
+      - secrets:/secrets:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: "no"
 
   caddy:
@@ -92,8 +111,11 @@ services:
   siphon-pbx:
     environment:
       SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:?set SIPHON_PBX_PUBLIC_URL to https:// and the operator address, such as https://pbx.example.com}
-    # The proxy volume and its group, so `siphon-pbx proxy apply` can write the render and load it
-    # through Caddy's admin socket.
+      # Where the proxy's render and admin socket are, so the console's address rules are loaded into it as
+      # they are saved, and `siphon-pbx proxy reset` knows which proxy to reset.
+      SIPHON_PBX_PROXY_DIR: /proxy
+    # The proxy volume and its group, so siphon-pbx can write the render and load it through Caddy's admin
+    # socket.
     group_add: ["10001"]
     volumes:
       - proxy:/proxy

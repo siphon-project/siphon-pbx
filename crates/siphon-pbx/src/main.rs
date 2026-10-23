@@ -10,6 +10,9 @@
 //!                                            was written
 //! siphon-pbx init-proxy <dir>                write the TLS proxy's Caddyfile into <dir>
 //! siphon-pbx proxy apply <dir>               load a fresh render into the running TLS proxy
+//! siphon-pbx proxy reset --as <operator email>
+//!                                            remove the deployment's address rules and load the
+//!                                            render without them into the TLS proxy
 //! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
 //! siphon-pbx reset-password --operator <email>
 //! siphon-pbx reset-password --organisation <hostname> <email>
@@ -99,11 +102,20 @@ usage:
                                              the file, and restart it (waiting until one that has
                                              read it is running) where a reload cannot take it
   siphon-pbx init-proxy <dir>                make <dir> the TLS proxy's volume (root and the proxy
-                                             group, setgid) and write its Caddyfile there
-  siphon-pbx proxy apply <dir>               render the TLS proxy's Caddyfile, load it into the Caddy
-                                             whose admin socket is <dir>/admin.sock, and once Caddy
-                                             has taken it write it to <dir>/Caddyfile; a render Caddy
-                                             refuses changes nothing
+                                             group, setgid) and write its Caddyfile there, with the
+                                             deployment's address rules read from the database; reads
+                                             the server's configuration
+  siphon-pbx proxy apply <dir>               render the TLS proxy's Caddyfile from the stored address
+                                             rules, load it into the Caddy whose admin socket is
+                                             <dir>/admin.sock, and once Caddy has taken it write it to
+                                             <dir>/Caddyfile; a render Caddy refuses changes nothing;
+                                             reads the server's configuration
+  siphon-pbx proxy reset --as <operator email>
+                                             remove every one of the deployment's address rules, for
+                                             an operator they now shut out of the console, recorded
+                                             against that operator, and load the render without them
+                                             into the proxy in SIPHON_PBX_PROXY_DIR; reads the
+                                             server's configuration
   siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
   siphon-pbx reset-password --operator <email>
   siphon-pbx reset-password --organisation <hostname> <email>
@@ -149,6 +161,7 @@ enum Command {
     ApplyTelephony { config: PathBuf },
     InitProxy { directory: PathBuf },
     ProxyApply { directory: PathBuf },
+    ProxyReset { operator: String },
     Probe { wait: Duration, urls: Vec<String> },
     ResetPassword(reset::Account),
     BrandApply(brand::Apply),
@@ -198,6 +211,11 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         {
             Ok(Command::ProxyApply {
                 directory: PathBuf::from(directory),
+            })
+        }
+        [command, subcommand, rest @ ..] if command == "proxy" && subcommand == "reset" => {
+            Ok(Command::ProxyReset {
+                operator: proxy::parse_reset(rest)?,
             })
         }
         [command, rest @ ..] if command == "probe" => {
@@ -482,30 +500,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::InitProxy { directory } => match proxy::init(&directory) {
-            Ok(written) => {
-                let path = directory.join(siphon_pbx_core::caddy::CONFIG_FILE);
-                match written {
-                    siphon_pbx_core::caddy::Written::Created => {
-                        println!("created {}", path.display());
-                    }
-                    siphon_pbx_core::caddy::Written::Replaced => println!(
-                        "replaced {}; a running Caddy takes it on `siphon-pbx proxy apply` or when it \
-                         next starts",
-                        path.display()
-                    ),
-                    siphon_pbx_core::caddy::Written::Unchanged => {
-                        println!("{} is up to date", path.display());
-                    }
-                }
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::FAILURE
-            }
-        },
+        Command::InitProxy { directory } => print_lines(proxy::run_init(&directory)),
         Command::ProxyApply { directory } => print_lines(proxy::apply(&directory)),
+        Command::ProxyReset { operator } => print_lines(proxy::run_reset(&operator)),
         Command::Probe { wait, urls } => match probe::wait(&urls, wait) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -1063,6 +1060,24 @@ async fn serve(
         None => None,
     };
 
+    // The TLS proxy the deployment's address rules are loaded into, when this process shares its volume.
+    let proxy = match &config.proxy_dir {
+        Some(directory) => {
+            let directory = siphon_pbx_core::caddy::ProxyDirectory::new(directory.clone())
+                .map_err(|error| error.to_string())?;
+            tracing::info!(directory = %directory.path().display(), "the deployment's address rules are loaded into the TLS proxy on this directory");
+            Some(Arc::new(siphon_pbx_core::proxy_rules::Proxy {
+                directory,
+                console: public_address.host().clone(),
+            }))
+        }
+        None => {
+            tracing::info!(
+                "no proxy directory is configured, so the deployment's address rules cannot be changed here"
+            );
+            None
+        }
+    };
     let state = AppState {
         database: database.clone(),
         setup: Arc::new(setup_gate),
@@ -1083,6 +1098,7 @@ async fn serve(
         trusted_proxies: config.trusted_proxy_networks().into(),
         access_rules,
         geo,
+        proxy,
         master_key,
         invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
         registration_token,
@@ -1498,6 +1514,10 @@ mod tests {
         assert!(parse(&arguments(&["proxy", "apply"])).is_err());
         // There is nothing for a reset to clear until there are operator rules to clear.
         assert!(parse(&arguments(&["proxy", "reset", "/proxy"])).is_err());
+        assert!(matches!(
+            parse(&arguments(&["proxy", "reset", "--as", "operator@example.com"])),
+            Ok(Command::ProxyReset { operator }) if operator == "operator@example.com"
+        ));
         assert!(matches!(
             parse(&arguments(&["--version"])),
             Ok(Command::Version)

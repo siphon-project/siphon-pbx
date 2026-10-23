@@ -6,8 +6,10 @@
 //! a volume before Caddy starts, and [`apply`] (`siphon-pbx proxy apply`) loads a fresh render into the
 //! running Caddy and then writes it there too, so a restarted Caddy starts on the same configuration.
 //!
-//! **Nothing configures the render yet**, so it is the same for every deployment: the file
-//! `deploy/caddy/Caddyfile` in the repository is that render, held equal to it by a test.
+//! What a deployment configures is its address rules ([`crate::proxy_rules`]): with none, the render is the
+//! same for every deployment, and the file `deploy/caddy/Caddyfile` in the repository is that render, held
+//! equal to it by a test. Rules add matchers to the HTTPS site (a refused address is answered `403` there)
+//! and to the SIP over TLS route (a refused connection is closed before its handshake), and nothing else.
 //!
 //! Loading goes through Caddy's admin API, `POST /load` with the Caddyfile as `text/caddyfile`. The API
 //! listens on a unix socket on the same volume and on no network ([`ADMIN_SOCKET_FILE`]). Caddy adapts and
@@ -30,7 +32,10 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::hostnames::Hostname;
 use crate::https::{self, Limits, Request};
+use crate::proxy_rules::AddressRules;
+use crate::trunks::SourceNetwork;
 
 /// The rendered file, inside the proxy directory. Caddy is started with it (`--config`).
 pub const CONFIG_FILE: &str = "Caddyfile";
@@ -129,17 +134,108 @@ impl ProxyDirectory {
     }
 }
 
-/// The proxy's Caddyfile, for the proxy directory `directory`.
-pub fn render(directory: &ProxyDirectory) -> String {
+/// The proxy's Caddyfile, for the proxy directory `directory`, enforcing `rules`, with the console served at
+/// `console` (which only the console-only list is rendered against).
+pub fn render(directory: &ProxyDirectory, rules: &AddressRules, console: &Hostname) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str("{\n");
     out.push_str(CERTIFICATES);
     out.push_str(ADMIN_COMMENT);
     out.push_str(&admin_line(directory));
-    out.push_str(SIP_TLS);
+    out.push_str(SIP_TLS_OPEN);
+    out.push_str(&sip_tls_refusals(rules));
+    out.push_str(SIP_TLS_ROUTE);
     out.push_str("}\n\n");
-    out.push_str(SITE);
+    out.push_str(SITE_OPEN);
+    out.push_str(&site_refusals(rules, console));
+    out.push_str(SITE_REST);
+    out
+}
+
+/// What a refused request is answered with on the HTTPS site, after its `403`. Plain text from the proxy:
+/// a page of siphon-pbx's would have to come from siphon-pbx, which a refused address must not reach. No
+/// braces, which the Caddyfile would read as a placeholder.
+pub const REFUSED_BODY: &str =
+    "This service is not available from the address you are connecting from.";
+
+/// `networks` as matcher arguments: each in CIDR form, which is one Caddyfile token.
+fn ranges(networks: &[SourceNetwork]) -> String {
+    networks
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The matchers and the route that close a connection the deployment's rules refuse on 5061, ahead of the
+/// route that serves it. Nothing for rules that name no deployment-wide network: the console-only list is
+/// the web console's, and SIP never reaches it.
+fn sip_tls_refusals(rules: &AddressRules) -> String {
+    let mut out = String::new();
+    let mut matchers = Vec::new();
+    if !rules.deny.is_empty() {
+        out.push_str(&format!(
+            "\t\t\t@address_denied remote_ip {}\n",
+            ranges(&rules.deny)
+        ));
+        matchers.push("@address_denied");
+    }
+    if !rules.allow.is_empty() {
+        out.push_str(&format!(
+            "\t\t\t@address_not_allowed not remote_ip {}\n",
+            ranges(&rules.allow)
+        ));
+        matchers.push("@address_not_allowed");
+    }
+    if matchers.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{SIP_TLS_REFUSALS_COMMENT}{out}\t\t\troute {} {{\n\t\t\t\tclose\n\t\t\t}}\n",
+        matchers.join(" ")
+    )
+}
+
+/// The host matcher's argument for the console: a bracketed IPv6 address is matched without its brackets,
+/// since that is how Caddy compares a request's host.
+fn console_host(console: &Hostname) -> &str {
+    let host = console.as_str();
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// The matchers that answer a request the rules refuse with `403` on the HTTPS site, ahead of the proxy to
+/// siphon-pbx. Nothing for no rules, so the default render is unchanged.
+fn site_refusals(rules: &AddressRules, console: &Hostname) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let respond = |matcher: &str| format!("\trespond @{matcher} \"{REFUSED_BODY}\" 403\n");
+    let mut out = SITE_REFUSALS_COMMENT.to_owned();
+    if !rules.deny.is_empty() {
+        out.push_str(&format!(
+            "\t@address_denied remote_ip {}\n",
+            ranges(&rules.deny)
+        ));
+        out.push_str(&respond("address_denied"));
+    }
+    if !rules.allow.is_empty() {
+        out.push_str(&format!(
+            "\t@address_not_allowed not remote_ip {}\n",
+            ranges(&rules.allow)
+        ));
+        out.push_str(&respond("address_not_allowed"));
+    }
+    if !rules.console_allow.is_empty() {
+        out.push_str(&format!(
+            "\t@console_address_not_allowed {{\n\t\thost {}\n\t\tnot remote_ip {}\n\t}}\n",
+            console_host(console),
+            ranges(&rules.console_allow)
+        ));
+        out.push_str(&respond("console_address_not_allowed"));
+    }
     out
 }
 
@@ -256,14 +352,19 @@ fn reason_in(body: &[u8]) -> String {
     }
 }
 
-/// Render the proxy's configuration, load it into the running Caddy, and write it to the directory.
+/// Render the proxy's configuration for `rules`, load it into the running Caddy, and write it to the
+/// directory.
 ///
 /// Loaded first and written only once Caddy has taken it: a render Caddy refuses must not be left as the
 /// file a restarted Caddy would start on, or the refusal would become an outage at the next restart. A
 /// refusal or an unreachable Caddy is logged here with `error!` as well as returned, because the caller of
 /// this is not always a person watching a terminal.
-pub async fn apply(directory: &ProxyDirectory) -> Result<Written, ProxyError> {
-    let rendered = render(directory);
+pub async fn apply(
+    directory: &ProxyDirectory,
+    rules: &AddressRules,
+    console: &Hostname,
+) -> Result<Written, ProxyError> {
+    let rendered = render(directory, rules, console);
     let socket = directory.admin_socket();
     if let Err(error) = load(&socket, &rendered).await {
         tracing::error!(socket = %socket.display(), %error, "the TLS proxy did not take its configuration");
@@ -317,8 +418,8 @@ const ADMIN_COMMENT: &str = r#"	# The admin API, on a unix socket on the volume 
 	# restates this line: without it the API would come back up on localhost:2019.
 "#;
 
-/// The layer4 route that terminates a phone's SIP over TLS on 5061 and re-encrypts it onto siphon-sip.
-const SIP_TLS: &str = r#"	# SIP over TLS for extensions (docker-compose.tls.yml publishes 5061). The layer4 app terminates the
+/// The layer4 server on 5061, up to where the routes start: the address rules' refusals go first.
+const SIP_TLS_OPEN: &str = r#"	# SIP over TLS for extensions (docker-compose.tls.yml publishes 5061). The layer4 app terminates the
 	# phone's TLS here — a per-SNI certificate issued on demand, through the same automation and the same
 	# on_demand_tls gate above, so an organisation's SIP domain gets its certificate on first connection —
 	# and re-encrypts the decrypted SIP onto siphon-sip's own TLS listener (on the shared network, on the
@@ -350,7 +451,15 @@ const SIP_TLS: &str = r#"	# SIP over TLS for extensions (docker-compose.tls.yml 
 	# refuses a connection that arrives without one, so the two sides of this hop change together.
 	layer4 {
 		:5061 {
-			route {
+"#;
+
+/// Why a refused connection is closed where it is.
+const SIP_TLS_REFUSALS_COMMENT: &str = r#"			# The deployment's address rules (siphon-pbx renders them): a connection they refuse is closed
+			# here, before its TLS handshake, so it never reaches siphon-sip.
+"#;
+
+/// The route that terminates a phone's SIP over TLS on 5061 and re-encrypts it onto siphon-sip.
+const SIP_TLS_ROUTE: &str = r#"			route {
 				tls
 				proxy {
 					proxy_protocol v2 before_tls
@@ -364,12 +473,21 @@ const SIP_TLS: &str = r#"	# SIP over TLS for extensions (docker-compose.tls.yml 
 	}
 "#;
 
-/// The HTTPS site: every name the gate allows, proxied to siphon-pbx with its Host header unchanged.
-const SITE: &str = r#"https:// {
+/// The HTTPS site, up to where it handles a request: the address rules' refusals go first.
+const SITE_OPEN: &str = r#"https:// {
 	tls {
 		on_demand
 	}
-	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
+"#;
+
+/// Why a refused request is answered where it is.
+const SITE_REFUSALS_COMMENT: &str = r#"	# The deployment's address rules (siphon-pbx renders them), by the address that connected: a deny wins,
+	# an allow list admits only what it names, and the console's own list applies at the operator address.
+"#;
+
+/// The rest of the HTTPS site: every name the gate allows, proxied to siphon-pbx with its Host header
+/// unchanged.
+const SITE_REST: &str = r#"	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
 	reverse_proxy siphon-pbx:8080
 	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.
 	header -Server
@@ -387,6 +505,166 @@ mod tests {
         ProxyDirectory::new("/proxy").expect("the stack's directory")
     }
 
+    /// The operator address the stack's tests serve the console at.
+    fn console() -> Hostname {
+        Hostname::parse("pbx.example.com").expect("a hostname")
+    }
+
+    fn rules(allow: &[&str], deny: &[&str], console_allow: &[&str]) -> AddressRules {
+        let owned = |list: &[&str]| list.iter().map(|entry| (*entry).to_owned()).collect();
+        crate::proxy_rules::WrittenRules {
+            allow: owned(allow),
+            deny: owned(deny),
+            console_allow: owned(console_allow),
+        }
+        .parse()
+        .expect("rules")
+    }
+
+    /// The lines of `rendered` between the line `from` and the next line `to`, both exclusive.
+    fn between<'a>(rendered: &'a str, from: &str, to: &str) -> Vec<&'a str> {
+        let lines: Vec<&str> = rendered.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| *line == from)
+            .unwrap_or_else(|| panic!("no line {from:?} in {rendered}"));
+        let end = lines[start + 1..]
+            .iter()
+            .position(|line| *line == to)
+            .unwrap_or_else(|| panic!("no line {to:?} after {from:?} in {rendered}"));
+        lines[start + 1..start + 1 + end].to_vec()
+    }
+
+    /// The site's lines between its `tls` block and the proxy to siphon-pbx: where refusals go.
+    fn site_refusal_lines(rendered: &str) -> Vec<&str> {
+        let site = &rendered[rendered.find("\nhttps:// {\n").expect("the HTTPS site")..];
+        between(
+            site,
+            "\t}",
+            "\t# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.",
+        )
+        .into_iter()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect()
+    }
+
+    /// The 5061 server's lines before its serving route: where refusals go.
+    fn sip_tls_refusal_lines(rendered: &str) -> Vec<&str> {
+        between(rendered, "\t\t:5061 {", "\t\t\troute {")
+            .into_iter()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect()
+    }
+
+    #[test]
+    fn no_rules_render_no_matcher_anywhere() {
+        let rendered = render(&stack_directory(), &AddressRules::default(), &console());
+        assert!(site_refusal_lines(&rendered).is_empty(), "{rendered}");
+        assert!(sip_tls_refusal_lines(&rendered).is_empty(), "{rendered}");
+        assert!(!rendered.contains("remote_ip"), "{rendered}");
+    }
+
+    #[test]
+    fn a_deny_list_is_answered_403_on_the_site_and_closed_on_5061() {
+        let rendered = render(
+            &stack_directory(),
+            &rules(&[], &["203.0.113.0/24", "2001:db8::/32"], &[]),
+            &console(),
+        );
+        assert_eq!(
+            site_refusal_lines(&rendered),
+            vec![
+                "\t@address_denied remote_ip 2001:db8::/32 203.0.113.0/24",
+                "\trespond @address_denied \"This service is not available from the address you are connecting from.\" 403",
+            ]
+        );
+        assert_eq!(
+            sip_tls_refusal_lines(&rendered),
+            vec![
+                "\t\t\t@address_denied remote_ip 2001:db8::/32 203.0.113.0/24",
+                "\t\t\troute @address_denied {",
+                "\t\t\t\tclose",
+                "\t\t\t}",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_allow_list_refuses_everything_it_does_not_name_on_the_site_and_on_5061() {
+        let rendered = render(
+            &stack_directory(),
+            &rules(&["192.0.2.0/24"], &["198.51.100.7"], &[]),
+            &console(),
+        );
+        assert_eq!(
+            site_refusal_lines(&rendered),
+            vec![
+                "\t@address_denied remote_ip 198.51.100.7/32",
+                "\trespond @address_denied \"This service is not available from the address you are connecting from.\" 403",
+                "\t@address_not_allowed not remote_ip 192.0.2.0/24",
+                "\trespond @address_not_allowed \"This service is not available from the address you are connecting from.\" 403",
+            ]
+        );
+        assert_eq!(
+            sip_tls_refusal_lines(&rendered),
+            vec![
+                "\t\t\t@address_denied remote_ip 198.51.100.7/32",
+                "\t\t\t@address_not_allowed not remote_ip 192.0.2.0/24",
+                "\t\t\troute @address_denied @address_not_allowed {",
+                "\t\t\t\tclose",
+                "\t\t\t}",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_console_list_is_matched_on_the_operator_host_alone_and_never_on_5061() {
+        let rendered = render(
+            &stack_directory(),
+            &rules(&[], &[], &["192.0.2.10"]),
+            &console(),
+        );
+        assert_eq!(
+            site_refusal_lines(&rendered),
+            vec![
+                "\t@console_address_not_allowed {",
+                "\t\thost pbx.example.com",
+                "\t\tnot remote_ip 192.0.2.10/32",
+                "\t}",
+                "\trespond @console_address_not_allowed \"This service is not available from the address you are connecting from.\" 403",
+            ]
+        );
+        // SIP is not the console's, so the 5061 route is exactly the default's.
+        assert!(sip_tls_refusal_lines(&rendered).is_empty(), "{rendered}");
+        // And nothing but the console's matcher names the operator host.
+        assert_eq!(rendered.matches("host pbx.example.com").count(), 1);
+    }
+
+    #[test]
+    fn an_ipv6_console_is_matched_without_its_brackets() {
+        let rendered = render(
+            &stack_directory(),
+            &rules(&[], &[], &["2001:db8::1"]),
+            &Hostname::parse("[2001:db8::10]").expect("a hostname"),
+        );
+        assert!(rendered.contains("\n\t\thost 2001:db8::10\n"), "{rendered}");
+    }
+
+    #[test]
+    fn rules_change_nothing_but_the_two_places_refusals_go() {
+        // Everything outside the refusals is the default render, byte for byte: the admin option above all,
+        // which a load must always restate.
+        let default = render(&stack_directory(), &AddressRules::default(), &console());
+        let every = rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]);
+        let ruled = render(&stack_directory(), &every, &console());
+        let site = site_refusals(&every, &console());
+        let sip = sip_tls_refusals(&every);
+        assert!(!site.is_empty() && !sip.is_empty());
+        assert_eq!(ruled.matches(site.as_str()).count(), 1);
+        assert_eq!(ruled.matches(sip.as_str()).count(), 1);
+        assert_eq!(ruled.replacen(&site, "", 1).replacen(&sip, "", 1), default);
+    }
+
     /// A fresh directory of its own under the system's temporary directory. Kept short: a unix socket's
     /// path has to fit in 108 bytes.
     fn scratch(name: &str) -> ProxyDirectory {
@@ -402,12 +680,15 @@ mod tests {
         // What a deployment that configures nothing runs. If this fails, the render changed what every
         // such deployment serves, and deploy/caddy/Caddyfile has to say so too.
         let shipped = include_str!("../../../deploy/caddy/Caddyfile");
-        assert_eq!(render(&stack_directory()), shipped);
+        assert_eq!(
+            render(&stack_directory(), &AddressRules::default(), &console()),
+            shipped
+        );
     }
 
     #[test]
     fn the_admin_api_is_on_the_directorys_socket_inside_the_global_options() {
-        let rendered = render(&stack_directory());
+        let rendered = render(&stack_directory(), &AddressRules::default(), &console());
         let admin: Vec<&str> = rendered
             .lines()
             .filter(|line| line.trim_start().starts_with("admin "))
@@ -428,7 +709,7 @@ mod tests {
         // A load replaces the whole configuration, so a render naming no socket, or another directory's,
         // would move the API. The control beside it is the stack's own directory, above.
         let elsewhere = ProxyDirectory::new("/run/siphon-proxy").expect("a plain path");
-        let rendered = render(&elsewhere);
+        let rendered = render(&elsewhere, &AddressRules::default(), &console());
         assert!(
             rendered.contains("\n\tadmin unix//run/siphon-proxy/admin.sock|0660\n"),
             "{rendered}"
@@ -535,7 +816,7 @@ mod tests {
     async fn a_load_posts_the_render_to_load_as_a_caddyfile_down_the_socket() {
         let directory = scratch("load");
         let caddy = caddy_answering(&directory, 200, "");
-        let rendered = render(&directory);
+        let rendered = render(&directory, &AddressRules::default(), &console());
         assert_eq!(load(&directory.admin_socket(), &rendered).await, Ok(()));
         let seen = caddy.await.expect("the stand-in");
         let head = seen.head.to_ascii_lowercase();
@@ -562,11 +843,17 @@ mod tests {
     async fn applying_loads_first_and_then_writes_what_caddy_took() {
         let directory = scratch("apply");
         let caddy = caddy_answering(&directory, 200, "");
-        assert_eq!(apply(&directory).await, Ok(Written::Created));
+        assert_eq!(
+            apply(&directory, &AddressRules::default(), &console()).await,
+            Ok(Written::Created)
+        );
         let seen = caddy.await.expect("the stand-in");
         let written = std::fs::read_to_string(directory.config_file()).expect("the file");
         assert_eq!(written, seen.body);
-        assert_eq!(written, render(&directory));
+        assert_eq!(
+            written,
+            render(&directory, &AddressRules::default(), &console())
+        );
         let _ = std::fs::remove_dir_all(directory.path());
     }
 
@@ -579,7 +866,7 @@ mod tests {
             400,
             r#"{"error":"loading new config: adapting config using caddyfile: Caddyfile:3: unrecognized directive: nonsense"}"#,
         );
-        let answer = apply(&directory).await;
+        let answer = apply(&directory, &AddressRules::default(), &console()).await;
         assert_eq!(
             answer,
             Err(ProxyError::Refused {
@@ -617,7 +904,7 @@ mod tests {
     #[tokio::test]
     async fn no_caddy_on_the_socket_is_unreachable_and_writes_nothing() {
         let directory = scratch("absent");
-        let answer = apply(&directory).await;
+        let answer = apply(&directory, &AddressRules::default(), &console()).await;
         assert!(
             matches!(answer, Err(ProxyError::Unreachable(_))),
             "{answer:?}"

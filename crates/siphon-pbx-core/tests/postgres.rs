@@ -1721,14 +1721,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, and the operator's country and network rules. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, and the operator's address rules for the proxy. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
         ]
     );
     drop(connection);
@@ -3784,14 +3784,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio and the operator's country and network rules, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules and the operator's address rules for the proxy, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75,
+                69, 70, 71, 72, 73, 74, 75, 76,
             ]
         );
     }
@@ -28750,5 +28750,374 @@ async fn an_owner_that_keeps_beating_keeps_its_trunks_past_its_first_lease() {
             "{owners:?}"
         );
     }
+    test.finish().await.expect("cleanup");
+}
+
+// ── the deployment's address rules, in the database and in the TLS proxy ───────────────────────────────────
+
+/// A stand-in for Caddy's admin API on the socket of a scratch proxy directory: it answers every load with
+/// the status it is told to, and keeps what each load posted.
+struct StandInCaddy {
+    proxy: siphon_pbx_core::proxy_rules::Proxy,
+    status: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    loads: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl StandInCaddy {
+    /// Listening in a fresh directory named for `name`, answering `200` until told otherwise.
+    fn start(name: &str) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let path = std::env::temp_dir().join(format!("pbx-proxy-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("scratch directory");
+        let directory = siphon_pbx_core::caddy::ProxyDirectory::new(path).expect("a plain path");
+        let listener =
+            tokio::net::UnixListener::bind(directory.admin_socket()).expect("bind the socket");
+        let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let loads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (answering, keeping) = (status.clone(), loads.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 8192];
+                while let Ok(count) = stream.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length: usize = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                keeping.lock().unwrap().push(body.to_owned());
+                let status = answering.load(std::sync::atomic::Ordering::SeqCst);
+                let reply = if status == 200 {
+                    String::new()
+                } else {
+                    r#"{"error":"adapting config using caddyfile: refused by the stand-in"}"#
+                        .to_owned()
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        Self {
+            proxy: siphon_pbx_core::proxy_rules::Proxy {
+                directory,
+                console: Hostname::parse("pbx.example.com").expect("hostname"),
+            },
+            status,
+            loads,
+        }
+    }
+
+    fn answer(&self, status: u16) {
+        self.status
+            .store(status, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn loads(&self) -> Vec<String> {
+        self.loads.lock().unwrap().clone()
+    }
+
+    fn file(&self) -> Option<String> {
+        std::fs::read_to_string(self.proxy.directory.config_file()).ok()
+    }
+}
+
+impl Drop for StandInCaddy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.proxy.directory.path());
+    }
+}
+
+fn address_rules(
+    allow: &[&str],
+    deny: &[&str],
+    console_allow: &[&str],
+) -> siphon_pbx_core::proxy_rules::AddressRules {
+    let owned = |list: &[&str]| list.iter().map(|entry| (*entry).to_owned()).collect();
+    siphon_pbx_core::proxy_rules::WrittenRules {
+        allow: owned(allow),
+        deny: owned(deny),
+        console_allow: owned(console_allow),
+    }
+    .parse()
+    .expect("rules")
+}
+
+#[tokio::test]
+async fn address_rules_are_stored_only_once_the_proxy_took_their_render() {
+    use siphon_pbx_core::proxy_rules;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("taken");
+    let operator_address: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+
+    // Taken: stored, posted to the proxy with the deny rendered, and written as the file it restarts on.
+    let rules = address_rules(&[], &["203.0.113.0/24"], &[]);
+    let set = proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        rules.clone(),
+        operator_address,
+    )
+    .await
+    .expect("set");
+    assert_eq!(set, rules);
+    assert_eq!(proxy_rules::rules(database).await.expect("rules"), rules);
+    let loads = caddy.loads();
+    assert_eq!(loads.len(), 1);
+    assert!(
+        loads[0].contains("\t@address_denied remote_ip 203.0.113.0/24\n"),
+        "{}",
+        loads[0]
+    );
+    assert_eq!(caddy.file().as_deref(), Some(loads[0].as_str()));
+
+    // Refused by the proxy: nothing stored changes, the file is still the one it runs, and the error is the
+    // proxy's own reason.
+    caddy.answer(400);
+    let refused = proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        address_rules(&[], &["198.51.100.0/24"], &[]),
+        operator_address,
+    )
+    .await;
+    match refused {
+        Err(Error::Proxy(siphon_pbx_core::caddy::ProxyError::Refused { status, reason })) => {
+            assert_eq!(status, 400);
+            assert!(reason.contains("refused by the stand-in"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(proxy_rules::rules(database).await.expect("rules"), rules);
+    assert_eq!(caddy.loads().len(), 2);
+    assert_eq!(caddy.file().as_deref(), Some(loads[0].as_str()));
+
+    // Clearing goes through the proxy the same way: refused, the rules stay.
+    let cleared = proxy_rules::clear(database, Actor::Operator(&operator), &caddy.proxy).await;
+    assert!(matches!(cleared, Err(Error::Proxy(_))), "{cleared:?}");
+    assert_eq!(proxy_rules::rules(database).await.expect("rules"), rules);
+    // Taken, they are gone, and the file is the default render again.
+    caddy.answer(200);
+    proxy_rules::clear(database, Actor::Operator(&operator), &caddy.proxy)
+        .await
+        .expect("clear");
+    assert!(
+        proxy_rules::rules(database)
+            .await
+            .expect("rules")
+            .is_empty()
+    );
+    // The shipped file names the stack's directory; this one names the scratch directory's socket.
+    let default = include_str!("../../../deploy/caddy/Caddyfile").replace(
+        "unix//proxy/",
+        &format!("unix/{}/", caddy.proxy.directory.path().display()),
+    );
+    assert_eq!(caddy.file(), Some(default));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn address_rules_are_not_stored_when_no_proxy_answers() {
+    use siphon_pbx_core::proxy_rules;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("gone");
+    // The positive control: with the proxy there, the same write is taken.
+    let rules = address_rules(&["192.0.2.0/24"], &[], &[]);
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        rules.clone(),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await
+    .expect("set");
+    // Nothing listening on the socket any more.
+    std::fs::remove_file(caddy.proxy.directory.admin_socket()).expect("remove the socket");
+    let unreachable = proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        address_rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &[]),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(
+            unreachable,
+            Err(Error::Proxy(
+                siphon_pbx_core::caddy::ProxyError::Unreachable(_)
+            ))
+        ),
+        "{unreachable:?}"
+    );
+    assert_eq!(proxy_rules::rules(database).await.expect("rules"), rules);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn address_rules_that_would_refuse_the_operator_at_the_console_are_refused_before_the_proxy_is_touched()
+ {
+    use siphon_pbx_core::proxy_rules;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("lockout");
+    let from: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+    for shutting_out in [
+        address_rules(&[], &["198.51.100.0/24"], &[]),
+        address_rules(&["192.0.2.0/24"], &[], &[]),
+        // The console's own list counts too: the operator is at the console.
+        address_rules(&[], &[], &["192.0.2.10"]),
+    ] {
+        let refused = proxy_rules::set(
+            database,
+            Actor::Operator(&operator),
+            &caddy.proxy,
+            shutting_out.clone(),
+            from,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(Error::WouldRefuseTheRequester(address)) if address == from),
+            "{shutting_out:?}: {refused:?}"
+        );
+    }
+    assert!(caddy.loads().is_empty());
+    assert!(
+        proxy_rules::rules(database)
+            .await
+            .expect("rules")
+            .is_empty()
+    );
+    // The positive control: the console list that names the operator's address is taken from it.
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        address_rules(&[], &[], &["198.51.100.0/24"]),
+        from,
+    )
+    .await
+    .expect("set");
+    assert_eq!(caddy.loads().len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn removing_every_address_rule_needs_no_proxy_and_is_audited() {
+    use siphon_pbx_core::proxy_rules;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("reset");
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        address_rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await
+    .expect("set");
+    drop(caddy);
+    assert_eq!(
+        proxy_rules::remove_all(database, Actor::Operator(&operator))
+            .await
+            .expect("remove"),
+        3
+    );
+    assert!(
+        proxy_rules::rules(database)
+            .await
+            .expect("rules")
+            .is_empty()
+    );
+    let connection = database.get().await.expect("connection");
+    let actions: Vec<String> = connection
+        .query(
+            "SELECT action FROM audit_log WHERE action LIKE 'proxy-address-rules.%' ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("audit")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        actions,
+        vec!["proxy-address-rules.set", "proxy-address-rules.reset"]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_rules_a_proxy_starts_on_are_none_only_before_the_table_exists() {
+    use siphon_pbx_core::proxy_rules;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("render");
+    let rules = address_rules(&[], &["203.0.113.0/24"], &[]);
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        rules.clone(),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await
+    .expect("set");
+    // With the table there, the stored rules: a proxy started without them would let in what they refuse.
+    assert_eq!(
+        proxy_rules::rules_for_rendering(database)
+            .await
+            .expect("rules"),
+        rules
+    );
+    // On a database whose migrations have not made it yet, none can have been written.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute("DROP TABLE proxy_address_rules", &[])
+        .await
+        .expect("drop");
+    assert!(
+        proxy_rules::rules_for_rendering(database)
+            .await
+            .expect("rules")
+            .is_empty()
+    );
+    // The ordinary read still says the table is missing rather than that there are no rules.
+    assert!(matches!(
+        proxy_rules::rules(database).await,
+        Err(Error::Database(_))
+    ));
     test.finish().await.expect("cleanup");
 }

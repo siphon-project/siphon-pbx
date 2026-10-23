@@ -61,6 +61,7 @@ pub mod passkeys;
 pub mod password;
 pub mod prompts;
 pub mod provisioning;
+pub mod proxy_rules;
 pub mod queues;
 pub mod references;
 pub mod registrations;

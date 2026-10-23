@@ -4,6 +4,8 @@ import type { Flow } from "../flow/model";
 import type { Locale } from "../i18n";
 import type {
   AccessRule,
+  AddressRules,
+  AddressStatus,
   AiModel,
   AiModelSettings,
   AiProvider,
@@ -396,6 +398,15 @@ export const api = {
       geo: () => get<GeoStatus>("/operator/security/geo"),
       setGeo: (rules: GeoRules) => put<GeoStatus>("/operator/security/geo", rules),
       clearGeo: () => remove("/operator/security/geo"),
+      /** The address rules the TLS proxy enforces. Saving loads them into the proxy at once: rules the proxy
+       *  refuses are a 502 `proxy_refused` and a proxy that cannot be reached a 503 `proxy_unreachable`, and
+       *  neither keeps anything; rules that would refuse the address they are saved from are a 409
+       *  `access_would_refuse_you`, and a server without a proxy answers 409 `proxy_not_configured`. */
+      addresses: () => get<AddressStatus>("/operator/security/addresses"),
+      setAddresses: (rules: AddressRules) => put<AddressStatus>("/operator/security/addresses", rules),
+      clearAddresses: () => remove("/operator/security/addresses"),
+      /** Load the stored rules into the proxy again, after it restarted or lost its file. */
+      reloadProxy: () => post<AddressStatus>("/operator/security/addresses/apply", {}),
     },
     /** The built-in plan of each common country, which a new organisation's plan starts from. */
     diallingPlans: () => get<CountryPlan[]>("/operator/dialling-plans"),

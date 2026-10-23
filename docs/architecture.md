@@ -1776,12 +1776,37 @@ organisation from shutting out another.
   with a `warn!` every minute and a console banner: refusing everyone over a missing file would lock the
   operator out too. A write that would refuse the operator's own address is `409 access_would_refuse_you`;
   `siphon-pbx geo clear --as <operator>` is the way back from elsewhere. One copy of the rules per process,
-  five seconds, shared by the three gates. The operator's **address** rules (IP and CIDR lists, the
-  console-only list, rate limits) belong in the reverse proxy, rendered from the console.
-  They are not built yet. What they will be rendered into is: siphon-pbx renders Caddy's whole
-  configuration (`siphon_pbx_core::caddy`), `init-proxy` writes it onto the `proxy` volume before Caddy
-  starts, and `siphon-pbx proxy apply` posts a render to Caddy's `/load` and writes it to that volume once
-  Caddy has taken it. A render Caddy refuses changes nothing, in Caddy or on disk. The admin API listens on
+  five seconds, shared by the three gates.
+- **The operator's address rules are enforced by the reverse proxy**, rendered from the console
+  (`proxy_rules`, migration 0076). Three lists of networks: `deny` and `allow` for the whole deployment, and
+  `console_allow` for the operator console alone. On the HTTPS site they are `remote_ip` matchers, the
+  address that connected to Caddy, answered `respond 403` with a one-line plain body before the request
+  reaches siphon-pbx (a branded page would have to come from siphon-pbx, which a refused address must not
+  reach); the console list is matched together with `host <operator address>`, so organisations' sites are
+  not affected by it. On the 5061 layer4 route the deployment-wide lists are caddy-l4's `remote_ip` matcher
+  on a route ahead of the serving one whose only handler is `close`, so a refused phone's connection is
+  closed before its TLS handshake. Deny wins; a non-empty allow list admits only what it names; no rules
+  render nothing, which keeps the default render byte for byte. A `/0` is refused. The address siphon-pbx
+  reads for a request through Caddy (`X-Forwarded-For`, believed from Caddy alone, which writes the address
+  it accepted and ignores a client's) is the one Caddy's matchers see, so a write that would refuse the
+  operator's own address at the console is refused (`409 access_would_refuse_you`).
+  **A write is applied before it is committed:** `proxy_rules::set` writes the rows in a transaction holding
+  a lock on the table, loads the render into Caddy, writes it as the file Caddy restarts on, and only then
+  commits. A render Caddy refuses (`502 proxy_refused`) or a Caddy that cannot be reached
+  (`503 proxy_unreachable`) rolls the rows back and leaves Caddy as it was, so the database never claims a
+  rule the proxy does not enforce. That order was chosen over committing first because the proxy's answer is
+  the step most likely to fail; should the commit itself fail after Caddy took the render, Caddy is put back
+  on the stored rules. The lock serialises two writes, so Caddy ends on the one that committed last.
+  `init-proxy` reads the stored rules too, so a stack started again runs them from its first request; a
+  database without the table yet has none, and a database it cannot read stops it, and Caddy with it,
+  rather than starting the proxy open. `siphon-pbx proxy reset --as <operator>` clears them from the server
+  for an operator they shut out, and the console's "Reload proxy" loads what is stored again. **Each node's
+  write loads its own proxy only:** with several nodes, another node's Caddy keeps its rules until
+  `proxy apply` or its next start there.
+- What they are rendered into: siphon-pbx renders Caddy's whole configuration (`siphon_pbx_core::caddy`),
+  `init-proxy` writes it onto the `proxy` volume before Caddy starts, and `siphon-pbx proxy apply` posts a
+  render to Caddy's `/load` and writes it to that volume once Caddy has taken it. A render Caddy refuses
+  changes nothing, in Caddy or on disk. The admin API listens on
   a unix socket on that volume only, never on a network, and every render restates it, because a load
   replaces the whole configuration. Caddy runs as root without `CAP_DAC_OVERRIDE` and siphon-pbx as uid
   10001, so they share the socket and the file through one group (10001) that both containers are given,

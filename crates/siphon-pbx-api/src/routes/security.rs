@@ -1,16 +1,21 @@
 //! `/operator/security/geo`: the deployment's own country and network rules, and the state of the databases
-//! they place addresses by. The operator's alone, at the console, and never an operator token's: a rule
-//! applies to every organisation, every call and every phone at once.
+//! they place addresses by. `/operator/security/addresses`: the deployment's own address rules, which the TLS
+//! proxy enforces ([`siphon_pbx_core::proxy_rules`]). The operator's alone, at the console, and never an
+//! operator token's: a rule applies to every organisation, every call and every phone at once.
 //!
 //! The rules are enforced by the site middleware ([`crate::site::resolve`]) on every site, by the call
 //! resolver and by the registration check (`/internal/registration-access`). A change here forgets this
 //! process's copy at once, which all three share.
 
+use std::net::IpAddr;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use serde::Serialize;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::geo::{self, GeoRules, GeoStatus};
+use siphon_pbx_core::proxy_rules::{self, AddressRules, WrittenRules};
 
 use crate::AppState;
 use crate::client_address::ClientAddress;
@@ -55,4 +60,107 @@ pub async fn clear_geo_rules(
     state.geo.forget();
     tracing::info!(operator = %operator.operator_id, removed, "the deployment's country and network rules were cleared");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The deployment's address rules for the proxy, where the console is, and the address this request came
+/// from as the proxy saw it, which a rule may not refuse.
+#[derive(Debug, Serialize)]
+pub struct AddressStatus {
+    /// Whether this siphon-pbx can reach a proxy to apply rules to (`SIPHON_PBX_PROXY_DIR`).
+    configured: bool,
+    /// The host the console-only list applies at.
+    console_host: String,
+    rules: AddressRules,
+    your_address: IpAddr,
+}
+
+async fn address_status(state: &AppState, address: IpAddr) -> ApiResult<AddressStatus> {
+    Ok(AddressStatus {
+        configured: state.proxy.is_some(),
+        console_host: state.public_address.host().as_str().to_owned(),
+        rules: proxy_rules::rules(&state.database).await?,
+        your_address: address,
+    })
+}
+
+fn proxy(state: &AppState) -> ApiResult<&proxy_rules::Proxy> {
+    Ok(state
+        .proxy
+        .as_deref()
+        .ok_or(siphon_pbx_core::Error::ProxyNotConfigured)?)
+}
+
+/// The address rules, and whether a proxy is there to apply them to.
+pub async fn addresses(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    ClientAddress(address): ClientAddress,
+) -> ApiResult<Json<AddressStatus>> {
+    Ok(Json(address_status(&state, address).await?))
+}
+
+/// Replace the address rules, in the database and in the proxy at once. 409 `proxy_not_configured` without a
+/// proxy, 409 `access_would_refuse_you` for rules that would refuse the address this request came from at
+/// the console, and the proxy's own refusal (502 `proxy_refused`, 503 `proxy_unreachable`), in which case
+/// nothing changed.
+pub async fn set_addresses(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ClientAddress(address): ClientAddress,
+    ApiJson(written): ApiJson<WrittenRules>,
+) -> ApiResult<Json<AddressStatus>> {
+    let proxy = proxy(&state)?;
+    let rules = written.parse()?;
+    proxy_rules::set(
+        &state.database,
+        Actor::Operator(&operator),
+        proxy,
+        rules,
+        address,
+    )
+    .await?;
+    tracing::info!(operator = %operator.operator_id, "the deployment's address rules were changed and the TLS proxy took them");
+    Ok(Json(address_status(&state, address).await?))
+}
+
+/// Remove every address rule, in the database and in the proxy at once.
+pub async fn clear_addresses(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<StatusCode> {
+    let proxy = proxy(&state)?;
+    proxy_rules::clear(&state.database, Actor::Operator(&operator), proxy).await?;
+    tracing::info!(operator = %operator.operator_id, "the deployment's address rules were cleared and the TLS proxy took it");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Load the render of the stored rules into the proxy again: after the proxy was restarted from a file that
+/// went missing, or to make sure it runs what is stored. Recorded, since it is a change to what the proxy
+/// runs.
+pub async fn reload_proxy(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ClientAddress(address): ClientAddress,
+) -> ApiResult<Json<AddressStatus>> {
+    let proxy = proxy(&state)?;
+    let written = proxy_rules::reapply(&state.database, proxy).await?;
+    let subject = match written {
+        siphon_pbx_core::caddy::Written::Unchanged => "the file already held the render",
+        siphon_pbx_core::caddy::Written::Created | siphon_pbx_core::caddy::Written::Replaced => {
+            "the file now holds the render"
+        }
+    };
+    // The proxy already took it, so a failure to record it is said loudly rather than answered as a failure.
+    if let Err(error) = siphon_pbx_core::audit::record_stack_change(
+        &state.database,
+        &operator,
+        "proxy.reloaded",
+        subject,
+    )
+    .await
+    {
+        tracing::error!(%error, operator = %operator.operator_id, "the TLS proxy was reloaded and the audit log could not record it");
+    }
+    tracing::info!(operator = %operator.operator_id, "the TLS proxy was loaded with the stored address rules");
+    Ok(Json(address_status(&state, address).await?))
 }

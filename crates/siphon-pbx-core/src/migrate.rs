@@ -692,6 +692,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0075_geo_rules.sql"),
     },
+    // Expanding: a new table of the operator's address rules for the TLS proxy, which an older release
+    // neither reads nor writes, so it renders none of them. It carries 67 from the contracting migration 67.
+    Migration {
+        version: 76,
+        name: "proxy address rules",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0076_proxy_address_rules.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

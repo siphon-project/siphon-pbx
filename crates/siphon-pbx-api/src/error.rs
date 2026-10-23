@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use siphon_pbx_core::Error;
 use siphon_pbx_core::ai::copilot::CopilotError;
+use siphon_pbx_core::caddy::ProxyError;
 use siphon_pbx_core::mail::MailError;
 use siphon_pbx_core::passkeys::PasskeyRefusal;
 
@@ -223,6 +224,28 @@ impl From<Error> for ApiError {
             error @ Error::GeoDatabaseMissing(_) => Self::new(
                 StatusCode::CONFLICT,
                 "geo_database_missing",
+                error.to_string(),
+            ),
+            // The proxy's own answer, said as it gave it: the change was not kept. 502 for a proxy that
+            // answered and refused, 503 for one that did not answer, and 500 for a file that could not be
+            // written, which is this machine's fault rather than the proxy's.
+            Error::Proxy(error) => {
+                let (status, code) = match &error {
+                    ProxyError::Refused { .. } => (StatusCode::BAD_GATEWAY, "proxy_refused"),
+                    ProxyError::Unreachable(_) => {
+                        (StatusCode::SERVICE_UNAVAILABLE, "proxy_unreachable")
+                    }
+                    ProxyError::Directory(_) | ProxyError::Write(_) => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "proxy_not_written")
+                    }
+                };
+                tracing::error!(%error, "a change to the TLS proxy's address rules was not kept");
+                Self::new(status, code, error.to_string())
+            }
+            // How this siphon-pbx is set up, not who is asking.
+            error @ Error::ProxyNotConfigured => Self::new(
+                StatusCode::CONFLICT,
+                "proxy_not_configured",
                 error.to_string(),
             ),
             // How this siphon-pbx is set up, not the request: said as it is, since only whoever runs it

@@ -142,6 +142,15 @@ rather than enforced: that fails open, so a missing file never locks anybody out
 - Default: unset. Layers: `geoip`, which mounts the directory read-only at the same path and requires it.
   Read by: siphon-pbx. On change: siphon-pbx restarts (a changed file inside the directory needs nothing).
 
+### `SIPHON_PBX_PROXY_DIR`
+The TLS proxy's directory, the volume siphon-pbx shares with Caddy: where the rendered Caddyfile and Caddy's
+admin socket are. Set, the deployment's address rules in the console's Security section can be changed, and
+each change is loaded into the proxy as it is saved; `siphon-pbx proxy reset` resets the proxy there. Unset,
+the rules can be read and not changed, since no proxy would enforce them. An absolute path of letters,
+digits and `/._-` only, or siphon-pbx stops at start. init-proxy, which renders the proxy's file before
+Caddy starts, takes the directory as its argument and reads the stored rules from the database itself.
+- Default: unset; `/proxy` in `tls`. Layers: tls. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ## Capture
 
 ### `SIPHON_PBX_HEP_LISTEN`

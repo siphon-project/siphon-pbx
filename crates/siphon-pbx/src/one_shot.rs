@@ -41,7 +41,7 @@ pub async fn database_for(action: &str) -> Result<Database, String> {
 }
 
 /// The configuration the server reads (SIPHON_PBX_CONFIG and the environment).
-fn config() -> Result<Config, String> {
+pub fn config() -> Result<Config, String> {
     let config_file = std::env::var_os("SIPHON_PBX_CONFIG").map(PathBuf::from);
     Config::load(config_file.as_deref(), |name| std::env::var(name).ok())
         .map_err(|error| error.to_string())

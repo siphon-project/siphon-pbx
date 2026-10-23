@@ -1,9 +1,18 @@
 // The deployment's own security settings, at the console. One card per setting: the country and network
-// rules here, with the proxy's address rules and the wildcard certificate to join them.
+// rules, and the address rules the TLS proxy enforces, with the wildcard certificate to join them.
 
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { GeoStatus } from "../api/types";
+import type { AddressStatus, GeoStatus } from "../api/types";
+import {
+  ADDRESS_SCOPE_NOTICE,
+  addressesWouldRefuseYou,
+  describeAddresses,
+  parseNetworks,
+  proxyFailure,
+  verdictAtConsole,
+  writtenNetworks,
+} from "../addresses";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -30,6 +39,7 @@ export function SecurityPage() {
       <Topbar title="Security" />
       <div className="page stack" style={{ maxWidth: 760 }}>
         <GeoCard />
+        <AddressesCard />
       </div>
     </>
   );
@@ -250,6 +260,198 @@ function GeoCard() {
         <Confirm
           title="Clear every geo rule?"
           message="Every country and network may reach this deployment again, its calls and registrations included."
+          confirm="Clear rules"
+          onConfirm={() => void clear()}
+          onClose={() => setConfirming(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+interface AddressDraft {
+  allow: string;
+  deny: string;
+  consoleAllow: string;
+}
+
+function addressDraftOf(status: AddressStatus): AddressDraft {
+  return {
+    allow: writtenNetworks(status.rules.allow),
+    deny: writtenNetworks(status.rules.deny),
+    consoleAllow: writtenNetworks(status.rules.console_allow),
+  };
+}
+
+function AddressesCard() {
+  const [status, setStatus] = useState<AddressStatus | null>(null);
+  const [draft, setDraft] = useState<AddressDraft | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+
+  const show = useCallback((loaded: AddressStatus) => {
+    setStatus(loaded);
+    setDraft(addressDraftOf(loaded));
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      show(await api.operator.security.addresses());
+    } catch (failure) {
+      toastError(failure);
+    }
+  }, [show]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (!status || !draft) {
+    return (
+      <div className="card panel">
+        <div className="loading">Loading…</div>
+      </div>
+    );
+  }
+
+  const rules = {
+    allow: parseNetworks(draft.allow),
+    deny: parseNetworks(draft.deny),
+    console_allow: parseNetworks(draft.consoleAllow),
+  };
+  const shutsYouOut = verdictAtConsole(rules, status.your_address) === "refused";
+  const hasRules = status.rules.allow.length + status.rules.deny.length + status.rules.console_allow.length > 0;
+
+  const failed = (failure: unknown) => {
+    if ((addressesWouldRefuseYou(failure) || proxyFailure(failure)) && failure instanceof Error) setError(failure.message);
+    else toastError(failure);
+  };
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      show(await api.operator.security.setAddresses(rules));
+      toast("Address rules saved and loaded into the proxy");
+    } catch (failure) {
+      failed(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clear = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.operator.security.clearAddresses();
+      toast("Address rules cleared");
+      await load();
+    } catch (failure) {
+      failed(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reload = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      show(await api.operator.security.reloadProxy());
+      toast("The proxy was loaded with the stored rules");
+    } catch (failure) {
+      failed(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card panel stack">
+      <div className="panel-head">
+        <h2>Addresses</h2>
+      </div>
+      <p className="muted" style={{ margin: 0 }}>
+        {ADDRESS_SCOPE_NOTICE}
+      </p>
+      {!status.configured ? (
+        <div className="notice">
+          <Icon name="shield" />
+          <span>
+            Address rules are unavailable: this server has no TLS proxy to load them into (SIPHON_PBX_PROXY_DIR,
+            set by the TLS layer).
+          </span>
+        </div>
+      ) : (
+        <>
+          <div className="notice">
+            <Icon name="shield" />
+            <span>
+              {describeAddresses(status.rules)} You are connecting from{" "}
+              <span className="mono">{status.your_address}</span>.
+            </span>
+          </div>
+          <Field label="Allow only these networks" hint="Networks in CIDR form such as 192.0.2.0/24, or single addresses. Empty allows every address. Applies to every site and to SIP over TLS.">
+            <textarea
+              className="textarea mono"
+              rows={2}
+              value={draft.allow}
+              onChange={(event) => setDraft({ ...draft, allow: event.target.value })}
+              placeholder="192.0.2.0/24, 2001:db8::/32"
+              spellCheck={false}
+            />
+          </Field>
+          <Field label="Deny these networks" hint="A denied network is refused everywhere, whatever an allow list says.">
+            <textarea
+              className="textarea mono"
+              rows={2}
+              value={draft.deny}
+              onChange={(event) => setDraft({ ...draft, deny: event.target.value })}
+              spellCheck={false}
+            />
+          </Field>
+          <Field label="Console only from these networks" hint={`Applies at ${status.console_host} alone; organisations' sites and SIP are not affected. Empty allows every address the lists above do.`}>
+            <textarea
+              className="textarea mono"
+              rows={2}
+              value={draft.consoleAllow}
+              onChange={(event) => setDraft({ ...draft, consoleAllow: event.target.value })}
+              spellCheck={false}
+            />
+          </Field>
+          {shutsYouOut ? (
+            <div className="notice warn">
+              <Icon name="warning" />
+              <span>These rules would refuse {status.your_address}, the address you are connecting from, so they cannot be saved from here.</span>
+            </div>
+          ) : null}
+          {error ? (
+            <div className="notice crit">
+              <Icon name="warning" />
+              <span>{error}</span>
+            </div>
+          ) : null}
+        </>
+      )}
+      {status.configured ? (
+        <div className="panel-foot" style={{ alignItems: "center" }}>
+          <button className="btn" type="button" disabled={busy} onClick={() => void reload()} style={{ marginRight: "auto" }}>
+            Reload proxy
+          </button>
+          <button className="btn" type="button" disabled={busy || !hasRules} onClick={() => setConfirming(true)}>
+            Clear rules
+          </button>
+          <button className="btn primary" type="button" disabled={busy || shutsYouOut} onClick={() => void save()}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      ) : null}
+      {confirming ? (
+        <Confirm
+          title="Clear every address rule?"
+          message="Every address may reach this deployment and its console again, SIP over TLS included."
           confirm="Clear rules"
           onConfirm={() => void clear()}
           onClose={() => setConfirming(false)}
