@@ -38,10 +38,20 @@ export type BrandDefaultTheme = "system" | "light" | "dark";
 
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
-  | { site: "operator"; setup_required: boolean; release: string; schema_version: number; brand: StatusBrand }
+  /** `access_refused`: the deployment's own country and network rules refuse this address, and nothing else
+   *  here answers it. */
+  | {
+      site: "operator";
+      setup_required: boolean;
+      release: string;
+      schema_version: number;
+      brand: StatusBrand;
+      access_refused: boolean;
+    }
   /** `disabled`: the operator has disabled the organisation, and nothing else here answers it.
-   *  `access_refused`: the organisation's own access rules refuse this address, and nothing else here answers
-   *  it. */
+   *  `access_refused`: the organisation's own access rules, or the deployment's country and network rules,
+   *  refuse this address, and nothing else here answers it; `refused_by_deployment` says it is the
+   *  deployment's, which only the operator can change. */
   | {
       site: "organisation";
       release: string;
@@ -49,6 +59,7 @@ export type Status =
       brand: StatusBrand;
       disabled: boolean;
       access_refused: boolean;
+      refused_by_deployment: boolean;
     }
   | { site: "unknown" };
 
@@ -2007,4 +2018,48 @@ export interface NewAccessRule {
   action: RuleAction;
   network: string;
   note: string;
+}
+
+/** A country as the deployment's geo rules name it: an ISO 3166 alpha-2 code such as `NL`, or `UNK` for an
+ *  address no database can place. */
+export type GeoCountry = string;
+
+/** A network as the geo rules name it: an autonomous system number, or `UNK`. */
+export type GeoAsn = number | "UNK";
+
+/** What one dimension allows and denies. Deny wins; a non-empty allow list admits only what it names. */
+export interface GeoLists<T> {
+  allow: T[];
+  deny: T[];
+}
+
+/** The deployment's own country and network rules, the operator's and the same for every site and call. */
+export interface GeoRules {
+  countries: GeoLists<GeoCountry>;
+  asns: GeoLists<GeoAsn>;
+}
+
+/** What a loaded database's metadata says. */
+export interface GeoDatabase {
+  database_type: string;
+  /** Seconds since the Unix epoch. */
+  build_epoch: number;
+}
+
+/** One database: loaded, absent, or refused (with the one loaded before it still in use, if any). */
+export type GeoDatabaseState =
+  | ({ state: "loaded" } & GeoDatabase)
+  | { state: "absent" }
+  | { state: "refused"; reason: string; in_use: GeoDatabase | null };
+
+export type GeoDimension = "country" | "asn";
+
+/** `GET /operator/security/geo`. `configured` is whether a geo directory is set at all; `ignored` names the
+ *  dimensions whose stored rules are skipped because their database is not loaded. */
+export interface GeoStatus {
+  configured: boolean;
+  country: GeoDatabaseState;
+  asn: GeoDatabaseState;
+  rules: GeoRules;
+  ignored: GeoDimension[];
 }

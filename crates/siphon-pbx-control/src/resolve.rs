@@ -16,6 +16,7 @@ use siphon_pbx_core::access_rules::{AccessRules, Decision};
 use siphon_pbx_core::call_context::{self, BotContext, ContextSources, TrunkContext};
 use siphon_pbx_core::config::UnknownServedUser;
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::geo::{Dimension, Geo, Placement, Verdict};
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::ims_lines::{self, ImsLine, ServedIdentity};
 use siphon_pbx_core::trunk_hosts::TrunkHosts;
@@ -95,6 +96,15 @@ pub enum Resolution {
     AccessRefused {
         tenant: TenantId,
         address: Option<std::net::IpAddr>,
+    },
+    /// The call's source is at a place the deployment's own country and network rules refuse
+    /// (`siphon_pbx_core::geo`). The operator's rules, the same for every organisation, and checked before
+    /// the organisation's own. `tenant` is the organisation the call would have reached, for the log only.
+    GeoRefused {
+        tenant: TenantId,
+        address: Option<std::net::IpAddr>,
+        placement: Placement,
+        refused_by: Dimension,
     },
 }
 
@@ -751,6 +761,9 @@ pub struct DatabaseResolver {
     /// process, so a change saved through this node's console counts for calls at once rather than when
     /// the copy runs out.
     access_rules: Arc<AccessRules>,
+    /// The deployment's own country and network rules, shared with the API like `access_rules`. None by
+    /// default, so every source passes.
+    geo: Arc<Geo>,
 }
 
 impl DatabaseResolver {
@@ -770,6 +783,7 @@ impl DatabaseResolver {
                 siphon_pbx_core::instances::NodeId::default(),
             )),
             access_rules: Arc::default(),
+            geo: Arc::default(),
         }
     }
 
@@ -777,6 +791,13 @@ impl DatabaseResolver {
     /// forgets an organisation's entry in when its rules change.
     pub fn with_access_rules(mut self, access_rules: Arc<AccessRules>) -> Self {
         self.access_rules = access_rules;
+        self
+    }
+
+    /// The same resolver deciding the deployment's country and network rules through `geo`, the copy the
+    /// API forgets when the operator changes them.
+    pub fn with_geo(mut self, geo: Arc<Geo>) -> Self {
+        self.geo = geo;
         self
     }
 
@@ -1484,9 +1505,23 @@ impl FlowResolver for DatabaseResolver {
             // rule is the organisation's own choice about its own calls. With PROXY protocol on the TLS hop the
             // source is the phone's own address, not the proxy's (`listen.tls[].proxy_protocol` in
             // `siphon_pbx_core::siphon_sip`).
+            //
+            // **The deployment's own country and network rules come first**, for every call that reached an
+            // organisation, whoever's it is: they are the operator's and the same everywhere. A call that
+            // reached nothing is not judged by them, because it is refused or dropped anyway, and answering a
+            // stranger's probe 403 would undo the silence a call that reaches nothing is met with.
             let Resolution::Live { tenant, .. } = &resolution else {
                 return Ok(resolution);
             };
+            let geo = self.geo.decide(&self.database, source.address).await?;
+            if let Verdict::Refused(refused_by) = geo.verdict {
+                return Ok(Resolution::GeoRefused {
+                    tenant: tenant.clone(),
+                    address: source.address,
+                    placement: geo.placement,
+                    refused_by,
+                });
+            }
             if tenants::is_disabled(&self.database, tenant).await? {
                 return Ok(Resolution::OrganisationDisabled {
                     tenant: tenant.clone(),

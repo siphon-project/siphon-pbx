@@ -1,0 +1,35 @@
+{
+  "refused": {
+    "error": {
+      "code": "access_would_refuse_you",
+      "message": "these access rules would refuse 198.51.100.7, the address this change was made from, so nobody here could undo it: allow that address first, or make the change from an address the rules still allow"
+    },
+    "status": 409
+  },
+  "status": {
+    "asn": {
+      "build_epoch": 1792800000,
+      "database_type": "GeoLite2-ASN",
+      "state": "loaded"
+    },
+    "configured": true,
+    "country": {
+      "build_epoch": 1792800000,
+      "database_type": "GeoLite2-Country",
+      "state": "loaded"
+    },
+    "ignored": [],
+    "rules": {
+      "asns": {
+        "allow": [],
+        "deny": []
+      },
+      "countries": {
+        "allow": [
+          "NL"
+        ],
+        "deny": []
+      }
+    }
+  }
+}

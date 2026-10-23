@@ -19,6 +19,7 @@ import { ViewBanner } from "./components/ViewBanner";
 import { allowDirectory, clearDirectory, useDirectory } from "./directory";
 import { type Locale, browserLanguages, resolveLocale, setLocale, useLocale } from "./i18n";
 import { FlowEditor } from "./editor/FlowEditor";
+import { accessRefusedText } from "./geo";
 import { Console } from "./operator/Console";
 import { OperatorJoin } from "./operator/OperatorJoin";
 import { OperatorSetup } from "./operator/OperatorSetup";
@@ -54,7 +55,7 @@ type Boot =
   | { state: "unreachable"; message: string }
   | { state: "unknown-site" }
   | { state: "organisation-disabled" }
-  | { state: "access-refused" }
+  | { state: "access-refused"; byDeployment: boolean }
   | { state: "operator-setup"; code: string }
   | { state: "operator-signed-out" }
   | { state: "operator-join"; token: string }
@@ -125,7 +126,7 @@ export function App() {
           setBoot({ state: "organisation-disabled" });
           break;
         case "access-refused":
-          setBoot({ state: "access-refused" });
+          setBoot({ state: "access-refused", byDeployment: begin.byDeployment });
           break;
         case "operator-setup":
           // Read once: from here on the code stays out of the address bar and the history.
@@ -232,10 +233,7 @@ export function App() {
         <div className="center">
           <div className="card auth-card stack">
             <h1 style={{ fontSize: 18 }}>Not available from this address</h1>
-            <p className="muted" style={{ margin: 0 }}>
-              This organisation only allows certain addresses to use it, and the one you are connecting from is not
-              one of them. Ask an administrator of the organisation to allow it, or connect from an allowed network.
-            </p>
+            <p className="muted" style={{ margin: 0 }}>{accessRefusedText(boot.byDeployment)}</p>
           </div>
         </div>
       );

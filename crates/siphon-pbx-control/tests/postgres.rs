@@ -188,7 +188,8 @@ fn placed_by(resolution: &Resolution) -> Option<&str> {
         | Resolution::ContinueSession { .. }
         | Resolution::IscWithoutReturnRoute
         | Resolution::OrganisationDisabled { .. }
-        | Resolution::AccessRefused { .. } => {
+        | Resolution::AccessRefused { .. }
+        | Resolution::GeoRefused { .. } => {
             panic!("expected a live resolution, got {resolution:?}")
         }
     }
@@ -4605,6 +4606,164 @@ async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_anoth
             .expect("resolve"),
         &tenant,
         "a source nobody named, against rules of deny alone",
+    );
+    test.finish().await.expect("cleanup");
+}
+
+// ── the deployment's own country and network rules ─────────────────────────────────────────────────────
+
+/// The geo test databases, which place 192.0.2.0/24 in NL (AS64496), 198.51.100.0/24 in DE (AS64497) and
+/// 203.0.113.0/24 in RU (AS64511), and nothing else.
+fn geo_fixture() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/e2e/fixtures/geoip")
+}
+
+/// **The deployment's geo rules refuse a call from a place they do not allow, to any organisation, ahead of
+/// the organisation's own rules.** Each refusal sits beside the same number reached from an allowed place, and
+/// the rules are read from the database on every call, so neither a gate that refuses everything nor a cached
+/// answer from before the rule was written passes.
+#[tokio::test]
+async fn the_deployments_geo_rules_refuse_a_call_from_a_place_they_do_not_allow_to_every_organisation()
+ {
+    use siphon_pbx_core::geo::{self, Asn, Country, Dimension, Geo, GeoDatabases, GeoRules, Lists};
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let databases = Arc::new(GeoDatabases::new(Some(geo_fixture())));
+    assert!(databases.is_loaded(Dimension::Country) && databases.is_loaded(Dimension::Asn));
+    let resolver = resolver_for(database).with_geo(Arc::new(Geo::with_lifetime(
+        Arc::clone(&databases),
+        std::time::Duration::ZERO,
+    )));
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+        &a_plan(),
+    )
+    .await
+    .expect("organisation");
+    publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Their line",
+        Inbound {
+            numbers: vec!["+15550177".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let netherlands = "sip:192.0.2.10:5060;transport=udp";
+    let germany = "sip:198.51.100.7:5060;transport=udp";
+    let russia = "sip:203.0.113.9:5060;transport=udp";
+    let resolve = |number: &'static str, source: &'static str| {
+        resolver.resolve(number, None, arriving_from(source), None, None, now())
+    };
+
+    // No rules: every place reaches both organisations.
+    reaches(
+        &resolve("+15550100", germany).await.expect("resolve"),
+        &tenant,
+        "DE before any rule",
+    );
+
+    geo::set(
+        database,
+        Actor::Operator(&operator),
+        &databases,
+        GeoRules {
+            countries: Lists {
+                allow: vec![Country::Code("NL".to_owned())],
+                deny: Vec::new(),
+            },
+            asns: Lists::default(),
+        },
+        "192.0.2.1".parse().expect("address"),
+    )
+    .await
+    .expect("rules");
+
+    for (number, whose) in [("+15550100", &tenant), ("+15550177", &other)] {
+        let refused = resolve(number, germany).await.expect("resolve");
+        assert!(
+            matches!(
+                &refused,
+                Resolution::GeoRefused { tenant: reached, address: Some(address), placement, refused_by: Dimension::Country }
+                    if reached == whose
+                        && address.to_string() == "198.51.100.7"
+                        && placement.country == Some(Country::Code("DE".to_owned()))
+                        && placement.asn == Some(Asn::Number(64497))
+            ),
+            "{number} from DE: {refused:?}"
+        );
+        // The positive control: the same number from the allowed country is reached.
+        reaches(
+            &resolve(number, netherlands).await.expect("resolve"),
+            whose,
+            "NL under an NL allow list",
+        );
+    }
+
+    // A denied network beside an allowed one, and UNK named explicitly.
+    geo::set(
+        database,
+        Actor::Operator(&operator),
+        &databases,
+        GeoRules {
+            countries: Lists::default(),
+            asns: Lists {
+                allow: Vec::new(),
+                deny: vec![Asn::Number(64511), Asn::Unknown],
+            },
+        },
+        "192.0.2.1".parse().expect("address"),
+    )
+    .await
+    .expect("rules");
+    assert!(matches!(
+        resolve("+15550100", russia).await.expect("resolve"),
+        Resolution::GeoRefused {
+            refused_by: Dimension::Asn,
+            ..
+        }
+    ));
+    assert!(matches!(
+        resolve("+15550100", "sip:127.0.0.1:5060;transport=udp")
+            .await
+            .expect("resolve"),
+        Resolution::GeoRefused {
+            refused_by: Dimension::Asn,
+            ..
+        }
+    ));
+    reaches(
+        &resolve("+15550100", germany).await.expect("resolve"),
+        &tenant,
+        "AS64497 beside a denied AS64511",
+    );
+
+    // Cleared, everyone reaches it again.
+    geo::clear(database, Actor::Operator(&operator))
+        .await
+        .expect("clear");
+    reaches(
+        &resolve("+15550100", russia).await.expect("resolve"),
+        &tenant,
+        "RU once the rules are cleared",
     );
     test.finish().await.expect("cleanup");
 }

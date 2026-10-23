@@ -23,6 +23,7 @@ hyper-util.workspace = true
 jiff.workspace = true
 idna_adapter.workspace = true
 lettre.workspace = true
+maxminddb.workspace = true
 md-5.workspace = true
 ring.workspace = true
 serde.workspace = true

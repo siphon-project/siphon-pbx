@@ -355,7 +355,7 @@ class RegistrationAccess(unittest.IsolatedAsyncioTestCase):
         message.fix_nated_register.assert_not_called()
         self.assertIn(
             "REGISTER 201@office.test tenant=office.test from 192.0.2.20:5061/tls refused by the "
-            "organisation's access rules",
+            "access rules",
             self.logged("warn"),
         )
 

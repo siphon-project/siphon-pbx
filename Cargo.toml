@@ -40,6 +40,10 @@ members = [
 # `serialize`: no figment, garde, validator or miette integration.
 # serde_path_to_error names the key a YAML error is about (`database.pool_size`); it is already compiled
 # in through axum's `json` feature, so it adds no new code.
+# maxminddb is approved for the operator's country and ASN rules (2026-10-23): it reads the MaxMind databases
+# an operator mounts under their own licence. Default features only: no `mmap` (the file is read into memory)
+# and no `unsafe-str-decode`. It adds itself and ipnetwork. Every database is `verify()`ed before it is used,
+# which is the agreed answer to the reader indexing into the file unchecked.
 # axum's `matched-path` feature depends on nothing: it records which route a request matched, which is how
 # an operator token's scope is looked up by the router's own decision rather than by a second path matcher.
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "tracing"] }
@@ -49,6 +53,7 @@ hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"
 jiff = { version = "0.2.35", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 idna_adapter = "=1.1.0"
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+maxminddb = "=0.32.0"
 md-5 = "0.11.0"
 mime_guess = "2.0.5"
 ring = "0.17.14"

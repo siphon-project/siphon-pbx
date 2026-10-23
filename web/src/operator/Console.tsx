@@ -1,6 +1,6 @@
 // The operator console, at the operator address: the organisations on this siphon-pbx, every call
 // captured, the operators who run it and the tokens programs act as them with, the mail server it sends through, the voice bot it provides every
-// organisation, its brand, and the system itself.
+// organisation, its brand, its security settings, and the system itself.
 
 import { type ReactNode, useEffect } from "react";
 import { api } from "../api/client";
@@ -15,6 +15,7 @@ import { Captures } from "./Captures";
 import { MailPage } from "./Mail";
 import { Operators } from "./Operators";
 import { OrganisationPage } from "./Organisation";
+import { SecurityPage } from "./Security";
 import { Organisations } from "./Organisations";
 import { SystemPage } from "./System";
 import { OperatorTokens } from "./Tokens";
@@ -28,6 +29,7 @@ const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/mail", label: "Mail", icon: "mail" },
   { to: "/voice-bot", label: "Voice bot", icon: "bot" },
   { to: "/branding", label: "Branding", icon: "palette" },
+  { to: "/security", label: "Security", icon: "lock" },
   { to: "/system", label: "System", icon: "server" },
 ];
 
@@ -60,6 +62,7 @@ export function Console({
   else if (path.startsWith("/mail")) page = <MailPage />;
   else if (path.startsWith("/voice-bot")) page = <VoiceBotPage />;
   else if (path.startsWith("/branding")) page = <BrandingPage release={release} />;
+  else if (path.startsWith("/security")) page = <SecurityPage />;
   else if (path.startsWith("/system")) page = <SystemPage />;
   else page = <Organisations />;
 

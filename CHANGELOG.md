@@ -8,6 +8,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator can allow and deny countries and networks for the whole deployment.** A new Security
+  section in the console holds country (ISO 3166 alpha-2) and network (ASN) allow and deny lists, with `UNK`
+  for an address the database cannot place. They apply to every organisation's web interface, the console,
+  every call that reaches an organisation (`403 Forbidden`, counted as `geo_refused`) and every phone
+  registration, ahead of an organisation's own rules. Deny wins; an allow list admits only what it names. The
+  databases are GeoLite2 (or GeoIP2) Country and ASN files you download under your own MaxMind licence and
+  mount with the new `docker-compose.geoip.yml` layer (`SIPHON_PBX_GEOIP_DIR`); siphon-pbx never downloads
+  them, verifies each on load and reloads a file when it changes, keeping the old one when a new one is
+  refused. Without them geo is unavailable and a rule is refused. **A rule whose database disappears is
+  ignored**, with a warning and a console banner, so a missing file never locks anyone out. Saving rules that
+  would refuse your own address is refused; `siphon-pbx geo clear --as <operator>` clears them from the
+  server. `GET`, `PUT` and `DELETE /operator/security/geo`, console sessions only. Adds the `maxminddb` crate
+  (and `ipnetwork`). Migration 0075, expanding.
 - **siphon-pbx renders the TLS proxy's configuration and loads it into the running Caddy.** Caddy no longer
   runs a file from the repository: a new one-shot, `init-proxy`, renders the Caddyfile onto a `proxy` volume
   before Caddy starts, and `docker compose exec siphon-pbx siphon-pbx proxy apply /proxy` loads a fresh render

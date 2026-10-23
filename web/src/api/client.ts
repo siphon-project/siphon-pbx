@@ -41,6 +41,8 @@ import type {
   FlowRecord,
   FlowSummary,
   FlowVersion,
+  GeoRules,
+  GeoStatus,
   ImsLine,
   ImsLineRegistrations,
   Invitation,
@@ -386,6 +388,15 @@ export const api = {
       put<null>("/operator/session/password", { current_password: currentPassword, new_password: newPassword }),
     /** Choose the language the signed-in operator sees, or null to clear the choice. */
     setLocale: (locale: Locale | null) => put<LocaleChoice>("/operator/session/locale", { locale }),
+    /** The deployment's own security settings. */
+    security: {
+      /** The country and network rules, and the databases they place addresses by. A rule whose database is
+       *  not loaded is a 409 `geo_database_missing`; rules that would refuse the address they are saved from
+       *  are a 409 `access_would_refuse_you`. */
+      geo: () => get<GeoStatus>("/operator/security/geo"),
+      setGeo: (rules: GeoRules) => put<GeoStatus>("/operator/security/geo", rules),
+      clearGeo: () => remove("/operator/security/geo"),
+    },
     /** The built-in plan of each common country, which a new organisation's plan starts from. */
     diallingPlans: () => get<CountryPlan[]>("/operator/dialling-plans"),
     organisations: {

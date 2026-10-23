@@ -71,8 +71,8 @@ REGISTRATION_TOKEN = _read_token()
 SIPHON_PBX_REACHABLE = http is not None and REGISTRATION_TOKEN is not None
 if not SIPHON_PBX_REACHABLE:
     log.info(
-        "siphon-pbx cannot be reached from here (no http extension or no registration token), so no "
-        "organisation's access rules are applied to a REGISTER"
+        "siphon-pbx cannot be reached from here (no http extension or no registration token), so neither "
+        "the deployment's geo rules nor an organisation's access rules are applied to a REGISTER"
     )
 
 
@@ -152,13 +152,16 @@ async def _third_party_register(request, source):
         request.reply(500, "Server Internal Error")
 
 
-# Whether the organisation a REGISTER's realm names takes registrations from the address it came from: its
-# own access rules, which siphon-pbx holds.
+# Whether a REGISTER may come from the address it came from: the deployment's own country and network rules,
+# then the realm's organisation's own access rules, both of which siphon-pbx holds.
 REGISTRATION_ACCESS_PATH = "/internal/registration-access"
 
 
 async def _source_allowed(request, aor, realm, source):
-    """Whether the realm's organisation lets a phone register from this REGISTER's source address.
+    """Whether the deployment and the realm's organisation let a phone register from this REGISTER's source.
+
+    siphon-pbx decides the deployment's own country and network rules first, whatever the realm, then the
+    realm's organisation's own access rules; either answers `403`.
 
     Asked only once the digest has passed, so a stranger's unauthenticated REGISTER costs siphon-pbx
     nothing, and the realm is then one whose credential the phone holds: only that organisation's rules are
@@ -181,7 +184,7 @@ async def _source_allowed(request, aor, realm, source):
     if status == 403:
         return False
     log.warn(
-        f"REGISTER {aor} tenant={realm} from {source}: the organisation's access rules could not be "
+        f"REGISTER {aor} tenant={realm} from {source}: the access rules could not be "
         f"checked (siphon-pbx said {status}); registering it anyway"
     )
     return True
@@ -228,7 +231,8 @@ async def register(request):
     # held is not torn down by a new rule: it lapses at its expiry, because its refresh is refused here.
     if not await _source_allowed(request, aor, realm, source):
         log.warn(
-            f"REGISTER {aor} tenant={realm} from {source} refused by the organisation's access rules"
+            f"REGISTER {aor} tenant={realm} from {source} refused by the access rules "
+            f"(the deployment's country and network rules or the organisation's own; siphon-pbx's log says which)"
         )
         request.reply(403, "Forbidden")
         return

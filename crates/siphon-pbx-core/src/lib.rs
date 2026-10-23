@@ -36,6 +36,7 @@ pub mod error;
 pub mod extensions;
 pub mod feature_codes;
 pub mod flows;
+pub mod geo;
 pub mod hostnames;
 pub mod https;
 pub mod ims_lines;

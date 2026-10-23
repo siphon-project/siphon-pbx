@@ -33,6 +33,7 @@
 
 mod brand;
 mod capture;
+mod geo;
 mod log_ring;
 mod one_shot;
 mod operator_token;
@@ -127,6 +128,10 @@ usage:
                                              voice-bot:write), and write it to <file>, made new with
                                              mode 0600; an existing file is refused, and the token is
                                              never printed; reads the server's configuration
+  siphon-pbx geo clear --as <operator email>
+                                             remove every one of the deployment's country and network
+                                             rules, for an operator they now refuse, recorded against
+                                             that operator; reads the server's configuration
   siphon-pbx --version
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
@@ -149,6 +154,7 @@ enum Command {
     BrandApply(brand::Apply),
     VoiceBotApply(voice_bot::Apply),
     OperatorTokenIssue(operator_token::Issue),
+    GeoClear { operator: String },
     Version,
     Help,
 }
@@ -237,6 +243,11 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         }
         [command, subcommand, rest @ ..] if command == "voice-bot" && subcommand == "apply" => {
             Ok(Command::VoiceBotApply(voice_bot::parse_apply(rest)?))
+        }
+        [command, subcommand, rest @ ..] if command == "geo" && subcommand == "clear" => {
+            Ok(Command::GeoClear {
+                operator: geo::parse_clear(rest)?,
+            })
         }
         [command, subcommand, rest @ ..]
             if command == "operator-token" && subcommand == "issue" =>
@@ -527,6 +538,7 @@ fn main() -> ExitCode {
         Command::BrandApply(apply) => print_lines(brand::run(&apply)),
         Command::VoiceBotApply(apply) => print_lines(voice_bot::run(&apply)),
         Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
+        Command::GeoClear { operator } => print_lines(geo::run_clear(&operator)),
         Command::Serve { config } => {
             // The ring the operator console's System view reads this process's own log from. Installed
             // BESIDE the formatting layer, never instead of it, so `docker logs` is unchanged: the whole
@@ -828,6 +840,26 @@ async fn serve(
     // organisation's entry when its rules change, and the call resolver reads the same copy, so a rule saved
     // on this node refuses the next call as well as the next request.
     let access_rules: Arc<siphon_pbx_core::access_rules::AccessRules> = Arc::default();
+    // The deployment's own country and network rules, one copy for the whole process for the same reason,
+    // with the databases they place addresses by: loaded now, and read again whenever a file changes.
+    let geo_databases = Arc::new(
+        tokio::task::spawn_blocking({
+            let directory = config.geoip_dir.clone();
+            move || siphon_pbx_core::geo::GeoDatabases::new(directory)
+        })
+        .await
+        .map_err(|error| format!("loading the geo databases panicked: {error}"))?,
+    );
+    match &config.geoip_dir {
+        Some(directory) => {
+            tracing::info!(directory = %directory.display(), databases = ?geo_databases, "geo databases are read from this directory")
+        }
+        None => tracing::info!(
+            "no geo directory is configured, so the deployment's country and network rules are unavailable"
+        ),
+    }
+    geo_databases.spawn_reloading(siphon_pbx_core::geo::RELOAD_INTERVAL);
+    let geo = Arc::new(siphon_pbx_core::geo::Geo::new(geo_databases));
     let supervising = match control {
         Some(settings) => {
             tracing::info!(url = %settings.url, app = %settings.app, "taking calls from siphon-sip's control plane");
@@ -873,6 +905,7 @@ async fn serve(
                         &config.teams,
                     ))
                     .with_access_rules(Arc::clone(&access_rules))
+                    .with_geo(Arc::clone(&geo))
                     // This node among the others on its database. The hop key is derived from the
                     // master key every node of one deployment shares, so there is no second secret to keep
                     // in step; without one no hop is sent or accepted.
@@ -1049,6 +1082,7 @@ async fn serve(
         sign_in_throttle: Arc::default(),
         trusted_proxies: config.trusted_proxy_networks().into(),
         access_rules,
+        geo,
         master_key,
         invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
         registration_token,

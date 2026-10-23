@@ -228,6 +228,12 @@ pub struct Config {
     /// inside a private range and is checked at load; see [`crate::voice_bots::PrivateNetworks`].
     #[serde(default)]
     pub voice_bot_private_networks: Vec<String>,
+    /// A directory that may hold `GeoLite2-Country.mmdb` and `GeoLite2-ASN.mmdb`, the operator's own
+    /// downloads under their MaxMind licence, which the deployment's country and network rules place
+    /// addresses with ([`crate::geo`]). Unset, as it is by default, geo is unavailable: the console says so
+    /// and a rule is refused. Read at start and whenever a file changes.
+    #[serde(default)]
+    pub geoip_dir: Option<PathBuf>,
     /// siphon-pbx as an application server on an IMS core's Service Control interface (ISC). Empty, as
     /// it is by default, no call is treated as one an S-CSCF handed over, whatever headers it carries.
     #[serde(default)]
@@ -704,6 +710,7 @@ impl Default for Config {
             voice_runtime_url: None,
             voice_runtime_token_file: None,
             voice_bot_private_networks: Vec::new(),
+            geoip_dir: None,
             sip_notify_url: default_sip_notify_url(),
             sip_admin_url: None,
             admin_token_file: None,
@@ -782,6 +789,8 @@ pub mod environment {
     /// Comma-separated private networks a voice bot may be reached on over plain `ws://`. See
     /// `crate::voice_bots::PrivateNetworks`.
     pub const VOICE_BOT_PRIVATE_NETWORKS: &str = "SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS";
+    /// The directory the geo databases are read from. Blank is unset. See `Config::geoip_dir`.
+    pub const GEOIP_DIR: &str = "SIPHON_PBX_GEOIP_DIR";
     /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
@@ -941,6 +950,12 @@ impl Config {
             .and_then(listed)
         {
             config.voice_bot_private_networks = networks;
+        }
+        if let Some(directory) = lookup(environment::GEOIP_DIR)
+            .map(|directory| directory.trim().to_owned())
+            .filter(|directory| !directory.is_empty())
+        {
+            config.geoip_dir = Some(PathBuf::from(directory));
         }
         if let Some(sources) = lookup(environment::ISC_TRUSTED_SOURCES) {
             config.isc.trusted_sources = sources
@@ -2359,6 +2374,31 @@ mod tests {
         assert_eq!(unset.master_key_file, None);
         assert!(matches!(unset.master_key(), Ok(None)));
         std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_geo_directory_comes_from_the_environment_and_blank_is_unset() {
+        assert_eq!(
+            Config::load(None, environment(&[(environment::GEOIP_DIR, "/geoip")]))
+                .expect("load")
+                .geoip_dir,
+            Some(PathBuf::from("/geoip"))
+        );
+        for blank in ["", "  "] {
+            assert_eq!(
+                Config::load(None, environment(&[(environment::GEOIP_DIR, blank)]))
+                    .expect("load")
+                    .geoip_dir,
+                None,
+                "{blank:?}"
+            );
+        }
+        assert_eq!(
+            Config::load(None, environment(&[]))
+                .expect("defaults")
+                .geoip_dir,
+            None
+        );
     }
 
     #[test]

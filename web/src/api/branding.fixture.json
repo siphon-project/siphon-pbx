@@ -40,6 +40,7 @@
     "support_url": "mailto:help@example.com"
   },
   "operator_status": {
+    "access_refused": false,
     "brand": {
       "accent": "#0f766e",
       "accent_dark": "#5eead4",
@@ -80,6 +81,7 @@
       "support_url": "mailto:help@example.com"
     },
     "disabled": false,
+    "refused_by_deployment": false,
     "release": "test",
     "schema_version": 1,
     "site": "organisation"

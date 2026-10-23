@@ -684,6 +684,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0074_voice_bot_media.sql"),
     },
+    // Expanding: a new table of the operator's country and network rules, which an older release neither reads
+    // nor writes, so it enforces none of them. It carries 67 from the contracting migration 67.
+    Migration {
+        version: 75,
+        name: "geo rules",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0075_geo_rules.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -11,7 +11,8 @@
 //! What stays [`Access::Session`] on purpose: an operator's own account and sessions; the other operators;
 //! issuing and revoking tokens (a token must not mint one that outlives it); entering an organisation to act
 //! as it, which is an organisation's whole configuration and its call content behind one link; the
-//! deployment's mail server, whose password a write sets; the brand; the System view, which lists and ends
+//! deployment's mail server, whose password a write sets; the brand; the deployment's country and network
+//! rules, which apply to every organisation at once; the System view, which lists and ends
 //! every organisation's live calls; the audit log; and the captures, which are every organisation's SIP.
 //!
 //! A token is never accepted on an organisation's own hostname at all: those routes resolve who is asking
@@ -175,6 +176,10 @@ pub const ROUTES: &[Route] = &[
     route("DELETE", "/operator/branding/mark", SESSION),
     route("PUT", "/operator/branding/assets/{kind}", SESSION),
     route("DELETE", "/operator/branding/assets/{kind}", SESSION),
+    // The deployment's own country and network rules, which apply to every organisation at once.
+    route("GET", "/operator/security/geo", SESSION),
+    route("PUT", "/operator/security/geo", SESSION),
+    route("DELETE", "/operator/security/geo", SESSION),
     // The System view, which reads and ends every organisation's live calls.
     route("GET", "/operator/system", SESSION),
     route("GET", "/operator/system/sip", SESSION),
@@ -464,6 +469,7 @@ mod tests {
             ("POST", "/operator/system/calls/hangup"),
             ("GET", "/operator/captures/exchange.pcap"),
             ("GET", "/operator/audit"),
+            ("PUT", "/operator/security/geo"),
         ] {
             assert_eq!(access(method, path), Access::Session, "{method} {path}");
         }

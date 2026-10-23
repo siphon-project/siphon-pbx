@@ -54,6 +54,12 @@ pub enum Error {
         "these access rules would refuse {0}, the address this change was made from, so nobody here could undo it: allow that address first, or make the change from an address the rules still allow"
     )]
     WouldRefuseTheRequester(std::net::IpAddr),
+    /// A geo rule was written for a dimension whose database (the file named) is not loaded, so it could not
+    /// decide anything.
+    #[error(
+        "no {0} is loaded from the geo directory, so a rule that needs it would decide nothing; put the database there (it is reloaded within a minute) and try again"
+    )]
+    GeoDatabaseMissing(&'static str),
 }
 
 /// A core result.

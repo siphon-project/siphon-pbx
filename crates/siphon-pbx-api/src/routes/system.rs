@@ -44,6 +44,9 @@ pub enum Status {
         release: &'static str,
         schema_version: i32,
         brand: PublicBrand,
+        /// The deployment's own country and network rules refuse the address this request came from:
+        /// every other request from it is refused, and the page says so.
+        access_refused: bool,
     },
     /// An organisation's hostname. Whether the organisation has an administrator yet is not said:
     /// the invite link is what sets it up.
@@ -54,9 +57,12 @@ pub enum Status {
         /// The operator has disabled the organisation: every other request here is refused, and the page
         /// says so instead of offering a sign-in that cannot succeed.
         disabled: bool,
-        /// The organisation's own access rules refuse the address this request came from: every other
-        /// request from it is refused, and the page says so.
+        /// The organisation's own access rules, or the deployment's country and network rules, refuse the
+        /// address this request came from: every other request from it is refused, and the page says so.
         access_refused: bool,
+        /// It is the deployment's rules that refuse it, which only the operator can change, rather than the
+        /// organisation's.
+        refused_by_deployment: bool,
     },
     /// A host siphon-pbx does not serve is told nothing more, not even whose deployment it is: it gets
     /// no brand.
@@ -75,6 +81,7 @@ pub async fn status(
             release: state.release,
             schema_version: latest_version(),
             brand: branding::get(&state.database).await?.public(),
+            access_refused: refused.is_some(),
         },
         Site::Tenant(tenant) => Status::Organisation {
             release: state.release,
@@ -82,6 +89,9 @@ pub async fn status(
             brand: branding::get(&state.database).await?.public(),
             disabled: siphon_pbx_core::tenants::is_disabled(&state.database, &tenant).await?,
             access_refused: refused.is_some(),
+            refused_by_deployment: refused
+                .as_ref()
+                .is_some_and(|refused| refused.by_deployment),
         },
         Site::Unknown => Status::Unknown,
     }))

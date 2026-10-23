@@ -1758,7 +1758,26 @@ organisation uses:
 Which addresses may reach the deployment is decided in two places, and the split is what keeps one
 organisation from shutting out another.
 
-- **The operator's rules apply to every site** and belong in the reverse proxy, rendered from the console.
+- **The operator's country and network rules apply to every site, every call and every registration**, and
+  are decided inside siphon-pbx (`geo`, migration 0075), not in the proxy. They come first in each of the
+  three gates below: `site::resolve` for every site, the console included; `DatabaseResolver::resolve` for a
+  call that reached an organisation; and `/internal/registration-access`, before the realm is looked at, so a
+  phone at a refused place registers to no organisation. Deny wins; a non-empty allow list admits only what
+  it names; an address the database cannot place is `UNK`, which a list names explicitly. Each dimension
+  (country, ASN) is decided on its own and both must allow. A refused request is `403 access_refused` with a
+  message naming the operator rather than the organisation; a refused call is `403 Forbidden`, logged at
+  `info` with the address, its country, its ASN and the Call-ID, and counted as
+  `siphon_pbx_calls_ended_total{outcome="geo_refused"}`. A call that reached nothing is not judged by them:
+  it is refused or dropped anyway, and a 403 to a stranger's probe would undo the silence it is met with.
+  The databases are the operator's own downloads under their MaxMind licence (`SIPHON_PBX_GEOIP_DIR`,
+  layer `docker-compose.geoip.yml`), read by the `maxminddb` crate, `verify()`ed on every load, and reloaded
+  when a file changes; a refused file keeps the previous database. A rule needs its database at write time
+  (`409 geo_database_missing`), and **a rule whose database disappears later is ignored, which fails open**,
+  with a `warn!` every minute and a console banner: refusing everyone over a missing file would lock the
+  operator out too. A write that would refuse the operator's own address is `409 access_would_refuse_you`;
+  `siphon-pbx geo clear --as <operator>` is the way back from elsewhere. One copy of the rules per process,
+  five seconds, shared by the three gates. The operator's **address** rules (IP and CIDR lists, the
+  console-only list, rate limits) belong in the reverse proxy, rendered from the console.
   They are not built yet. What they will be rendered into is: siphon-pbx renders Caddy's whole
   configuration (`siphon_pbx_core::caddy`), `init-proxy` writes it onto the `proxy` volume before Caddy
   starts, and `siphon-pbx proxy apply` posts a render to Caddy's `/load` and writes it to that volume once

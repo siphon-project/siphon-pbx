@@ -10,7 +10,7 @@ How to read an entry:
   different defaults, both are given: the compose one is what a `docker compose` deployment gets.
 - **Layers** are the files under `deploy/` that pass or use it. `base` is `docker-compose.yml`,
   `telephony` is `docker-compose.telephony.yml`, `tls` is `docker-compose.tls.yml`, `host` is
-  `docker-compose.host.yml`, `tls-host`, `teams` and `voice` likewise. "None" means no layer passes it:
+  `docker-compose.host.yml`, `tls-host`, `teams`, `voice` and `geoip` likewise. "None" means no layer passes it:
   set it in a YAML file named by `SIPHON_PBX_CONFIG`, or in an override file of your own.
 - **Read by** is the service (and, inside it, the program) that acts on it.
 - **On change** is what has to happen before a new value takes effect. Run `docker compose up -d` in every
@@ -128,6 +128,19 @@ Where the media engine writes voicemail and call recordings before siphon-pbx mo
 How long a recorded call's audio is kept, in days, 1 to 366. Recordings are about 960 KB a minute.
 - Default: `30`. Layers: none, so a compose deployment gets 30 unless an override passes it. Read by:
   siphon-pbx. On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_GEOIP_DIR`
+A directory holding `GeoLite2-Country.mmdb` and/or `GeoLite2-ASN.mmdb` (GeoIP2 databases of the same kind
+under those names work too), which the deployment's country and network rules place addresses with. You
+download the files yourself under your own MaxMind licence; siphon-pbx never downloads one. Each is read at
+start, checked with the reader's own verification, and read again within 30 seconds of the file changing. A
+file that does not load, does not verify or is the wrong kind is refused with an error in the log, and the
+database loaded before it stays in use. The console's Security section shows each database's state.
+Unset (or blank), geo is unavailable: the console says so and the API refuses a country or network rule. A
+rule whose database disappears later is **ignored**, with a warning in the log and a banner in the console,
+rather than enforced: that fails open, so a missing file never locks anybody out, the operator included.
+- Default: unset. Layers: `geoip`, which mounts the directory read-only at the same path and requires it.
+  Read by: siphon-pbx. On change: siphon-pbx restarts (a changed file inside the directory needs nothing).
 
 ## Capture
 

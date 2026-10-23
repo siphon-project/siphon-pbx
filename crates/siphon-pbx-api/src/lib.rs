@@ -137,6 +137,10 @@ pub struct AppState {
     /// request to an organisation's hostname by. A change through this process forgets that organisation's
     /// copy at once; one through another node is seen here within `access_rules::CACHE_LIFETIME`.
     pub access_rules: Arc<siphon_pbx_core::access_rules::AccessRules>,
+    /// The deployment's own country and network rules with the databases they place addresses by, which the
+    /// site middleware decides every request to any site by, before an organisation's own rules. Shared
+    /// with the call resolver and the registration check, so a change counts for all three at once.
+    pub geo: Arc<siphon_pbx_core::geo::Geo>,
     /// The key authenticator apps' secrets and trunk passwords are sealed under, when one is
     /// configured. Without it no second factor is turned on, an account that has one cannot finish
     /// signing in, and a trunk password is refused rather than stored.
@@ -522,6 +526,13 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(
                     routes::branding::MAX_ASSET_UPLOAD_BYTES,
                 )),
+        )
+        // The deployment's own country and network rules, the first part of the console's Security section.
+        .route(
+            "/operator/security/geo",
+            get(routes::security::geo_status)
+                .put(routes::security::set_geo_rules)
+                .delete(routes::security::clear_geo_rules),
         )
         .route("/operator/system", get(routes::system::operator_system))
         // The System view. Mounted per component rather than as one endpoint, so a siphon-sip that is

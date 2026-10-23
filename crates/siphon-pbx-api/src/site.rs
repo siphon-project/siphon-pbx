@@ -13,6 +13,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::access_rules::Decision;
+use siphon_pbx_core::geo::Verdict;
 use siphon_pbx_core::hostnames::{self, Hostname};
 
 use crate::AppState;
@@ -59,36 +60,62 @@ pub async fn resolve(State(state): State<AppState>, mut request: Request, next: 
         )
         .into_response();
     }
-    // **The organisation's own address rules**, after the hostname has settled whose request this is and
-    // never before: a rule can only refuse a request already resolved to its own organisation, so no
-    // organisation's rules reach another's hostnames. What a refused page needs to say so stays open, as
-    // it does for a disabled organisation, and is told the decision so it can.
-    if let Site::Tenant(tenant) = &site {
+    // **The deployment's own country and network rules, then the organisation's own address rules**, both
+    // after the hostname has settled whose request this is. The deployment's are the operator's and the same
+    // on every site, the console included, so they come first: an organisation's rules can only narrow what
+    // they let through. An organisation's rules can only refuse a request already resolved to its own
+    // organisation, so no organisation's rules reach another's hostnames. What a refused page needs to say
+    // so stays open, as it does for a disabled organisation, and is told the decision so it can.
+    if site != Site::Unknown {
         let path = request.uri().path().to_owned();
         let address =
             match ClientAddress::of(request.extensions(), request.headers(), &path, &state) {
                 Ok(ClientAddress(address)) => address,
                 Err(error) => return error.into_response(),
             };
-        let decision = match state
-            .access_rules
-            .decide(&state.database, tenant, address)
-            .await
-        {
+        let geo = match state.geo.decide(&state.database, Some(address)).await {
             Ok(decision) => decision,
             Err(error) => return ApiError::from(error).into_response(),
         };
-        if decision == Decision::Refused {
+        if let Verdict::Refused(dimension) = geo.verdict {
             if !open_while_disabled(&path) {
                 tracing::info!(
-                    tenant = %tenant,
                     %address,
+                    country = geo.placement.country_text(),
+                    asn = geo.placement.asn_text(),
+                    refused_by = dimension.described(),
                     path,
-                    "refused by the organisation's own access rules"
+                    site = ?site,
+                    "refused by the deployment's country and network rules"
                 );
-                return access_refused().into_response();
+                return deployment_refused().into_response();
             }
-            request.extensions_mut().insert(AccessRefused);
+            request.extensions_mut().insert(AccessRefused {
+                by_deployment: true,
+            });
+        } else if let Site::Tenant(tenant) = &site {
+            let decision = match state
+                .access_rules
+                .decide(&state.database, tenant, address)
+                .await
+            {
+                Ok(decision) => decision,
+                Err(error) => return ApiError::from(error).into_response(),
+            };
+            if decision == Decision::Refused {
+                if !open_while_disabled(&path) {
+                    tracing::info!(
+                        tenant = %tenant,
+                        %address,
+                        path,
+                        "refused by the organisation's own access rules"
+                    );
+                    return access_refused().into_response();
+                }
+                request.extensions_mut().insert(AccessRefused {
+                    by_deployment: false,
+                });
+            }
         }
     }
     request.extensions_mut().insert(site);
@@ -140,10 +167,14 @@ pub fn organisation_disabled() -> ApiError {
     )
 }
 
-/// Kept with a request the organisation's access rules refuse, on one of the few paths that still answer it
-/// (the status, the brand's files), so the status can tell the page why nothing else will.
+/// Kept with a request the deployment's or the organisation's access rules refuse, on one of the few paths
+/// that still answer it (the status, the brand's files), so the status can tell the page why nothing else
+/// will.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccessRefused;
+pub struct AccessRefused {
+    /// The deployment's own country and network rules refused it, rather than the organisation's.
+    pub by_deployment: bool,
+}
 
 /// 403 for a request from an address the organisation's own rules refuse. Never 401, for the reason a
 /// disabled organisation's is not: signing in again cannot help.
@@ -152,6 +183,17 @@ pub fn access_refused() -> ApiError {
         StatusCode::FORBIDDEN,
         "access_refused",
         "this organisation does not allow the address this request came from; an administrator of the organisation can change that from an allowed address, or the operator of this service can clear its rules",
+    )
+}
+
+/// 403 for a request from a place the deployment's own country and network rules refuse, on any site. The
+/// same code as an organisation's refusal, since a page treats both alike; the message says whose rules
+/// they are, and names no country or network, which the requester need not learn.
+pub fn deployment_refused() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "access_refused",
+        "this service is not available from the address this request came from; only the operator of this service can change that",
     )
 }
 

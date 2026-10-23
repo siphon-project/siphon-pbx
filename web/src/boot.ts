@@ -21,14 +21,18 @@ export type Start =
   | { kind: "organisation" }
   /** A disabled organisation's hostname, whatever the link: nothing here can be used, and the page says so. */
   | { kind: "organisation-disabled" }
-  /** An organisation's hostname whose own access rules refuse this address: nothing here answers it. */
-  | { kind: "access-refused" };
+  /** A site whose access rules refuse this address: nothing here answers it. `byDeployment` when it is the
+   *  deployment's own country and network rules, which only the operator can change, rather than the
+   *  organisation's. */
+  | { kind: "access-refused"; byDeployment: boolean };
 
 export function startFor(status: Status, location: URL): Start {
   switch (status.site) {
     case "unknown":
       return { kind: "unknown-site" };
     case "operator": {
+      // Before anything else: nothing else at the console answers this address, setting up included.
+      if (status.access_refused) return { kind: "access-refused", byDeployment: true };
       if (status.setup_required) return { kind: "operator-setup", code: (location.searchParams.get("code") ?? "").trim() };
       // /join?invite= brings in another operator. Only once one exists: before that nobody could have
       // issued it, and setup comes first.
@@ -38,7 +42,7 @@ export function startFor(status: Status, location: URL): Start {
     case "organisation": {
       // Before any link is read: an invite, a join or an operator's way in would all be refused.
       if (status.disabled) return { kind: "organisation-disabled" };
-      if (status.access_refused) return { kind: "access-refused" };
+      if (status.access_refused) return { kind: "access-refused", byDeployment: status.refused_by_deployment };
       // Three links land on an organisation's hostname with a token in the query. They are told apart by
       // the path, so none can be mistaken for another: /setup?invite= onboards its first administrator,
       // /join?invite= adds somebody an administrator invited, and /view?token= lets an operator in to act as

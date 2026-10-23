@@ -22,6 +22,9 @@ pub enum CallOutcome {
     /// The call reached an organisation whose own access rules refuse the address it came from, and was
     /// refused.
     AccessRefused,
+    /// The call's source is at a place the deployment's own country and network rules refuse, and it was
+    /// refused.
+    GeoRefused,
     /// siphon-sip's handover could not be read.
     Unreadable,
     /// siphon-pbx reconnected and no longer had the call's flow state.
@@ -58,12 +61,13 @@ pub enum CallOutcome {
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
         Self::OrganisationDisabled,
         Self::AccessRefused,
+        Self::GeoRefused,
         Self::Unreadable,
         Self::LostOnRestart,
         Self::EndedBeforeFlow,
@@ -88,6 +92,7 @@ impl CallOutcome {
             Self::LookupFailed => "lookup_failed",
             Self::OrganisationDisabled => "organisation_disabled",
             Self::AccessRefused => "access_refused",
+            Self::GeoRefused => "geo_refused",
             Self::Unreadable => "unreadable",
             Self::LostOnRestart => "lost_on_restart",
             Self::EndedBeforeFlow => "ended_before_flow",

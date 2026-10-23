@@ -4,14 +4,15 @@ import type { Status } from "./api/types";
 import { startFor } from "./boot";
 
 const brand = organisationBrand;
-const operator = (setup_required: boolean): Status => ({
+const operator = (setup_required: boolean): Extract<Status, { site: "operator" }> => ({
   site: "operator",
   setup_required,
   release: "test",
   schema_version: 6,
   brand,
+  access_refused: false,
 });
-const organisation: Status = { site: "organisation", release: "test", schema_version: 6, brand, disabled: false, access_refused: false };
+const organisation: Status = { site: "organisation", release: "test", schema_version: 6, brand, disabled: false, access_refused: false, refused_by_deployment: false };
 const at = (path: string) => new URL(path, "http://pbx.test");
 
 describe("what the UI starts with", () => {
@@ -28,13 +29,26 @@ describe("what the UI starts with", () => {
   it("says an address the organisation's own rules refuse is refused, whatever link opened it", () => {
     const refused: Status = { ...organisation, access_refused: true };
     for (const path of ["/", "/flows", "/setup?invite=0f3a", "/join?invite=0f3a", "/view?token=0f3a"]) {
-      expect(startFor(refused, at(path))).toEqual({ kind: "access-refused" });
+      expect(startFor(refused, at(path))).toEqual({ kind: "access-refused", byDeployment: false });
     }
     // The control: the same links, with the address allowed, open as they always did.
     expect(startFor(organisation, at("/flows"))).toEqual({ kind: "organisation" });
     expect(startFor(organisation, at("/join?invite=0f3a"))).toEqual({ kind: "join", token: "0f3a" });
     // A disabled organisation says it is disabled first, which is the more useful thing to know.
     expect(startFor({ ...refused, disabled: true }, at("/"))).toEqual({ kind: "organisation-disabled" });
+  });
+
+  it("says an address the deployment's geo rules refuse is refused, at the console and on every organisation", () => {
+    const geoRefused: Status = { ...organisation, access_refused: true, refused_by_deployment: true };
+    expect(startFor(geoRefused, at("/flows"))).toEqual({ kind: "access-refused", byDeployment: true });
+    for (const path of ["/", "/setup?code=0123456789abcdef", "/join?invite=0f3a"]) {
+      expect(startFor({ ...operator(true), access_refused: true }, at(path))).toEqual({
+        kind: "access-refused",
+        byDeployment: true,
+      });
+    }
+    // The control: the console with the address allowed opens as it always did.
+    expect(startFor(operator(false), at("/organisations"))).toEqual({ kind: "operator" });
   });
 
   it("tells a host siphon-pbx does not serve so, whatever the link", () => {

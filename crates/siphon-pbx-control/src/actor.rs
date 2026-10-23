@@ -335,6 +335,9 @@ pub enum Ending {
     OrganisationDisabled,
     /// The call reached an organisation whose own access rules refuse its source, and was refused.
     AccessRefused,
+    /// The call's source is at a place the deployment's own country and network rules refuse, and it was
+    /// refused.
+    GeoRefused,
     /// siphon-sip ended the call before its flow was looked up.
     EndedBeforeFlow,
     /// A call an S-CSCF handed over that this PBX has nothing to do with, sent back to the S-CSCF
@@ -596,6 +599,27 @@ pub async fn run(
                     Ending::AccessRefused,
                 )
                 .await;
+            }
+            // **403, for the reason an organisation's refusal is.** At info, with the address, where the
+            // databases place it and the Call-ID, because this is where an operator who denied a country a
+            // carrier's calls come from finds out why they stopped.
+            Ok(Resolution::GeoRefused {
+                tenant,
+                address,
+                placement,
+                refused_by,
+            }) => {
+                tracing::info!(
+                    sip_call_id,
+                    %number,
+                    organisation = %tenant,
+                    address = address.map(|address| address.to_string()),
+                    country = placement.country_text(),
+                    asn = placement.asn_text(),
+                    refused_by = refused_by.described(),
+                    "the deployment's country and network rules refuse the address this call came from; refusing it 403"
+                );
+                return refuse(control, sip_call_id, 403, "Forbidden", Ending::GeoRefused).await;
             }
             Ok(Resolution::Unknown {
                 peer: Peer::Stranger,
@@ -6921,6 +6945,8 @@ mod tests {
         OrganisationDisabled,
         /// The organisation's own access rules refuse the call's source.
         AccessRefused,
+        /// The deployment's country and network rules refuse the call's source.
+        GeoRefused,
     }
 
     struct FakeResolver {
@@ -7297,6 +7323,15 @@ mod tests {
                     Lookup::AccessRefused => Ok(Resolution::AccessRefused {
                         tenant: TenantId::new(TENANT),
                         address: "198.51.100.7".parse().ok(),
+                    }),
+                    Lookup::GeoRefused => Ok(Resolution::GeoRefused {
+                        tenant: TenantId::new(TENANT),
+                        address: "198.51.100.7".parse().ok(),
+                        placement: siphon_pbx_core::geo::Placement {
+                            country: Some(siphon_pbx_core::geo::Country::Code("DE".to_owned())),
+                            asn: Some(siphon_pbx_core::geo::Asn::Number(64497)),
+                        },
+                        refused_by: siphon_pbx_core::geo::Dimension::Country,
                     }),
                 }
             })
@@ -11587,6 +11622,17 @@ mod tests {
         let finished = call(Lookup::AccessRefused, handover(Some(NUMBER))).await;
         assert_eq!(finished.rejects, vec![(403, "Forbidden")]);
         assert_eq!(finished.summary.ending, Ending::AccessRefused);
+        assert_eq!(finished.summary.final_code, Some(403));
+        assert!(finished.records.is_empty());
+        assert!(finished.dials.is_empty() && finished.dials_out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_the_deployments_geo_rules_refuse_is_answered_403_runs_nothing_and_is_not_recorded()
+     {
+        let finished = call(Lookup::GeoRefused, handover(Some(NUMBER))).await;
+        assert_eq!(finished.rejects, vec![(403, "Forbidden")]);
+        assert_eq!(finished.summary.ending, Ending::GeoRefused);
         assert_eq!(finished.summary.final_code, Some(403));
         assert!(finished.records.is_empty());
         assert!(finished.dials.is_empty() && finished.dials_out.is_empty());

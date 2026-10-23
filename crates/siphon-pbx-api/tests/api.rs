@@ -103,6 +103,7 @@ impl App {
                 .trusted_proxy_networks()
                 .into(),
             access_rules: Arc::default(),
+            geo: Arc::default(),
             master_key,
             invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
             registration_token: None,
@@ -251,6 +252,26 @@ impl App {
         )
         .await
         .expect("an ownership beat")
+    }
+
+    /// This browser, with its cookie, at another server on the same database that places addresses with the
+    /// geo databases in `directory` (none: geo unavailable) and reads the geo rules on every request, so
+    /// nothing a copy holds stands in for a decision a test is about.
+    fn placing_addresses_with(&self, directory: Option<std::path::PathBuf>) -> Self {
+        let databases = Arc::new(siphon_pbx_core::geo::GeoDatabases::new(directory));
+        let state = AppState {
+            geo: Arc::new(siphon_pbx_core::geo::Geo::with_lifetime(
+                databases,
+                std::time::Duration::ZERO,
+            )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
     }
 
     /// This browser, at a server whose registration-ingest routes are enabled by `token`.
@@ -5519,7 +5540,9 @@ async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
     let response = operator
         .router
         .clone()
-        .oneshot(pcap)
+        // As the server always serves a request: with the address that connected, which every site's
+        // address rules are decided by.
+        .oneshot(connected(pcap))
         .await
         .expect("response");
     assert_eq!(response.status(), StatusCode::OK);
@@ -22556,5 +22579,432 @@ async fn a_token_minted_before_node_suffixes_existed_still_opens_its_session_on_
         .await;
     assert_eq!(missed.status, StatusCode::NOT_FOUND);
     assert_eq!(peer.count(), 0);
+    test.finish().await.expect("cleanup");
+}
+
+// ── the deployment's own country and network rules ─────────────────────────────────────────────────────
+
+/// The geo test databases: 192.0.2.0/24 is NL and AS64496, 198.51.100.0/24 DE and AS64497, 203.0.113.0/24
+/// RU and AS64511, and nothing else is placed.
+fn geo_fixture() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/e2e/fixtures/geoip")
+}
+
+fn geo_rules(countries_allow: &[&str], asns_deny: &[Value]) -> Value {
+    json!({
+        "countries": { "allow": countries_allow, "deny": [] },
+        "asns": { "allow": [], "deny": asns_deny },
+    })
+}
+
+#[tokio::test]
+async fn the_deployments_geo_rules_refuse_a_place_on_every_site_and_leave_the_status_open() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let mut console = operator.placing_addresses_with(Some(geo_fixture()));
+    let mut office = office.placing_addresses_with(Some(geo_fixture()));
+    let netherlands = "192.0.2.10";
+    let germany = "198.51.100.7";
+
+    // The state before any rule: both databases loaded, nothing ignored.
+    let before = get_from(&mut console, "/api/v1/operator/security/geo", netherlands).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body["configured"], true);
+    assert_eq!(before.body["country"]["state"], "loaded");
+    assert_eq!(before.body["country"]["database_type"], "GeoLite2-Country");
+    assert_eq!(before.body["asn"]["state"], "loaded");
+    assert_eq!(before.body["asn"]["build_epoch"], 1_792_800_000_u64);
+    // And the address is served on both sites before the rule: what follows is the rule's.
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", germany)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let set = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL"], &[]),
+        netherlands,
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["rules"]["countries"]["allow"], json!(["NL"]));
+
+    // A tenant site and the console alike: NL served, DE refused with the same code an organisation's
+    // refusal has and a message that says whose rules they are.
+    for (site, path) in [
+        (&mut office, "/api/v1/organisation"),
+        (&mut console, "/api/v1/operator/security/geo"),
+    ] {
+        let served = get_from(site, path, netherlands).await;
+        assert_eq!(
+            served.status,
+            StatusCode::OK,
+            "{path} from NL: {}",
+            served.body
+        );
+        let refused = get_from(site, path, germany).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{path} from DE: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"]["code"], "access_refused");
+        assert!(
+            refused.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("operator of this service")),
+            "{}",
+            refused.body
+        );
+    }
+    // An IPv4 address written as IPv6 is the address it is.
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", "::ffff:198.51.100.7")
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // The status stays open, and says so: on the console for the operator, on the organisation's
+    // hostname with whose rules they are.
+    let console_status = get_from(&mut console, "/api/v1/status", germany).await;
+    assert_eq!(
+        console_status.status,
+        StatusCode::OK,
+        "{}",
+        console_status.body
+    );
+    assert_eq!(console_status.body["access_refused"], true);
+    let office_status = get_from(&mut office, "/api/v1/status", germany).await;
+    assert_eq!(
+        office_status.status,
+        StatusCode::OK,
+        "{}",
+        office_status.body
+    );
+    assert_eq!(office_status.body["access_refused"], true);
+    assert_eq!(office_status.body["refused_by_deployment"], true);
+    // The positive control for the flag: from NL it is false.
+    let allowed_status = get_from(&mut office, "/api/v1/status", netherlands).await;
+    assert_eq!(allowed_status.body["access_refused"], false);
+    assert_eq!(allowed_status.body["refused_by_deployment"], false);
+    // The brand's files stay open (no mark is set, so 404, never the refusal).
+    assert_eq!(
+        get_from(&mut office, "/api/v1/brand/mark", germany)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Cleared, everyone is served again.
+    let cleared = delete_from(&mut console, "/api/v1/operator/security/geo", netherlands).await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.body);
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", germany)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_denied_network_and_unk_are_refused_and_their_neighbours_are_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let mut console = operator.placing_addresses_with(Some(geo_fixture()));
+    let mut office = office.placing_addresses_with(Some(geo_fixture()));
+    let set = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&[], &[json!(64511), json!("UNK")]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["rules"]["asns"]["deny"], json!([64511, "UNK"]));
+    for (address, expected) in [
+        ("203.0.113.9", StatusCode::FORBIDDEN),
+        // Loopback is placed nowhere, so it is UNK, which is denied by name.
+        ("127.0.0.1", StatusCode::FORBIDDEN),
+        ("198.51.100.7", StatusCode::OK),
+        ("192.0.2.10", StatusCode::OK),
+    ] {
+        let reply = get_from(&mut office, "/api/v1/organisation", address).await;
+        assert_eq!(reply.status, expected, "{address}: {}", reply.body);
+    }
+    // Allowing UNK by name lets it in under a country allow list that names nothing else it is in.
+    let unk = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL", "UNK"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(unk.status, StatusCode::OK, "{}", unk.body);
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", "127.0.0.1")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", "198.51.100.7")
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_geo_rule_that_would_refuse_the_operator_making_it_is_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let mut console = operator.placing_addresses_with(Some(geo_fixture()));
+    // From DE, an NL allow list would shut the operator out: refused, and nothing is stored.
+    let refused = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL"], &[]),
+        "198.51.100.7",
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "access_would_refuse_you");
+    let state = get_from(
+        &mut console,
+        "/api/v1/operator/security/geo",
+        "198.51.100.7",
+    )
+    .await;
+    assert_eq!(state.status, StatusCode::OK, "{}", state.body);
+    assert_eq!(state.body["rules"]["countries"]["allow"], json!([]));
+    // A network deny that names the operator's own network is refused the same way.
+    let own_network = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&[], &[json!(64497)]),
+        "198.51.100.7",
+    )
+    .await;
+    assert_eq!(
+        own_network.status,
+        StatusCode::CONFLICT,
+        "{}",
+        own_network.body
+    );
+    // The positive control: the same rules from NL are taken.
+    let taken = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+
+    // What the console's tests read, from what was answered here.
+    let fixture = json!({ "status": taken.body, "refused": { "status": refused.status.as_u16(), "error": refused.body["error"] } });
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/geo.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/geo.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn without_a_database_a_geo_rule_is_refused_and_stored_rules_are_ignored_and_said_so() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let mut without = operator.placing_addresses_with(None);
+    let state = get_from(&mut without, "/api/v1/operator/security/geo", "192.0.2.10").await;
+    assert_eq!(state.status, StatusCode::OK, "{}", state.body);
+    assert_eq!(state.body["configured"], false);
+    assert_eq!(state.body["country"]["state"], "absent");
+    let refused = json_from(
+        &mut without,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "geo_database_missing");
+
+    // Written where the databases are, then read where they are not (a file removed later): the rules are
+    // ignored, every address is served, and the state names what is ignored.
+    let mut with = operator.placing_addresses_with(Some(geo_fixture()));
+    let set = json_from(
+        &mut with,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL"], &[json!(64511)]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["ignored"], json!([]));
+    let mut office_with = office.placing_addresses_with(Some(geo_fixture()));
+    let mut office_without = office.placing_addresses_with(None);
+    // The positive control: where the databases are loaded, DE is refused.
+    assert_eq!(
+        get_from(&mut office_with, "/api/v1/organisation", "198.51.100.7")
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_from(&mut office_without, "/api/v1/organisation", "198.51.100.7")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let ignored = get_from(
+        &mut without,
+        "/api/v1/operator/security/geo",
+        "198.51.100.7",
+    )
+    .await;
+    assert_eq!(ignored.status, StatusCode::OK, "{}", ignored.body);
+    assert_eq!(ignored.body["ignored"], json!(["country", "asn"]));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_registration_from_a_place_the_geo_rules_refuse_is_refused_whatever_the_realm() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let mut console = operator.placing_addresses_with(Some(geo_fixture()));
+    let mut ingest = office
+        .placing_addresses_with(Some(geo_fixture()))
+        .with_registration_token("t0ken");
+    let path = "/internal/registration-access";
+    let ask = |realm: &str, source: &str| json!({ "realm": realm, "source": source });
+    let rules = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(rules.status, StatusCode::OK, "{}", rules.body);
+    let refused = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("office.test", "198.51.100.7"),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    // A realm no organisation has is no way around them: refused before the realm is looked at.
+    let nobody = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("nobody.test", "198.51.100.7"),
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::FORBIDDEN);
+    // The positive controls: from NL the realm registers, and a realm nobody has is still 404.
+    let allowed = ingest
+        .push(path, Some("t0ken"), false, ask("office.test", "192.0.2.10"))
+        .await;
+    assert_eq!(allowed.status, StatusCode::NO_CONTENT, "{}", allowed.body);
+    let unknown = ingest
+        .push(path, Some("t0ken"), false, ask("nobody.test", "192.0.2.10"))
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_geo_rule_saved_here_counts_at_once_though_this_server_keeps_a_copy_of_the_rules() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    // One copy, kept for its usual five seconds, shared by both sites as a running server shares it.
+    let geo = Arc::new(siphon_pbx_core::geo::Geo::new(Arc::new(
+        siphon_pbx_core::geo::GeoDatabases::new(Some(geo_fixture())),
+    )));
+    let state = AppState {
+        geo,
+        ..operator.state.clone()
+    };
+    let mut console = App {
+        router: router(state.clone()),
+        state: state.clone(),
+        host: operator.host.clone(),
+        cookie: operator.cookie.clone(),
+    };
+    let mut office = App {
+        router: router(state.clone()),
+        state,
+        host: office.host.clone(),
+        cookie: office.cookie.clone(),
+    };
+    // Served before any rule, which fills the copy with no rules.
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", "198.51.100.7")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let set = json_from(
+        &mut console,
+        "PUT",
+        "/api/v1/operator/security/geo",
+        geo_rules(&["NL"], &[]),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    // Refused straight away: the write forgot the copy, so the rule is not left waiting for it to run out.
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", "198.51.100.7")
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let cleared = delete_from(&mut console, "/api/v1/operator/security/geo", "192.0.2.10").await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        get_from(&mut office, "/api/v1/organisation", "198.51.100.7")
+            .await
+            .status,
+        StatusCode::OK
+    );
     test.finish().await.expect("cleanup");
 }

@@ -1,0 +1,27 @@
+# Geo: an opt-in layer that gives siphon-pbx the databases the deployment's country and network rules place
+# addresses with.
+#
+# Add it to any shape, in any position:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.geoip.yml
+#
+#   SIPHON_PBX_GEOIP_DIR  an absolute path to a directory holding GeoLite2-Country.mmdb and/or
+#                         GeoLite2-ASN.mmdb (or the GeoIP2 equivalents under those names), which you
+#                         download yourself under your own MaxMind licence. Required here. Mounted
+#                         read-only into siphon-pbx at the same path, so the path given is the path read.
+#
+# siphon-pbx never downloads a database. It reads each file at start and again within half a minute of the
+# file changing, so replacing one (with a rename, as an updater does) needs no restart. A file that is not a
+# database, does not verify or is the wrong kind is refused with an error in the log, and the one loaded
+# before it stays in use. The console's Security section shows what is loaded.
+#
+# **Without this layer geo is unavailable,** and the stack is exactly what it was: nothing is mounted, the
+# console says so, and the API refuses a country or network rule. A rule whose database disappears later is
+# ignored, loudly, rather than enforced, so a missing file never locks anybody out (docs/architecture.md).
+
+services:
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_GEOIP_DIR: ${SIPHON_PBX_GEOIP_DIR:?set SIPHON_PBX_GEOIP_DIR to the directory holding the geo databases}
+    volumes:
+      - ${SIPHON_PBX_GEOIP_DIR:?set SIPHON_PBX_GEOIP_DIR to the directory holding the geo databases}:${SIPHON_PBX_GEOIP_DIR}:ro

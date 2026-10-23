@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::access_rules::Decision;
+use siphon_pbx_core::geo::Verdict;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::{
     TenantId, extensions, ims_lines, ims_registrations, message_waiting, password, tenants, trunks,
@@ -559,9 +560,14 @@ struct RegistrationAccessQuery {
     source: String,
 }
 
-/// The organisation's own access rules against a registering phone's address (`siphon_pbx_core::access_rules`).
-/// `204` the address may register, `403` the organisation's rules refuse it, `404` no organisation has the
-/// realm, `400` a body or an address that cannot be read, `500` the rules could not be read.
+/// The deployment's own country and network rules (`siphon_pbx_core::geo`), then the organisation's own access
+/// rules (`siphon_pbx_core::access_rules`), against a registering phone's address. `204` the address may
+/// register, `403` either set of rules refuses it, `404` no organisation has the realm, `400` a body or an
+/// address that cannot be read, `500` the rules could not be read.
+///
+/// **The deployment's rules come first and do not depend on the realm:** they are the operator's and the
+/// same for every organisation, so a phone at a refused place cannot register to any, and a realm no
+/// organisation has is no way around them.
 ///
 /// **Only the realm's own organisation's rules are read**, and the realm is the one the digest was verified
 /// under, so a phone has already proved it holds that organisation's credential: no organisation's rules can
@@ -582,6 +588,25 @@ pub async fn registration_access(
         tracing::warn!(source = %query.source, "a registration's access was asked about an address that is not one");
         return StatusCode::BAD_REQUEST.into_response();
     };
+    match state.geo.decide(&state.database, Some(source)).await {
+        Ok(decision) => {
+            if let Verdict::Refused(dimension) = decision.verdict {
+                tracing::info!(
+                    address = %source,
+                    country = decision.placement.country_text(),
+                    asn = decision.placement.asn_text(),
+                    refused_by = dimension.described(),
+                    realm = %query.realm,
+                    "the deployment's country and network rules refuse the address a phone registered from"
+                );
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "reading the deployment's country and network rules for a registration failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
     let Ok(realm) = Hostname::parse(&query.realm) else {
         return StatusCode::NOT_FOUND.into_response();
     };

@@ -218,6 +218,13 @@ impl From<Error> for ApiError {
                 "access_would_refuse_you",
                 error.to_string(),
             ),
+            // How the deployment is set up, not who is asking: its own code, so the console can say the
+            // database is what is missing.
+            error @ Error::GeoDatabaseMissing(_) => Self::new(
+                StatusCode::CONFLICT,
+                "geo_database_missing",
+                error.to_string(),
+            ),
             // How this siphon-pbx is set up, not the request: said as it is, since only whoever runs it
             // can fix it.
             error @ Error::MasterKeyMissing => {

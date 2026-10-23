@@ -402,6 +402,10 @@ layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml
 # `service:telephony-net` in the host shape, sit alone in the pause container's namespace, and every call
 # to a bot this PBX runs would take the flow's unavailable port with the engine's dial reaching nothing.
 layers+=(-f "$deploy/docker-compose.voice.yml")
+# The geo layer, in every run, with the test databases beside this script (fixtures/geoip/README.md). With no
+# rules set it decides nothing, so it changes no other step; the geo step sets rules and clears them.
+export SIPHON_PBX_GEOIP_DIR="$here/fixtures/geoip"
+layers+=(-f "$deploy/docker-compose.geoip.yml")
 # And the runtime's own host-namespace override after both, in its own layer: the host layer cannot carry
 # it, since a service it names it also defines, and without the voice layer that service has no image.
 if [ "$host_network" = 1 ]; then
@@ -7240,12 +7244,12 @@ request provisioned.test "$provisioned_cookies" POST /setup "$(jq -cn --arg invi
 request provisioned.test "$provisioned_cookies" GET /session | jq -e '.locale == "nl"' >/dev/null ||
   fail "the administrator did not start in the language the invite named"
 
-# An organisation's own access rules on the wire. The run's two addresses are the two sources: the stack's
-# own, and the second address of its /24, which calls and registers in this step and nowhere after it. In one
-# step, so each refusal stands beside the same thing succeeding: the denied source's INVITE to the office is
-# answered 403 while the stack's own address still reaches the flow, the same denied source still reaches the
-# other organisation's number (no organisation's rules can refuse another's calls), and a phone registers
-# from the allowed address while the same credential from the denied one is refused.
+# An organisation's own access rules on the wire. The run's two addresses are the two sources: the stack's own,
+# and the second address of its /24, which calls and registers in this step and the geo step after it, and
+# nowhere else. In one step, so each refusal stands beside the same thing succeeding: the denied source's
+# INVITE to the office is answered 403 while the stack's own address still reaches the flow, the same denied
+# source still reaches the other organisation's number (no organisation's rules can refuse another's calls),
+# and a phone registers from the allowed address while the same credential from the denied one is refused.
 #
 # The first call, before the rule, fills the resolver's copy of the office's rules. The refusal straight after
 # the rule is saved therefore also proves the API and the call path share one copy: on a copy of its own the
@@ -7293,8 +7297,9 @@ done
 [ "$(logged siphon-pbx "the organisation's own access rules refuse the address this call came from")" -ge 1 ] ||
   fail "siphon-pbx did not log the refused call"
 
-# Registrations, last: whatever siphon-sip scores a refused REGISTER for is then spent on an address no later
-# step calls from.
+# Registrations, last: whatever siphon-sip scores a refused REGISTER for is then spent on an address only the
+# geo step calls from again, and that step registers from it once its rules are cleared, so a ban the refusals
+# had earned would show there as a registration that fails.
 register_phone office.test "$access_extension" "$access_password" 30s 5117 || {
   tail -n 40 "$work/sipp-register-$access_extension-5117.log" >&2
   fail "extension $access_extension did not register from an address the office's rules allow"
@@ -7306,7 +7311,7 @@ refused_registers=0
 for _ in $(seq 20); do
   refused_registers="$(compose logs --no-color siphon-sip |
     grep -F "REGISTER $access_extension@office.test tenant=office.test from $stranger_address:" |
-    grep -c -F "refused by the organisation's access rules" || true)"
+    grep -c -F "refused by the access rules" || true)"
   [ "$refused_registers" -ge 1 ] && break
   sleep 0.5
 done
@@ -7318,6 +7323,102 @@ done
 api_call DELETE "/settings/access/$access_rule" >/dev/null || fail "the office's access rule could not be removed"
 office_status_for DELETE "/extensions/$access_extension" >/dev/null
 access_branch DELETE "/flows/$access_flow" >/dev/null || fail "the branch's access flow could not be deleted"
+
+# The deployment's own country and network rules on the wire. The run's own addresses are loopback or a
+# private bridge, which no database places, so on SIP they are `UNK` in both dimensions: that is the shape a
+# real deployment's own containers have too, and the rules name `UNK` explicitly. The web side uses the
+# fixture's documentation networks through `X-Forwarded-For`, which siphon-pbx believes from the run's own
+# address (loopback and the private ranges are its default trusted proxies): 192.0.2.10 is NL and AS64496,
+# 198.51.100.7 is DE and AS64497. So in one step an allowed country is served and a denied one refused on an
+# organisation's hostname and on the console, a call and a registration from a denied network are refused,
+# and once the rules are cleared the same source calls and registers.
+#
+# Every request while the rules stand names an NL address, since the run's own (UNK, and its network denied)
+# is refused like any other: which is also what makes saving them from NL, rather than from UNK, the only
+# write the self-lockout check lets through.
+step "the deployment's geo rules refuse a denied country on every site and a denied network's calls and registrations, until they are cleared"
+geo_from() { # <x-forwarded-for> <host> <cookie jar> <method> <path> [body]: the status, then the body
+  local from="$1" host="$2" jar="$3" method="$4" path="$5" body="${6:-}"
+  local arguments=(--silent --show-error --cookie "$jar" --resolve "$host:$port:$stack_address"
+    --request "$method" --header "x-requested-with: siphon-pbx" --header "x-forwarded-for: $from"
+    --write-out '\n%{http_code}')
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "http://$host:$port/api/v1$path"
+}
+geo_status_of() { tail -n 1 <<<"$1"; }
+geo_body_of() { head -n -1 <<<"$1"; }
+geo_nl=192.0.2.10
+geo_de=198.51.100.7
+geo_state="$(geo_from "$geo_nl" pbx.test "$operator_cookies" GET /operator/security/geo)"
+[ "$(geo_status_of "$geo_state")" = 200 ] || fail "the console did not answer the geo state: $geo_state"
+geo_body_of "$geo_state" | jq -e '.configured and .country.state == "loaded" and .asn.state == "loaded"
+  and .country.database_type == "GeoLite2-Country" and .ignored == []' >/dev/null ||
+  fail "the mounted geo databases were not both loaded: $(geo_body_of "$geo_state")"
+geo_refused_before="$(metric 'siphon_pbx_calls_ended_total{outcome="geo_refused"}')"
+[ -n "$geo_refused_before" ] || fail "siphon-pbx serves no counter for calls the geo rules refuse"
+geo_extension=8830
+while api_call GET /extensions | jq -e --arg number "$geo_extension" 'any(.[]; .number == $number)' >/dev/null; do
+  geo_extension=$((geo_extension + 1))
+done
+api_call POST /extensions "$(jq -cn --arg number "$geo_extension" \
+  '{number: $number, name: "Geo rules phone", voicemail: false}')" >/dev/null
+geo_password="$(api_call POST "/extensions/$geo_extension/credential" | jq -r .password)"
+[ -n "$geo_password" ] && [ "$geo_password" != null ] || fail "no credential was issued for extension $geo_extension"
+
+# Saving from a place the rules would refuse is refused, and stores nothing.
+geo_rules='{"countries": {"allow": ["NL", "UNK"], "deny": []}, "asns": {"allow": [], "deny": ["UNK"]}}'
+geo_lockout="$(geo_from "$geo_de" pbx.test "$operator_cookies" PUT /operator/security/geo "$geo_rules")"
+[ "$(geo_status_of "$geo_lockout")" = 409 ] || fail "rules refusing their own writer were saved: $geo_lockout"
+geo_saved="$(geo_from "$geo_nl" pbx.test "$operator_cookies" PUT /operator/security/geo "$geo_rules")"
+[ "$(geo_status_of "$geo_saved")" = 200 ] || fail "the geo rules were not saved from NL: $geo_saved"
+
+# The web: NL served and DE refused, on the organisation's hostname and on the console, the status open.
+for site in "office.test $office_cookies /organisation" "pbx.test $operator_cookies /operator/security/geo"; do
+  read -r geo_host geo_jar geo_path <<<"$site"
+  geo_served="$(geo_from "$geo_nl" "$geo_host" "$geo_jar" GET "$geo_path")"
+  [ "$(geo_status_of "$geo_served")" = 200 ] || fail "$geo_host refused NL under an NL allow list: $geo_served"
+  geo_denied="$(geo_from "$geo_de" "$geo_host" "$geo_jar" GET "$geo_path")"
+  [ "$(geo_status_of "$geo_denied")" = 403 ] || fail "$geo_host served DE under an NL allow list: $geo_denied"
+  geo_body_of "$geo_denied" | jq -e '.error.code == "access_refused"' >/dev/null ||
+    fail "$geo_host refused DE without access_refused: $geo_denied"
+done
+geo_body_of "$(geo_from "$geo_de" office.test "$office_cookies" GET /status)" |
+  jq -e '.access_refused and .refused_by_deployment' >/dev/null ||
+  fail "the organisation's status did not say the deployment's rules refuse DE"
+
+# SIP: the run's own addresses are UNK, whose network is denied.
+geo_call="e2e-geo-denied-$run@example.invalid"
+place_call +15550100 403 "$geo_call" "$stranger_address"
+for _ in $(seq 20); do
+  geo_refused_after="$(metric 'siphon_pbx_calls_ended_total{outcome="geo_refused"}')"
+  [ "$geo_refused_after" = "$((geo_refused_before + 1))" ] && break
+  sleep 0.5
+done
+[ "$geo_refused_after" = "$((geo_refused_before + 1))" ] ||
+  fail "exactly the one call was not counted as geo_refused: $geo_refused_before to $geo_refused_after"
+[ "$(logged siphon-pbx "the deployment's country and network rules refuse the address this call came from")" -ge 1 ] ||
+  fail "siphon-pbx did not log the call the geo rules refused"
+[ "$(compose logs --no-color siphon-pbx | grep -F "refusing it 403" | grep -F "the deployment's country" |
+  grep -c -F "$geo_call" || true)" -ge 1 ] || fail "the geo refusal's log line does not name the Call-ID"
+if register_phone office.test "$geo_extension" "$geo_password" 30s 5119 "$stranger_address"; then
+  fail "extension $geo_extension registered from a network the geo rules deny"
+fi
+[ "$(logged siphon-pbx "the deployment's country and network rules refuse the address a phone registered from")" -ge 1 ] ||
+  fail "siphon-pbx did not log the registration the geo rules refused"
+
+# Cleared, from NL: the same source calls the same number and registers.
+[ "$(geo_status_of "$(geo_from "$geo_nl" pbx.test "$operator_cookies" DELETE /operator/security/geo)")" = 204 ] ||
+  fail "the geo rules could not be cleared"
+place_call +15550100 480 "e2e-geo-cleared-$run@example.invalid" "$stranger_address"
+register_phone office.test "$geo_extension" "$geo_password" 30s 5120 "$stranger_address" || {
+  tail -n 40 "$work/sipp-register-$geo_extension-5120.log" >&2
+  fail "extension $geo_extension did not register once the geo rules were cleared"
+}
+[ "$(geo_status_of "$(geo_from "$geo_de" office.test "$office_cookies" GET /organisation)")" = 200 ] ||
+  fail "DE is still refused once the geo rules were cleared"
+office_status_for DELETE "/extensions/$geo_extension" >/dev/null
 
 # Disabling refuses an organisation's calls and closes its hostnames, and keeps everything; enabling restores
 # it on the same paths. What only the live stack proves: a carrier's INVITE to its number gets the 403 the
