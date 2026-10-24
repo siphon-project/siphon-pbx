@@ -1173,6 +1173,9 @@ export interface VoiceBot {
   media: VoiceBotMedia;
   /** What that setting does, in the server's own words. */
   media_describes: string;
+  /** The audio settings the bot changes from its `media` preset, by the engine's own names. `{}` when it
+   *  changes none. */
+  audio: VoiceBotAudio;
   created_at: string;
   updated_at: string;
 }
@@ -1196,6 +1199,53 @@ export type VoiceBotMedia = "engine_turns" | "bot_turns" | "raw";
 /** One media setting and what it does, as the server says it. */
 export interface VoiceBotMediaDescription {
   media: VoiceBotMedia;
+  describes: string;
+}
+
+/** One of the media engine's audio settings a bot may change from its `media` preset, by the engine's name. */
+export type AudioSettingName =
+  | "echo_cancellation"
+  | "echo_delay_search_ms"
+  | "echo_long_tail"
+  | "echo_residual_suppression"
+  | "noise_suppression"
+  | "ws_vad"
+  | "ws_vad_engine"
+  | "ws_vad_min_speech_ms"
+  | "ws_vad_threshold"
+  | "ws_vad_hangover_ms"
+  | "ws_barge_in"
+  | "ws_sample_rate";
+
+/** A setting's value: a switch, a number, or one of a choice's words. */
+export type AudioValue = boolean | number | string;
+
+/** The settings a bot changes from its preset. A setting left out is the preset's. */
+export type VoiceBotAudio = Partial<Record<AudioSettingName, AudioValue>>;
+
+/** What a setting does nothing without, so the console disables it while that is off. */
+export type AudioRequirement = "echo_cancellation" | "speech_detection" | "energy_detector";
+
+/** One audio setting as the server describes it (`/voice-bot-audio`): what it takes, what it does, and what
+ *  each preset runs it at. */
+export interface AudioSettingDescription {
+  setting: AudioSettingName;
+  group: "echo" | "noise" | "speech_detection" | "wire";
+  kind: "switch" | "number" | "choice";
+  minimum?: number;
+  maximum?: number;
+  /** What a number must be a multiple of. */
+  step?: number;
+  /** The words a choice takes. */
+  choices?: string[];
+  unit?: string;
+  requires?: AudioRequirement;
+  /** What it takes, in words. */
+  allowed: string;
+  /** What the engine does when nothing names it; null for the wire rate, which is then the call's own. */
+  engine_default: AudioValue | null;
+  presets: Record<VoiceBotMedia, AudioValue | null>;
+  /** One line of help, in the server's own words. */
   describes: string;
 }
 
@@ -1264,6 +1314,8 @@ export interface VoiceBotSettings {
   context?: VoiceBotContext;
   /** Left out keeps the stored setting; `engine_turns` for a new bot. */
   media?: VoiceBotMedia;
+  /** Replaces the stored settings as a whole: left out keeps them, `{}` clears them. */
+  audio?: VoiceBotAudio;
 }
 
 /**
@@ -1304,6 +1356,9 @@ export interface DeploymentVoiceBot {
   media: VoiceBotMedia;
   /** What that setting does, in the server's own words. */
   media_describes: string;
+  /** The audio settings the bot changes from its `media` preset, by the engine's own names. `{}` when it
+   *  changes none. */
+  audio: VoiceBotAudio;
   created_at: string;
   updated_at: string;
 }
@@ -1322,6 +1377,8 @@ export interface DeploymentVoiceBotSettings {
   organisations_may_add_bots?: boolean;
   /** Left out keeps the stored setting; `engine_turns` the first time. */
   media?: VoiceBotMedia;
+  /** Replaces the stored settings as a whole: left out keeps them, `{}` clears them. */
+  audio?: VoiceBotAudio;
 }
 
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.

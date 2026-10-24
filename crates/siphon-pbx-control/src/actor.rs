@@ -30,8 +30,8 @@ use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
 use crate::control::{
-    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RingTarget, TeamsLeg, VerbError,
-    WhenAnswered,
+    BotLeg, CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RingTarget, TeamsLeg,
+    VerbError, WhenAnswered,
 };
 use crate::diversion;
 use crate::history::CallHistory;
@@ -419,11 +419,12 @@ struct ActiveVoice {
     token: SessionToken,
     forwarding: tokio::task::JoinHandle<()>,
     /// Which bot holds the session, the address the engine dials it at for this session, and its media
-    /// setting: what giving the caller back to it after a warm transfer that did not go through reattaches,
-    /// on the same session, and what the consult is placed with.
+    /// setting with its own audio settings over it: what giving the caller back to it after a warm transfer
+    /// that did not go through reattaches, on the same session, and what the consult is placed with.
     bot: VoiceBotId,
     ws_uri: String,
     media: BotMedia,
+    audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
     /// The voice block's own subset of the organisation's transfer destinations, `None` for every one of
     /// them: a transfer the bot asks for is checked against this, not against what it was told.
     destinations: Option<Vec<TransferDestinationName>>,
@@ -4531,6 +4532,7 @@ impl Calling<'_> {
                 .collect(),
             deadline_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
             media: reached.media,
+            audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
             context,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             summary: None,
@@ -4560,18 +4562,26 @@ impl Calling<'_> {
             bot: bot.clone(),
             ws_uri: ws_uri.clone(),
             media: reached.media,
+            audio: reached.audio,
             destinations: destinations.clone(),
             transfer: None,
         });
+        // The bot's preset and its own audio settings go to both shapes: the preset names the profile, the
+        // settings ride beside it as `media_flags`.
+        let leg = BotLeg {
+            bot: bot.as_str().to_owned(),
+            media: reached.media,
+            audio: reached.audio,
+        };
         let outcome = if repointing || attaching_to_the_engines_own_leg {
             // The caller's origin goes to both shapes, because both name a media profile with it: the
             // answer builds the leg from that profile, the attach reads its bridge settings off it.
             self.control
-                .attach_bot(self.caller_origin, reached.media, ws_uri)
+                .attach_bot(self.caller_origin, leg, ws_uri)
                 .await
         } else {
             self.control
-                .answer_with_bot(self.caller_origin, reached.media, ws_uri)
+                .answer_with_bot(self.caller_origin, leg, ws_uri)
                 .await
         };
         match outcome {
@@ -5088,6 +5098,9 @@ impl Calling<'_> {
             deadline_secs: u16::try_from(siphon_pbx_flow::executor::CONSULT_MS / 1000)
                 .unwrap_or(u16::MAX),
             media: reached.media,
+            // The consulting bot is the same bot with the same settings, and they travel with the consult's
+            // originate as they do with any call placed to a bot.
+            audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
             context,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
             summary: Some(summary),
@@ -5102,6 +5115,11 @@ impl Calling<'_> {
             target: placement_target,
             profile,
             ws_uri: Some(reached.endpoint.for_call(token.as_str())),
+            bot: Some(BotLeg {
+                bot: bot.as_str().to_owned(),
+                media: reached.media,
+                audio: reached.audio,
+            }),
             from,
             from_display,
             p_asserted_identity: pai,
@@ -5336,8 +5354,14 @@ impl Calling<'_> {
         if self.bot_attached {
             return Ok(());
         }
+        // The same bot with the same settings, so its leg is processed as it was before the consult.
+        let leg = BotLeg {
+            bot: voice.bot.as_str().to_owned(),
+            media: voice.media,
+            audio: voice.audio,
+        };
         self.control
-            .attach_bot(self.caller_origin, voice.media, voice.ws_uri.clone())
+            .attach_bot(self.caller_origin, leg, voice.ws_uri.clone())
             .await
             .map_err(|error| format!("the caller could not be given back to the bot: {error}"))?;
         self.bot_attached = true;
@@ -6595,6 +6619,7 @@ fn command_arguments(command: &Command) -> String {
 mod tests {
     use super::*;
     use crate::control::OutboundLeg;
+    use siphon_pbx_core::voice_bot_audio::AudioSettings;
     use siphon_pbx_core::voice_bot_media::BotMedia;
 
     #[test]
@@ -6897,11 +6922,11 @@ mod tests {
         DialOut(Vec<OutboundLeg>, CallerOrigin, WhenAnswered),
         /// Answered with a bot as the caller's far side: where the caller was (which names the media
         /// profile), and the address the engine was told to dial.
-        AnswerWithBot(CallerOrigin, BotMedia, String),
+        AnswerWithBot(CallerOrigin, BotLeg, String),
         /// A bot given a leg the engine already holds, or a takeover moved to another bot without
         /// renegotiating. Carries the caller's origin for the same reason `AnswerWithBot` does: it is what
         /// names the media profile, and since siphon-sip 1.12.0 the attach names one too.
-        AttachBot(CallerOrigin, BotMedia, String),
+        AttachBot(CallerOrigin, BotLeg, String),
         DetachBot,
         /// The final response a phone's transfer request was declined with, and the reason phrase
         /// beside it. Both are carried: the status is the decision, and the phrase is the only thing on
@@ -7005,6 +7030,8 @@ mod tests {
         bot_context: BotContext,
         /// How the engine treats every one of those bots' audio. `engine_turns` unless a test says.
         bot_media: BotMedia,
+        /// The audio settings every one of those bots changes from its preset. None unless a test says.
+        bot_audio: AudioSettings,
         /// The organisation's settings cannot be read when a bot set to be told whose call it is needs
         /// them (the database is away).
         context_sources_fail: bool,
@@ -7618,11 +7645,11 @@ mod tests {
         fn answer_with_bot(
             &self,
             caller: CallerOrigin,
-            media: BotMedia,
+            bot: BotLeg,
             ws_uri: String,
         ) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
-            self.record(Verb::AnswerWithBot(caller, media, ws_uri));
+            self.record(Verb::AnswerWithBot(caller, bot, ws_uri));
             let result = self.answer_with_bot.clone();
             let follow = if result.is_ok() {
                 // What a real engine sends: the bridge is up, then whatever the bot does with it.
@@ -7648,14 +7675,9 @@ mod tests {
             })
         }
 
-        fn attach_bot(
-            &self,
-            caller: CallerOrigin,
-            media: BotMedia,
-            ws_uri: String,
-        ) -> VerbFuture<'_> {
+        fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_> {
             self.keep_the_brief(&ws_uri);
-            self.record(Verb::AttachBot(caller, media, ws_uri));
+            self.record(Verb::AttachBot(caller, bot, ws_uri));
             let result = self.attach_bot.clone();
             // **The rate is the answering path's, because the attach now carries the same profile.** It was
             // 8000 here while a runtime attach took no profile and the engine fell back to the leg's own PCM
@@ -8168,6 +8190,8 @@ mod tests {
         bot_context: BotContext,
         /// How the engine treats the organisation's bots' audio.
         bot_media: BotMedia,
+        /// The audio settings the organisation's bots change from their preset.
+        bot_audio: AudioSettings,
         context_sources_fail: bool,
         /// The source each request for a context's organisation half asked a trunk to be found at, in
         /// order: one entry per voice block that needed one.
@@ -8201,6 +8225,7 @@ mod tests {
                 teams_lines: Vec::new(),
                 bot_context: BotContext::None,
                 bot_media: BotMedia::EngineTurns,
+                bot_audio: AudioSettings::default(),
                 context_sources_fail: false,
                 context_asks: Arc::default(),
                 transfer_settings: Some(Default::default()),
@@ -8366,6 +8391,7 @@ mod tests {
                             .expect("the fixture's endpoint is one the store would accept"),
                         context: self.bot_context,
                         media: self.bot_media,
+                        audio: self.bot_audio,
                     }))
             })
         }
@@ -11023,7 +11049,7 @@ mod tests {
         fn answer_with_bot(
             &self,
             _caller: CallerOrigin,
-            _media: BotMedia,
+            _bot: BotLeg,
             _ws_uri: String,
         ) -> VerbFuture<'_> {
             self.did("answer_with_bot")
@@ -11031,7 +11057,7 @@ mod tests {
         fn attach_bot(
             &self,
             _caller: CallerOrigin,
-            _media: BotMedia,
+            _bot: BotLeg,
             _ws_uri: String,
         ) -> VerbFuture<'_> {
             self.did("attach_bot")
@@ -11224,6 +11250,7 @@ mod tests {
         }
         resolver.bot_context = plan.bot_context;
         resolver.bot_media = plan.bot_media;
+        resolver.bot_audio = plan.bot_audio;
         resolver.context_sources_fail = plan.context_sources_fail;
         if plan.transfer_settings.is_some() {
             resolver.transfer_settings = plan.transfer_settings.clone();
@@ -14736,8 +14763,8 @@ mod tests {
                     .verbs
                     .iter()
                     .filter_map(|verb| match verb {
-                        Verb::AnswerWithBot(_, media, _) if !attaching => Some(*media),
-                        Verb::AttachBot(_, media, _) if attaching => Some(*media),
+                        Verb::AnswerWithBot(_, leg, _) if !attaching => Some(leg.media),
+                        Verb::AttachBot(_, leg, _) if attaching => Some(leg.media),
                         _ => None,
                     })
                     .collect();
@@ -14746,6 +14773,61 @@ mod tests {
                     panic!("expected one bot dialled, got {:?}", finished.briefs);
                 };
                 assert_eq!(brief.media, media);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_bots_own_audio_settings_reach_the_hand_over_and_its_brief_on_both_ways_in() {
+        // The settings a bot changes travel to the verb with its preset, on the answering path and on the
+        // attach behind a greeting alike, and the brief tells the bot every setting as it will run.
+        let changed = AudioSettings {
+            echo_cancellation: Some(false),
+            ..AudioSettings::default()
+        };
+        for audio in [changed, AudioSettings::default()] {
+            for (flow, attaching) in [
+                (spoken_menu_flow(), false),
+                (greeting_then_menu_flow(), true),
+            ] {
+                let finished = run_call(
+                    Lookup::Live(flow),
+                    handover(Some(NUMBER)),
+                    Plan {
+                        bot_media: BotMedia::BotTurns,
+                        bot_audio: audio,
+                        ..bot_reporting("sales")
+                    },
+                    FakeHistory::default(),
+                )
+                .await;
+                let handed: Vec<&BotLeg> = finished
+                    .verbs
+                    .iter()
+                    .filter_map(|verb| match verb {
+                        Verb::AnswerWithBot(_, leg, _) if !attaching => Some(leg),
+                        Verb::AttachBot(_, leg, _) if attaching => Some(leg),
+                        _ => None,
+                    })
+                    .collect();
+                let [leg] = handed.as_slice() else {
+                    panic!("expected one hand-over, got {:?}", finished.verbs);
+                };
+                assert_eq!(leg.media, BotMedia::BotTurns);
+                assert_eq!(leg.audio, audio, "{:?}", finished.verbs);
+                assert_eq!(leg.bot, BOT_ID, "the bot is named for the log line");
+                let [brief] = finished.briefs.as_slice() else {
+                    panic!("expected one bot dialled, got {:?}", finished.briefs);
+                };
+                assert_eq!(
+                    brief.audio,
+                    siphon_pbx_core::voice_bot_audio::effective(BotMedia::BotTurns, &audio)
+                );
+                assert_eq!(
+                    brief.audio.echo_cancellation,
+                    audio.echo_cancellation.is_none(),
+                    "bot_turns cancels echo unless the bot turned it off"
+                );
             }
         }
     }
@@ -14818,6 +14900,10 @@ mod tests {
                     }],
                     deadline_secs: 60,
                     media: BotMedia::EngineTurns,
+                    audio: siphon_pbx_core::voice_bot_audio::effective(
+                        BotMedia::EngineTurns,
+                        &AudioSettings::default(),
+                    ),
                     context: None,
                     kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
                     summary: None,
@@ -17308,6 +17394,49 @@ mod tests {
         assert_eq!(finished.live_voice_sessions, 0);
     }
 
+    /// **The consulting bot is the same bot with the same audio settings**, on the consult's originate, and
+    /// the caller is given back to it with them when the consult does not go through. A bot that changes
+    /// nothing carries none (the test above), so this one changes a setting.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_consults_and_gives_the_caller_back_with_the_bots_own_audio_settings() {
+        use crate::consult::ConsultInput;
+        let changed = AudioSettings {
+            echo_cancellation: Some(false),
+            ..AudioSettings::default()
+        };
+        let (finished, _answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Declined {
+                    reason: "in a meeting".to_owned(),
+                }),
+                CallInput::VoiceReported {
+                    report: VoiceReport::Finished,
+                },
+            ],
+            Plan {
+                bot_audio: changed,
+                ..Plan::default()
+            },
+        )
+        .await;
+        let placement = &finished.consult_placements[0];
+        let bot = placement
+            .bot
+            .as_ref()
+            .expect("the consult's leg is handed to a bot, and names it");
+        assert_eq!(bot.bot, BOT_ID);
+        assert_eq!(bot.audio, changed);
+        let given_back = warm_verbs(&finished)
+            .into_iter()
+            .find_map(|verb| match verb {
+                Verb::AttachBot(_, leg, _) => Some(leg),
+                _ => None,
+            })
+            .expect("the caller is given back to the bot");
+        assert_eq!(given_back.audio, changed);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_declined_warm_transfer_hangs_the_consult_up_stops_the_music_and_gives_the_caller_back()
      {
@@ -17350,7 +17479,11 @@ mod tests {
                 Verb::Stop,
                 Verb::AttachBot(
                     CallerOrigin::RegisteredPhone,
-                    BotMedia::EngineTurns,
+                    BotLeg {
+                        bot: BOT_ID.to_owned(),
+                        media: BotMedia::EngineTurns,
+                        audio: AudioSettings::default(),
+                    },
                     finished.bot_addresses[0].clone()
                 ),
             ],

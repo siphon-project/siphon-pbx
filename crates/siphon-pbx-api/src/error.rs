@@ -22,6 +22,15 @@ pub struct ApiError {
     message: String,
     /// How many seconds to wait before trying again, sent as `Retry-After`.
     retry_after: Option<u64>,
+    /// The setting a refusal is about and what it takes, for a refusal that names one.
+    field: Option<Field>,
+}
+
+/// The setting a refusal is about, and what it takes.
+#[derive(Debug)]
+struct Field {
+    field: String,
+    allowed: String,
 }
 
 #[derive(Serialize)]
@@ -33,6 +42,10 @@ struct Body<'a> {
 struct Detail<'a> {
     code: &'a str,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed: Option<&'a str>,
 }
 
 impl ApiError {
@@ -42,6 +55,7 @@ impl ApiError {
             code,
             message: message.into(),
             retry_after: None,
+            field: None,
         }
     }
 
@@ -179,6 +193,19 @@ impl From<Error> for ApiError {
             ),
             Error::Conflict(message) => Self::new(StatusCode::CONFLICT, "conflict", message),
             Error::Invalid(message) => Self::invalid(message),
+            // 400 rather than the 422 of a refused setting elsewhere, with the setting named and what it
+            // takes beside the message, so a console can put the refusal on the row it is about.
+            Error::AudioSetting(refusal) => Self {
+                field: Some(Field {
+                    field: refusal.field.clone(),
+                    allowed: refusal.allowed.clone(),
+                }),
+                ..Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_audio_setting",
+                    refusal.to_string(),
+                )
+            },
             Error::Database(error) => {
                 tracing::error!(%error, "database error");
                 Self::new(
@@ -352,6 +379,8 @@ impl IntoResponse for ApiError {
             error: Detail {
                 code: self.code,
                 message: &self.message,
+                field: self.field.as_ref().map(|field| field.field.as_str()),
+                allowed: self.field.as_ref().map(|field| field.allowed.as_str()),
             },
         };
         let mut response = (self.status, Json(body)).into_response();

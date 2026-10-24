@@ -7,7 +7,19 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use siphon_pbx_core::voice_bot_audio::AudioSettings;
 use siphon_pbx_core::voice_bot_media::BotMedia;
+
+/// What a voice bot's leg is to be given: the preset that names the media profile, and the settings the bot
+/// changes from it, which go beside the profile as siphon-sip's per-call `media_flags`
+/// (`siphon_pbx_core::voice_bot_audio`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotLeg {
+    /// The bot, by id: named in the warning logged where its settings cannot travel with the verb.
+    pub bot: String,
+    pub media: BotMedia,
+    pub audio: AudioSettings,
+}
 
 /// Why a verb did not happen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -327,15 +339,11 @@ pub trait CallControl: Send + Sync + 'static {
     /// and come from the profile named here. A call the flow has already answered and anchored takes
     /// [`Self::attach_bot`] instead; see there for what that costs.
     ///
-    /// `caller` and `media` pick the media profile: `caller` the way an anchored prompt's does (one of the
-    /// organisation's own phones takes the source hint, a carrier does not), `media` by the bot's own setting
-    /// of who owns turn taking (`siphon_pbx_core::voice_bot_media`).
-    fn answer_with_bot(
-        &self,
-        caller: CallerOrigin,
-        media: BotMedia,
-        ws_uri: String,
-    ) -> VerbFuture<'_>;
+    /// `caller` and `bot.media` pick the media profile: `caller` the way an anchored prompt's does (one of
+    /// the organisation's own phones takes the source hint, a carrier does not), `bot.media` by the bot's own
+    /// setting of who owns turn taking (`siphon_pbx_core::voice_bot_media`). `bot.audio` goes beside it as
+    /// `media_flags`, holding only what the bot changes, and is left off entirely when it changes nothing.
+    fn answer_with_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
     /// Give the bot at `ws_uri` the audio of a call the flow has **already** answered and anchored at the
     /// media engine, or move a bot already on the line to a different server.
     ///
@@ -369,7 +377,9 @@ pub trait CallControl: Send + Sync + 'static {
     /// Refused while a recording, a WebSocket tee, a SIPREC subscription, a DTMF block, echo or an
     /// interception runs on the pipeline (`ws-takeover-anchor-busy`), because handing the leg away would
     /// stop it silently.
-    fn attach_bot(&self, caller: CallerOrigin, media: BotMedia, ws_uri: String) -> VerbFuture<'_>;
+    ///
+    /// The bot's own audio settings go with the profile, as on [`Self::answer_with_bot`].
+    fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_>;
     /// Decline the REFER a phone is waiting on, with this final response.
     ///
     /// A transfer a phone asks for reaches siphon-pbx as a pending REFER that siphon-sip holds

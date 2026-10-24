@@ -2439,3 +2439,94 @@ a.account-action:hover {
 .theme-picker.compact > button {
   height: 24px;
 }
+
+/* The two tabs of a voice-bot form, General and Advanced: drawn like the flow inspector's, so a tab looks
+   the same wherever the console has one. */
+.form-tabs {
+  display: flex;
+  gap: 18px;
+  align-items: flex-end;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.form-tabs button {
+  padding: 0 0 10px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-3);
+  font-size: 13px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.form-tabs button.on {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--text);
+}
+
+/* The Advanced tab: one row per audio setting, grouped. The preset's value sits greyed between the setting
+   and its field, so what a row changes from is always beside it. */
+.audio-settings-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.audio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.audio-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+  margin: 6px 0 2px;
+}
+
+.audio-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 140px 190px;
+  gap: 12px;
+  align-items: start;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-soft);
+}
+
+.audio-row.inapplicable .audio-row-label .mono {
+  color: var(--text-3);
+}
+
+.audio-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.audio-row-preset {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding-top: 8px;
+}
+
+.audio-row-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+}
+
+.audio-row-control .input,
+.audio-row-control .select {
+  width: 100%;
+}

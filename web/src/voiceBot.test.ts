@@ -114,6 +114,7 @@ describe("a voice-bot endpoint", () => {
       context_sends: "what the server says it sends",
       media: "engine_turns",
       media_describes: "what the server says it does",
+      audio: {},
       created_at: "2026-09-28T00:00:00Z",
       updated_at: "2026-09-28T00:00:00Z",
     });
@@ -136,6 +137,8 @@ describe("a voice-bot endpoint", () => {
       context: "none",
       // And keeps the media treatment every bot had until someone chooses otherwise.
       media: "engine_turns",
+      // And changes none of its preset's audio settings.
+      audio: {},
     });
   });
 
@@ -153,6 +156,7 @@ describe("a voice-bot endpoint", () => {
       context_sends: "what the server says it sends",
       media: "bot_turns",
       media_describes: "what the server says it does",
+      audio: { echo_cancellation: false },
       created_at: "2026-09-28T00:00:00Z",
       updated_at: "2026-09-28T00:00:00Z",
     });
@@ -163,6 +167,11 @@ describe("a voice-bot endpoint", () => {
     expect(stored.media).toBe("bot_turns");
     expect(voiceBotSettings(stored).media).toBe("bot_turns");
     expect(voiceBotSettings({ ...stored, kind: "hosted" }).media).toBe("bot_turns");
+    // And so do the audio settings the bot changes, as a whole, for both kinds.
+    expect(voiceBotSettings(stored).audio).toEqual({ echo_cancellation: false });
+    expect(voiceBotSettings({ ...stored, kind: "hosted" }).audio).toEqual({ echo_cancellation: false });
+    // A bot that changes none sends `{}`, which the server reads as no change from none.
+    expect(voiceBotSettings({ ...stored, audio: {} }).audio).toEqual({});
   });
 });
 

@@ -34,6 +34,7 @@ import { api } from "../api/client";
 import type {
   AiModel,
   AiVoice,
+  AudioSettingDescription,
   ProvidedVoiceBot,
   VoiceBot,
   VoiceBotContextDescription,
@@ -42,6 +43,7 @@ import type {
   VoiceBotRoleName,
   VoiceRuntimeHosting,
 } from "../api/types";
+import { AudioSettings, type VoiceBotTab, VoiceBotTabs } from "../components/AudioSettings";
 import { ContextPicker } from "../components/ContextPicker";
 import { MediaPicker } from "../components/MediaPicker";
 import { Field } from "../components/Fields";
@@ -61,6 +63,7 @@ import {
   voiceBotSettings,
   voiceSource,
 } from "../voiceBot";
+import { audioProblems, changedCount } from "../voiceBotAudio";
 
 /** What each job of a bot this PBX runs is called on screen. */
 const ROLE_LABELS: Record<VoiceBotRoleName, string> = {
@@ -330,6 +333,7 @@ export function VoiceBots() {
           hosting={hosting}
           models={models}
           voices={voices}
+          operatorOnly={operatorOnly}
           onClose={() => setEditing(null)}
           onSaved={() => void saved()}
         />
@@ -395,6 +399,7 @@ function BotEditor({
   hosting,
   models,
   voices,
+  operatorOnly,
   onClose,
   onSaved,
 }: {
@@ -403,6 +408,9 @@ function BotEditor({
   hosting: VoiceRuntimeHosting | null;
   models: AiModel[];
   voices: AiVoice[];
+  /** Whether the operator lets this organisation use only its own bot, which makes the Advanced tab
+   *  read-only: the server refuses a change to a bot's audio then (`organisation_bots_not_allowed`). */
+  operatorOnly: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -416,8 +424,16 @@ function BotEditor({
   const [error, setError] = useState<string | null>(null);
   const [contexts, setContexts] = useState<VoiceBotContextDescription[] | null>(null);
   const [media, setMedia] = useState<VoiceBotMediaDescription[] | null>(null);
+  const [audioCatalogue, setAudioCatalogue] = useState<AudioSettingDescription[] | null>(null);
+  const [tab, setTab] = useState<VoiceBotTab>("general");
   useEffect(() => {
     let active = true;
+    api.voiceBots.audio().then(
+      (served) => {
+        if (active) setAudioCatalogue(served);
+      },
+      (failure) => toastError(failure),
+    );
     api.voiceBots.contexts().then(
       (served) => {
         if (active) setContexts(served);
@@ -435,11 +451,10 @@ function BotEditor({
     };
   }, []);
   const update = (changes: Partial<VoiceBotForm>) => setForm((current) => ({ ...current, ...changes }));
-  const problems = voiceBotProblems(
-    form,
-    stored?.has_secret ?? false,
-    hosting?.plain_ws_on_private_networks ?? false,
-  );
+  const problems = [
+    ...voiceBotProblems(form, stored?.has_secret ?? false, hosting?.plain_ws_on_private_networks ?? false),
+    ...(audioCatalogue ? audioProblems(audioCatalogue, form.audio) : []),
+  ];
   const viewing = useViewing();
   const readOnly = whyReadOnly(viewing, stored?.has_secret ?? false);
   const host = endpointHost(form.endpoint);
@@ -476,6 +491,21 @@ function BotEditor({
             <span>{readOnly}</span>
           </div>
         ) : null}
+        <VoiceBotTabs tab={tab} onTab={setTab} changed={changedCount(form.audio)} />
+        {tab === "advanced" ? (
+          <AudioSettings
+            catalogue={audioCatalogue}
+            media={form.media}
+            value={form.audio}
+            onChange={(audio) => update({ audio })}
+            readOnly={
+              operatorOnly
+                ? "Your provider chose its own bot as the only one organisations use, so a bot's audio settings are kept as they are and cannot be changed here."
+                : (readOnly ?? undefined)
+            }
+          />
+        ) : (
+          <>
         <Field label="Name" hint="What a flow's voice block picks it out by. Renaming it later changes no flow.">
           <input
             className="input"
@@ -530,6 +560,8 @@ function BotEditor({
           closed={viewing ? whyUnavailable("disclosure") : undefined}
         />
         <MediaPicker served={media} value={form.media} onChange={(media) => update({ media })} />
+          </>
+        )}
         {error ? (
           <div className="notice crit">
             <Icon name="warning" />

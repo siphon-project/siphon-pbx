@@ -11,6 +11,8 @@
 //! context: organisation    # optional: none, organisation or full
 //! organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
 //! media: bot_turns         # optional: engine_turns, bot_turns or raw
+//! audio:                   # optional: the media engine's settings this bot changes from its preset
+//!   echo_cancellation: false
 //! ```
 //!
 //! **The secret is never a value in the YAML and never an argument.** A YAML file is templated, diffed and
@@ -24,7 +26,9 @@
 //! `default_flow_for_new_organisations: true|false`, whether an organisation created from then on starts with
 //! an inbound flow handing every call to the bot, and `context: none|organisation|full`, how much of each call
 //! the bot's brief carries, and `media: engine_turns|bot_turns|raw`, how the media engine treats the bot's
-//! audio. Any of them left out keeps the stored value (off, `none` and `engine_turns` for a bot set for the
+//! audio, and `audio:`, a map of the media engine's settings the bot changes from that preset
+//! (`crate::voice_bot_audio`), which replaces the stored settings as a whole: `audio: {}` clears them. Any of
+//! them left out keeps the stored value (off, `none`, `engine_turns` and no settings for a bot set for the
 //! first time), so a file written before them changes nothing about them. Everything is checked
 //! before anything is
 //! written, by the checks the console's own save goes through (`deployment_voice_bot::check_each`), and
@@ -86,6 +90,10 @@ pub struct VoiceBotFile {
     /// How the media engine treats the bot's audio. Left out keeps the stored setting.
     #[serde(default)]
     pub media: Option<BotMedia>,
+    /// The media engine's settings the bot changes from its `media` preset. Left out keeps the stored
+    /// settings, and `{}` clears them.
+    #[serde(default)]
+    pub audio: Option<serde_json::Value>,
 }
 
 /// Why the bot was not applied. Whatever the reason, nothing was written.
@@ -155,6 +163,7 @@ fn key_of(field: &Field) -> &'static str {
         Field::Name => "name",
         Field::Endpoint => "endpoint",
         Field::Secret => "secret_file",
+        Field::Audio => "audio",
     }
 }
 
@@ -233,6 +242,7 @@ pub fn prepare(
         context: file.context,
         organisations_may_add_bots: file.organisations_may_add_bots,
         media: file.media,
+        audio: file.audio,
     };
     match deployment_voice_bot::check_each(&settings, private_networks) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
@@ -254,7 +264,7 @@ pub fn prepare(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations`,
-    /// `context`, `organisations_may_add_bots`, `media` — in that order; the first three always when no bot was
+    /// `context`, `organisations_may_add_bots`, `media`, `audio` — in that order; the first three always when no bot was
     /// set, none when the bot already was what the directory describes. The others only when the file names
     /// them and they move the stored value (off, `none`, on and `engine_turns` for a bot not yet set).
     pub changed: Vec<&'static str>,
@@ -315,6 +325,19 @@ pub async fn apply(
         .as_ref()
         .map_or(BotMedia::default(), |current| current.media);
     let media_differs = wanted.media.is_some_and(|wanted| wanted != stored_media);
+    // And the audio settings, which for a bot not yet set are none. Checked here, under the preset the bot
+    // ends up on, so `--check` refuses what writing would refuse rather than reporting a change.
+    let stored_audio = current
+        .as_ref()
+        .map(|current| current.audio)
+        .unwrap_or_default();
+    let audio_differs = wanted.audio.is_some_and(|wanted| wanted != stored_audio);
+    deployment_voice_bot::check_audio(current.as_ref(), wanted).map_err(|error| {
+        ApplyError::Refused(vec![Refusal {
+            what: "audio".to_owned(),
+            reason: error.to_string(),
+        }])
+    })?;
     let changed: Vec<&'static str> = match &current {
         None => [
             ("name", true),
@@ -324,6 +347,7 @@ pub async fn apply(
             ("context", context_differs),
             (ORGANISATION_BOTS_KEY, allowed_differs),
             ("media", media_differs),
+            ("audio", audio_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -337,6 +361,7 @@ pub async fn apply(
             ("context", context_differs),
             (ORGANISATION_BOTS_KEY, allowed_differs),
             ("media", media_differs),
+            ("audio", audio_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -664,6 +689,7 @@ mod tests {
                     context: None,
                     organisations_may_add_bots: None,
                     media: None,
+                    audio: None,
                 },
                 private_networks,
             );

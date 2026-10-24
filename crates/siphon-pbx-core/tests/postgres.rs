@@ -317,6 +317,7 @@ fn endpoint_bot(
         local_voice: None,
         context: None,
         media: None,
+        audio: None,
     }
 }
 
@@ -1722,14 +1723,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, and a voice bot as an audit log's actor. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, and a voice bot's own audio settings. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
         ]
     );
     drop(connection);
@@ -3785,14 +3786,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
             ]
         );
     }
@@ -19266,6 +19267,7 @@ fn hosted_bot(
         local_voice: None,
         context: None,
         media: None,
+        audio: None,
     }
 }
 
@@ -23895,6 +23897,7 @@ fn deployment_bot(
         context: None,
         organisations_may_add_bots: None,
         media: None,
+        audio: None,
     }
 }
 
@@ -24222,6 +24225,7 @@ async fn a_block_naming_no_bot_reaches_the_operators_bot_only_while_the_organisa
             ),
             context: siphon_pbx_core::call_context::BotContext::None,
             media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
         })
     );
 
@@ -25883,6 +25887,376 @@ async fn a_bots_media_setting_is_stored_kept_when_left_out_and_read_on_the_calls
         .expect("applied");
     assert!(again.changed.is_empty(), "{:?}", again.changed);
     let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_bots_audio_settings_are_stored_kept_cleared_and_refused_by_name_for_both_tables() {
+    use serde_json::json;
+    use siphon_pbx_core::voice_bot_apply::{self, ApplyError, Mode};
+    use siphon_pbx_core::voice_bot_audio::AudioSettings;
+    use siphon_pbx_core::voice_bot_media::BotMedia;
+    use siphon_pbx_core::{Error, deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let user = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let none = siphon_pbx_core::voice_bots::PrivateNetworks::none();
+    let echo_off = AudioSettings {
+        echo_cancellation: Some(false),
+        ..AudioSettings::default()
+    };
+    let settings =
+        |media: Option<BotMedia>, audio: Option<serde_json::Value>| voice_bots::VoiceBotSettings {
+            media,
+            audio,
+            ..endpoint_bot("Assistant", "ws://127.0.0.1:9001/stream", None)
+        };
+    async fn change(
+        database: &siphon_pbx_core::db::Database,
+        user: Actor<'_>,
+        tenant: &TenantId,
+        id: &siphon_pbx_core::VoiceBotId,
+        settings: voice_bots::VoiceBotSettings,
+    ) -> Result<voice_bots::VoiceBot, Error> {
+        let none = siphon_pbx_core::voice_bots::PrivateNetworks::none();
+        voice_bots::update(database, user, tenant, None, false, &none, id, &settings).await
+    }
+
+    // An organisation's bot: none unless created with some, set, kept when a write leaves `audio` out.
+    let bot = voice_bots::create(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &settings(None, None),
+    )
+    .await
+    .expect("created");
+    assert_eq!(bot.audio, AudioSettings::default());
+    let bot = change(
+        database,
+        user,
+        &tenant,
+        &bot.id,
+        settings(
+            Some(BotMedia::BotTurns),
+            Some(json!({"echo_cancellation": false})),
+        ),
+    )
+    .await
+    .expect("set");
+    assert_eq!(bot.audio, echo_off);
+    let kept = change(database, user, &tenant, &bot.id, settings(None, None))
+        .await
+        .expect("left out");
+    assert_eq!(kept.audio, echo_off, "left out keeps the stored settings");
+    assert_eq!(kept.media, BotMedia::BotTurns);
+    // What the call's path reads, beside its preset.
+    let reached = voice_bots::reach(database, &tenant, &bot.id)
+        .await
+        .expect("reach")
+        .expect("found");
+    assert_eq!(
+        (reached.media, reached.audio),
+        (BotMedia::BotTurns, echo_off)
+    );
+    // A value the engine does not take is refused by name, and writes nothing.
+    match change(
+        database,
+        user,
+        &tenant,
+        &bot.id,
+        settings(None, Some(json!({"ws_sample_rate": 16500}))),
+    )
+    .await
+    {
+        Err(Error::AudioSetting(refusal)) => {
+            assert_eq!(refusal.field, "ws_sample_rate");
+            assert!(refusal.allowed.contains("8000"), "{refusal:?}");
+        }
+        other => panic!("an unserviceable wire rate was taken: {other:?}"),
+    }
+    // And a preset that would leave stored settings unrunnable: `raw` has no canceller for the tail to
+    // configure. Refused on the setting, though only the preset moved.
+    let tail = change(
+        database,
+        user,
+        &tenant,
+        &bot.id,
+        settings(
+            None,
+            Some(json!({"echo_long_tail": true, "echo_delay_search_ms": 512})),
+        ),
+    )
+    .await
+    .expect("a tail under bot_turns' canceller");
+    assert_eq!(tail.audio.echo_long_tail, Some(true));
+    match change(
+        database,
+        user,
+        &tenant,
+        &bot.id,
+        settings(Some(BotMedia::Raw), None),
+    )
+    .await
+    {
+        Err(Error::AudioSetting(refusal)) => assert_eq!(refusal.field, "echo_long_tail"),
+        other => panic!("a tail without a canceller was taken: {other:?}"),
+    }
+    let stored = voice_bots::get(database, &tenant, &bot.id)
+        .await
+        .expect("read");
+    assert_eq!(
+        (stored.media, stored.audio.echo_long_tail),
+        (BotMedia::BotTurns, Some(true)),
+        "a refusal wrote"
+    );
+    // `{}` clears every setting.
+    let cleared = change(
+        database,
+        user,
+        &tenant,
+        &bot.id,
+        settings(None, Some(json!({}))),
+    )
+    .await
+    .expect("cleared");
+    assert_eq!(cleared.audio, AudioSettings::default());
+    // The table keeps the column an object, whatever writes it.
+    let refused = database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE voice_bots SET audio = '[]' WHERE id = $1::text::uuid",
+            &[&bot.id.as_str()],
+        )
+        .await;
+    assert!(refused.is_err(), "the CHECK let a non-object in");
+
+    // The operator's bot: set, kept, cleared, and read on another organisation's call.
+    let set = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &deployment_voice_bot::DeploymentVoiceBotSettings {
+            media: Some(BotMedia::BotTurns),
+            audio: Some(json!({"echo_cancellation": false})),
+            ..deployment_bot(
+                "ws://127.0.0.1:9001/stream",
+                Some("the-operators-bot-secret"),
+            )
+        },
+    )
+    .await
+    .expect("set");
+    assert_eq!(set.audio, echo_off);
+    let kept = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &deployment_bot("ws://127.0.0.1:9001/stream", None),
+    )
+    .await
+    .expect("left out");
+    assert_eq!(kept.audio, echo_off);
+    let elsewhere = siphon_pbx_core::TenantId::new("99999999-9999-4999-8999-999999999999");
+    assert_eq!(
+        voice_bots::reach(database, &elsewhere, &set.id)
+            .await
+            .expect("reach")
+            .expect("found")
+            .audio,
+        echo_off
+    );
+    match deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &deployment_voice_bot::DeploymentVoiceBotSettings {
+            audio: Some(json!({"ws_vad_threshold": 0})),
+            ..deployment_bot("ws://127.0.0.1:9001/stream", None)
+        },
+    )
+    .await
+    {
+        Err(Error::AudioSetting(refusal)) => assert_eq!(refusal.field, "ws_vad_threshold"),
+        other => panic!("a threshold that fires on silence was taken: {other:?}"),
+    }
+    let cleared = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &deployment_voice_bot::DeploymentVoiceBotSettings {
+            audio: Some(json!({})),
+            ..deployment_bot("ws://127.0.0.1:9001/stream", None)
+        },
+    )
+    .await
+    .expect("cleared");
+    assert_eq!(cleared.audio, AudioSettings::default());
+
+    // From a directory: `audio:` is one change, named as such, then no change; `audio: {}` clears it.
+    let directory = voice_bot_directory(
+        "audio",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let file = |audio: &str| {
+        std::fs::write(
+            directory.join(voice_bot_apply::VOICE_BOT_FILE),
+            format!(
+                "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\n{audio}"
+            ),
+        )
+        .expect("voice-bot.yaml");
+        voice_bot_apply::prepare(&directory, &none)
+    };
+    let prepared = file("").expect("prepared");
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(applied.changed.is_empty(), "{:?}", applied.changed);
+    let prepared = file("audio:\n  echo_cancellation: false\n").expect("prepared");
+    let checked = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Check)
+        .await
+        .expect("checked");
+    assert_eq!(checked.changed, ["audio"]);
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(applied.changed, ["audio"]);
+    let stored = deployment_voice_bot::get(database)
+        .await
+        .expect("read")
+        .expect("set");
+    assert_eq!(stored.audio, echo_off);
+    let again = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(again.changed.is_empty(), "{:?}", again.changed);
+    // A value the engine does not take is refused before anything is compared, even with --check.
+    let prepared = file("audio:\n  echo_delay_search_ms: 2000\n").expect("prepared: typed right");
+    match voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Check).await {
+        Err(ApplyError::Refused(refusals)) => {
+            assert_eq!(refusals[0].what, "audio");
+            assert!(
+                refusals[0].reason.contains("echo_delay_search_ms"),
+                "{refusals:?}"
+            );
+        }
+        other => panic!("an out-of-range window was taken: {other:?}"),
+    }
+    match file("audio:\n  echo_cancelation: false\n") {
+        Err(ApplyError::Refused(refusals)) => assert_eq!(refusals[0].what, "audio"),
+        other => panic!("a misspelt setting was read: {other:?}"),
+    }
+    let prepared = file("audio: {}\n").expect("prepared");
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(applied.changed, ["audio"]);
+    assert_eq!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .audio,
+        AudioSettings::default()
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+/// **While the operator lets organisations use only its own bot, an organisation cannot change a bot's
+/// audio**: the console shows the Advanced tab read-only then, and the write it would send is refused here.
+#[tokio::test]
+async fn an_organisation_kept_to_the_operators_bot_cannot_change_a_bots_audio() {
+    use serde_json::json;
+    use siphon_pbx_core::voice_bot_audio::AudioSettings;
+    use siphon_pbx_core::{Error, deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let user = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let none = siphon_pbx_core::voice_bots::PrivateNetworks::none();
+    let settings = |name: &str, audio: Option<serde_json::Value>| voice_bots::VoiceBotSettings {
+        audio,
+        ..endpoint_bot(name, "ws://127.0.0.1:9001/stream", None)
+    };
+    let bot = voice_bots::create(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &settings("Assistant", Some(json!({"noise_suppression": false}))),
+    )
+    .await
+    .expect("created while organisations may add bots");
+    let lock = |allowed: bool| deployment_voice_bot::DeploymentVoiceBotSettings {
+        organisations_may_add_bots: Some(allowed),
+        ..deployment_bot(
+            "ws://127.0.0.1:9001/stream",
+            Some("the-operators-bot-secret"),
+        )
+    };
+    deployment_voice_bot::set(database, &operator, Some(&key), &none, &lock(false))
+        .await
+        .expect("locked");
+    let changing = settings("Assistant", Some(json!({"noise_suppression": true})));
+    match voice_bots::update(
+        database, user, &tenant, None, false, &none, &bot.id, &changing,
+    )
+    .await
+    {
+        Err(Error::OrganisationBotsNotAllowed) => {}
+        other => panic!("a locked organisation changed a bot's audio: {other:?}"),
+    }
+    // The control: the same write sending the stored settings back unchanged, or none, still saves.
+    let renamed = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &bot.id,
+        &settings("Renamed", Some(json!({"noise_suppression": false}))),
+    )
+    .await
+    .expect("unchanged settings are not a change");
+    assert_eq!(renamed.name, "Renamed");
+    // And once the operator lets organisations add bots again, the change saves.
+    deployment_voice_bot::set(database, &operator, Some(&key), &none, &lock(true))
+        .await
+        .expect("unlocked");
+    let changed = voice_bots::update(
+        database, user, &tenant, None, false, &none, &bot.id, &changing,
+    )
+    .await
+    .expect("allowed again");
+    assert_eq!(
+        changed.audio,
+        AudioSettings {
+            noise_suppression: Some(true),
+            ..AudioSettings::default()
+        }
+    );
     test.finish().await.expect("cleanup");
 }
 

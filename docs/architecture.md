@@ -1683,7 +1683,7 @@ the table does not name, and a route missing from it is closed to tokens.
 | --- | --- |
 | `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET …/{id}/access`, `GET …/{id}/dialling-plan`, `GET …/{id}/transfer-destinations`, `GET /operator/dialling-plans` |
 | `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `dialling-plan`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `DELETE …/{id}/access`, `PUT …/{id}/transfer-destinations`, `invite` |
-| `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts`, `GET /operator/voice-bot-media` |
+| `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts`, `GET /operator/voice-bot-media`, `GET /operator/voice-bot-audio` |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the transfer policy, the System view, the audit log, the captures |
 
 IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP
@@ -1900,6 +1900,58 @@ needs (echo, timing, the wire rate); the bot owns conversation behaviour when it
 - **The bot is told**: the brief carries `media` on every call, so a bot can check the line is what it was
   built for.
 
+### A bot's own audio settings (Advanced)
+
+The preset is the first choice. Tuning a bot to one line takes the settings themselves: a speech-to-speech bot
+on a carrier leg that interrupts itself wants `echo_cancellation` off and everything else its preset gives it.
+So each bot also stores `audio`, the media engine's settings it changes from its preset, under the engine's
+own names (`siphon_pbx_core::voice_bot_audio`). A setting left out is the preset's.
+
+| Group | Setting | Takes | `engine_turns` | `bot_turns` | `raw` |
+|---|---|---|---|---|---|
+| Echo | `echo_cancellation` | true / false | on | on | off |
+| Echo | `echo_delay_search_ms` | 16-1000 ms (a tail length with `echo_long_tail`) | 256 | 256 | 256 |
+| Echo | `echo_long_tail` | true / false, only with the canceller on | off | off | off |
+| Echo | `echo_residual_suppression` | true / false, only with the canceller on | off | off | off |
+| Noise | `noise_suppression` | true / false | on | off | off |
+| Speech detection | `ws_vad` | true / false | on | off | off |
+| Speech detection | `ws_vad_engine` | `energy` / `neural` | neural | energy | energy |
+| Speech detection | `ws_vad_min_speech_ms` | 0-1000 ms | 100 | 0 | 0 |
+| Speech detection | `ws_vad_threshold` | 1-1073741824 (energy detector) | 1000000 | 1000000 | 1000000 |
+| Speech detection | `ws_vad_hangover_ms` | 0-2000 ms (energy detector) | 200 | 200 | 200 |
+| Speech detection | `ws_barge_in` | true / false, turns detection on | on | off | off |
+| Wire | `ws_sample_rate` | a multiple of 1000, 8000-48000 Hz | 16000 | 16000 | 16000 |
+
+- **What reaches the engine.** The hand-over still names the preset's profile and adds siphon-sip's per-call
+  `media_flags` beside it, holding only the settings the bot changes; siphon-sip merges them over the profile
+  for that call alone. A bot that changes nothing sends no `media_flags` key at all, so its verbs are byte for
+  byte what they were. Nothing is rendered and nothing restarts: a profile per combination would cost a
+  siphon-sip restart per combination, which drops every in-memory registration. **This needs siphon-sip
+  1.15.4 or later**, the first release that takes `media_flags` (`MEDIA_FLAGS_SINCE` in
+  `deploy/e2e/telephony.sh`, whose step proves it on the pinned image).
+- **Where it cannot travel, it is left off and said.** siphon-sip refuses `media_flags` with `offer:
+  "early"` and on a `stream_start` naming no profile; no hand-over here has either shape, and one that did
+  would warn naming the bot and run the preset rather than fail the call. A call this PBX places to a bot
+  (`originate`), and a warm transfer's consult, carry them on the originate's anchor
+  (`OriginateMedia::Anchor { media_flags }`, control SDK 0.11.0), which siphon-sip holds until it answers the
+  callee; a caller given back to its bot after a consult gets them again on the attach.
+- **Checked when it is saved, by the engine's rules**, under the preset the bot ends up on: the echo window,
+  the canceller's posture (`echo_long_tail` and `echo_residual_suppression` need the canceller, or siphon-rtp
+  refuses the call), the wire rate, and bounds of our own for the three settings neither siphon-sip nor
+  siphon-rtp checks. A refusal is `400 {"error": {"code": "invalid_audio_setting", "field", "allowed"}}`; a
+  key the engine does not name, a `null` and a value of the wrong type are refused the same way. Changing only
+  the preset can be refused too, when it would leave the stored settings unrunnable.
+- **Set where bots are set**: `audio` on `/api/v1/voice-bots` and `/api/v1/operator/voice-bot`, the Advanced
+  tab of both consoles' voice-bot forms, and `audio:` in `voice-bot.yaml`. The object replaces what is stored:
+  left out keeps it, `{}` clears it. `GET /api/v1/voice-bot-audio` (and `/api/v1/operator/voice-bot-audio`)
+  lists each setting with what it takes, its unit, what it needs to be on, each preset's value and a line of
+  help; `web/src/api/voice-bot-audio.fixture.json` is that catalogue as this server emits it.
+- **While the operator keeps organisations to its own bot** (`organisations_may_add_bots` off), an
+  organisation cannot change a bot's audio: the Advanced tab is read-only and the write is refused
+  (`organisation_bots_not_allowed`). Sending the stored settings back unchanged is not a change.
+- **The bot is told** every setting as the engine runs it, as `audio` beside `media` in its brief: all twelve,
+  the engine's defaults under the preset under the bot's own.
+
 `siphon-pbx voice-bot apply <dir> --as <operator email> [--check]` sets it from a directory, the same way
 `brand apply` sets the brand and with the same machinery. The directory holds `voice-bot.yaml` and the file
 holding the secret, which the YAML names by a path relative to the directory:
@@ -1911,6 +1963,8 @@ secret_file: secret
 context: organisation    # optional: none, organisation or full
 organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
 media: bot_turns         # optional: engine_turns, bot_turns or raw
+audio:                   # optional: the media engine's settings this bot changes from its preset
+  echo_cancellation: false
 ```
 
 - **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed
@@ -1920,8 +1974,9 @@ media: bot_turns         # optional: engine_turns, bot_turns or raw
   One transaction, under an operator who already exists, recorded as the console records it. The optional
   keys are `default_flow_for_new_organisations: true|false` and `organisations_may_add_bots: true|false`
   (both below), `context: none|organisation|full` (see What a voice bot is told about a call) and
-  `media: engine_turns|bot_turns|raw` (see Who runs the turns on a bot's call); each left out keeps the
-  stored value.
+  `media: engine_turns|bot_turns|raw` (see Who runs the turns on a bot's call) and `audio:` (see A bot's own
+  audio settings), a map that replaces the stored settings as a whole, `audio: {}` clearing them; each left
+  out keeps the stored value.
 - **Idempotent.** The name and address are compared by their checked values and the secret by opening the
   stored one, so it reads the master key. When nothing differs nothing is written and nothing is recorded.
   The last line is `voice-bot: unchanged`, `voice-bot: changed (<keys>)`, or with `--check`

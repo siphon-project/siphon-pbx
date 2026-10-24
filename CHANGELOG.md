@@ -8,6 +8,22 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot's audio, setting by setting, under Advanced.** Each bot keeps its `media` preset and can now
+  change the media engine's settings on top of it: echo cancellation and its window, tail and residual
+  suppressor, noise suppression, the speech detector (on, engine, minimum speech, threshold, hangover),
+  barge-in and the wire rate, under the engine's own names. Set as `audio` on `/voice-bots` and
+  `/operator/voice-bot`, as `audio:` in `voice-bot.yaml` (`voice-bot: changed (audio)`), and on a new Advanced
+  tab of both voice-bot forms, which shows each preset's value greyed beside the field and resets a row or the
+  whole tab. The object replaces what is stored; left out keeps it, `{}` clears it. A value the engine would
+  not run is refused when saved, `400` with the setting named and what it takes. `GET /voice-bot-audio` lists
+  the settings. The hand-over sends only what the bot changes, as siphon-sip's per-call `media_flags` beside
+  the preset's profile, so nothing restarts; a bot that changes nothing sends exactly what it sent before.
+  The brief tells the bot every setting as it runs. While the operator keeps organisations to its own bot an
+  organisation cannot change a bot's audio. A call this PBX places to a bot, and a warm transfer's consult,
+  carry them on the originate. **Needs siphon-sip 1.15.4 or later, which takes per-call `media_flags`**: the
+  stack now pins siphon-sip 1.15.5 and the control SDK 0.11.0. Migration 0084, expanding
+  (`compatible_from: 83`).
+
 - **Every transfer a voice bot asks for is in the organisation's audit log**, a refused one included, with the
   bot as the actor: `actor_kind: voice_bot` and the bot's name (the organisation's own, or the operator's
   deployment bot). One entry per attempt, `transfer.<verdict>` (`completed`, `refused`, `declined`, `busy`,
@@ -136,8 +152,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   window is 1 to 3600 seconds. It is saved with the address rules (`rate_limit` on
   `/operator/security/addresses`; a write without it removes it), loaded into Caddy before it is kept,
   rendered by `init-proxy`, and cleared by `siphon-pbx proxy reset`. With no limit the proxy's configuration
-  is exactly what it was. Needs caddy-siphon 0.3.0, which the TLS layer now pins. Migration 0077, expanding.
-- **TLS to Postgres.** A database URL with `sslmode=require` now connects over TLS (rustls, ALPN
+  is exactly what it was. Needs caddy-siphon 0.3.0, which the TLS layer now pins. X to Postgres.** A database URL with `sslmode=require` now connects over TLS (rustls, ALPN
   `postgresql`), for the server, init-database and the one-shots alike, and verifies the server's certificate
   against the roots and the host connected to, as libpq's `verify-full` does. The roots are the compiled-in
   web roots, or the PEM file `SIPHON_PBX_DATABASE_CA_FILE` names for a private CA. `channel_binding=require`
@@ -922,6 +937,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-sip 1.15.5 and control SDK 0.11.0.** Per-call `media_flags` (1.15.4), which a voice bot's own audio
+  settings ride on. Also a free-threaded interpreter deadlock under garbage collection, a failed NOTIFY now
+  ending its subscription, and a `profile` that is not a string refused rather than read as none (siphon-pbx
+  always names one by string). No rendered setting changes.
 - **A flow's `caller.number` is the caller's number in E.164.** It is read into `+<country code>…` against the
   organisation's dialling plan by the same function a voice bot's brief uses, so a Match case written
   `+99…` matches a carrier that leaves the `+` off. An extension caller, a number nothing places in a country

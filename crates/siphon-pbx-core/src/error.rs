@@ -16,6 +16,9 @@ pub enum Error {
     /// The request itself is wrong: an empty name, a number out of range, a file that is not a WAV.
     #[error("{0}")]
     Invalid(String),
+    /// One of a voice bot's audio settings was refused, by name: what it takes and what was wrong.
+    #[error(transparent)]
+    AudioSetting(#[from] crate::voice_bot_audio::AudioRefusal),
     /// Something stored could not be read back. Never the caller's fault.
     #[error("stored {what} could not be read: {reason}")]
     Corrupt { what: &'static str, reason: String },

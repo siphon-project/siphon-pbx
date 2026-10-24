@@ -522,6 +522,11 @@ pub fn router(state: AppState) -> Router {
             "/operator/voice-bot-media",
             get(routes::voice::operator_media),
         )
+        // And each audio setting a bot may change from its `media` preset, with every preset's value.
+        .route(
+            "/operator/voice-bot-audio",
+            get(routes::voice::operator_audio),
+        )
         .route(
             "/operator/voice-bot",
             get(routes::voice::operator_get)
@@ -900,6 +905,10 @@ pub fn router(state: AppState) -> Router {
         .route("/voice-bot-contexts", get(routes::voice::contexts))
         // What each setting of a bot's `media` does, from the same build-wide catalogue.
         .route("/voice-bot-media", get(routes::voice::media))
+        // Each audio setting a bot may change from its `media` preset: what it takes, what it does, and what
+        // each preset runs it at. From the same build-wide catalogue, so a console offers what this server
+        // checks.
+        .route("/voice-bot-audio", get(routes::voice::audio))
         // The organisation's transcriber: one per organisation, because a Transcribe step names none.
         // Its secret goes in and never comes back out, and the answer carries the sentences that say
         // what a transcribed call sends to it — so a console cannot show the address without them.

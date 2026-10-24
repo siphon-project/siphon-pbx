@@ -44,6 +44,7 @@ use siphon_pbx_core::https;
 use siphon_pbx_core::instances;
 use siphon_pbx_core::session_forwarding::{FORWARDED_HEADER, NotForwarded};
 use siphon_pbx_core::transfer_destinations::TransferMode;
+use siphon_pbx_core::voice_bot_audio::{self, SettingDescription};
 use siphon_pbx_core::voice_bot_media::{self, MediaDescription};
 use siphon_pbx_core::voice_bots::{
     self, BotAuthentication, HostedRuntime, Role, VoiceBot, VoiceBotSettings,
@@ -245,6 +246,18 @@ pub async fn media(_acting: Acting) -> ApiResult<Json<Vec<MediaDescription>>> {
 /// The same catalogue, at the operator address, for the bot the deployment provides.
 pub async fn operator_media(_operator: CurrentOperator) -> ApiResult<Json<Vec<MediaDescription>>> {
     Ok(Json(voice_bot_media::descriptions()))
+}
+
+/// Each audio setting a bot may change from its `media` preset, in the order a console lists them.
+pub async fn audio(_acting: Acting) -> ApiResult<Json<Vec<SettingDescription>>> {
+    Ok(Json(voice_bot_audio::catalogue()))
+}
+
+/// The same catalogue, at the operator address, for the bot the deployment provides.
+pub async fn operator_audio(
+    _operator: CurrentOperator,
+) -> ApiResult<Json<Vec<SettingDescription>>> {
+    Ok(Json(voice_bot_audio::catalogue()))
 }
 
 // ── the operator's bot ───────────────────────────────────────────────────────────────────────────────

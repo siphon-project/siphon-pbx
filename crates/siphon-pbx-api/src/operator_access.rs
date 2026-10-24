@@ -181,6 +181,7 @@ pub const ROUTES: &[Route] = &[
     // The voice bot the deployment provides.
     route("GET", "/operator/voice-bot-contexts", VOICE_BOT),
     route("GET", "/operator/voice-bot-media", VOICE_BOT),
+    route("GET", "/operator/voice-bot-audio", VOICE_BOT),
     route("GET", "/operator/voice-bot", VOICE_BOT),
     route("PUT", "/operator/voice-bot", VOICE_BOT),
     route("DELETE", "/operator/voice-bot", VOICE_BOT),

@@ -159,6 +159,10 @@ mod tests {
             report(&applied(&["name", "endpoint", "secret"]), Mode::Check),
             ["voice-bot: would change (name, endpoint, secret)"]
         );
+        assert_eq!(
+            report(&applied(&["audio"]), Mode::Write),
+            ["voice-bot: changed (audio)"]
+        );
     }
 
     /// The lines of one service's block in `deploy/docker-compose.yml`: from `  <service>:` to the next

@@ -1,0 +1,185 @@
+[
+  {
+    "allowed": "true or false",
+    "describes": "Takes the bot's own voice out of what the caller's line sends back, before the bot hears it.",
+    "engine_default": false,
+    "group": "echo",
+    "kind": "switch",
+    "presets": {
+      "bot_turns": true,
+      "engine_turns": true,
+      "raw": false
+    },
+    "setting": "echo_cancellation"
+  },
+  {
+    "allowed": "16 to 1000 ms",
+    "describes": "How far back the canceller looks for the returning echo, or with a long tail on, how long a tail it spans. Wider costs memory and a slower first lock.",
+    "engine_default": 256,
+    "group": "echo",
+    "kind": "number",
+    "maximum": 1000,
+    "minimum": 16,
+    "presets": {
+      "bot_turns": 256,
+      "engine_turns": 256,
+      "raw": 256
+    },
+    "requires": "echo_cancellation",
+    "setting": "echo_delay_search_ms",
+    "unit": "ms"
+  },
+  {
+    "allowed": "true or false",
+    "describes": "Spans the whole echo path with one long filter instead of finding the delay first, for a path that moves. Costs 6 to 11 times the processing.",
+    "engine_default": false,
+    "group": "echo",
+    "kind": "switch",
+    "presets": {
+      "bot_turns": false,
+      "engine_turns": false,
+      "raw": false
+    },
+    "requires": "echo_cancellation",
+    "setting": "echo_long_tail"
+  },
+  {
+    "allowed": "true or false",
+    "describes": "Suppresses the echo the canceller leaves behind. Adds 32 ms of delay.",
+    "engine_default": false,
+    "group": "echo",
+    "kind": "switch",
+    "presets": {
+      "bot_turns": false,
+      "engine_turns": false,
+      "raw": false
+    },
+    "requires": "echo_cancellation",
+    "setting": "echo_residual_suppression"
+  },
+  {
+    "allowed": "true or false",
+    "describes": "Cleans steady background noise off the caller's audio before the bot hears it. Runs only on an 8 or 16 kHz wire.",
+    "engine_default": false,
+    "group": "noise",
+    "kind": "switch",
+    "presets": {
+      "bot_turns": false,
+      "engine_turns": true,
+      "raw": false
+    },
+    "setting": "noise_suppression"
+  },
+  {
+    "allowed": "true or false",
+    "describes": "Tells the bot when the caller starts and stops speaking.",
+    "engine_default": false,
+    "group": "speech_detection",
+    "kind": "switch",
+    "presets": {
+      "bot_turns": false,
+      "engine_turns": true,
+      "raw": false
+    },
+    "setting": "ws_vad"
+  },
+  {
+    "allowed": "energy or neural",
+    "choices": [
+      "energy",
+      "neural"
+    ],
+    "describes": "Which detector decides: energy reacts to anything loud, neural to what sounds like speech.",
+    "engine_default": "energy",
+    "group": "speech_detection",
+    "kind": "choice",
+    "presets": {
+      "bot_turns": "energy",
+      "engine_turns": "neural",
+      "raw": "energy"
+    },
+    "requires": "speech_detection",
+    "setting": "ws_vad_engine"
+  },
+  {
+    "allowed": "0 to 1000 ms",
+    "describes": "How long the caller must speak before the start event fires, so a cough does not count. Rounded up to whole packets; 60 to 120 ms is the useful range.",
+    "engine_default": 0,
+    "group": "speech_detection",
+    "kind": "number",
+    "maximum": 1000,
+    "minimum": 0,
+    "presets": {
+      "bot_turns": 0,
+      "engine_turns": 100,
+      "raw": 0
+    },
+    "requires": "speech_detection",
+    "setting": "ws_vad_min_speech_ms",
+    "unit": "ms"
+  },
+  {
+    "allowed": "1 to 1073741824 mean-square energy",
+    "describes": "How loud the caller must be for the energy detector to call it speech. Higher is less sensitive.",
+    "engine_default": 1000000,
+    "group": "speech_detection",
+    "kind": "number",
+    "maximum": 1073741824,
+    "minimum": 1,
+    "presets": {
+      "bot_turns": 1000000,
+      "engine_turns": 1000000,
+      "raw": 1000000
+    },
+    "requires": "energy_detector",
+    "setting": "ws_vad_threshold",
+    "unit": "mean-square energy"
+  },
+  {
+    "allowed": "0 to 2000 ms",
+    "describes": "How long the energy detector holds on after the caller goes quiet, before the stop event fires.",
+    "engine_default": 200,
+    "group": "speech_detection",
+    "kind": "number",
+    "maximum": 2000,
+    "minimum": 0,
+    "presets": {
+      "bot_turns": 200,
+      "engine_turns": 200,
+      "raw": 200
+    },
+    "requires": "energy_detector",
+    "setting": "ws_vad_hangover_ms",
+    "unit": "ms"
+  },
+  {
+    "allowed": "true or false",
+    "describes": "Stops the bot's audio the moment the caller talks over it, with no round trip to the bot. Turns speech detection on.",
+    "engine_default": false,
+    "group": "speech_detection",
+    "kind": "switch",
+    "presets": {
+      "bot_turns": false,
+      "engine_turns": true,
+      "raw": false
+    },
+    "setting": "ws_barge_in"
+  },
+  {
+    "allowed": "a multiple of 1000 from 8000 to 48000 Hz",
+    "describes": "The rate of the audio between the media engine and the bot, both ways, whatever the call's codec. Noise suppression and echo cancellation run only at 8000 or 16000.",
+    "engine_default": null,
+    "group": "wire",
+    "kind": "number",
+    "maximum": 48000,
+    "minimum": 8000,
+    "presets": {
+      "bot_turns": 16000,
+      "engine_turns": 16000,
+      "raw": 16000
+    },
+    "setting": "ws_sample_rate",
+    "step": 1000,
+    "unit": "Hz"
+  }
+]

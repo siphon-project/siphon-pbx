@@ -418,6 +418,27 @@ layers+=(-f "$deploy/docker-compose.voice.yml")
 # rules set it decides nothing, so it changes no other step; the geo step sets rules and clears them.
 export SIPHON_PBX_GEOIP_DIR="$here/fixtures/geoip"
 layers+=(-f "$deploy/docker-compose.geoip.yml")
+# A voice bot's own audio settings travel to siphon-sip per call as `media_flags` beside the profile, which
+# needs a siphon-sip release that takes them. MEDIA_FLAGS_SINCE is the first one that does: left empty, the
+# step proving them ("a bot's own audio setting reaches the engine per call") prints SKIPPED and the stack is
+# started exactly as it always was. **To turn the step on at the pin, set it to that release's version**; it
+# then runs whenever the siphon-sip image docker-compose.telephony.yml pins is that release or later, and
+# fails rather than skips from then on.
+MEDIA_FLAGS_SINCE="1.15.4"
+pinned_siphon_sip="$(sed -n 's|.*image: ghcr.io/siphon-project/siphon-sip:\([0-9][0-9.]*\)@.*|\1|p' \
+  "$deploy/docker-compose.telephony.yml")"
+media_flags_supported() {
+  [ -n "$MEDIA_FLAGS_SINCE" ] && [ -n "$pinned_siphon_sip" ] &&
+    [ "$(printf '%s\n%s\n' "$MEDIA_FLAGS_SINCE" "$pinned_siphon_sip" | sort -V | head -n 1)" = "$MEDIA_FLAGS_SINCE" ]
+}
+# Only then, the media engine logs its `siphon_rtp::media` debug lines, because the one that says it built an
+# echo canceller for a leg ("echo canceller built") is at debug: it is the step's evidence that a bot's own
+# `echo_cancellation: false` reached the engine. A layer of this run's own, so nothing in deploy/ changes.
+if media_flags_supported; then
+  printf 'services:\n  siphon-rtp:\n    environment:\n      RUST_LOG: "info,siphon_rtp::media=debug"\n' \
+    >"$work/engine-debug.yml"
+  layers+=(-f "$work/engine-debug.yml")
+fi
 # And the runtime's own host-namespace override after both, in its own layer: the host layer cannot carry
 # it, since a service it names it also defines, and without the voice layer that service has no image.
 if [ "$host_network" = 1 ]; then
@@ -1866,6 +1887,64 @@ jq -e '.final_code == 200 and .outcome.node == "chose-sales"' <<<"$record" >/dev
   fail "the bot_turns call was kept as $record"
 printf '   (engine_turns events %s; bot_turns events %s)\n' "$(jq -c '.events' <<<"$engine_turns_seen")" \
   "$(jq -c '.events' <<<"$bot_turns_seen")"
+
+step "a bot's own audio setting reaches the engine per call, with no siphon-sip restart"
+# The acceptance of the per-bot Advanced settings: a bot on `bot_turns` that turns the canceller off is
+# answered under the `bot_turns` profile with `media_flags` carrying that one key, the engine builds no echo
+# canceller for its leg and sends no speech events, and siphon-sip is the same process before and after.
+# Gated on the pinned siphon-sip (MEDIA_FLAGS_SINCE, above): a release without per-call media_flags refuses
+# the argument, so before the pin this step cannot pass and is skipped by name rather than left to fail.
+if ! media_flags_supported; then
+  printf '   SKIPPED: the pinned siphon-sip %s takes no per-call media_flags (MEDIA_FLAGS_SINCE is %s)\n' \
+    "${pinned_siphon_sip:-of unknown version}" "${MEDIA_FLAGS_SINCE:-unset}"
+else
+  set_bot_audio() {
+    local stored
+    stored="$(api_call PUT "/voice-bots/$bot_id" "$(jq -cn \
+      --arg endpoint "ws://$stack_address:$BOT_PORT/stream" --arg media "$1" --argjson audio "$2" \
+      '{name: "Assistant", endpoint: $endpoint, media: $media, audio: $audio}')")"
+    jq -e --argjson audio "$2" '.audio == $audio' <<<"$stored" >/dev/null ||
+      fail "the bot's audio did not become $2: $stored"
+  }
+  cancellers() { engine_log | grep -c -F 'echo canceller built' || true; }
+  sip_container="$(compose ps --quiet siphon-sip)"
+  sip_started_before="$(docker inspect --format '{{.State.StartedAt}} {{.RestartCount}}' "$sip_container")"
+  # The positive control: the same bot on `bot_turns` with nothing changed gets a canceller, so "no canceller
+  # built" below is the setting and not a log that never says so.
+  set_bot_audio bot_turns '{}'
+  cancellers_before="$(cancellers)"
+  call_id="e2e-voice-audio-control-$run@example.invalid"
+  control_seen="$(serve_one_bot_call sales "$call_id" "" invite_voice_bot_speech_uac.xml)"
+  cancellers_after_control="$(cancellers)"
+  set_bot_audio bot_turns '{"echo_cancellation": false}'
+  flags_sent_before="$(logged_field siphon-pbx 'media_flags={"echo_cancellation":false}')"
+  call_id="e2e-voice-audio-echo-off-$run@example.invalid"
+  audio_seen="$(serve_one_bot_call sales "$call_id" "" invite_voice_bot_speech_uac.xml)"
+  cancellers_after="$(cancellers)"
+  # Put the bot back before asserting anything, as the step above does: the bot is shared by the whole run.
+  set_bot_audio engine_turns '{}'
+  [ -n "$control_seen" ] && [ -n "$audio_seen" ] || fail "the stub bot said nothing about a call it served"
+  [ "$cancellers_after_control" -gt "$cancellers_before" ] ||
+    fail "the engine built no echo canceller for a bot_turns leg, so the check below proves nothing"
+  [ "$cancellers_after" -eq "$cancellers_after_control" ] ||
+    fail "the engine built an echo canceller for a bot that turned it off"
+  # Sent as the one key the bot changes, beside the bot_turns profile; and the bot told what it runs.
+  [ "$(logged_field siphon-pbx 'media_flags={"echo_cancellation":false}')" -gt "$flags_sent_before" ] ||
+    fail "the hand-over did not carry the bot's media_flags"
+  jq -e '.brief.media == "bot_turns" and .brief.audio.echo_cancellation == false
+    and .brief.audio.noise_suppression == false and .brief.audio.ws_vad == false
+    and (.events.speech_started // 0) == 0 and .audio_frames_in > 25
+    and .start.media.sampleRate == 16000' <<<"$audio_seen" >/dev/null ||
+    fail "the bot that turned the canceller off was told or sent something else: $audio_seen"
+  record="$(call_record "$call_id")"
+  jq -e '.final_code == 200 and .outcome.node == "chose-sales"' <<<"$record" >/dev/null ||
+    fail "the call with the bot's own audio setting was kept as $record"
+  # And no restart: the per-call setting is the whole point of not rendering a profile per combination.
+  [ "$(docker inspect --format '{{.State.StartedAt}} {{.RestartCount}}' "$sip_container")" = "$sip_started_before" ] ||
+    fail "siphon-sip restarted while a bot's audio setting changed"
+  printf '   (cancellers built: %s before, %s after the control, %s after the bot turned it off)\n' \
+    "$cancellers_before" "$cancellers_after_control" "$cancellers_after"
+fi
 
 step "a bot on a private network the operator names is reached over plain ws://, and refused while none is named"
 # A deployment whose bot runs on another machine on its own private subnet, with no certificate, names that

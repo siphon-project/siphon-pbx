@@ -1,4 +1,18 @@
 {
+  "audio": {
+    "echo_cancellation": false,
+    "echo_delay_search_ms": 256,
+    "echo_long_tail": false,
+    "echo_residual_suppression": false,
+    "noise_suppression": false,
+    "ws_barge_in": false,
+    "ws_sample_rate": 16000,
+    "ws_vad": false,
+    "ws_vad_engine": "energy",
+    "ws_vad_hangover_ms": 200,
+    "ws_vad_min_speech_ms": 0,
+    "ws_vad_threshold": 1000000
+  },
   "call_id": "b2b-00000000000000a1@example.invalid",
   "context": {
     "any_number": false,
@@ -40,6 +54,6 @@
   "deadline_secs": 30,
   "instructions": "Ask what the caller wants.",
   "kind": "call",
-  "media": "engine_turns",
+  "media": "bot_turns",
   "options": []
 }

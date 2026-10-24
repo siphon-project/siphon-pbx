@@ -54,6 +54,7 @@ use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
 use crate::seal::{self, Context, MasterKey, SealError};
 use crate::trunks::SourceNetwork;
+use crate::voice_bot_audio::{self, AudioSettings};
 use crate::voice_bot_media::BotMedia;
 use crate::{AiModelId, AiProviderId, AiVoiceId, TenantId, VoiceBotId, clean_name, is_uuid};
 
@@ -775,6 +776,9 @@ pub struct VoiceBot {
     pub media: BotMedia,
     /// What that setting does, [`BotMedia::describes`], so the console cannot show the setting without it.
     pub media_describes: &'static str,
+    /// The audio settings the bot changes from its `media` preset, each one the engine's own name: see
+    /// [`crate::voice_bot_audio`]. `{}` when it changes none.
+    pub audio: AudioSettings,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -820,6 +824,12 @@ pub struct VoiceBotSettings {
     /// setting for a change.
     #[serde(default)]
     pub media: Option<BotMedia>,
+    /// The audio settings the bot changes from its `media` preset, as one object that replaces what is
+    /// stored: absent keeps the stored settings (none for a new bot), `{}` clears them. Read by
+    /// [`voice_bot_audio::requested`], so a setting the engine does not name, or a value it does not take, is
+    /// refused by name. Refused while the operator lets organisations use only its own bot.
+    #[serde(default)]
+    pub audio: Option<serde_json::Value>,
 }
 
 /// The columns [`from_row`] reads, in its order.
@@ -833,7 +843,7 @@ const COLUMNS: &str = "voice_bots.id::text, voice_bots.name, voice_bots.endpoint
      speech_to_text.name, speech_to_text_provider.name, speech_to_text_provider.base_url,
      voice_bots.local_speech_to_text,
      voice.name, voice_provider.name, voice_provider.base_url, voice_bots.local_voice,
-     voice_bots.context, voice_bots.media";
+     voice_bots.context, voice_bots.media, voice_bots.audio::text";
 
 /// The joins [`COLUMNS`] reads. Each role reaches its provider through the composite key, so a join can
 /// never wander into another organisation's row even if an id were somehow wrong.
@@ -898,6 +908,7 @@ fn from_row(row: &Row) -> Result<VoiceBot> {
     let kind = BotKind::from_stored(row.get(6))?;
     let context = BotContext::from_stored(row.get(18))?;
     let media = BotMedia::from_stored(row.get(19))?;
+    let audio = voice_bot_audio::from_stored(row.get(20))?;
     let endpoint: Option<String> = row.get(2);
     let parsed = endpoint.as_deref().map(Endpoint::parse);
     Ok(VoiceBot {
@@ -930,6 +941,7 @@ fn from_row(row: &Row) -> Result<VoiceBot> {
         context_sends: context.sends(),
         media,
         media_describes: media.describes(),
+        audio,
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
     })
@@ -1349,6 +1361,8 @@ pub async fn create(
     let checked = checked(settings, runs_bots, private_networks)?;
     let context = settings.context.unwrap_or_default();
     let media = settings.media.unwrap_or_default();
+    let audio = voice_bot_audio::requested(settings.audio.as_ref())?.unwrap_or_default();
+    voice_bot_audio::check(media, &audio)?;
     by.may_change_a_disclosure(context != BotContext::None)?;
     let sealing = match &checked {
         Checked::Endpoint {
@@ -1409,9 +1423,10 @@ pub async fn create(
         .execute(
             "INSERT INTO voice_bots (id, tenant_id, name, kind, endpoint, secret,
                  language_model_id, speech_to_text_id, local_speech_to_text, voice_id, local_voice,
-                 context, media)
+                 context, media, audio)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6::bytea,
-                 $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11, $12, $13)",
+                 $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11, $12, $13,
+                 $14::text::jsonb)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1426,6 +1441,7 @@ pub async fn create(
                 &local_voice,
                 &context.as_str(),
                 &media.as_str(),
+                &audio.to_json().to_string(),
             ],
         )
         .await
@@ -1507,11 +1523,12 @@ pub async fn update(
 ) -> Result<VoiceBot> {
     check_id(id)?;
     let checked = checked(settings, runs_bots, private_networks)?;
+    let requested_audio = voice_bot_audio::requested(settings.audio.as_ref())?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let stored = transaction
         .query_opt(
-            "SELECT secret IS NOT NULL, context FROM voice_bots
+            "SELECT secret IS NOT NULL, context, media, audio::text FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -1519,6 +1536,20 @@ pub async fn update(
         .ok_or(Error::NotFound("voice bot"))?;
     let has_secret: bool = stored.get(0);
     let stored_context = BotContext::from_stored(stored.get(1))?;
+    let stored_media = BotMedia::from_stored(stored.get(2))?;
+    let stored_audio = voice_bot_audio::from_stored(stored.get(3))?;
+    // Checked under the preset the bot ends up on, with the settings it ends up with: one rule (the
+    // canceller's posture) turns on both, so changing the preset alone can make stored settings unrunnable.
+    voice_bot_audio::check(
+        settings.media.unwrap_or(stored_media),
+        &requested_audio.unwrap_or(stored_audio),
+    )?;
+    // The operator may let organisations use only the bot it provides; then a bot of their own is kept but
+    // not used, and its audio is the operator's decision as much as adding one is. Only a change is refused,
+    // so a console that sends the settings back unchanged can still rename the bot.
+    if requested_audio.is_some_and(|audio| audio != stored_audio) {
+        crate::deployment_voice_bot::refuse_unless_organisations_may_add_bots(&transaction).await?;
+    }
     let context = settings.context.unwrap_or(stored_context);
     // The secret travels the other way, from the bot to us, so moving the endpoint hands it to nobody.
     // But the endpoint is where the audio of every call the bot serves is streamed, and one rule for every
@@ -1563,7 +1594,8 @@ pub async fn update(
                  secret = CASE WHEN $6::boolean THEN secret ELSE $7::bytea END,
                  language_model_id = $8::text::uuid, speech_to_text_id = $9::text::uuid,
                  local_speech_to_text = $10, voice_id = $11::text::uuid, local_voice = $12,
-                 context = $13, media = COALESCE($14, media), updated_at = now()
+                 context = $13, media = COALESCE($14, media),
+                 audio = COALESCE($15::text::jsonb, audio), updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1580,6 +1612,7 @@ pub async fn update(
                 &local_voice,
                 &context.as_str(),
                 &settings.media.map(BotMedia::as_str),
+                &requested_audio.map(|audio| audio.to_json().to_string()),
             ],
         )
         .await
@@ -1664,7 +1697,7 @@ pub async fn reach(
     let connection = database.get().await?;
     let Some(row) = connection
         .query_opt(
-            "SELECT kind, endpoint, context, media FROM voice_bots
+            "SELECT kind, endpoint, context, media, audio::text FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -1674,6 +1707,7 @@ pub async fn reach(
     };
     let context = BotContext::from_stored(row.get(2))?;
     let media = BotMedia::from_stored(row.get(3))?;
+    let audio = voice_bot_audio::from_stored(row.get(4))?;
     let reach = match BotKind::from_stored(row.get(0))? {
         BotKind::Hosted => Reach::HostedRuntime,
         BotKind::Endpoint => {
@@ -1689,6 +1723,7 @@ pub async fn reach(
         reach,
         context,
         media,
+        audio,
     }))
 }
 
@@ -1700,6 +1735,9 @@ pub struct Reached {
     pub context: BotContext,
     /// Which media profile the hand-over names: see [`crate::voice_bot_media`].
     pub media: BotMedia,
+    /// The settings the hand-over sends beside that profile as `media_flags`: see
+    /// [`crate::voice_bot_audio`].
+    pub audio: AudioSettings,
 }
 
 /// Which credential authorises reading and reporting on one of this bot's sessions.
@@ -1918,6 +1956,7 @@ mod tests {
             local_voice: None,
             context: None,
             media: None,
+            audio: None,
         }
     }
 

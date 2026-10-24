@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture, RingTarget,
-    TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
+    BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture,
+    RingTarget, TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -286,39 +286,43 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn answer_with_bot(
-        &self,
-        caller: CallerOrigin,
-        media: BotMedia,
-        ws_uri: String,
-    ) -> VerbFuture<'_> {
+    fn answer_with_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_> {
         Box::pin(async move {
-            let profile = bot_profile(caller, media);
+            let profile = bot_profile(caller, bot.media);
+            let arguments = with_media_flags(
+                answer_arguments(profile, Some(&ws_uri), self.caller_contact_host()),
+                "answer",
+                &bot,
+            );
             tracing::info!(
                 profile,
-                media = media.as_str(),
+                media = bot.media.as_str(),
+                media_flags = %arguments.get("media_flags").unwrap_or(&serde_json::Value::Null),
                 "answering the caller with a voice bot as its far side"
             );
             self.call
-                .command(
-                    "answer",
-                    answer_arguments(profile, Some(&ws_uri), self.caller_contact_host()),
-                )
+                .command("answer", arguments)
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
         })
     }
 
-    fn attach_bot(&self, caller: CallerOrigin, media: BotMedia, ws_uri: String) -> VerbFuture<'_> {
+    fn attach_bot(&self, caller: CallerOrigin, bot: BotLeg, ws_uri: String) -> VerbFuture<'_> {
         Box::pin(async move {
+            let arguments = with_media_flags(
+                bot_bridge_arguments(caller, bot.media, &ws_uri),
+                "stream_start",
+                &bot,
+            );
             tracing::info!(
-                profile = bot_profile(caller, media),
-                media = media.as_str(),
+                profile = bot_profile(caller, bot.media),
+                media = bot.media.as_str(),
+                media_flags = %arguments.get("media_flags").unwrap_or(&serde_json::Value::Null),
                 "handing the answered caller's leg to a voice bot"
             );
             self.call
-                .command("stream_start", bot_bridge_arguments(caller, media, &ws_uri))
+                .command("stream_start", arguments)
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -1081,6 +1085,49 @@ fn bot_bridge_arguments(caller: CallerOrigin, media: BotMedia, ws_uri: &str) -> 
         "mode": "bridge",
         "profile": bot_profile(caller, media),
     })
+}
+
+/// A bot hand-over's arguments with siphon-sip's per-call `media_flags` beside the `profile`: exactly the
+/// settings the bot changes from its preset (`AudioSettings::media_flags`), merged by siphon-sip over the
+/// named profile for this call alone.
+///
+/// **A bot that changes nothing gets the arguments back untouched**, with no `media_flags` key, so its verbs
+/// are byte for byte what they were before the setting existed.
+///
+/// **Two shapes cannot carry them, and siphon-sip refuses `media_flags` on both**: an `offer: "early"` leg,
+/// whose flags travel as a profile name alone, and a `stream_start` naming no `profile`, where there is
+/// nothing defined to merge over. Sending them there would fail the whole hand-over over a tuning setting,
+/// so they are left off, and the warning names the bot and what it lost: the call runs the preset, which is
+/// what the bot was built for before it was tuned. No hand-over this module builds has either shape today
+/// (each names a profile and none offers early); this is the rule for the one that will.
+fn with_media_flags(
+    mut arguments: serde_json::Value,
+    verb: &str,
+    bot: &BotLeg,
+) -> serde_json::Value {
+    let Some(flags) = bot.audio.media_flags() else {
+        return arguments;
+    };
+    let early = arguments.get("offer").and_then(serde_json::Value::as_str) == Some("early");
+    let named_profile = arguments
+        .get("profile")
+        .is_some_and(|profile| !profile.is_null());
+    if early || !named_profile {
+        tracing::warn!(
+            bot = bot.bot,
+            verb,
+            media = bot.media.as_str(),
+            settings = %serde_json::Value::Object(flags),
+            why = if early { "an early offer" } else { "no media profile is named" },
+            "a voice bot's own audio settings cannot travel with this hand-over, so the call runs its \
+             preset's: siphon-sip refuses media_flags here"
+        );
+        return arguments;
+    }
+    if let Some(object) = arguments.as_object_mut() {
+        object.insert("media_flags".to_owned(), serde_json::Value::Object(flags));
+    }
+    arguments
 }
 
 /// The `stream_start` arguments that copy both parties' audio to the transcriber at `ws_uri`.
@@ -2489,6 +2536,114 @@ mod tests {
                 "{other:?} is not a state that settles: {refused:?}"
             );
         }
+    }
+
+    fn leg(audio: siphon_pbx_core::voice_bot_audio::AudioSettings) -> BotLeg {
+        BotLeg {
+            bot: "bot-under-test".to_owned(),
+            media: BotMedia::BotTurns,
+            audio,
+        }
+    }
+
+    fn echo_off() -> siphon_pbx_core::voice_bot_audio::AudioSettings {
+        siphon_pbx_core::voice_bot_audio::AudioSettings {
+            echo_cancellation: Some(false),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_bot_that_changes_no_audio_setting_hands_over_with_the_verbs_it_always_had() {
+        // Compared as text against literals, not against the builders' own output: the promise is that a bot
+        // with an empty `audio` sends what every bot sent before the setting existed, byte for byte, and a
+        // comparison of the builder with itself would pass whatever it emitted.
+        let empty = siphon_pbx_core::voice_bot_audio::AudioSettings::default();
+        let answered = with_media_flags(
+            answer_arguments(
+                bot_profile(CallerOrigin::Elsewhere, BotMedia::BotTurns),
+                Some("wss://bot.test/call?call={call_id}&session=t"),
+                None,
+            ),
+            "answer",
+            &leg(empty),
+        );
+        assert_eq!(
+            serde_json::to_string(&answered).expect("json"),
+            r#"{"anchor":true,"profile":"voice_bot_bot_turns","ws_uri":"wss://bot.test/call?call={call_id}&session=t"}"#
+        );
+        let attached = with_media_flags(
+            bot_bridge_arguments(CallerOrigin::RegisteredPhone, BotMedia::BotTurns, "wss://x"),
+            "stream_start",
+            &leg(empty),
+        );
+        assert_eq!(
+            serde_json::to_string(&attached).expect("json"),
+            r#"{"mode":"bridge","profile":"phone_voice_bot_bot_turns","ws_uri":"wss://x"}"#
+        );
+    }
+
+    #[test]
+    fn a_bot_that_changes_a_setting_sends_only_that_setting_beside_its_presets_profile() {
+        for (verb, arguments) in [
+            (
+                "answer",
+                answer_arguments(
+                    bot_profile(CallerOrigin::Elsewhere, BotMedia::BotTurns),
+                    Some("wss://x"),
+                    None,
+                ),
+            ),
+            (
+                "stream_start",
+                bot_bridge_arguments(CallerOrigin::Elsewhere, BotMedia::BotTurns, "wss://x"),
+            ),
+        ] {
+            let sent = with_media_flags(arguments.clone(), verb, &leg(echo_off()));
+            // The preset still names the profile, and nothing else of the arguments moved.
+            assert_eq!(sent["profile"], "voice_bot_bot_turns", "{verb}");
+            assert_eq!(
+                sent["media_flags"],
+                serde_json::json!({"echo_cancellation": false}),
+                "{verb}: only what the bot changes"
+            );
+            let mut without = sent.clone();
+            without
+                .as_object_mut()
+                .expect("an object")
+                .remove("media_flags");
+            assert_eq!(without, arguments, "{verb}");
+        }
+    }
+
+    #[test]
+    fn an_early_offer_or_a_bridge_naming_no_profile_keeps_the_bots_settings_off_the_verb() {
+        // siphon-sip refuses `media_flags` on both shapes, so sending them would fail the hand-over; they are
+        // left off and the call runs the preset.
+        let early = serde_json::json!({"anchor": true, "profile": "voice_bot", "offer": "early"});
+        assert_eq!(
+            with_media_flags(early.clone(), "answer", &leg(echo_off())),
+            early
+        );
+        let profileless = serde_json::json!({"ws_uri": "wss://x", "mode": "bridge"});
+        assert_eq!(
+            with_media_flags(profileless.clone(), "stream_start", &leg(echo_off())),
+            profileless
+        );
+        let null_profile =
+            serde_json::json!({"ws_uri": "wss://x", "mode": "bridge", "profile": null});
+        assert_eq!(
+            with_media_flags(null_profile.clone(), "stream_start", &leg(echo_off())),
+            null_profile
+        );
+        // The control: the same settings on a bridge that names a profile are carried.
+        let named =
+            serde_json::json!({"ws_uri": "wss://x", "mode": "bridge", "profile": "voice_bot"});
+        assert!(
+            with_media_flags(named, "stream_start", &leg(echo_off()))
+                .get("media_flags")
+                .is_some()
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ const STORED: DeploymentVoiceBot = {
   context_sends: "what the server says it sends",
   media: "engine_turns",
   media_describes: "what the server says it does",
+  audio: {},
   created_at: "2026-10-18T00:00:00Z",
   updated_at: "2026-10-18T00:00:00Z",
 };

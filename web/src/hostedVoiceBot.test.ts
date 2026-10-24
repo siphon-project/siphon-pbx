@@ -81,6 +81,7 @@ describe("a voice bot this PBX runs", () => {
       local_voice: null,
       context: "none",
       media: "engine_turns",
+      audio: {},
     });
     const asEndpoint = voiceBotSettings({
       ...hosted,
@@ -100,6 +101,7 @@ describe("a voice bot this PBX runs", () => {
       local_voice: null,
       context: "none",
       media: "engine_turns",
+      audio: {},
     });
   });
 
@@ -145,6 +147,7 @@ describe("a voice bot this PBX runs", () => {
       context_sends: "what the server says it sends",
       media: "engine_turns",
       media_describes: "what the server says it does",
+      audio: {},
       created_at: "2026-09-30T00:00:00Z",
       updated_at: "2026-09-30T00:00:00Z",
     };

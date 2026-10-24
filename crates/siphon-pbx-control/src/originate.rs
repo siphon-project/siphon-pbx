@@ -94,6 +94,12 @@ pub struct Placement {
     pub profile: &'static str,
     /// The bot the engine dials when the leg answers.
     pub ws_uri: Option<String>,
+    /// That bot's preset and the audio settings it changes from it, which belong beside `profile` as
+    /// siphon-sip's per-call `media_flags`; `None` for a leg handed to no bot.
+    ///
+    /// [`LivePlacer`] puts them on the originate's anchor (`OriginateMedia::Anchor { media_flags }`), and
+    /// siphon-sip holds them until it answers the callee's 2xx with the engine.
+    pub bot: Option<crate::control::BotLeg>,
     pub from: Option<String>,
     pub from_display: Option<String>,
     pub p_asserted_identity: Option<String>,
@@ -170,6 +176,40 @@ pub struct LivePlacer {
     slot: Arc<ControlSlot>,
 }
 
+/// The media plan of `placement`'s originate: anchored at the engine on its profile, with the bot's own audio
+/// settings beside it as `media_flags`, exactly as an answer or a stream_start to a bot carries them. Only
+/// what the bot changes is sent, and a leg handed to no bot, or to one that changes nothing, carries no
+/// `media_flags` at all, so its originate is what it always was.
+///
+/// The settings are checked against the engine's rules when they are saved, under the same twelve names, so a
+/// map the SDK's type refuses is a mismatch between the two lists rather than anything a user wrote. It fails
+/// the placement loudly rather than placing the call on the preset the bot asked to change.
+pub(crate) fn originate_media(placement: &Placement) -> Result<OriginateMedia, VerbError> {
+    let media_flags = match placement
+        .bot
+        .as_ref()
+        .and_then(|bot| bot.audio.media_flags().map(|flags| (bot, flags)))
+    {
+        None => None,
+        Some((bot, flags)) => Some(
+            serde_json::from_value(serde_json::Value::Object(flags)).map_err(|error| {
+                VerbError::Refused {
+                    code: "bad_request".to_owned(),
+                    message: format!(
+                        "voice bot {}: its audio settings do not fit the control SDK's media_flags: {error}",
+                        bot.bot
+                    ),
+                }
+            })?,
+        ),
+    };
+    Ok(OriginateMedia::Anchor {
+        profile: Some(placement.profile.to_owned()),
+        ws_uri: placement.ws_uri.clone(),
+        media_flags,
+    })
+}
+
 impl LivePlacer {
     pub fn new(slot: Arc<ControlSlot>) -> Self {
         Self { slot }
@@ -187,9 +227,16 @@ impl Placer for LivePlacer {
                 .slot
                 .get()
                 .ok_or_else(|| VerbError::Connection("not connected".to_owned()))?;
-            let media = OriginateMedia::Anchor {
-                profile: Some(placement.profile.to_owned()),
-                ws_uri: placement.ws_uri.clone(),
+            let media = match originate_media(&placement) {
+                Ok(media) => media,
+                Err(error) => {
+                    tracing::error!(
+                        channel = placement.channel,
+                        %error,
+                        "a voice bot's audio settings could not be put on the originate, so it is not placed"
+                    );
+                    return Err(error);
+                }
             };
             let options = OriginateOptions {
                 from: placement.from.clone(),
@@ -811,6 +858,9 @@ impl Run<'_> {
                 options: Vec::new(),
                 deadline_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
                 media: reached.media,
+                // What the engine runs: the preset under the bot's own settings, which travel with the
+                // originate (see `Placement::bot`).
+                audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
                 context,
                 kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
                 summary: None,
@@ -824,6 +874,11 @@ impl Run<'_> {
                 // media setting picks the treatment, by the rule every hand-over to a bot uses.
                 profile: voice_bot_profile_name(reached.media, false),
                 ws_uri: Some(reached.endpoint.for_call(token.as_str())),
+                bot: Some(crate::control::BotLeg {
+                    bot: owner.bot.as_str().to_owned(),
+                    media: reached.media,
+                    audio: reached.audio,
+                }),
                 from: leg.from.clone(),
                 from_display: None,
                 p_asserted_identity: leg.p_asserted_identity.clone(),
@@ -1091,6 +1146,7 @@ impl Run<'_> {
             target: Target::Aor(aor.clone()),
             profile: PHONE_ANCHOR_PROFILE,
             ws_uri: None,
+            bot: None,
             from: shown.as_ref().map(|shown| shown.uri.clone()),
             from_display: shown.map(|_| self.request.to.clone()),
             p_asserted_identity: None,

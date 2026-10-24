@@ -1508,11 +1508,11 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// What the WebSocket wire runs at when a bot has the leg. See [`VOICE_BOT_PROFILE`].
-const BOT_WIRE_RATE: u32 = 16_000;
+pub(crate) const BOT_WIRE_RATE: u32 = 16_000;
 
 /// The leading run of speech that fires the start edge, in milliseconds. Long enough to swallow a
 /// cough, a door or one burst of echo; short enough that a caller interrupting is still heard at once.
-const BOT_MIN_SPEECH_MS: u32 = 100;
+pub(crate) const BOT_MIN_SPEECH_MS: u32 = 100;
 
 /// The source gate a leg toward one of the organisation's own phones is dialled with.
 ///
@@ -2973,6 +2973,40 @@ mod tests {
                 "a caller that is not one of our phones signals an address it really sends from \
                  ({unhinted})"
             );
+        }
+    }
+
+    #[test]
+    fn each_presets_audio_values_are_what_its_rendered_profiles_write() {
+        // The console shows a preset's values and the brief tells a bot what it was given, both from
+        // `voice_bot_audio::preset`. Held here to what this renderer writes into siphon-sip's file, read back
+        // from the rendered YAML the way the engine reads it (a switch it leaves out is off, a number it leaves
+        // out is the engine's default), so the two cannot come to disagree.
+        use crate::voice_bot_audio::{self, AudioSettings, ENGINE_DEFAULTS, Setting};
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for media in BotMedia::ALL {
+            let expected = voice_bot_audio::effective(media, &AudioSettings::default());
+            for registered_phone in [false, true] {
+                let name = voice_bot_profile_name(media, registered_phone);
+                for half in ["offer", "answer"] {
+                    let flags = &profiles[name][half];
+                    for setting in Setting::ALL {
+                        let written = &flags[setting.name()];
+                        let read = if written.is_null() {
+                            ENGINE_DEFAULTS.value_of(setting)
+                        } else {
+                            written.clone()
+                        };
+                        assert_eq!(
+                            read,
+                            expected.value_of(setting),
+                            "{name} {half} {}",
+                            setting.name()
+                        );
+                    }
+                }
+            }
         }
     }
 

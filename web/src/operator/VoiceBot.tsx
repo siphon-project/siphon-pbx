@@ -8,13 +8,16 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type {
+  AudioSettingDescription,
   DeploymentVoiceBot,
   DeploymentVoiceBotSettings,
   VoiceBotContext,
   VoiceBotContextDescription,
   VoiceBotMedia,
+  VoiceBotAudio,
   VoiceBotMediaDescription,
 } from "../api/types";
+import { AudioSettings, type VoiceBotTab, VoiceBotTabs } from "../components/AudioSettings";
 import { ContextPicker } from "../components/ContextPicker";
 import { MediaPicker } from "../components/MediaPicker";
 import { Field, SwitchRow } from "../components/Fields";
@@ -23,6 +26,7 @@ import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { endpointHost } from "../voiceBot";
+import { audioProblems, changedCount } from "../voiceBotAudio";
 
 export function VoiceBotPage() {
   const [stored, setStored] = useState<DeploymentVoiceBot | null | undefined>(undefined);
@@ -119,8 +123,17 @@ function VoiceBotForm({
   const [contexts, setContexts] = useState<VoiceBotContextDescription[] | null>(null);
   const [media, setMedia] = useState<VoiceBotMedia>(stored?.media ?? "engine_turns");
   const [mediaServed, setMediaServed] = useState<VoiceBotMediaDescription[] | null>(null);
+  const [audio, setAudio] = useState<VoiceBotAudio>(stored?.audio ?? {});
+  const [audioCatalogue, setAudioCatalogue] = useState<AudioSettingDescription[] | null>(null);
+  const [tab, setTab] = useState<VoiceBotTab>("general");
   useEffect(() => {
     let active = true;
+    api.operator.voiceBot.audio().then(
+      (served) => {
+        if (active) setAudioCatalogue(served);
+      },
+      (failure) => toastError(failure),
+    );
     api.operator.voiceBot.contexts().then(
       (served) => {
         if (active) setContexts(served);
@@ -140,7 +153,9 @@ function VoiceBotForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const host = endpointHost(endpoint);
-  const problem = deploymentVoiceBotProblem({ name, endpoint, secret }, stored?.has_secret ?? false);
+  const problem =
+    deploymentVoiceBotProblem({ name, endpoint, secret }, stored?.has_secret ?? false) ??
+    (audioCatalogue ? (audioProblems(audioCatalogue, audio)[0] ?? null) : null);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -155,6 +170,7 @@ function VoiceBotForm({
         organisations_may_add_bots: organisationsMayAddBots,
         context,
         media,
+        audio,
       };
       const bot = await api.operator.voiceBot.set(settings);
       setSecret("");
@@ -171,6 +187,11 @@ function VoiceBotForm({
 
   return (
     <form className="stack" onSubmit={submit}>
+      <VoiceBotTabs tab={tab} onTab={setTab} changed={changedCount(audio)} />
+      {tab === "advanced" ? (
+        <AudioSettings catalogue={audioCatalogue} media={media} value={audio} onChange={setAudio} />
+      ) : (
+        <>
       <Field label="Name" hint="What an organisation sees it as. Nothing else about it is shown to them.">
         <input className="input" value={name} onChange={(event) => setName(event.target.value)} />
       </Field>
@@ -218,6 +239,8 @@ function VoiceBotForm({
         note="On every organisation's calls, each told its own."
       />
       <MediaPicker served={mediaServed} value={media} onChange={setMedia} />
+        </>
+      )}
       {error ? (
         <div className="notice crit">
           <Icon name="warning" />

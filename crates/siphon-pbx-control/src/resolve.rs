@@ -516,6 +516,8 @@ pub struct ReachedBot {
     pub context: BotContext,
     /// The bot's own media setting, which picks the profile the hand-over names.
     pub media: BotMedia,
+    /// The audio settings the bot changes from that preset, sent beside the profile as `media_flags`.
+    pub audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
 }
 
 /// What the organisation's own settings, and the trunk a call came over, add to a voice bot's context.
@@ -1806,6 +1808,7 @@ impl FlowResolver for DatabaseResolver {
                 endpoint,
                 context: reached.context,
                 media: reached.media,
+                audio: reached.audio,
             }))
         })
     }

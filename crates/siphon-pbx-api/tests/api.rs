@@ -12455,6 +12455,10 @@ fn open_a_session(
             options: Vec::new(),
             deadline_secs: 30,
             media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::effective(
+                siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+                &siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
+            ),
             context: None,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             summary: None,
@@ -12481,6 +12485,10 @@ fn open_a_consult(
             options: Vec::new(),
             deadline_secs: 60,
             media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::effective(
+                siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+                &siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
+            ),
             context: None,
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
             summary: Some("wants to change an order".to_owned()),
@@ -12488,14 +12496,24 @@ fn open_a_consult(
     )
 }
 
-/// A live session of `bot` for one call of `organisation`, whose brief carries `context`.
-fn open_a_session_with_context(
+/// A live session of `bot` for one call of `organisation`, whose brief carries `context`, and the bot's own
+/// media preset and audio as the live adapter reads them: stored, through `voice_bots::reach`, then merged
+/// by `voice_bot_audio::effective`.
+async fn open_a_session_with_context(
     app: &App,
     token: &str,
     organisation: &str,
     bot: &str,
     context: siphon_pbx_core::call_context::CallContext,
 ) -> tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport> {
+    let reached = siphon_pbx_core::voice_bots::reach(
+        &app.state.database,
+        &siphon_pbx_core::TenantId::new(organisation),
+        &siphon_pbx_core::VoiceBotId::new(bot),
+    )
+    .await
+    .expect("read")
+    .expect("the bot exists");
     app.state.voice_sessions.open(
         siphon_pbx_core::voice_sessions::SessionToken::new(token),
         &siphon_pbx_core::voice_sessions::SessionOwner {
@@ -12507,7 +12525,8 @@ fn open_a_session_with_context(
             instructions: "Ask what the caller wants.".to_owned(),
             options: Vec::new(),
             deadline_secs: 30,
-            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            media: reached.media,
+            audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
             context: Some(context),
             kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
             summary: None,
@@ -12931,6 +12950,7 @@ async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
             json!({
                 "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
                 "secret": "the-assistants-own-secret", "context": "full",
+                "media": "bot_turns", "audio": { "echo_cancellation": false },
             }),
         )
         .await;
@@ -12943,7 +12963,8 @@ async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
         &office_id,
         &bot_id,
         a_full_context(&office_id, Some("CUST-0042")),
-    );
+    )
+    .await;
     let read = office
         .as_a_bot(
             "/voice/sessions/00000000000000a1",
@@ -12954,6 +12975,11 @@ async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
     assert_eq!(read.status, StatusCode::OK, "{}", read.body);
     let mut brief = read.body.clone();
     assert_eq!(brief["context"]["version"], 1);
+    // The effective audio, every setting as the engine runs this bot's leg: `bot_turns` with the bot's own
+    // canceller turned off.
+    assert_eq!(brief["media"], "bot_turns");
+    assert_eq!(brief["audio"]["echo_cancellation"], false);
+    assert_eq!(brief["audio"]["ws_sample_rate"], 16000);
     assert_eq!(brief["context"]["organisation"]["id"], json!(office_id));
     // The only values that differ from run to run.
     brief["context"]["organisation"]["id"] = json!("00000000-0000-4000-8000-00000000000a");
@@ -13008,6 +13034,10 @@ async fn a_consult_brief_is_the_shape_published_for_bot_authors() {
             deadline_secs: u16::try_from(siphon_pbx_flow::executor::CONSULT_MS / 1000)
                 .expect("seconds"),
             media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::effective(
+                siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+                &siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
+            ),
             context: Some(context),
             kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
             summary: Some("wants to change an order".to_owned()),
@@ -19915,6 +19945,149 @@ async fn a_bots_media_setting_is_set_kept_and_refused_through_both_routes() {
     assert!(
         actual == expected,
         "web/src/api/voice-bot-media.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **A bot's `audio` is set, kept, cleared and refused by name the same way through both consoles' routes**,
+/// and the settings are served from one catalogue, pinned to `web/src/api/voice-bot-audio.fixture.json` so
+/// the console offers what this server checks. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_bots_audio_is_set_kept_cleared_and_refused_by_name_through_both_routes() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
+                "media": "bot_turns", "audio": { "echo_cancellation": false },
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.body["audio"], json!({ "echo_cancellation": false }));
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/voice-bots/{id}");
+    let body = |audio: Option<serde_json::Value>| {
+        let mut body = json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream" });
+        if let Some(audio) = audio {
+            body["audio"] = audio;
+        }
+        body
+    };
+    let kept = office.json("PUT", &path, body(None)).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(
+        kept.body["audio"],
+        json!({ "echo_cancellation": false }),
+        "left out keeps the stored settings"
+    );
+    // Refused with 400, the setting named and what it takes, and nothing written; for a value out of range,
+    // a key the engine does not name and a null alike.
+    for (audio, field) in [
+        (json!({ "ws_sample_rate": 44100 }), "ws_sample_rate"),
+        (json!({ "received_from": true }), "received_from"),
+        (json!({ "echo_cancellation": null }), "echo_cancellation"),
+    ] {
+        let refused = office.json("PUT", &path, body(Some(audio.clone()))).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{audio}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"]["code"], "invalid_audio_setting");
+        assert_eq!(refused.body["error"]["field"], field, "{}", refused.body);
+        assert!(
+            refused.body["error"]["allowed"]
+                .as_str()
+                .is_some_and(|allowed| !allowed.is_empty()),
+            "{}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        office.get(&path).await.body["audio"],
+        json!({ "echo_cancellation": false }),
+        "a refusal wrote"
+    );
+    let cleared = office.json("PUT", &path, body(Some(json!({})))).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["audio"], json!({}), "`{{}}` clears");
+
+    // The operator's bot: the same answers.
+    let provided = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({
+                "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-operators-own-secret", "audio": { "ws_vad_hangover_ms": 300 },
+            }),
+        )
+        .await;
+    assert_eq!(provided.status, StatusCode::OK, "{}", provided.body);
+    assert_eq!(provided.body["audio"], json!({ "ws_vad_hangover_ms": 300 }));
+    let at_the_operator = |audio: Option<serde_json::Value>| {
+        let mut body = json!({ "name": "Receptionist", "endpoint": "ws://127.0.0.1:9001/stream" });
+        if let Some(audio) = audio {
+            body["audio"] = audio;
+        }
+        body
+    };
+    let kept = operator
+        .json("PUT", "/api/v1/operator/voice-bot", at_the_operator(None))
+        .await;
+    assert_eq!(kept.body["audio"], json!({ "ws_vad_hangover_ms": 300 }));
+    let refused = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            at_the_operator(Some(json!({ "ws_vad_hangover_ms": 5000 }))),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["error"]["field"], "ws_vad_hangover_ms");
+    let cleared = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            at_the_operator(Some(json!({}))),
+        )
+        .await;
+    assert_eq!(cleared.body["audio"], json!({}));
+
+    // The catalogue, the same at both addresses.
+    let served = office.get("/api/v1/voice-bot-audio").await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let at_the_operator = operator.get("/api/v1/operator/voice-bot-audio").await;
+    assert_eq!(
+        at_the_operator.status,
+        StatusCode::OK,
+        "{}",
+        at_the_operator.body
+    );
+    assert_eq!(served.body, at_the_operator.body);
+    assert_eq!(
+        served.body,
+        serde_json::to_value(siphon_pbx_core::voice_bot_audio::catalogue()).expect("json")
+    );
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&served.body).expect("json")
+    );
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/voice-bot-audio.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&fixture, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&fixture).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/voice-bot-audio.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }

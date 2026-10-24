@@ -32,6 +32,7 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::SessionOperator;
 use crate::seal::{self, Context, MasterKey, SealError};
+use crate::voice_bot_audio::{self, AudioSettings};
 use crate::voice_bot_media::BotMedia;
 use crate::voice_bots::{
     BotSecret, Endpoint, PrivateNetworks, Reach, Reached, check_bot_endpoint, checked_secret,
@@ -69,6 +70,9 @@ pub struct DeploymentVoiceBot {
     pub media: BotMedia,
     /// What that setting does, [`BotMedia::describes`], so the console cannot show the setting without it.
     pub media_describes: &'static str,
+    /// The audio settings the bot changes from its `media` preset, each one the engine's own name: see
+    /// [`crate::voice_bot_audio`]. `{}` when it changes none.
+    pub audio: AudioSettings,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -112,6 +116,12 @@ pub struct DeploymentVoiceBotSettings {
     /// the first time.
     #[serde(default)]
     pub media: Option<BotMedia>,
+    /// The audio settings the bot changes from its `media` preset, as one object that replaces what is
+    /// stored: absent keeps the stored settings, `{}` clears them, and the first time absent is `{}`. Read by
+    /// [`voice_bot_audio::requested`], so a setting the engine does not name, or a value it does not take, is
+    /// refused by name.
+    #[serde(default)]
+    pub audio: Option<serde_json::Value>,
 }
 
 /// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
@@ -128,6 +138,9 @@ pub(crate) struct Checked {
     pub(crate) organisations_may_add_bots: Option<bool>,
     /// `None` keeps the stored setting, which is `engine_turns` for a bot set for the first time.
     pub(crate) media: Option<BotMedia>,
+    /// `None` keeps the stored settings, which are none for a bot set for the first time. Read and typed;
+    /// whether each value is in range under the preset it ends up on is [`check_audio`]'s.
+    pub(crate) audio: Option<AudioSettings>,
 }
 
 /// One setting that was refused, by the field it is about.
@@ -136,6 +149,7 @@ pub(crate) enum Field {
     Name,
     Endpoint,
     Secret,
+    Audio,
 }
 
 /// Check each setting, with the rules an organisation's endpoint bot is held to: a name, an address a
@@ -168,16 +182,22 @@ pub(crate) fn check_each(
     let secret = checked_secret(settings.secret.as_ref())
         .map_err(|error| refused.push((Field::Secret, error)))
         .ok();
-    match (name, endpoint, secret) {
-        (Some(name), Some(endpoint), Some(secret)) if refused.is_empty() => Ok(Checked {
-            name,
-            endpoint,
-            secret,
-            default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
-            context: settings.context,
-            organisations_may_add_bots: settings.organisations_may_add_bots,
-            media: settings.media,
-        }),
+    let audio = voice_bot_audio::requested(settings.audio.as_ref())
+        .map_err(|refusal| refused.push((Field::Audio, Error::from(refusal))))
+        .ok();
+    match (name, endpoint, secret, audio) {
+        (Some(name), Some(endpoint), Some(secret), Some(audio)) if refused.is_empty() => {
+            Ok(Checked {
+                name,
+                endpoint,
+                secret,
+                default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
+                context: settings.context,
+                organisations_may_add_bots: settings.organisations_may_add_bots,
+                media: settings.media,
+                audio,
+            })
+        }
         _ => Err(refused),
     }
 }
@@ -196,11 +216,12 @@ pub(crate) fn check(
 }
 
 const COLUMNS: &str = "id::text, name, endpoint, created_at, updated_at, \
-     default_flow_for_new_organisations, context, organisations_may_add_bots, media";
+     default_flow_for_new_organisations, context, organisations_may_add_bots, media, audio::text";
 
 fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
     let context = BotContext::from_stored(row.get(6))?;
     let media = BotMedia::from_stored(row.get(8))?;
+    let audio = voice_bot_audio::from_stored(row.get(9))?;
     let endpoint: String = row.get(2);
     Ok(DeploymentVoiceBot {
         id: VoiceBotId::new(row.get::<_, String>(0)),
@@ -216,6 +237,7 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
         context_sends: context.sends(),
         media,
         media_describes: media.describes(),
+        audio,
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
     })
@@ -365,6 +387,23 @@ pub(crate) async fn stored_secret(
     open_secret(sealing_key(key)?, &id, &sealed).map(Some)
 }
 
+/// Refuse audio settings the media engine would not run, under the preset the bot ends up on: the write's
+/// own `media` and `audio` where it names them, the stored ones where it leaves them out. Checked against the
+/// two together because one rule (the canceller's posture) turns on both, so changing the preset alone can
+/// make stored settings unrunnable, and that change is refused with the setting named.
+pub(crate) fn check_audio(current: Option<&DeploymentVoiceBot>, checked: &Checked) -> Result<()> {
+    let media = checked
+        .media
+        .or(current.map(|bot| bot.media))
+        .unwrap_or_default();
+    let audio = checked
+        .audio
+        .or(current.map(|bot| bot.audio))
+        .unwrap_or_default();
+    voice_bot_audio::check(media, &audio)?;
+    Ok(())
+}
+
 /// Write `checked` in `client`'s transaction, which must already hold [`lock`]: the bot set for the first
 /// time, which needs a secret, or changed, which keeps the stored secret when none is given. Recorded in the
 /// machine's own audit log against the operator.
@@ -374,6 +413,7 @@ pub(crate) async fn store(
     key: Option<&MasterKey>,
     checked: &Checked,
 ) -> Result<DeploymentVoiceBot> {
+    check_audio(fetch(client).await?.as_ref(), checked)?;
     let stored: Option<(String, bool, bool)> = client
         .query_opt(
             "SELECT id::text, default_flow_for_new_organisations, organisations_may_add_bots
@@ -403,6 +443,7 @@ pub(crate) async fn store(
                          organisations_may_add_bots =
                              COALESCE($6::boolean, organisations_may_add_bots),
                          media = COALESCE($7, media),
+                         audio = COALESCE($8::text::jsonb, audio),
                          updated_at = now()",
                     &[
                         &checked.name,
@@ -412,6 +453,7 @@ pub(crate) async fn store(
                         &checked.context.map(BotContext::as_str),
                         &checked.organisations_may_add_bots,
                         &checked.media.map(BotMedia::as_str),
+                        &checked.audio.map(|audio| audio.to_json().to_string()),
                     ],
                 )
                 .await?;
@@ -432,8 +474,8 @@ pub(crate) async fn store(
                 .execute(
                     "INSERT INTO deployment_voice_bot
                          (id, name, endpoint, secret, default_flow_for_new_organisations, context,
-                          organisations_may_add_bots, media)
-                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8)",
+                          organisations_may_add_bots, media, audio)
+                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb)",
                     &[
                         &id,
                         &checked.name,
@@ -443,6 +485,7 @@ pub(crate) async fn store(
                         &checked.context.unwrap_or_default().as_str(),
                         &checked.organisations_may_add_bots.unwrap_or(true),
                         &checked.media.unwrap_or_default().as_str(),
+                        &checked.audio.unwrap_or_default().to_json().to_string(),
                     ],
                 )
                 .await?;
@@ -584,7 +627,8 @@ pub async fn delete(database: &Database, by: &SessionOperator) -> Result<()> {
 pub(crate) async fn reach(client: &impl GenericClient, id: &VoiceBotId) -> Result<Option<Reached>> {
     let Some(row) = client
         .query_opt(
-            "SELECT endpoint, context, media FROM deployment_voice_bot WHERE id = $1::text::uuid",
+            "SELECT endpoint, context, media, audio::text FROM deployment_voice_bot
+             WHERE id = $1::text::uuid",
             &[&id.as_str()],
         )
         .await?
@@ -595,6 +639,7 @@ pub(crate) async fn reach(client: &impl GenericClient, id: &VoiceBotId) -> Resul
         reach: Reach::At(Endpoint::parse(row.get(0))?),
         context: BotContext::from_stored(row.get(1))?,
         media: BotMedia::from_stored(row.get(2))?,
+        audio: voice_bot_audio::from_stored(row.get(3))?,
     }))
 }
 
@@ -634,6 +679,7 @@ mod tests {
             context: None,
             organisations_may_add_bots: None,
             media: None,
+            audio: None,
         }
     }
 

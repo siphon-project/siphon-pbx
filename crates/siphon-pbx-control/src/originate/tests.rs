@@ -126,6 +126,8 @@ fn directory() -> StaticDirectory {
 struct FakeResolver {
     outbound: Option<Flow>,
     bot: Option<BotContext>,
+    /// The audio settings the bot changes from its preset. None unless a test says.
+    bot_audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
     context_asks: Mutex<Vec<TenantId>>,
 }
 
@@ -134,6 +136,7 @@ impl FakeResolver {
         Self {
             outbound,
             bot: Some(BotContext::None),
+            bot_audio: siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
             context_asks: Mutex::new(Vec::new()),
         }
     }
@@ -262,6 +265,7 @@ impl FlowResolver for FakeResolver {
                 .expect("endpoint"),
                 context,
                 media: siphon_pbx_core::voice_bot_media::BotMedia::default(),
+                audio: self.bot_audio,
             });
         Box::pin(async move { Ok(found) })
     }
@@ -546,7 +550,7 @@ impl CallControl for FakeControl {
     fn answer_with_bot(
         &self,
         _caller: CallerOrigin,
-        _media: siphon_pbx_core::voice_bot_media::BotMedia,
+        _bot: crate::control::BotLeg,
         _ws_uri: String,
     ) -> VerbFuture<'_> {
         self.other("answer_with_bot")
@@ -554,7 +558,7 @@ impl CallControl for FakeControl {
     fn attach_bot(
         &self,
         _caller: CallerOrigin,
-        _media: siphon_pbx_core::voice_bot_media::BotMedia,
+        _bot: crate::control::BotLeg,
         _ws_uri: String,
     ) -> VerbFuture<'_> {
         self.other("attach_bot")
@@ -847,6 +851,117 @@ async fn a_call_to_a_bot_leaves_through_the_outbound_flows_trunk_and_ends_when_t
         notes(&record).iter().any(|note| note.contains("Backend")),
         "{:?}",
         notes(&record)
+    );
+}
+
+/// **A call placed to a bot carries the bot's own audio settings to the placer, and its brief says the
+/// settings the engine runs**: the preset under the bot's own, since they travel with the originate.
+#[tokio::test]
+async fn a_call_placed_to_a_bot_hands_its_audio_settings_to_the_placer_and_briefs_them() {
+    use siphon_pbx_core::voice_bot_audio::{self, AudioSettings};
+    use siphon_pbx_core::voice_bot_media::BotMedia;
+    let changed = AudioSettings {
+        echo_cancellation: Some(false),
+        ..AudioSettings::default()
+    };
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK])));
+    resolver.bot_audio = changed;
+    let harness = harness(
+        resolver,
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: None,
+        }],
+    );
+    let context = &harness.context;
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let placement = harness.placer.placements().pop().expect("placed");
+        let token = session_of(&placement).expect("a session");
+        let owner = SessionOwner {
+            tenant: tenant(),
+            bot: siphon_pbx_core::VoiceBotId::new(BOT),
+        };
+        let brief = harness
+            .voice_sessions
+            .brief(&token, &owner)
+            .expect("live while the call is");
+        harness
+            .voice_sessions
+            .report(&token, &owner, VoiceReport::Finished)
+            .expect("delivered");
+        (placement, brief)
+    };
+    let limits = Limits::new(5, 100, Duration::from_secs(60));
+    let permit = limits.admit(&tenant(), Instant::now()).expect("admitted");
+    let ((), (placement, brief)) = tokio::join!(drive(to_the_bot(), context, permit), read);
+    let bot = placement.bot.expect("a leg handed to a bot names it");
+    assert_eq!(bot.bot, BOT);
+    assert_eq!(bot.audio, changed);
+    assert_eq!(
+        brief.audio,
+        voice_bot_audio::effective(BotMedia::default(), &changed),
+        "the brief says what the engine runs: the preset under the bot's own settings"
+    );
+}
+
+/// **The originate's media plan is where a bot's own settings reach the wire**: anchored on the profile with
+/// exactly what the bot changes as `media_flags`, serialised by the SDK under the engine's names, and nothing
+/// for a bot that changes nothing or a leg handed to no bot, so those originates are what they always were.
+#[test]
+fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
+    use siphon_control_client::sip::OriginateMedia;
+    use siphon_pbx_core::voice_bot_audio::AudioSettings;
+    use siphon_pbx_core::voice_bot_media::BotMedia;
+    let placement = |audio: Option<AudioSettings>| Placement {
+        channel: "pbx-originate-1".to_owned(),
+        target: Target::Uri("sip:+15550100@203.0.113.10".to_owned()),
+        profile: "bot_turns",
+        ws_uri: Some("ws://127.0.0.1:9101/voice".to_owned()),
+        bot: audio.map(|audio| crate::control::BotLeg {
+            bot: BOT.to_owned(),
+            media: BotMedia::BotTurns,
+            audio,
+        }),
+        from: None,
+        from_display: None,
+        p_asserted_identity: None,
+        next_hop: None,
+        headers: Vec::new(),
+        timeout_secs: 30,
+        contact_host: None,
+    };
+    let flags_of = |media: OriginateMedia| match media {
+        OriginateMedia::Anchor {
+            profile,
+            ws_uri,
+            media_flags,
+        } => {
+            assert_eq!(profile.as_deref(), Some("bot_turns"));
+            assert_eq!(ws_uri.as_deref(), Some("ws://127.0.0.1:9101/voice"));
+            media_flags.map(|flags| flags.to_json())
+        }
+        other => panic!("an originate to a bot is anchored, not {other:?}"),
+    };
+    let changed = AudioSettings {
+        echo_cancellation: Some(false),
+        ws_vad_min_speech_ms: Some(100),
+        ..AudioSettings::default()
+    };
+    assert_eq!(
+        flags_of(originate_media(&placement(Some(changed))).expect("built")),
+        Some(serde_json::json!({ "echo_cancellation": false, "ws_vad_min_speech_ms": 100 })),
+    );
+    // The positive control above is what makes these two mean something: nothing is sent, not an empty map.
+    assert_eq!(
+        flags_of(originate_media(&placement(Some(AudioSettings::default()))).expect("built")),
+        None
+    );
+    assert_eq!(
+        flags_of(originate_media(&placement(None)).expect("built")),
+        None
     );
 }
 

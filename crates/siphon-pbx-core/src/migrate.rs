@@ -676,8 +676,8 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0073_outbound_via_owner.sql"),
     },
     // Expanding: a defaulted column on both bot tables, which an older release neither selects nor writes.
-    // Such a release answers every bot under the `engine_turns` profiles, as it always did. It carries 67
-    // from the contracting migration 67.
+    // Such a release answers every bot under the `engine_turns` profiles, as it always did. It carries 79
+    // from the contracting migration 79.
     Migration {
         version: 74,
         name: "voice bot media",
@@ -760,6 +760,15 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "voice bot audit",
         compatible_from: 83,
         sql: include_str!("../migrations/0083_voice_bot_audit.sql"),
+    },
+    // Expanding: a defaulted `audio` column on both bot tables, which an older release neither selects nor
+    // writes. Such a release hands every bot over with no per-call settings, as it always did. It carries 83
+    // from the contracting migration 83.
+    Migration {
+        version: 84,
+        name: "voice bot audio",
+        compatible_from: 83,
+        sql: include_str!("../migrations/0084_voice_bot_audio.sql"),
     },
 ];
 

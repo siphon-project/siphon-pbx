@@ -49,6 +49,7 @@ use crate::call_context::CallContext;
 use crate::error::Result as CoreResult;
 use crate::instances::NodeId;
 use crate::transfer_destinations::TransferMode;
+use crate::voice_bot_audio::EffectiveAudio;
 use crate::voice_bot_media::BotMedia;
 use crate::{TenantId, VoiceBotId};
 
@@ -124,8 +125,8 @@ pub struct BriefOption {
 /// setting asks for them**, and then they are in [`Self::context`], in the versioned shape
 /// [`crate::call_context`] defines.
 ///
-/// One field is sent to every bot whatever its `context`: [`Self::media`], how the engine is treating its
-/// audio. It says nothing about the caller, and a bot needs it to know whether the speech events and the
+/// Two fields are sent to every bot whatever its `context`: [`Self::media`] and [`Self::audio`], how the
+/// engine is treating its audio. It says nothing about the caller, and a bot needs it to know whether the speech events and the
 /// barge-in it may be waiting for will come. It sits beside `context` rather than in it because `context` is
 /// left out for a bot set to `none`, and because it is about the bot's leg, not about whose call it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -145,6 +146,10 @@ pub struct SessionBrief {
     /// How the media engine treats the bot's audio on this call: the bot's own setting, which chose the
     /// media profile the leg was answered with. Always sent.
     pub media: BotMedia,
+    /// Every audio setting as the engine runs it on this call: the engine's defaults, under the `media`
+    /// preset, under the bot's own settings ([`crate::voice_bot_audio::effective`]). Always sent, all twelve,
+    /// so a bot can log what it was given rather than work it out.
+    pub audio: EffectiveAudio,
     /// Whose call it is, for a bot whose setting asks for it. Left out entirely, never sent as `null`, for a
     /// bot set to `none`: a bot written before this existed must not find a field it was never told about.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -526,6 +531,10 @@ mod tests {
             }],
             deadline_secs: 60,
             media: BotMedia::EngineTurns,
+            audio: crate::voice_bot_audio::effective(
+                BotMedia::EngineTurns,
+                &crate::voice_bot_audio::AudioSettings::default(),
+            ),
             context: None,
             kind: SessionKind::Call,
             summary: None,
@@ -995,6 +1004,10 @@ mod tests {
             ],
             deadline_secs: 30,
             media: BotMedia::EngineTurns,
+            audio: crate::voice_bot_audio::effective(
+                BotMedia::EngineTurns,
+                &crate::voice_bot_audio::AudioSettings::default(),
+            ),
             context: None,
             kind: SessionKind::Call,
             summary: None,
@@ -1019,6 +1032,7 @@ mod tests {
         assert_eq!(
             fields,
             vec![
+                "audio",
                 "call_id",
                 "deadline_secs",
                 "instructions",
@@ -1032,18 +1046,53 @@ mod tests {
     }
 
     #[test]
-    fn a_brief_with_no_context_is_what_it_was_with_the_media_setting_added_and_no_null_anywhere() {
+    fn a_brief_with_no_context_is_what_it_was_with_the_audio_settings_added_and_no_null_anywhere() {
         // Pinned as text rather than compared as a value: an endpoint bot parses this document. A bot set to
         // `none` gets no `context` key, not even a `null` it could trip on; the fields added since are
-        // `media` and `kind`, sent to every bot, which a parser that reads the fields it knows passes over.
+        // `media`, `audio` and `kind`, sent to every bot, which a parser that reads the fields it knows
+        // passes over.
         assert_eq!(
             serde_json::to_string(&brief()).expect("serialize"),
             concat!(
                 r#"{"call_id":"b2b-1@example.invalid","instructions":"Ask what they want.","#,
                 r#""options":[{"option":"sales","means":"buying something"}],"deadline_secs":60,"#,
-                r#""media":"engine_turns","kind":"call"}"#
+                r#""media":"engine_turns","audio":{"echo_cancellation":true,"echo_delay_search_ms":256,"#,
+                r#""echo_long_tail":false,"echo_residual_suppression":false,"noise_suppression":true,"#,
+                r#""ws_vad":true,"ws_vad_engine":"neural","ws_vad_min_speech_ms":100,"#,
+                r#""ws_vad_threshold":1000000,"ws_vad_hangover_ms":200,"ws_barge_in":true,"#,
+                r#""ws_sample_rate":16000},"kind":"call"}"#
             )
         );
+    }
+
+    #[test]
+    fn the_brief_carries_every_audio_setting_as_the_engine_runs_it_on_the_call() {
+        use crate::voice_bot_audio::{self, AudioSettings};
+        // A bot on `bot_turns` that turns the canceller off: the brief says the canceller is off, and every
+        // other setting is what `bot_turns` runs, so a bot logging its brief logs what it was really given.
+        let changed = AudioSettings {
+            echo_cancellation: Some(false),
+            ..AudioSettings::default()
+        };
+        let audio = voice_bot_audio::effective(BotMedia::BotTurns, &changed);
+        let json = serde_json::to_value(SessionBrief {
+            media: BotMedia::BotTurns,
+            audio,
+            ..brief()
+        })
+        .expect("serialize");
+        assert_eq!(json["media"], "bot_turns");
+        assert_eq!(json["audio"]["echo_cancellation"], false);
+        assert_eq!(json["audio"]["noise_suppression"], false);
+        assert_eq!(json["audio"]["ws_vad"], false);
+        assert_eq!(json["audio"]["ws_sample_rate"], 16000);
+        assert_eq!(
+            json["audio"].as_object().map(serde_json::Map::len),
+            Some(12)
+        );
+        // The control: the same bot with nothing changed is told the canceller is on.
+        let unchanged = voice_bot_audio::effective(BotMedia::BotTurns, &AudioSettings::default());
+        assert!(unchanged.echo_cancellation);
     }
 
     #[test]

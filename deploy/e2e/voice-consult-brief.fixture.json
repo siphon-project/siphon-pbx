@@ -1,4 +1,18 @@
 {
+  "audio": {
+    "echo_cancellation": true,
+    "echo_delay_search_ms": 256,
+    "echo_long_tail": false,
+    "echo_residual_suppression": false,
+    "noise_suppression": true,
+    "ws_barge_in": true,
+    "ws_sample_rate": 16000,
+    "ws_vad": true,
+    "ws_vad_engine": "neural",
+    "ws_vad_hangover_ms": 200,
+    "ws_vad_min_speech_ms": 100,
+    "ws_vad_threshold": 1000000
+  },
   "call_id": "consult-00000000000000d1@example.invalid",
   "context": {
     "any_number": false,
