@@ -9,6 +9,14 @@
   "status": {
     "configured": true,
     "console_host": "pbx.test",
+    "rate_limit_bounds": {
+      "ipv6_prefix": 64,
+      "max_events": 100000,
+      "max_window_seconds": 3600,
+      "min_events": 100,
+      "min_events_per_minute": 100,
+      "min_window_seconds": 1
+    },
     "rules": {
       "allow": [],
       "console_allow": [
@@ -16,7 +24,11 @@
       ],
       "deny": [
         "203.0.113.0/24"
-      ]
+      ],
+      "rate_limit": {
+        "events": 300,
+        "window_seconds": 60
+      }
     },
     "your_address": "198.51.100.7"
   }

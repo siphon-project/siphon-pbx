@@ -23151,7 +23151,7 @@ async fn the_deployments_address_rules_are_loaded_into_the_proxy_as_they_are_sav
     assert_eq!(before.body["your_address"], operator_address);
     assert_eq!(
         before.body["rules"],
-        json!({ "allow": [], "deny": [], "console_allow": [] })
+        json!({ "allow": [], "deny": [], "console_allow": [], "rate_limit": null })
     );
     assert!(caddy.loads().is_empty());
 
@@ -23166,7 +23166,7 @@ async fn the_deployments_address_rules_are_loaded_into_the_proxy_as_they_are_sav
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     assert_eq!(
         saved.body["rules"],
-        json!({ "allow": [], "deny": ["203.0.113.0/24"], "console_allow": ["192.0.2.0/24"] })
+        json!({ "allow": [], "deny": ["203.0.113.0/24"], "console_allow": ["192.0.2.0/24"], "rate_limit": null })
     );
     // What the proxy was given: the deny everywhere, and the console's list at the operator host.
     let loads = caddy.loads();
@@ -23309,6 +23309,12 @@ async fn address_rules_that_would_shut_the_operator_out_of_the_console_are_refus
     assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
     assert_eq!(caddy.loads().len(), 1);
 
+    // A rate limit beside the lists, which the console's tests read too.
+    let mut limited = address_rules(&[], &["203.0.113.0/24"], &["198.51.100.0/24"]);
+    limited["rate_limit"] = json!({ "events": 300, "window_seconds": 60 });
+    let taken = json_from(&mut console, "PUT", ADDRESSES, limited, from).await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+
     // What the console's tests read, from what was answered here.
     let refused = first_refusal.expect("a refusal");
     let fixture = json!({ "status": taken.body, "refused": { "status": refused.status.as_u16(), "error": refused.body["error"] } });
@@ -23326,6 +23332,83 @@ async fn address_rules_that_would_shut_the_operator_out_of_the_console_are_refus
         actual == expected,
         "web/src/api/addresses.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_loaded_into_the_proxy_and_one_too_low_for_the_console_is_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("limit");
+    let mut console = operator.with_a_proxy(&caddy);
+    let from = "192.0.2.10";
+    let with_limit = |events: u32, window_seconds: u32| {
+        let mut rules = address_rules(&[], &[], &[]);
+        rules["rate_limit"] = json!({ "events": events, "window_seconds": window_seconds });
+        rules
+    };
+
+    // Below the floor, in the window or a minute: refused, saying why, and the proxy is not touched.
+    for (events, window_seconds) in [(99, 60), (100, 120)] {
+        let refused = json_from(
+            &mut console,
+            "PUT",
+            ADDRESSES,
+            with_limit(events, window_seconds),
+            from,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{events}/{window_seconds}: {}",
+            refused.body
+        );
+        assert!(
+            refused.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("at least 100")),
+            "{}",
+            refused.body
+        );
+    }
+    // A field the limit does not have is refused rather than ignored.
+    let mut unknown = with_limit(100, 60);
+    unknown["rate_limit"]["burst"] = json!(5);
+    let refused = json_from(&mut console, "PUT", ADDRESSES, unknown, from).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(caddy.loads().is_empty());
+
+    // The positive control: the floor itself is taken, stored and loaded into the proxy.
+    let taken = json_from(&mut console, "PUT", ADDRESSES, with_limit(100, 60), from).await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    assert_eq!(
+        taken.body["rules"]["rate_limit"],
+        json!({ "events": 100, "window_seconds": 60 })
+    );
+    assert_eq!(taken.body["rate_limit_bounds"]["min_events"], 100);
+    assert_eq!(taken.body["rate_limit_bounds"]["ipv6_prefix"], 64);
+    let loads = caddy.loads();
+    assert_eq!(loads.len(), 1);
+    assert!(
+        loads[0].contains("\t\trate_limit {\n\t\t\tzone per_address {\n\t\t\t\tkey {remote_host}\n\t\t\t\tevents 100\n\t\t\t\twindow 60s\n"),
+        "{}",
+        loads[0]
+    );
+    let state = get_from(&mut console, ADDRESSES, from).await;
+    assert_eq!(state.body["rules"]["rate_limit"]["events"], 100);
+
+    // Clearing the rules removes the limit too, and the proxy is given the default render.
+    let cleared = delete_from(&mut console, ADDRESSES, from).await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.body);
+    assert!(!caddy.loads().last().expect("a load").contains("rate_limit"));
+    let state = get_from(&mut console, ADDRESSES, from).await;
+    assert_eq!(state.body["rules"]["rate_limit"], Value::Null);
     test.finish().await.expect("cleanup");
 }
 

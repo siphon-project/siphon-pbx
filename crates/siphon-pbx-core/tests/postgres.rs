@@ -1721,14 +1721,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, and the operator's address rules for the proxy. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, and its rate limit. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77,
         ]
     );
     drop(connection);
@@ -3784,14 +3784,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules and the operator's address rules for the proxy, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy and its rate limit, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76,
+                69, 70, 71, 72, 73, 74, 75, 76, 77,
             ]
         );
     }
@@ -28859,9 +28859,27 @@ fn address_rules(
         allow: owned(allow),
         deny: owned(deny),
         console_allow: owned(console_allow),
+        rate_limit: None,
     }
     .parse()
     .expect("rules")
+}
+
+/// `rules` with a rate limit of `events` in `window_seconds`.
+fn rate_limited(
+    mut rules: siphon_pbx_core::proxy_rules::AddressRules,
+    events: u32,
+    window_seconds: u32,
+) -> siphon_pbx_core::proxy_rules::AddressRules {
+    rules.rate_limit = Some(
+        siphon_pbx_core::proxy_rules::RateLimit {
+            events,
+            window_seconds,
+        }
+        .check()
+        .expect("a limit"),
+    );
+    rules
 }
 
 #[tokio::test]
@@ -29042,7 +29060,11 @@ async fn removing_every_address_rule_needs_no_proxy_and_is_audited() {
         database,
         Actor::Operator(&operator),
         &caddy.proxy,
-        address_rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]),
+        rate_limited(
+            address_rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]),
+            200,
+            60,
+        ),
         "192.0.2.10".parse().unwrap(),
     )
     .await
@@ -29052,7 +29074,10 @@ async fn removing_every_address_rule_needs_no_proxy_and_is_audited() {
         proxy_rules::remove_all(database, Actor::Operator(&operator))
             .await
             .expect("remove"),
-        3
+        proxy_rules::Removed {
+            entries: 3,
+            rate_limit: true,
+        }
     );
     assert!(
         proxy_rules::rules(database)
@@ -29121,5 +29146,146 @@ async fn the_rules_a_proxy_starts_on_are_none_only_before_the_table_exists() {
         proxy_rules::rules(database).await,
         Err(Error::Database(_))
     ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_stored_with_the_lists_only_once_the_proxy_took_its_render() {
+    use siphon_pbx_core::proxy_rules;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("limit");
+    let operator_address: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+
+    let rules = rate_limited(address_rules(&[], &["203.0.113.0/24"], &[]), 300, 60);
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        rules.clone(),
+        operator_address,
+    )
+    .await
+    .expect("set");
+    assert_eq!(proxy_rules::rules(database).await.expect("rules"), rules);
+    let loads = caddy.loads();
+    assert_eq!(loads.len(), 1);
+    assert!(
+        loads[0].contains("\t\t\t\tevents 300\n\t\t\t\twindow 60s\n"),
+        "{}",
+        loads[0]
+    );
+    assert_eq!(caddy.file().as_deref(), Some(loads[0].as_str()));
+
+    // A changed limit the proxy refuses is not kept: the stored one stays, and so does the file.
+    caddy.answer(400);
+    let refused = proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        rate_limited(address_rules(&[], &["203.0.113.0/24"], &[]), 1000, 60),
+        operator_address,
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Proxy(_))), "{refused:?}");
+    assert_eq!(proxy_rules::rules(database).await.expect("rules"), rules);
+    assert_eq!(caddy.file().as_deref(), Some(loads[0].as_str()));
+
+    // Taken, a write without a limit removes it, and the lists stay as written.
+    caddy.answer(200);
+    let lists = address_rules(&[], &["203.0.113.0/24"], &[]);
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        lists.clone(),
+        operator_address,
+    )
+    .await
+    .expect("set");
+    assert_eq!(proxy_rules::rules(database).await.expect("rules"), lists);
+    assert!(!caddy.file().expect("file").contains("rate_limit"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_rate_limit_below_the_floor_and_takes_the_floor() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let connection = test.database.get().await.expect("connection");
+    let floor = siphon_pbx_core::proxy_rules::MIN_EVENTS as i32;
+    for (events, window_seconds) in [(floor - 1, 1), (floor, 61), (floor, 0), (100_001, 60)] {
+        let refused = connection
+            .execute(
+                "INSERT INTO proxy_rate_limit (events, window_seconds) VALUES ($1, $2)",
+                &[&events, &window_seconds],
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "{events} per {window_seconds}s was stored"
+        );
+    }
+    // The positive control: the floor itself is stored, and only once.
+    connection
+        .execute(
+            "INSERT INTO proxy_rate_limit (events, window_seconds) VALUES ($1, 60)",
+            &[&floor],
+        )
+        .await
+        .expect("the floor");
+    assert!(
+        connection
+            .execute(
+                "INSERT INTO proxy_rate_limit (events, window_seconds) VALUES (200, 60)",
+                &[],
+            )
+            .await
+            .is_err(),
+        "a second rate limit was stored"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_proxy_started_before_the_rate_limit_table_exists_still_renders_the_lists() {
+    use siphon_pbx_core::proxy_rules;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("between");
+    let lists = address_rules(&[], &["203.0.113.0/24"], &[]);
+    let rules = rate_limited(lists.clone(), 300, 60);
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        rules.clone(),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await
+    .expect("set");
+    // The positive control: with both tables there, both are rendered.
+    assert_eq!(
+        proxy_rules::rules_for_rendering(database)
+            .await
+            .expect("rules"),
+        rules
+    );
+    // A database migrated as far as the lists and not the limit: the lists it holds still count.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute("DROP TABLE proxy_rate_limit", &[])
+        .await
+        .expect("drop");
+    assert_eq!(
+        proxy_rules::rules_for_rendering(database)
+            .await
+            .expect("rules"),
+        lists
+    );
     test.finish().await.expect("cleanup");
 }

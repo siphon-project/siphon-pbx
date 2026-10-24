@@ -72,7 +72,30 @@ pub struct AddressStatus {
     console_host: String,
     rules: AddressRules,
     your_address: IpAddr,
+    /// What a rate limit may be, so the console can say it before a save is refused.
+    rate_limit_bounds: RateLimitBounds,
 }
+
+/// The bounds [`proxy_rules::RateLimit::check`] holds a rate limit to.
+#[derive(Debug, Serialize)]
+pub struct RateLimitBounds {
+    min_events: u32,
+    max_events: u32,
+    min_events_per_minute: u32,
+    min_window_seconds: u32,
+    max_window_seconds: u32,
+    /// The prefix an IPv6 address is counted under.
+    ipv6_prefix: u8,
+}
+
+const RATE_LIMIT_BOUNDS: RateLimitBounds = RateLimitBounds {
+    min_events: proxy_rules::MIN_EVENTS,
+    max_events: proxy_rules::MAX_EVENTS,
+    min_events_per_minute: proxy_rules::MIN_EVENTS_PER_MINUTE,
+    min_window_seconds: proxy_rules::MIN_WINDOW_SECONDS,
+    max_window_seconds: proxy_rules::MAX_WINDOW_SECONDS,
+    ipv6_prefix: siphon_pbx_core::caddy::RATE_LIMIT_IPV6_PREFIX,
+};
 
 async fn address_status(state: &AppState, address: IpAddr) -> ApiResult<AddressStatus> {
     Ok(AddressStatus {
@@ -80,6 +103,7 @@ async fn address_status(state: &AppState, address: IpAddr) -> ApiResult<AddressS
         console_host: state.public_address.host().as_str().to_owned(),
         rules: proxy_rules::rules(&state.database).await?,
         your_address: address,
+        rate_limit_bounds: RATE_LIMIT_BOUNDS,
     })
 }
 
@@ -99,9 +123,10 @@ pub async fn addresses(
     Ok(Json(address_status(&state, address).await?))
 }
 
-/// Replace the address rules, in the database and in the proxy at once. 409 `proxy_not_configured` without a
-/// proxy, 409 `access_would_refuse_you` for rules that would refuse the address this request came from at
-/// the console, and the proxy's own refusal (502 `proxy_refused`, 503 `proxy_unreachable`), in which case
+/// Replace the address rules and the rate limit, in the database and in the proxy at once: a write without a
+/// `rate_limit` removes it. 409 `proxy_not_configured` without a proxy, 409 `access_would_refuse_you` for
+/// rules that would refuse the address this request came from at the console, 422 for a rate limit outside
+/// its bounds, and the proxy's own refusal (502 `proxy_refused`, 503 `proxy_unreachable`), in which case
 /// nothing changed.
 pub async fn set_addresses(
     State(state): State<AppState>,

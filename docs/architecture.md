@@ -1906,6 +1906,21 @@ organisation from shutting out another.
   for an operator they shut out, and the console's "Reload proxy" loads what is stored again. **Each node's
   write loads its own proxy only:** with several nodes, another node's Caddy keeps its rules until
   `proxy apply` or its next start there.
+- **The operator's rate limit rides with the address rules** (`AddressRules::rate_limit`, migration 0077, a
+  one-row table). It is caddy-ratelimit's `rate_limit` handler (caddy-siphon 0.3.0) in one zone,
+  `per_address`, keyed by `{remote_host}` (the address that connected: Caddy trusts no proxy in front of it),
+  with `ipv6_prefix 64` so one subscriber cannot spread its requests over its /64. Past the limit an address
+  is answered `429` with `Retry-After` on every HTTPS site; the 5061 route is not limited. The handler's own
+  place in Caddy's directive order is ahead of `respond`, so a site with a limit is rendered inside one
+  `route`, where the written order holds: the refusals, the limit, then `reverse_proxy`. A site without one
+  is rendered exactly as before. The floor (`proxy_rules::MIN_EVENTS`, 100 in the window, and
+  `MIN_EVENTS_PER_MINUTE`, 100 a minute) is what keeps the console usable under any limit: a load of it is
+  about thirty requests (page, script, style, three fonts, icons, then the view's own calls, nine at once on
+  the System view) and an open console polls. The floor is checked in Rust, in the console, and by the
+  table's CHECK. It is one write with the lists: the same load-then-commit, the same `502`/`503`, and
+  `proxy reset` removes it too. Caddy keeps a zone's counts across loads by its name, so changing the limit
+  does not forget what each address sent; clearing it stops counting at once. Counts are per Caddy, so with
+  several nodes each node's proxy counts its own.
 - What they are rendered into: siphon-pbx renders Caddy's whole configuration (`siphon_pbx_core::caddy`),
   `init-proxy` writes it onto the `proxy` volume before Caddy starts, and `siphon-pbx proxy apply` posts a
   render to Caddy's `/load` and writes it to that volume once Caddy has taken it. A render Caddy refuses

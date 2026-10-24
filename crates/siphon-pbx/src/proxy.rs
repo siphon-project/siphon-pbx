@@ -126,6 +126,19 @@ pub async fn apply(directory: &Path) -> Result<Vec<String>, String> {
     }
 }
 
+/// What a reset removed, in a line.
+fn reset_line(removed: proxy_rules::Removed) -> String {
+    let limit = if removed.rate_limit {
+        " and the rate limit"
+    } else {
+        ""
+    };
+    format!(
+        "removed {} address rule entries{limit}: every address may reach this deployment and its console again, as often as it likes",
+        removed.entries
+    )
+}
+
 /// The arguments after `proxy reset`: `--as <operator email>`.
 pub fn parse_reset(arguments: &[String]) -> Result<String, String> {
     match arguments {
@@ -157,9 +170,7 @@ pub async fn run_reset(operator: &str) -> Result<Vec<String>, String> {
     let removed = proxy_rules::remove_all(&database, Actor::Operator(&operator))
         .await
         .map_err(|error| format!("the address rules were not removed: {error}"))?;
-    let cleared = format!(
-        "removed {removed} address rule entries: every address may reach this deployment and its console again"
-    );
+    let cleared = reset_line(removed);
     let file = proxy.directory.config_file().display().to_string();
     let none = AddressRules::default();
     match caddy::apply(&proxy.directory, &none, &proxy.console, proxy.storage).await {
@@ -192,6 +203,26 @@ mod tests {
 
     fn arguments(list: &[&str]) -> Vec<String> {
         list.iter().map(|argument| (*argument).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_reset_says_when_it_removed_a_rate_limit() {
+        let with = reset_line(proxy_rules::Removed {
+            entries: 2,
+            rate_limit: true,
+        });
+        assert!(
+            with.starts_with("removed 2 address rule entries and the rate limit:"),
+            "{with}"
+        );
+        let without = reset_line(proxy_rules::Removed {
+            entries: 0,
+            rate_limit: false,
+        });
+        assert!(
+            without.starts_with("removed 0 address rule entries:"),
+            "{without}"
+        );
     }
 
     #[test]

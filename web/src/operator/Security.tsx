@@ -10,10 +10,14 @@ import {
   describeAddresses,
   parseNetworks,
   proxyFailure,
+  rateLimitDraftOf,
+  rateLimitOfDraft,
+  rateLimitProblem,
   verdictAtConsole,
   writtenNetworks,
+  type RateLimitDraft,
 } from "../addresses";
-import { Field } from "../components/Fields";
+import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
@@ -273,6 +277,7 @@ interface AddressDraft {
   allow: string;
   deny: string;
   consoleAllow: string;
+  rateLimit: RateLimitDraft;
 }
 
 function addressDraftOf(status: AddressStatus): AddressDraft {
@@ -280,6 +285,7 @@ function addressDraftOf(status: AddressStatus): AddressDraft {
     allow: writtenNetworks(status.rules.allow),
     deny: writtenNetworks(status.rules.deny),
     consoleAllow: writtenNetworks(status.rules.console_allow),
+    rateLimit: rateLimitDraftOf(status.rules.rate_limit, status.rate_limit_bounds),
   };
 }
 
@@ -315,13 +321,21 @@ function AddressesCard() {
     );
   }
 
+  const rateLimit = rateLimitOfDraft(draft.rateLimit);
   const rules = {
     allow: parseNetworks(draft.allow),
     deny: parseNetworks(draft.deny),
     console_allow: parseNetworks(draft.consoleAllow),
+    rate_limit: rateLimit,
   };
   const shutsYouOut = verdictAtConsole(rules, status.your_address) === "refused";
-  const hasRules = status.rules.allow.length + status.rules.deny.length + status.rules.console_allow.length > 0;
+  const limitProblem = rateLimit ? rateLimitProblem(rateLimit, status.rate_limit_bounds) : null;
+  const hasRules =
+    status.rules.allow.length + status.rules.deny.length + status.rules.console_allow.length > 0 ||
+    Boolean(status.rules.rate_limit);
+  const setRateLimit = (change: Partial<RateLimitDraft>) =>
+    setDraft({ ...draft, rateLimit: { ...draft.rateLimit, ...change } });
+  const bounds = status.rate_limit_bounds;
 
   const failed = (failure: unknown) => {
     if ((addressesWouldRefuseYou(failure) || proxyFailure(failure)) && failure instanceof Error) setError(failure.message);
@@ -421,6 +435,38 @@ function AddressesCard() {
               spellCheck={false}
             />
           </Field>
+          <SwitchRow
+            label="Limit requests per address"
+            hint={`Past the limit an address is answered 429 with Retry-After on every site, the console included; SIP over TLS is not limited. An IPv6 address counts with the rest of its /${bounds.ipv6_prefix}. Everyone behind one address, such as an office, shares its limit.`}
+            on={draft.rateLimit.on}
+            onChange={(on) => setRateLimit({ on })}
+          />
+          {draft.rateLimit.on ? (
+            <div className="row" style={{ gap: 12, alignItems: "flex-start" }}>
+              <Field label="Requests" hint={`At least ${bounds.min_events}, and ${bounds.min_events_per_minute} a minute.`}>
+                <input
+                  className="input mono"
+                  inputMode="numeric"
+                  value={draft.rateLimit.events}
+                  onChange={(event) => setRateLimit({ events: event.target.value })}
+                />
+              </Field>
+              <Field label="In any (seconds)" hint={`${bounds.min_window_seconds} to ${bounds.max_window_seconds}.`}>
+                <input
+                  className="input mono"
+                  inputMode="numeric"
+                  value={draft.rateLimit.windowSeconds}
+                  onChange={(event) => setRateLimit({ windowSeconds: event.target.value })}
+                />
+              </Field>
+            </div>
+          ) : null}
+          {limitProblem ? (
+            <div className="notice warn">
+              <Icon name="warning" />
+              <span>{limitProblem}</span>
+            </div>
+          ) : null}
           {shutsYouOut ? (
             <div className="notice warn">
               <Icon name="warning" />
@@ -443,7 +489,12 @@ function AddressesCard() {
           <button className="btn" type="button" disabled={busy || !hasRules} onClick={() => setConfirming(true)}>
             Clear rules
           </button>
-          <button className="btn primary" type="button" disabled={busy || shutsYouOut} onClick={() => void save()}>
+          <button
+            className="btn primary"
+            type="button"
+            disabled={busy || shutsYouOut || limitProblem !== null}
+            onClick={() => void save()}
+          >
             {busy ? "Saving…" : "Save"}
           </button>
         </div>
@@ -451,7 +502,7 @@ function AddressesCard() {
       {confirming ? (
         <Confirm
           title="Clear every address rule?"
-          message="Every address may reach this deployment and its console again, SIP over TLS included."
+          message="Every address may reach this deployment and its console again, SIP over TLS included, and the rate limit is removed."
           confirm="Clear rules"
           onConfirm={() => void clear()}
           onClose={() => setConfirming(false)}

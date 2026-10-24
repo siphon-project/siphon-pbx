@@ -401,7 +401,8 @@ export const api = {
       /** The address rules the TLS proxy enforces. Saving loads them into the proxy at once: rules the proxy
        *  refuses are a 502 `proxy_refused` and a proxy that cannot be reached a 503 `proxy_unreachable`, and
        *  neither keeps anything; rules that would refuse the address they are saved from are a 409
-       *  `access_would_refuse_you`, and a server without a proxy answers 409 `proxy_not_configured`. */
+       *  `access_would_refuse_you`, and a server without a proxy answers 409 `proxy_not_configured`. The rate
+       *  limit is part of the same write: one without `rate_limit` removes it, and one below the floor is a 422. */
       addresses: () => get<AddressStatus>("/operator/security/addresses"),
       setAddresses: (rules: AddressRules) => put<AddressStatus>("/operator/security/addresses", rules),
       clearAddresses: () => remove("/operator/security/addresses"),

@@ -700,6 +700,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0076_proxy_address_rules.sql"),
     },
+    // Expanding: a new table of the operator's per-address rate limit for the TLS proxy, which an older
+    // release neither reads nor writes, so it renders no limit. It carries 67 from the contracting migration 67.
+    Migration {
+        version: 77,
+        name: "proxy rate limit",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0077_proxy_rate_limit.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

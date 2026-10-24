@@ -11,8 +11,8 @@
 //! siphon-pbx init-proxy <dir>                write the TLS proxy's Caddyfile into <dir>
 //! siphon-pbx proxy apply <dir>               load a fresh render into the running TLS proxy
 //! siphon-pbx proxy reset --as <operator email>
-//!                                            remove the deployment's address rules and load the
-//!                                            render without them into the TLS proxy
+//!                                            remove the deployment's address rules and rate limit
+//!                                            and load the render without them into the TLS proxy
 //! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
 //! siphon-pbx reset-password --operator <email>
 //! siphon-pbx reset-password --organisation <hostname> <email>
@@ -116,8 +116,9 @@ usage:
                                              <dir>/Caddyfile; a render Caddy refuses changes nothing;
                                              reads the server's configuration
   siphon-pbx proxy reset --as <operator email>
-                                             remove every one of the deployment's address rules, for
-                                             an operator they now shut out of the console, recorded
+                                             remove every one of the deployment's address rules and
+                                             its rate limit, for an operator they now shut out of the
+                                             console, recorded
                                              against that operator, and load the render without them
                                              into the proxy in SIPHON_PBX_PROXY_DIR; reads the
                                              server's configuration

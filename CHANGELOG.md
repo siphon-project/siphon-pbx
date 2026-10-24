@@ -23,7 +23,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   say it. Only for an E.164 number in the organisation's own country; absent abroad, for a number that is not
   E.164, without a dialling plan, and for a withheld caller. Additive and optional, so the context stays at
   `version: 1`.
-
+- **The operator can rate-limit every address, enforced by the TLS proxy.** The Addresses card in the
+  console's Security section takes a limit of requests per address in a window, and Caddy answers an address
+  past it `429` with `Retry-After` on every organisation's site and on the console, before the request
+  reaches siphon-pbx. An IPv6 address counts with the rest of its /64. SIP over TLS is not limited. The limit
+  sits after the address refusals, so a refused address is still answered `403`. A limit below 100 requests
+  in its window, or below 100 a minute, is refused: one load of the console costs about thirty requests and
+  the console polls while it is open, so less could lock the operator out of the page that changes it. The
+  window is 1 to 3600 seconds. It is saved with the address rules (`rate_limit` on
+  `/operator/security/addresses`; a write without it removes it), loaded into Caddy before it is kept,
+  rendered by `init-proxy`, and cleared by `siphon-pbx proxy reset`. With no limit the proxy's configuration
+  is exactly what it was. Needs caddy-siphon 0.3.0, which the TLS layer now pins. Migration 0077, expanding.
 - **TLS to Postgres.** A database URL with `sslmode=require` now connects over TLS (rustls, ALPN
   `postgresql`), for the server, init-database and the one-shots alike, and verifies the server's certificate
   against the roots and the host connected to, as libpq's `verify-full` does. The roots are the compiled-in

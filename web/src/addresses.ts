@@ -6,7 +6,7 @@
 // they are saved.
 
 import { ApiError } from "./api/client";
-import type { AddressRules } from "./api/types";
+import type { AddressRules, RateLimit, RateLimitBounds } from "./api/types";
 
 /** The entries of a list as typed: separated by commas, spaces or new lines, each once. */
 export function parseNetworks(text: string): string[] {
@@ -90,10 +90,59 @@ export function verdictAtConsole(rules: AddressRules, address: string): "refused
   return denied === null ? null : "allowed";
 }
 
+/** The rate limit in words. */
+export function describeRateLimit(limit: RateLimit): string {
+  const window = limit.window_seconds === 1 ? "second" : `${limit.window_seconds} seconds`;
+  return `At most ${limit.events} requests from one address in any ${window}.`;
+}
+
+/** Why `limit` would be refused, in the server's terms, or null when it is within `bounds`. The server checks
+ *  it again; this only says so before a save. */
+export function rateLimitProblem(limit: RateLimit, bounds: RateLimitBounds): string | null {
+  const { events, window_seconds: window } = limit;
+  if (!Number.isInteger(events) || !Number.isInteger(window)) return "Requests and seconds are whole numbers.";
+  if (window < bounds.min_window_seconds || window > bounds.max_window_seconds) {
+    return `The window is ${bounds.min_window_seconds} to ${bounds.max_window_seconds} seconds.`;
+  }
+  if (events > bounds.max_events) return `At most ${bounds.max_events} requests in the window.`;
+  if (events < bounds.min_events) {
+    return `At least ${bounds.min_events} requests in the window: one load of the console costs about thirty.`;
+  }
+  if (events * 60 < window * bounds.min_events_per_minute) {
+    return `At least ${bounds.min_events_per_minute} requests a minute, or a console left open would be refused.`;
+  }
+  return null;
+}
+
+/** The rate limit as the form holds it: off, or a number of requests and a window in seconds, as typed. */
+export interface RateLimitDraft {
+  on: boolean;
+  events: string;
+  windowSeconds: string;
+}
+
+/** The form's fields for `limit`, with the floor filled in when there is none. */
+export function rateLimitDraftOf(limit: RateLimit | null | undefined, bounds: RateLimitBounds): RateLimitDraft {
+  return limit
+    ? { on: true, events: String(limit.events), windowSeconds: String(limit.window_seconds) }
+    : { on: false, events: String(bounds.min_events), windowSeconds: "60" };
+}
+
+/** The limit the form says, or null when it is off. A field that is not a number reads as NaN, which
+ *  [`rateLimitProblem`] names. */
+export function rateLimitOfDraft(draft: RateLimitDraft): RateLimit | null {
+  if (!draft.on) return null;
+  const number = (text: string) => (/^\s*[0-9]+\s*$/.test(text) ? Number(text) : NaN);
+  return { events: number(draft.events), window_seconds: number(draft.windowSeconds) };
+}
+
 /** What the rules mean, in one sentence. */
 export function describeAddresses(rules: AddressRules): string {
+  const limit = rules.rate_limit ? ` ${describeRateLimit(rules.rate_limit)}` : "";
   if (rules.allow.length + rules.deny.length + rules.console_allow.length === 0) {
-    return "No rules: every address may reach this deployment and its console.";
+    return rules.rate_limit
+      ? `Every address may reach this deployment and its console.${limit}`
+      : "No rules: every address may reach this deployment and its console, as often as it likes.";
   }
   const parts: string[] = [];
   parts.push(
@@ -106,12 +155,12 @@ export function describeAddresses(rules: AddressRules): string {
   if (rules.console_allow.length > 0) {
     parts.push(`The console only from ${writtenNetworks(rules.console_allow)}.`);
   }
-  return parts.join(" ");
+  return parts.join(" ") + limit;
 }
 
 /** What the rules apply to, which the card says whatever they are. */
 export const ADDRESS_SCOPE_NOTICE =
-  "These rules are enforced by the TLS proxy in front of siphon-pbx, by the address that connects to it: a refused address is answered 403 on every organisation's site and on this console, and its SIP over TLS connection is closed before the handshake. The console list applies to this console alone. Saving loads them into the proxy at once, and nothing is kept if the proxy does not take them.";
+  "These rules are enforced by the TLS proxy in front of siphon-pbx, by the address that connects to it: a refused address is answered 403 on every organisation's site and on this console, and its SIP over TLS connection is closed before the handshake. The console list applies to this console alone. A rate limit answers an address past it 429 on every site; SIP over TLS is not limited. Saving loads them into the proxy at once, and nothing is kept if the proxy does not take them.";
 
 /** Whether an error is the server refusing rules that would shut out the address saving them. */
 export function addressesWouldRefuseYou(error: unknown): boolean {

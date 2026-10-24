@@ -144,7 +144,7 @@ rather than enforced: that fails open, so a missing file never locks anybody out
 
 ### `SIPHON_PBX_PROXY_DIR`
 The TLS proxy's directory, the volume siphon-pbx shares with Caddy: where the rendered Caddyfile and Caddy's
-admin socket are. Set, the deployment's address rules in the console's Security section can be changed, and
+admin socket are. Set, the deployment's address rules and rate limit in the console's Security section can be changed, and
 each change is loaded into the proxy as it is saved; `siphon-pbx proxy reset` resets the proxy there. Unset,
 the rules can be read and not changed, since no proxy would enforce them. An absolute path of letters,
 digits and `/._-` only, or siphon-pbx stops at start. init-proxy, which renders the proxy's file before

@@ -82,7 +82,8 @@ services:
     # connection before the upstream TLS handshake (`proxy_protocol v2 before_tls`). On 0.1.0 the header
     # went inside the TLS session, where siphon-sip — which reads it ahead of the handshake — could not
     # see it, and every phone's connection was dropped. 0.3.0 adds the PostgreSQL certificate storage
-    # (caddy.storage.postgresql) that SIPHON_PBX_CADDY_STORAGE_DSN turns on.
+    # (caddy.storage.postgresql) that SIPHON_PBX_CADDY_STORAGE_DSN turns on, and the rate_limit handler
+    # the deployment's rate limit is rendered as, which an older image refuses to load.
     image: ghcr.io/siphon-project/caddy-siphon:0.3.0@sha256:6d805b2d7779286b195577e8409ff00521e763c3d4c59e7ec6a41dea322e8b9b
     environment:
       SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}

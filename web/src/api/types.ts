@@ -2083,6 +2083,26 @@ export interface AddressRules {
   allow: string[];
   deny: string[];
   console_allow: string[];
+  /** At most `events` requests from one address in any `window_seconds`, on every HTTPS site; null is no
+   *  limit. Absent on a write is the same as null. */
+  rate_limit?: RateLimit | null;
+}
+
+/** The deployment's rate limit, which the TLS proxy enforces per address (an IPv6 address per /64). */
+export interface RateLimit {
+  events: number;
+  window_seconds: number;
+}
+
+/** What a rate limit may be: at least `min_events` in its window and at least `min_events_per_minute` a
+ *  minute, so the console itself is never refused. */
+export interface RateLimitBounds {
+  min_events: number;
+  max_events: number;
+  min_events_per_minute: number;
+  min_window_seconds: number;
+  max_window_seconds: number;
+  ipv6_prefix: number;
 }
 
 /** `GET /operator/security/addresses`. `configured` is whether this server has a proxy to load rules into;
@@ -2092,4 +2112,5 @@ export interface AddressStatus {
   console_host: string;
   rules: AddressRules;
   your_address: string;
+  rate_limit_bounds: RateLimitBounds;
 }

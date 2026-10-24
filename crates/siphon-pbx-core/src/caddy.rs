@@ -9,7 +9,9 @@
 //! What a deployment configures is its address rules ([`crate::proxy_rules`]): with none, the render is the
 //! same for every deployment, and the file `deploy/caddy/Caddyfile` in the repository is that render, held
 //! equal to it by a test. Rules add matchers to the HTTPS site (a refused address is answered `403` there)
-//! and to the SIP over TLS route (a refused connection is closed before its handshake), and nothing else.
+//! and to the SIP over TLS route (a refused connection is closed before its handshake), and nothing else. A
+//! rate limit puts the site's handling in a `route`, with the limit between the refusals and the proxy to
+//! siphon-pbx (an address over it is answered `429` with `Retry-After`); SIP over TLS is not limited.
 //!
 //! Loading goes through Caddy's admin API, `POST /load` with the Caddyfile as `text/caddyfile`. The API
 //! listens on a unix socket on the same volume and on no network ([`ADMIN_SOCKET_FILE`]). Caddy adapts and
@@ -34,7 +36,7 @@ use serde::Deserialize;
 
 use crate::hostnames::Hostname;
 use crate::https::{self, Limits, Request};
-use crate::proxy_rules::AddressRules;
+use crate::proxy_rules::{AddressRules, RateLimit};
 use crate::trunks::SourceNetwork;
 
 /// The rendered file, inside the proxy directory. Caddy is started with it (`--config`).
@@ -194,9 +196,55 @@ pub fn render(
     out.push_str(SIP_TLS_ROUTE);
     out.push_str("}\n\n");
     out.push_str(SITE_OPEN);
-    out.push_str(&site_refusals(rules, console));
-    out.push_str(SITE_REST);
+    match rules.rate_limit {
+        None => {
+            out.push_str(&site_refusals(rules, console));
+            out.push_str(SITE_PROXY);
+        }
+        // The rate limit's own place in Caddy's order of directives is ahead of `respond`, so outside a route
+        // it would count, and answer, an address the rules refuse. In a route the written order holds: the
+        // refusals, then the limit, then the proxy.
+        Some(limit) => {
+            out.push_str(SITE_ROUTE_COMMENT);
+            out.push_str("\troute {\n");
+            out.push_str(&indented(&site_refusals(rules, console)));
+            out.push_str(&indented(&rate_limit_block(limit)));
+            out.push_str(&indented(SITE_PROXY));
+            out.push_str("\t}\n");
+        }
+    }
+    out.push_str(SITE_CLOSE);
     out
+}
+
+/// The name of the rate limit's zone. Caddy keeps a zone's counts across loads by its name, so a limit
+/// changed in the console keeps counting what each address already sent.
+pub const RATE_LIMIT_ZONE: &str = "per_address";
+
+/// The prefix an IPv6 address is counted under: one subscriber is given a /64, and could otherwise send from
+/// a new address for every request.
+pub const RATE_LIMIT_IPV6_PREFIX: u8 = 64;
+
+/// The site's `rate_limit` handler for `limit`, keyed by the address that connected (`{remote_host}`: Caddy
+/// trusts no proxy in front of it, so that is the client's own).
+fn rate_limit_block(limit: RateLimit) -> String {
+    format!(
+        "{RATE_LIMIT_COMMENT}\trate_limit {{\n\t\tzone {RATE_LIMIT_ZONE} {{\n\t\t\tkey {{remote_host}}\n\t\t\tevents {}\n\t\t\twindow {}s\n\t\t\tipv6_prefix {RATE_LIMIT_IPV6_PREFIX}\n\t\t}}\n\t}}\n",
+        limit.events, limit.window_seconds
+    )
+}
+
+/// `text` one tab further in, line by line.
+fn indented(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.is_empty() {
+                "\n".to_owned()
+            } else {
+                format!("\t{line}\n")
+            }
+        })
+        .collect()
 }
 
 /// What a refused request is answered with on the HTTPS site, after its `403`. Plain text from the proxy:
@@ -255,7 +303,7 @@ fn console_host(console: &Hostname) -> &str {
 /// The matchers that answer a request the rules refuse with `403` on the HTTPS site, ahead of the proxy to
 /// siphon-pbx. Nothing for no rules, so the default render is unchanged.
 fn site_refusals(rules: &AddressRules, console: &Hostname) -> String {
-    if rules.is_empty() {
+    if !rules.refuses_addresses() {
         return String::new();
     }
     let respond = |matcher: &str| format!("\trespond @{matcher} \"{REFUSED_BODY}\" 403\n");
@@ -553,13 +601,26 @@ const SITE_REFUSALS_COMMENT: &str = r#"	# The deployment's address rules (siphon
 	# an allow list admits only what it names, and the console's own list applies at the operator address.
 "#;
 
-/// The rest of the HTTPS site: every name the gate allows, proxied to siphon-pbx with its Host header
+/// The HTTPS site's handler: every name the gate allows, proxied to siphon-pbx with its Host header
 /// unchanged.
-const SITE_REST: &str = r#"	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
+const SITE_PROXY: &str = r#"	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
 	reverse_proxy siphon-pbx:8080
-	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.
+"#;
+
+/// The end of the HTTPS site.
+const SITE_CLOSE: &str = r#"	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.
 	header -Server
 }
+"#;
+
+/// Why a rate limit puts the site's handling in a route.
+const SITE_ROUTE_COMMENT: &str = r#"	# In a route, so the written order holds: the rate limit's own place among Caddy's directives is
+	# ahead of the refusals, which would have it count an address they refuse.
+"#;
+
+/// What the rate limit does.
+const RATE_LIMIT_COMMENT: &str = r#"	# The deployment's rate limit (siphon-pbx renders it), per address that connected and per IPv6 /64: a
+	# request past it is answered 429 with Retry-After and never reaches siphon-pbx.
 "#;
 
 #[cfg(test)]
@@ -584,9 +645,32 @@ mod tests {
             allow: owned(allow),
             deny: owned(deny),
             console_allow: owned(console_allow),
+            rate_limit: None,
         }
         .parse()
         .expect("rules")
+    }
+
+    /// `rules` with a rate limit of `events` in `window_seconds`.
+    fn limited(mut rules: AddressRules, events: u32, window_seconds: u32) -> AddressRules {
+        rules.rate_limit = Some(
+            RateLimit {
+                events,
+                window_seconds,
+            }
+            .check()
+            .expect("a limit"),
+        );
+        rules
+    }
+
+    /// The site's lines, from its `tls` block's end to its own, comments left out.
+    fn site_lines(rendered: &str) -> Vec<&str> {
+        let site = &rendered[rendered.find("\nhttps:// {\n").expect("the HTTPS site")..];
+        between(site, "\t}", "}")
+            .into_iter()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect()
     }
 
     /// The lines of `rendered` between the line `from` and the next line `to`, both exclusive.
@@ -850,6 +934,114 @@ mod tests {
         for refused in ["postgres", "file", "PostgreSQL", "redis"] {
             assert!(CertificateStorage::parse(refused).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn no_rate_limit_renders_no_route_and_no_limit() {
+        let rendered = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
+        assert!(!rendered.contains("rate_limit"), "{rendered}");
+        assert!(!rendered.contains("route {\n\t\t@"), "{rendered}");
+        assert_eq!(
+            site_lines(&rendered),
+            vec!["\treverse_proxy siphon-pbx:8080", "\theader -Server"]
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_sits_after_the_refusals_and_before_the_proxy_in_one_route() {
+        let rendered = render(
+            &stack_directory(),
+            &limited(rules(&[], &["203.0.113.0/24"], &[]), 120, 60),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
+        assert_eq!(
+            site_lines(&rendered),
+            vec![
+                "\troute {",
+                "\t\t@address_denied remote_ip 203.0.113.0/24",
+                "\t\trespond @address_denied \"This service is not available from the address you are connecting from.\" 403",
+                "\t\trate_limit {",
+                "\t\t\tzone per_address {",
+                "\t\t\t\tkey {remote_host}",
+                "\t\t\t\tevents 120",
+                "\t\t\t\twindow 60s",
+                "\t\t\t\tipv6_prefix 64",
+                "\t\t\t}",
+                "\t\t}",
+                "\t\treverse_proxy siphon-pbx:8080",
+                "\t}",
+                "\theader -Server",
+            ]
+        );
+        // SIP over TLS is not limited: its route is the one the deny alone renders.
+        let unlimited = render(
+            &stack_directory(),
+            &rules(&[], &["203.0.113.0/24"], &[]),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
+        assert_eq!(
+            sip_tls_refusal_lines(&rendered),
+            sip_tls_refusal_lines(&unlimited)
+        );
+        assert_eq!(rendered.matches("rate_limit").count(), 1, "{rendered}");
+    }
+
+    #[test]
+    fn a_rate_limit_alone_renders_the_limit_and_no_refusal() {
+        let rendered = render(
+            &stack_directory(),
+            &limited(AddressRules::default(), 100, 1),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
+        assert_eq!(
+            site_lines(&rendered),
+            vec![
+                "\troute {",
+                "\t\trate_limit {",
+                "\t\t\tzone per_address {",
+                "\t\t\t\tkey {remote_host}",
+                "\t\t\t\tevents 100",
+                "\t\t\t\twindow 1s",
+                "\t\t\t\tipv6_prefix 64",
+                "\t\t\t}",
+                "\t\t}",
+                "\t\treverse_proxy siphon-pbx:8080",
+                "\t}",
+                "\theader -Server",
+            ]
+        );
+        assert!(!rendered.contains("remote_ip"), "{rendered}");
+        assert!(sip_tls_refusal_lines(&rendered).is_empty(), "{rendered}");
+    }
+
+    #[test]
+    fn a_rate_limit_changes_the_site_and_nothing_else() {
+        // Outside the HTTPS site, a limited render is the same render without the limit, byte for byte.
+        let every = rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]);
+        let without = render(
+            &stack_directory(),
+            &every,
+            &console(),
+            CertificateStorage::FileSystem,
+        );
+        let with = render(
+            &stack_directory(),
+            &limited(every, 500, 10),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
+        let before_site =
+            |rendered: &str| rendered[..rendered.find("\nhttps:// {\n").expect("site")].to_owned();
+        assert_eq!(before_site(&with), before_site(&without));
+        assert_ne!(with, without);
     }
 
     /// A fresh directory of its own under the system's temporary directory. Kept short: a unix socket's

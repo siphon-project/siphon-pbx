@@ -20,6 +20,9 @@
 #     tenant site and on the console and closed on 5061 while the run's own address is served; the console's
 #     own list refuses at the console alone; rules that would shut the operator out are refused; init-proxy
 #     and a restarted Caddy start on the stored rules; `proxy reset` clears them
+#   the deployment's rate limit: one below the floor is refused; past the limit one address is answered 429
+#     with Retry-After on every site while another is served in the same window and its SIP over TLS is not
+#     limited; init-proxy renders it; clearing it serves the refused address again; `proxy reset` clears it
 #
 # TEAMS=1 runs all of it with docker-compose.teams.yml on top, with a throwaway SBC certificate, and then
 # asserts that the Teams listener presents that certificate to a client naming the SBC, a derived trunk,
@@ -693,6 +696,30 @@ else
     compose exec -T caddy cat /proxy/Caddyfile | grep -qF "$1" ||
       fail "the file Caddy restarts on does not hold: $1"
   }
+  # limited_rules <events> <window seconds>: no address lists, and a rate limit.
+  limited_rules() {
+    jq -cn --argjson events "$1" --argjson window "$2" \
+      '{allow: [], deny: [], console_allow: [], rate_limit: {events: $events, window_seconds: $window}}'
+  }
+  # stranger_burst <host> <count>: the stranger sends <count> requests down one connection, pipelined, and
+  # prints one line per answer: its status and its Retry-After ("-" for none).
+  stranger_burst() {
+    local index
+    for index in $(seq "$2"); do
+      if [ "$index" = "$2" ]; then
+        printf 'GET /api/v1/status HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n' "$1"
+      else
+        printf 'GET /api/v1/status HTTP/1.1\r\nHost: %s\r\n\r\n' "$1"
+      fi
+    done | docker exec -i "$stranger" timeout 30 openssl s_client -quiet -connect "$caddy_address:443" \
+      -servername "$1" 2>/dev/null | tr -d '\r' |
+      # A JSON body ends without a new line, so the next status line can follow it on the same line: the
+      # status lines and the Retry-After headers are taken out wherever they are.
+      grep -aoE 'HTTP/1\.1 [0-9]{3}|[Rr]etry-[Aa]fter: *[0-9]+' |
+      awk '$1 == "HTTP/1.1" { if (status != "") print status, retry; status = $2; retry = "-"; next }
+           { retry = $2 }
+           END { if (status != "") print status, retry }' || true
+  }
   # served_everywhere_from_here: the run's own address is served on the tenant site, the console and 5061.
   served_everywhere_from_here() {
     [ "$(status_from_here office.test /api/v1/status)" = 200 ] || fail "office.test refused the run's own address $1"
@@ -771,13 +798,57 @@ else
   served_everywhere_from_here "after a restart"
   [ "$(stranger_status pbx.test /api/v1/status)" = 403 ] || fail "a restarted Caddy served the stranger on the console"
 
+  step "a rate limit below the floor is refused, and nothing reaches the proxy"
+  before_limit="$(compose exec -T caddy cat /proxy/Caddyfile)"
+  status="$(addresses_put "$(limited_rules 99 60)")"
+  [ "$status" = 422 ] && jq -e '.error.message | contains("at least 100")' "$work/addresses.json" >/dev/null ||
+    fail "a rate limit of 99 a minute answered $status: $(cat "$work/addresses.json")"
+  [ "$(compose exec -T caddy cat /proxy/Caddyfile)" = "$before_limit" ] || fail "a refused rate limit changed the proxy's file"
+
+  step "past the rate limit one address is answered 429 with Retry-After on every site, and another is served in the same window"
+  # The floor itself, which the write above was one short of: so the refusal there was the floor's.
+  status="$(addresses_put "$(limited_rules 100 60)")"
+  [ "$status" = 200 ] || fail "a rate limit of 100 a minute answered $status: $(cat "$work/addresses.json")"
+  what_caddy_runs_adapts "events 100"
+  burst="$(stranger_burst office.test 110)"
+  served="$(grep -c '^200 ' <<<"$burst" || true)"
+  limited="$(grep -c '^429 ' <<<"$burst" || true)"
+  printf 'the stranger sent 110 requests: %s served, %s answered 429\n' "$served" "$limited"
+  [ "$served" = 100 ] && [ "$limited" -ge 1 ] ||
+    fail "past a limit of 100 the stranger was served $served times and refused $limited: $(sort <<<"$burst" | uniq -c)"
+  # Every refusal comes after the hundredth answer and says when to come back.
+  awk 'NR <= 100 && $1 != 200 { exit 1 } NR > 100 && ($1 != 429 || $2 !~ /^[0-9]+$/ || $2 < 1) { exit 1 }' <<<"$burst" ||
+    fail "the answers past the limit were not each a 429 with a Retry-After: $(sed -n '99,$p' <<<"$burst")"
+  # The limit is the address's, not the site's: the console refuses the stranger too.
+  [ "$(stranger_status pbx.test /api/v1/status)" = 429 ] || fail "the stranger over the limit was served on the console"
+  # The positive control, in the same window: the run's own address is served everywhere, and the stranger's
+  # SIP over TLS, which the limit does not cover, still completes its handshake.
+  served_everywhere_from_here "while the stranger is over the rate limit"
+  stranger_sip_tls sip.office.test || fail "the rate limit closed the stranger's SIP over TLS"
+
+  step "init-proxy renders the stored rate limit"
+  rendered_again="$(compose run --rm --no-deps init-proxy 2>&1)" || { printf '%s\n' "$rendered_again" >&2; fail "init-proxy failed"; }
+  grep -q 'is up to date' <<<"$rendered_again" ||
+    fail "init-proxy did not render the rate limit the proxy runs: $rendered_again"
+
+  step "clearing the rate limit serves the address it refused, in the same window"
+  status="$(addresses_put "$(rules "" "" "")")"
+  [ "$status" = 200 ] || fail "removing the rate limit answered $status: $(cat "$work/addresses.json")"
+  jq -e '.rules.rate_limit == null' "$work/addresses.json" >/dev/null || fail "the rate limit is still stored: $(cat "$work/addresses.json")"
+  if compose exec -T caddy cat /proxy/Caddyfile | grep -q rate_limit; then fail "the proxy's file still holds the rate limit"; fi
+  [ "$(stranger_status office.test /api/v1/status)" = 200 ] || fail "the stranger is still refused with no rate limit"
+  # Set again, for proxy reset to clear.
+  status="$(addresses_put "$(limited_rules 100 60)")"
+  [ "$status" = 200 ] || fail "setting the rate limit again answered $status: $(cat "$work/addresses.json")"
+
   step "proxy reset clears the rules and opens the console again, and Reload proxy loads what is stored"
   reset="$(compose exec -T siphon-pbx siphon-pbx proxy reset --as operator@example.com 2>&1)" ||
     { printf '%s\n' "$reset" >&2; fail "proxy reset failed"; }
   printf '%s\n' "$reset"
+  grep -q 'and the rate limit' <<<"$reset" || fail "proxy reset did not say it removed the rate limit: $reset"
   [ "$(stranger_status pbx.test /api/v1/status)" = 200 ] || fail "the stranger is still refused on the console after proxy reset"
   operator_call GET /operator/security/addresses |
-    jq -e '.rules == {allow: [], deny: [], console_allow: []}' >/dev/null || fail "proxy reset left rules stored"
+    jq -e '.rules == {allow: [], deny: [], console_allow: [], rate_limit: null}' >/dev/null || fail "proxy reset left rules stored"
   compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$deploy/caddy/Caddyfile" ||
     fail "after proxy reset the proxy's file is not the default render"
   operator_call POST /operator/security/addresses/apply '{}' | jq -e '.configured == true' >/dev/null ||

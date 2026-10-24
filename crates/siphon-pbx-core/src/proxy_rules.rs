@@ -7,11 +7,13 @@
 //! handshake. An organisation's own rules are a different thing ([`crate::access_rules`]): they are decided
 //! inside siphon-pbx and can only refuse that organisation's own traffic, so they are never rendered here.
 //!
-//! Three lists, decided by [`decide`]:
+//! Three lists, decided by [`decide`], and a rate limit ([`RateLimit`]):
 //! - `deny`: an address one of them holds is refused everywhere, whatever the allow lists say;
 //! - `allow`: when it is not empty, only an address one of them holds may reach the deployment at all;
 //! - `console_allow`: when it is not empty, only an address one of them holds may reach the operator
-//!   console, on top of the two above. Organisations' hostnames and SIP are not affected by it.
+//!   console, on top of the two above. Organisations' hostnames and SIP are not affected by it;
+//! - `rate_limit`: when set, at most so many requests from one address in a window, on every HTTPS site; one
+//!   past it is answered `429` with `Retry-After`. SIP over TLS is not affected by it.
 //!
 //! The proxy sees the address that connected to it (Caddy's `remote_ip`), which is the client's own: nothing
 //! is in front of it. That is also the address siphon-pbx reads for a request through it
@@ -48,6 +50,68 @@ pub const MAX_ENTRIES: usize = 500;
 /// The SQLSTATE Postgres reports for a table that does not exist.
 const UNDEFINED_TABLE: &str = "42P01";
 
+/// The fewest requests a rate limit may allow from one address in its window. A load of the console costs
+/// about thirty requests from one address (its page, script, style, fonts and icons, then the calls its view
+/// makes as it opens: the System view alone makes nine at once, and again every thirty seconds), so a limit
+/// below this one could refuse an operator the console that would change it, and an office of people sharing
+/// one address their organisation's pages.
+pub const MIN_EVENTS: u32 = 100;
+
+/// The most requests a limit may allow in its window: past this the limit refuses nothing a person sends.
+pub const MAX_EVENTS: u32 = 100_000;
+
+/// The fewest requests a limit may allow from one address a minute, whatever its window: a long window with
+/// [`MIN_EVENTS`] in it would starve a console left open, which polls. The same floor as [`MIN_EVENTS`],
+/// spread over a minute.
+pub const MIN_EVENTS_PER_MINUTE: u32 = 100;
+
+/// The shortest window, in seconds.
+pub const MIN_WINDOW_SECONDS: u32 = 1;
+
+/// The longest window, in seconds: an hour. A longer one remembers every request an address made for longer
+/// than a limit on abuse needs to.
+pub const MAX_WINDOW_SECONDS: u32 = 3600;
+
+/// The deployment's rate limit: at most `events` requests from one address in any `window_seconds`. An IPv6
+/// address counts with the rest of its /64, which is what one subscriber is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    pub events: u32,
+    pub window_seconds: u32,
+}
+
+impl RateLimit {
+    /// The limit, or why it is not one the proxy should enforce: outside the bounds above, or so low that the
+    /// console itself could not be used under it.
+    pub fn check(self) -> Result<Self> {
+        if !(MIN_WINDOW_SECONDS..=MAX_WINDOW_SECONDS).contains(&self.window_seconds) {
+            return Err(Error::Invalid(format!(
+                "the rate limit's window must be {MIN_WINDOW_SECONDS} to {MAX_WINDOW_SECONDS} seconds"
+            )));
+        }
+        if self.events > MAX_EVENTS {
+            return Err(Error::Invalid(format!(
+                "the rate limit may allow at most {MAX_EVENTS} requests in its window"
+            )));
+        }
+        if self.events < MIN_EVENTS {
+            return Err(Error::Invalid(format!(
+                "the rate limit must allow at least {MIN_EVENTS} requests in its window: one load of the console costs about thirty, so fewer could refuse you the console that would change it"
+            )));
+        }
+        if u64::from(self.events) * 60
+            < u64::from(self.window_seconds) * u64::from(MIN_EVENTS_PER_MINUTE)
+        {
+            return Err(Error::Invalid(format!(
+                "the rate limit must allow at least {MIN_EVENTS_PER_MINUTE} requests a minute, so {} in {} seconds is too few: a console left open polls, and would be refused",
+                self.events, self.window_seconds
+            )));
+        }
+        Ok(self)
+    }
+}
+
 /// The deployment's address rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AddressRules {
@@ -57,12 +121,19 @@ pub struct AddressRules {
     pub deny: Vec<SourceNetwork>,
     /// With any entry, the only networks that may reach the operator console.
     pub console_allow: Vec<SourceNetwork>,
+    /// When set, the most requests one address may make in a window, on every HTTPS site.
+    pub rate_limit: Option<RateLimit>,
 }
 
 impl AddressRules {
     /// Whether there are no rules at all, which is what a deployment that configured none runs.
     pub fn is_empty(&self) -> bool {
-        self.allow.is_empty() && self.deny.is_empty() && self.console_allow.is_empty()
+        !self.refuses_addresses() && self.rate_limit.is_none()
+    }
+
+    /// Whether any list names a network: the rules that refuse an address outright.
+    pub fn refuses_addresses(&self) -> bool {
+        !(self.allow.is_empty() && self.deny.is_empty() && self.console_allow.is_empty())
     }
 }
 
@@ -76,6 +147,9 @@ pub struct WrittenRules {
     pub deny: Vec<String>,
     #[serde(default)]
     pub console_allow: Vec<String>,
+    /// Absent or null, no rate limit.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
 }
 
 impl WrittenRules {
@@ -87,6 +161,7 @@ impl WrittenRules {
             allow: networks(&self.allow, "allow")?,
             deny: networks(&self.deny, "deny")?,
             console_allow: networks(&self.console_allow, "console allow")?,
+            rate_limit: self.rate_limit.map(RateLimit::check).transpose()?,
         };
         if let Some(both) = rules
             .allow
@@ -188,8 +263,40 @@ impl Proxy {
     }
 }
 
+/// The rate limit as stored.
+async fn stored_rate_limit(client: &impl GenericClient) -> Result<Option<RateLimit>> {
+    let row = client
+        .query_opt("SELECT events, window_seconds FROM proxy_rate_limit", &[])
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let corrupt = |reason: String| Error::Corrupt {
+        what: "proxy rate limit",
+        reason,
+    };
+    let events: i32 = row.get(0);
+    let window_seconds: i32 = row.get(1);
+    let limit = RateLimit {
+        events: u32::try_from(events).map_err(|error| corrupt(error.to_string()))?,
+        window_seconds: u32::try_from(window_seconds)
+            .map_err(|error| corrupt(error.to_string()))?,
+    };
+    limit
+        .check()
+        .map(Some)
+        .map_err(|error| corrupt(error.to_string()))
+}
+
 /// The rules as stored.
 async fn stored(client: &impl GenericClient) -> Result<AddressRules> {
+    let mut rules = stored_lists(client).await?;
+    rules.rate_limit = stored_rate_limit(client).await?;
+    Ok(rules)
+}
+
+/// The lists as stored, without the rate limit.
+async fn stored_lists(client: &impl GenericClient) -> Result<AddressRules> {
     let rows = client
         .query(
             "SELECT list, network::text FROM proxy_address_rules ORDER BY list, network",
@@ -223,20 +330,27 @@ pub async fn rules(database: &Database) -> Result<AddressRules> {
     stored(&*connection).await
 }
 
-/// The rules to render the proxy's configuration with before siphon-pbx has started: none on a database
-/// whose migrations have not made the table yet, since then none can have been written. Anything else that
-/// goes wrong is an error, because a proxy started without rules that exist would let in what they refuse.
+/// Whether `error` is Postgres saying a table does not exist.
+fn undefined_table(error: &Error) -> bool {
+    matches!(error, Error::Database(error) if error.code().is_some_and(|code| code.code() == UNDEFINED_TABLE))
+}
+
+/// The rules to render the proxy's configuration with before siphon-pbx has started: no lists on a database
+/// whose migrations have not made their table yet, and no rate limit on one that has not made the rate
+/// limit's, since then none can have been written. The two are read apart, so a database between the two
+/// migrations still renders the lists it holds. Anything else that goes wrong is an error, because a proxy
+/// started without rules that exist would let in what they refuse.
 pub async fn rules_for_rendering(database: &Database) -> Result<AddressRules> {
-    match rules(database).await {
-        Err(Error::Database(error))
-            if error
-                .code()
-                .is_some_and(|code| code.code() == UNDEFINED_TABLE) =>
-        {
-            Ok(AddressRules::default())
-        }
-        other => other,
-    }
+    let connection = database.get().await?;
+    let mut rules = match stored_lists(&*connection).await {
+        Err(error) if undefined_table(&error) => AddressRules::default(),
+        other => other?,
+    };
+    rules.rate_limit = match stored_rate_limit(&*connection).await {
+        Err(error) if undefined_table(&error) => None,
+        other => other?,
+    };
+    Ok(rules)
 }
 
 /// Replace every row with `rules` in `transaction`, recording it against `by`.
@@ -265,6 +379,22 @@ async fn replace(
             .execute(
                 "INSERT INTO proxy_address_rules (list, network) VALUES ($1, $2::text::cidr)",
                 &[&list, &network.to_string()],
+            )
+            .await?;
+    }
+    transaction
+        .execute("DELETE FROM proxy_rate_limit", &[])
+        .await?;
+    if let Some(limit) = rules.rate_limit {
+        transaction
+            .execute(
+                "INSERT INTO proxy_rate_limit (events, window_seconds) VALUES ($1, $2)",
+                &[
+                    &i32::try_from(limit.events)
+                        .map_err(|error| Error::Invalid(error.to_string()))?,
+                    &i32::try_from(limit.window_seconds)
+                        .map_err(|error| Error::Invalid(error.to_string()))?,
+                ],
             )
             .await?;
     }
@@ -339,28 +469,52 @@ async fn write(
     Ok(rules)
 }
 
-/// Remove every rule from the database alone, recorded against `by`: how many there were. For
+/// Remove every rule, the rate limit with them, from the database alone, recorded against `by`: how many list
+/// entries there were, and whether there was a rate limit. For
 /// `siphon-pbx proxy reset`, which loads the proxy itself afterwards, and which must clear the rules even
 /// when the proxy is not running.
-pub async fn remove_all(database: &Database, by: Actor<'_>) -> Result<u64> {
+pub async fn remove_all(database: &Database, by: Actor<'_>) -> Result<Removed> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     transaction
         .execute("LOCK TABLE proxy_address_rules IN EXCLUSIVE MODE", &[])
         .await?;
-    let removed = transaction
+    let entries = transaction
         .execute("DELETE FROM proxy_address_rules", &[])
         .await?;
+    let rate_limit = transaction
+        .execute("DELETE FROM proxy_rate_limit", &[])
+        .await?
+        > 0;
     audit::record(
         &transaction,
         None,
         by,
         "proxy-address-rules.reset",
-        &format!("{removed} entries"),
+        &format!(
+            "{entries} entries; {}",
+            if rate_limit {
+                "a rate limit"
+            } else {
+                "no rate limit"
+            }
+        ),
     )
     .await?;
     transaction.commit().await?;
-    Ok(removed)
+    Ok(Removed {
+        entries,
+        rate_limit,
+    })
+}
+
+/// What [`remove_all`] removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Removed {
+    /// How many list entries.
+    pub entries: u64,
+    /// Whether a rate limit was set.
+    pub rate_limit: bool,
 }
 
 /// Load the render of the stored rules into the proxy and write it as the file it restarts on: what to do
@@ -383,8 +537,12 @@ fn summary(rules: &AddressRules) -> String {
                 .join(",")
         }
     };
+    let rate_limit = rules.rate_limit.map_or_else(
+        || "-".to_owned(),
+        |limit| format!("{} per {}s", limit.events, limit.window_seconds),
+    );
     format!(
-        "allow {}; deny {}; console allow {}",
+        "allow {}; deny {}; console allow {}; rate limit {rate_limit}",
         list(&rules.allow),
         list(&rules.deny),
         list(&rules.console_allow)
@@ -414,6 +572,7 @@ mod tests {
             allow: owned(allow),
             deny: owned(deny),
             console_allow: owned(console_allow),
+            rate_limit: None,
         }
     }
 
@@ -578,7 +737,77 @@ mod tests {
             .expect("rules");
         assert_eq!(
             summary(&rules),
-            "allow 192.0.2.0/24; deny -; console allow 192.0.2.10/32"
+            "allow 192.0.2.0/24; deny -; console allow 192.0.2.10/32; rate limit -"
         );
+        let limited = limit(300, 60).parse().expect("rules");
+        assert_eq!(
+            summary(&limited),
+            "allow -; deny -; console allow -; rate limit 300 per 60s"
+        );
+    }
+
+    fn limit(events: u32, window_seconds: u32) -> WrittenRules {
+        WrittenRules {
+            rate_limit: Some(RateLimit {
+                events,
+                window_seconds,
+            }),
+            ..WrittenRules::default()
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_too_low_for_the_console_is_refused_and_the_floor_itself_is_taken() {
+        for (events, window_seconds) in [
+            // Fewer requests than a few loads of the console.
+            (MIN_EVENTS - 1, 1),
+            (1, 60),
+            // Enough in the window, but the window so long a console left open would be starved.
+            (MIN_EVENTS, 61),
+            (1000, 3600),
+        ] {
+            let refused = limit(events, window_seconds).parse();
+            assert!(
+                matches!(&refused, Err(Error::Invalid(message)) if message.contains("at least")),
+                "{events} per {window_seconds}s: {refused:?}"
+            );
+        }
+        // The positive control: the floor itself, and the floor's rate over the longest window, are taken.
+        for (events, window_seconds) in [(MIN_EVENTS, 60), (MIN_EVENTS, 1), (6000, 3600)] {
+            let taken = limit(events, window_seconds).parse().expect("taken");
+            assert_eq!(
+                taken.rate_limit,
+                Some(RateLimit {
+                    events,
+                    window_seconds
+                })
+            );
+            assert!(!taken.is_empty() && !taken.refuses_addresses());
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_outside_its_bounds_is_refused() {
+        for (events, window_seconds) in [(1000, 0), (100_000, 3601), (MAX_EVENTS + 1, 60)] {
+            assert!(
+                matches!(
+                    limit(events, window_seconds).parse(),
+                    Err(Error::Invalid(_))
+                ),
+                "{events} per {window_seconds}s"
+            );
+        }
+        assert!(limit(MAX_EVENTS, MAX_WINDOW_SECONDS).parse().is_ok());
+    }
+
+    #[test]
+    fn a_rate_limit_refuses_no_address_outright() {
+        let rules = limit(MIN_EVENTS, 60).parse().expect("rules");
+        for at_console in [false, true] {
+            assert_eq!(
+                decide(&rules, address("203.0.113.9"), at_console),
+                Decision::Allowed
+            );
+        }
     }
 }
