@@ -110,6 +110,12 @@ finish() {
   if [ -n "${stranger_container:-}" ]; then
     docker rm --force "$stranger_container" >/dev/null 2>&1 || true
   fi
+  if [ -n "${storage_container:-}" ]; then
+    if [ "$status" -ne 0 ]; then
+      docker logs "$storage_container" >"$work/storage-caddy.log" 2>&1 || true
+    fi
+    docker rm --force "$storage_container" >/dev/null 2>&1 || true
+  fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
     printf 'logs of the stack are in %s\n' "$work" >&2
@@ -779,6 +785,70 @@ else
   served_everywhere_from_here "after proxy reset"
   docker rm --force "$stranger" >/dev/null 2>&1 || true
   stranger_container=""
+fi
+
+# Shared certificate storage: a render with SIPHON_PBX_CADDY_STORAGE=postgresql, run by a second Caddy on the
+# pinned image beside the stack's own (which stays on its volume, as the steps above prove), keeps the
+# certificate it issues in the stack's Postgres, under a role and schema of Caddy's own. The connection string,
+# password included, is in that Caddy's environment alone: neither the render nor the config Caddy autosaves
+# from it may hold the password.
+if [ "$host_network" = 1 ]; then
+  printf 'the shared storage step needs the stack network to place a second Caddy on; skipped with HOST_NETWORK=1\n'
+else
+  step "with shared storage on, init-proxy names the database and a Caddy on that render stores its certificate there"
+  storage_password="caddy-e2e-$RANDOM$RANDOM$RANDOM"
+  compose exec -T postgres psql --quiet -v ON_ERROR_STOP=1 -U siphon_pbx -d siphon_pbx \
+    -c "CREATE ROLE caddy LOGIN PASSWORD '$storage_password'" -c "CREATE SCHEMA caddy AUTHORIZATION caddy" ||
+    fail "could not give Caddy a role and schema of its own"
+  rendered_storage="$(compose run --rm --no-deps -e SIPHON_PBX_CADDY_STORAGE=postgresql \
+    init-proxy init-proxy /proxy/shared-storage 2>&1)" ||
+    { printf '%s\n' "$rendered_storage" >&2; fail "init-proxy did not render with shared storage"; }
+  compose exec -T caddy cat /proxy/shared-storage/Caddyfile >"$work/storage.Caddyfile" ||
+    fail "init-proxy wrote no render with shared storage"
+  grep -qxF $'\t\tdsn "{env.CADDY_STORAGE_DSN}"' "$work/storage.Caddyfile" ||
+    fail "the render names no Postgres storage: $(grep -n storage "$work/storage.Caddyfile")"
+  ! grep -qF "$storage_password" "$work/storage.Caddyfile" || fail "the render holds the storage password"
+  caddy_image="$(docker inspect --format '{{.Config.Image}}' "$(compose ps --quiet caddy)")"
+  proxy_volume="$(docker inspect \
+    --format '{{range .Mounts}}{{if eq .Destination "/proxy"}}{{.Name}}{{end}}{{end}}' "$(compose ps --quiet caddy)")"
+  [ -n "$caddy_image" ] && [ -n "$proxy_volume" ] || fail "could not read the proxy's image ($caddy_image) or volume ($proxy_volume)"
+  storage_container="$(docker run --detach --network "$stack_network" --group-add 10001 \
+    --volume "$proxy_volume:/proxy" \
+    --env SIPHON_PBX_CERTIFICATE_ISSUER=internal \
+    --env CADDY_STORAGE_DSN="postgres://caddy:$storage_password@postgres:5432/siphon_pbx?sslmode=disable&search_path=caddy" \
+    "$caddy_image" caddy run --config /proxy/shared-storage/Caddyfile --adapter caddyfile)" ||
+    fail "could not start a Caddy on the shared storage render"
+  storage_address="$(docker inspect \
+    --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$storage_container" | grep -m 1 '\.')"
+  [ -n "$storage_address" ] || fail "the shared storage Caddy has no address: $(docker logs "$storage_container" 2>&1 | tail -n 20)"
+  storage_sql() {
+    compose exec -T postgres psql -At -U siphon_pbx -d siphon_pbx -c "$1" 2>/dev/null || true
+  }
+  stored_certificate=""
+  for _ in $(seq 60); do
+    # A handshake naming office.test is what makes it issue on demand; the first may arrive before it listens.
+    docker run --rm --network "$stack_network" --entrypoint sh "$image" -c \
+      'echo | timeout 5 openssl s_client -connect "$1:443" -servername office.test >/dev/null 2>&1' \
+      sh "$storage_address" || true
+    stored_certificate="$(storage_sql \
+      "SELECT key FROM caddy.caddy_objects WHERE key LIKE 'certificates/%/office.test/office.test.crt'")"
+    [ -n "$stored_certificate" ] && break
+    sleep 1
+  done
+  [ -n "$stored_certificate" ] ||
+    fail "no certificate for office.test reached Postgres: $(docker logs "$storage_container" 2>&1 | tail -n 20)"
+  [ "$(storage_sql "SELECT to_regclass('public.caddy_objects') IS NULL")" = t ] ||
+    fail "Caddy's tables were created outside its own schema"
+  docker exec "$storage_container" cat /config/caddy/autosave.json >"$work/autosave.json" ||
+    fail "the shared storage Caddy autosaved no config"
+  grep -qF '{env.CADDY_STORAGE_DSN}' "$work/autosave.json" || fail "the autosaved config does not name the storage"
+  ! grep -qF "$storage_password" "$work/autosave.json" || fail "the autosaved config holds the storage password"
+  # And the stack's own Caddy never held it: its volume, not the database, has its certificates.
+  [ -z "$(compose exec -T caddy printenv CADDY_STORAGE_DSN || true)" ] || fail "the stack's Caddy was given a storage DSN"
+  printf 'stored %s in caddy.caddy_objects (%s rows), no password in the render or the autosave\n' \
+    "$stored_certificate" "$(storage_sql 'SELECT count(*) FROM caddy.caddy_objects')"
+  docker rm --force "$storage_container" >/dev/null 2>&1 || true
+  storage_container=""
 fi
 
 if [ "$teams" = 1 ]; then

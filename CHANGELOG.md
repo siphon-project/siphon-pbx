@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Several nodes can share the TLS proxy's certificates through Postgres.** Set
+  `SIPHON_PBX_CADDY_STORAGE_DSN` and Caddy keeps its certificates, keys, ACME account and issuance locks in
+  that database rather than on its `caddy-data` volume, so a certificate is issued once and served by every
+  node behind the same names, and an ACME challenge is answered by whichever node the authority reaches.
+  The rendered Caddyfile gains one global option, `storage postgresql { dsn "{env.CADDY_STORAGE_DSN}" }`,
+  only when it is set; the connection string reaches Caddy alone, and init-proxy and siphon-pbx see only
+  `SIPHON_PBX_CADDY_STORAGE=postgresql`, so the password is never in the render or in Caddy's autosaved
+  config. Give Caddy its own role and schema (`search_path=caddy`) and `sslmode=verify-full`. Unset, nothing
+  changes.
+
 - **TLS to Postgres.** A database URL with `sslmode=require` now connects over TLS (rustls, ALPN
   `postgresql`), for the server, init-database and the one-shots alike, and verifies the server's certificate
   against the roots and the host connected to, as libpq's `verify-full` does. The roots are the compiled-in
@@ -767,6 +777,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 
 ### Changed
+
+- **The TLS proxy runs caddy-siphon 0.3.0** (Caddy 2.11.4), which adds the PostgreSQL certificate storage,
+  the route53 and cloudflare DNS providers and a rate limiter. Nothing in the default configuration uses
+  them, and the default render is unchanged.
 
 - **Four dependency advisories fixed.** `rustls-webpki` 0.103.16 closes RUSTSEC-2026-0382 (certificate
   verification could accept distrusted intermediates), `webpki-roots` 1.0.10 closes RUSTSEC-2026-0381 (the

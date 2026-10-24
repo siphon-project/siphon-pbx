@@ -28822,6 +28822,7 @@ impl StandInCaddy {
             proxy: siphon_pbx_core::proxy_rules::Proxy {
                 directory,
                 console: Hostname::parse("pbx.example.com").expect("hostname"),
+                storage: siphon_pbx_core::caddy::CertificateStorage::FileSystem,
             },
             status,
             loads,

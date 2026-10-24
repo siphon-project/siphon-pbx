@@ -283,6 +283,7 @@ impl App {
             proxy: Some(Arc::new(siphon_pbx_core::proxy_rules::Proxy {
                 directory: caddy.directory.clone(),
                 console: self.state.public_address.host().clone(),
+                storage: siphon_pbx_core::caddy::CertificateStorage::FileSystem,
             })),
             ..self.state.clone()
         };

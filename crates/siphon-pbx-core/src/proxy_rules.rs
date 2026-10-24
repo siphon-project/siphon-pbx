@@ -36,7 +36,7 @@ use tokio_postgres::GenericClient;
 
 use crate::access_rules::{self, Decision, RuleAction};
 use crate::audit::{self, Actor};
-use crate::caddy::{self, ProxyDirectory, ProxyError, Written};
+use crate::caddy::{self, CertificateStorage, ProxyDirectory, ProxyError, Written};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::hostnames::Hostname;
@@ -163,18 +163,20 @@ pub fn decide(rules: &AddressRules, address: IpAddr, at_console: bool) -> Decisi
     Decision::Allowed
 }
 
-/// Where this siphon-pbx's proxy is: the directory its configuration and admin socket are on, and the host
-/// the console is served at, which the console-only list is rendered against.
+/// Where this siphon-pbx's proxy is: the directory its configuration and admin socket are on, the host the
+/// console is served at, which the console-only list is rendered against, and where the proxy keeps its
+/// certificates, which every render restates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
     pub directory: ProxyDirectory,
     pub console: Hostname,
+    pub storage: CertificateStorage,
 }
 
 impl Proxy {
     /// Load the render of `rules` into the proxy and write it as the file it restarts on.
     async fn apply(&self, rules: &AddressRules) -> std::result::Result<Written, ProxyError> {
-        caddy::apply(&self.directory, rules, &self.console).await
+        caddy::apply(&self.directory, rules, &self.console, self.storage).await
     }
 
     /// Put the proxy back on `rules` after a write that did not commit. Logged, not returned: the caller

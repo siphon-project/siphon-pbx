@@ -61,6 +61,9 @@ services:
       SIPHON_PBX_DATABASE_CA_FILE: ${SIPHON_PBX_DATABASE_CA_FILE:-}
       # The console-only list is matched on the operator address's host.
       SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:?set SIPHON_PBX_PUBLIC_URL to https:// and the operator address, such as https://pbx.example.com}
+      # Which storage Caddy keeps its certificates in, and never how to reach it: `postgresql` when
+      # SIPHON_PBX_CADDY_STORAGE_DSN is set, nothing when it is not. The connection string is Caddy's alone.
+      SIPHON_PBX_CADDY_STORAGE: ${SIPHON_PBX_CADDY_STORAGE_DSN:+postgresql}
     volumes:
       - proxy:/proxy
       - secrets:/secrets:ro
@@ -75,13 +78,19 @@ services:
     # terminates SIP over TLS on 5061 and forwards it to siphon-sip (caddy/Caddyfile). Built and published
     # from siphon-project/caddy-siphon; pinned by digest like every other image here.
     #
-    # 0.2.0 is the floor, not a preference: it carries the caddy-l4 patch that writes the PROXY header
-    # to the raw connection before the upstream TLS handshake (`proxy_protocol v2 before_tls`). On 0.1.0
-    # the header went inside the TLS session, where siphon-sip — which reads it ahead of the handshake —
-    # could not see it, and every phone's connection was dropped.
-    image: ghcr.io/siphon-project/caddy-siphon:0.2.0@sha256:edf74b8b250444c6a5c719c8ae1f46352f648ac9df101413b233d18cbaf1aed7
+    # 0.2.0 is the floor for SIP: it carries the caddy-l4 patch that writes the PROXY header to the raw
+    # connection before the upstream TLS handshake (`proxy_protocol v2 before_tls`). On 0.1.0 the header
+    # went inside the TLS session, where siphon-sip — which reads it ahead of the handshake — could not
+    # see it, and every phone's connection was dropped. 0.3.0 adds the PostgreSQL certificate storage
+    # (caddy.storage.postgresql) that SIPHON_PBX_CADDY_STORAGE_DSN turns on.
+    image: ghcr.io/siphon-project/caddy-siphon:0.3.0@sha256:6d805b2d7779286b195577e8409ff00521e763c3d4c59e7ec6a41dea322e8b9b
     environment:
       SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}
+      # Set, Caddy keeps its certificates, keys, ACME account and issuance locks in Postgres instead of the
+      # caddy-data volume, so several nodes serving the same names share them. The render names it as
+      # {env.CADDY_STORAGE_DSN}, resolved by Caddy at start, so it is never written into the rendered file
+      # or Caddy's autosave.json. Unset, as by default, nothing changes.
+      CADDY_STORAGE_DSN: ${SIPHON_PBX_CADDY_STORAGE_DSN:-}
     ports:
       - "${SIPHON_PBX_HTTP_PORT:-80}:80"
       - "${SIPHON_PBX_HTTPS_PORT:-443}:443"
@@ -115,6 +124,8 @@ services:
       # Where the proxy's render and admin socket are, so the console's address rules are loaded into it as
       # they are saved, and `siphon-pbx proxy reset` knows which proxy to reset.
       SIPHON_PBX_PROXY_DIR: /proxy
+      # Which storage every render it loads names; see init-proxy above.
+      SIPHON_PBX_CADDY_STORAGE: ${SIPHON_PBX_CADDY_STORAGE_DSN:+postgresql}
     # The proxy volume and its group, so siphon-pbx can write the render and load it through Caddy's admin
     # socket.
     group_add: ["10001"]

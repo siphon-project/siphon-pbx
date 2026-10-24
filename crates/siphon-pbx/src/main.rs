@@ -1092,6 +1092,7 @@ async fn serve(
             Some(Arc::new(siphon_pbx_core::proxy_rules::Proxy {
                 directory,
                 console: public_address.host().clone(),
+                storage: config.caddy_storage,
             }))
         }
         None => {

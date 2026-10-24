@@ -327,6 +327,34 @@ the name resolved to. So the request is handed to the node that holds the sessio
   port>` serves the two session routes and nothing else (`cluster_router`). `/internal/*` and the rest of the
   application are not served there. A wildcard bind already covers it.
 
+### Several nodes on one database: one set of certificates for every node's proxy
+
+Each node runs its own Caddy, and by default each keeps its certificates, keys, ACME account and issuance
+locks on its own `caddy-data` volume. Behind DNS round-robin that breaks on-demand issuance: the node a
+browser reaches orders a certificate, the authority checks the name over port 80 or 443 and may reach a
+different node, which has no record of the challenge, and every node orders its own certificate for every
+name, which runs into the authority's rate limits.
+
+- **One shared store.** `SIPHON_PBX_CADDY_STORAGE_DSN` set, Caddy keeps that state in Postgres through
+  caddy-siphon's `caddy.storage.postgresql` module (`caddy-siphon` 0.3.0 and later): a certificate is issued
+  once and served by every node, a challenge is answered by whichever node the authority reaches, and a
+  lock row (expiring by the database's clock) keeps two nodes from ordering the same certificate.
+- **The render says which storage, never how to reach it.** The compose layer hands the connection string
+  to Caddy alone, as `CADDY_STORAGE_DSN`, and gives init-proxy and siphon-pbx only
+  `SIPHON_PBX_CADDY_STORAGE=postgresql`, derived from the same variable (`${...:+postgresql}`), so the two
+  cannot disagree and the processes that render never hold the password. The render adds one global option,
+  `storage postgresql { dsn "{env.CADDY_STORAGE_DSN}" }`, and nothing else; unset, the render is the
+  default byte for byte. `{env.*}` is resolved when Caddy provisions the storage, so the password is never
+  in the rendered file or in the `autosave.json` Caddy writes (a `{$*}` placeholder would be substituted at
+  adapt time and land there).
+- **Give Caddy its own role and schema.** A role that owns only a `caddy` schema, reached with
+  `?sslmode=verify-full&search_path=caddy`, keeps Caddy's two tables (`caddy_objects`, `caddy_locks`) out
+  of siphon-pbx's schema and keeps a Caddy that is compromised away from siphon-pbx's data. It may be the
+  same server as siphon-pbx's database or another one. Caddy refuses to start when it cannot reach it.
+- **What is not shared.** The address rules are per node as before (each node's write loads its own
+  proxy). An issuer of Caddy's own (`SIPHON_PBX_CERTIFICATE_ISSUER=internal`) keeps its root in the shared
+  store too, so every node issues from one authority.
+
 ### The telephony stack
 
 siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback:

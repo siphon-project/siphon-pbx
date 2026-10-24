@@ -17,7 +17,8 @@ use crate::one_shot;
 /// healthy, so this covers a slow first connection, not a missing database.
 const DATABASE_ATTEMPTS: u32 = 30;
 
-/// The proxy for `directory`, with the console where the server's configuration puts it.
+/// The proxy for `directory`, with the console and the certificate storage where the server's configuration
+/// puts them.
 fn proxy_at(directory: &Path, config: &Config) -> Result<Proxy, String> {
     let directory = ProxyDirectory::new(directory).map_err(|error| error.to_string())?;
     let console = config
@@ -25,7 +26,11 @@ fn proxy_at(directory: &Path, config: &Config) -> Result<Proxy, String> {
         .map_err(|error| error.to_string())?
         .host()
         .clone();
-    Ok(Proxy { directory, console })
+    Ok(Proxy {
+        directory,
+        console,
+        storage: config.caddy_storage,
+    })
 }
 
 /// The address rules a proxy starting now must enforce, read before siphon-pbx has started: none on a
@@ -76,7 +81,7 @@ pub async fn init(directory: &Path) -> Result<Written, String> {
         .map_err(|error| format!("cannot set the mode of {}: {error}", path.display()))?;
     caddy::write(
         &proxy.directory,
-        &caddy::render(&proxy.directory, &rules, &proxy.console),
+        &caddy::render(&proxy.directory, &rules, &proxy.console, proxy.storage),
     )
     .map_err(|error| error.to_string())
 }
@@ -157,12 +162,12 @@ pub async fn run_reset(operator: &str) -> Result<Vec<String>, String> {
     );
     let file = proxy.directory.config_file().display().to_string();
     let none = AddressRules::default();
-    match caddy::apply(&proxy.directory, &none, &proxy.console).await {
+    match caddy::apply(&proxy.directory, &none, &proxy.console, proxy.storage).await {
         Ok(written) => Ok(vec![cleared, loaded(&file, written)]),
         Err(ProxyError::Unreachable(reason)) => {
             caddy::write(
                 &proxy.directory,
-                &caddy::render(&proxy.directory, &none, &proxy.console),
+                &caddy::render(&proxy.directory, &none, &proxy.console, proxy.storage),
             )
             .map_err(|error| {
                 format!("{cleared}; Caddy could not be reached ({reason}) and {file} could not be written: {error}")

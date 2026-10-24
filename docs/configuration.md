@@ -384,12 +384,37 @@ only. Test runs set it; a deployment leaves it empty.
 siphon-pbx renders Caddy's configuration (`caddy/Caddyfile` is the default render). init-proxy writes it
 onto the `proxy` volume before Caddy starts, and `docker compose exec siphon-pbx siphon-pbx proxy apply
 /proxy` loads a fresh render into the running Caddy over its admin socket on that volume, with no restart.
-The two variables below are placeholders in that file, which Caddy expands from its own environment.
+`SIPHON_PBX_CERTIFICATE_ISSUER` and `SIPHON_PBX_SIP_TLS_UPSTREAM_PORT` are placeholders in that file, which
+Caddy expands from its own environment.
 
 ### `SIPHON_PBX_CERTIFICATE_ISSUER`
 Which authority Caddy issues certificates from: `acme` (Let's Encrypt), `internal` (Caddy's own, for a
 network without one), or a whole issuer directive such as a staging ACME directory.
 - Default: `acme`. Layers: tls. Read by: caddy (the rendered Caddyfile). On change: caddy restarts.
+
+### `SIPHON_PBX_CADDY_STORAGE_DSN`
+A Postgres connection string Caddy keeps its certificates, keys, ACME account and issuance locks in,
+instead of the `caddy-data` volume, so several nodes serving the same names share one ACME state (a
+certificate is issued once and served by all of them). Needs caddy-siphon 0.3.0 or later, which the `tls`
+layer pins. The layer hands it to Caddy alone, as `CADDY_STORAGE_DSN`, and the rendered file names it as
+`{env.CADDY_STORAGE_DSN}`, so the password is never in the render or Caddy's `autosave.json`; init-proxy
+and siphon-pbx get only `SIPHON_PBX_CADDY_STORAGE` below. Use `sslmode=verify-full` for a database reached
+over a network, and give Caddy a role of its own that owns only its own schema, named with `search_path`:
+`postgresql://caddy:<password>@db.example.com:5432/siphon_pbx?sslmode=verify-full&search_path=caddy`.
+Caddy creates its two tables (`caddy_objects`, `caddy_locks`) there on start, and does not start when it
+cannot reach the database.
+- Default: unset (each Caddy keeps its own state on its volume). Layers: tls. Read by: caddy, and Docker
+  Compose (which derives `SIPHON_PBX_CADDY_STORAGE` from it). On change: init-proxy and caddy restart, and
+  siphon-pbx restarts so its later renders name the same storage.
+
+### `SIPHON_PBX_CADDY_STORAGE`
+Which storage the rendered Caddyfile names: `file_system` (Caddy's own volume, and no `storage` option in
+the render) or `postgresql` (the global option `storage postgresql { dsn "{env.CADDY_STORAGE_DSN}" }`).
+Blank is `file_system`. Only which storage, never the connection string: anything else, a connection
+string included, stops init-proxy and siphon-pbx at start without repeating the value. The `tls` layer sets
+it from `SIPHON_PBX_CADDY_STORAGE_DSN` (`postgresql` when that is set), so set that one rather than this.
+- Default: blank (`file_system`). Layers: tls (derived). Read by: siphon-pbx, init-proxy. On change:
+  init-proxy and caddy restart, and siphon-pbx restarts.
 
 ### `SIPHON_PBX_HTTP_PORT`
 The host port Caddy's plain HTTP (redirects and ACME challenges) is published on.

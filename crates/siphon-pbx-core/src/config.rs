@@ -241,6 +241,11 @@ pub struct Config {
     /// Checked at load to be a path the render can name.
     #[serde(default)]
     pub proxy_dir: Option<PathBuf>,
+    /// Where the TLS proxy keeps its certificates, which the render of its configuration names
+    /// ([`crate::caddy::CertificateStorage`]): Caddy's own data volume by default, or Postgres, shared by
+    /// every node serving the same names. Only which storage: the connection string is Caddy's alone.
+    #[serde(default)]
+    pub caddy_storage: crate::caddy::CertificateStorage,
     /// siphon-pbx as an application server on an IMS core's Service Control interface (ISC). Empty, as
     /// it is by default, no call is treated as one an S-CSCF handed over, whatever headers it carries.
     #[serde(default)]
@@ -735,6 +740,7 @@ impl Default for Config {
             voice_bot_private_networks: Vec::new(),
             geoip_dir: None,
             proxy_dir: None,
+            caddy_storage: crate::caddy::CertificateStorage::FileSystem,
             sip_notify_url: default_sip_notify_url(),
             sip_admin_url: None,
             admin_token_file: None,
@@ -823,6 +829,8 @@ pub mod environment {
     pub const GEOIP_DIR: &str = "SIPHON_PBX_GEOIP_DIR";
     /// The TLS proxy's directory. Blank is unset. See `Config::proxy_dir`.
     pub const PROXY_DIR: &str = "SIPHON_PBX_PROXY_DIR";
+    /// `file_system` or `postgresql`. Blank is `file_system`. See `Config::caddy_storage`.
+    pub const CADDY_STORAGE: &str = "SIPHON_PBX_CADDY_STORAGE";
     /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
@@ -1010,6 +1018,15 @@ impl Config {
             .filter(|directory| !directory.is_empty())
         {
             config.proxy_dir = Some(PathBuf::from(directory));
+        }
+        if let Some(storage) = lookup(environment::CADDY_STORAGE) {
+            config.caddy_storage =
+                crate::caddy::CertificateStorage::parse(&storage).map_err(|reason| {
+                    ConfigError::Environment {
+                        variable: environment::CADDY_STORAGE,
+                        reason,
+                    }
+                })?;
         }
         if let Some(sources) = lookup(environment::ISC_TRUSTED_SOURCES) {
             config.isc.trusted_sources = sources
@@ -2538,6 +2555,33 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_proxy_keeps_its_certificates_on_its_own_volume_unless_told_postgresql() {
+        use crate::caddy::CertificateStorage;
+        let storage = |value: &str| {
+            Config::load(None, environment(&[(environment::CADDY_STORAGE, value)]))
+                .map(|config| config.caddy_storage)
+        };
+        assert_eq!(
+            Config::load(None, environment(&[]))
+                .expect("defaults")
+                .caddy_storage,
+            CertificateStorage::FileSystem
+        );
+        // What the tls layer passes when SIPHON_PBX_CADDY_STORAGE_DSN is unset: blank.
+        assert_eq!(storage("").expect("blank"), CertificateStorage::FileSystem);
+        assert_eq!(
+            storage("postgresql").expect("postgresql"),
+            CertificateStorage::Postgresql
+        );
+        // A connection string here is refused at start, without being written into the log.
+        let refused = storage("postgres://caddy:not-a-real-password@db.example.com/caddy")
+            .expect_err("a connection string is not a storage")
+            .to_string();
+        assert!(refused.contains(environment::CADDY_STORAGE), "{refused}");
+        assert!(!refused.contains("not-a-real-password"), "{refused}");
     }
 
     #[test]

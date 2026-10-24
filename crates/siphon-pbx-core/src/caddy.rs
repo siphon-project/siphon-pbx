@@ -134,13 +134,59 @@ impl ProxyDirectory {
     }
 }
 
+/// Where Caddy keeps its certificates, their keys, its ACME account and the locks around issuing them.
+///
+/// The render only says which storage, never how to reach it: the Postgres connection string, which holds
+/// a password, is in Caddy's own environment as [`STORAGE_DSN_VARIABLE`] and the render names it by an
+/// `{env.*}` placeholder, which Caddy resolves when the storage starts. So siphon-pbx, init-proxy and the
+/// rendered file never hold the password, and neither does the `autosave.json` Caddy writes from the file
+/// (a `{$*}` placeholder would be substituted at adapt time and land there).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificateStorage {
+    /// Caddy's own data volume (Caddy's `file_system` storage), which one node alone uses. The default,
+    /// and what a render without a `storage` option means.
+    #[default]
+    FileSystem,
+    /// Postgres, through caddy-siphon's `caddy.storage.postgresql` module, which every node serving the
+    /// same names shares: a certificate is issued once and served by all, and an ACME challenge is
+    /// answered by whichever node the authority reaches.
+    Postgresql,
+}
+
+impl CertificateStorage {
+    /// `text` as a storage: Caddy's own name for it. Blank is the default. Anything else is refused, and the
+    /// refusal does not repeat it, since a connection string put here by mistake carries a password.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim() {
+            "" | "file_system" => Ok(Self::FileSystem),
+            "postgresql" => Ok(Self::Postgresql),
+            _ => Err(format!(
+                "it must be file_system or postgresql (the value is not repeated here, in case it is a \
+                 connection string: the connection string goes in Caddy's own environment, as \
+                 {STORAGE_DSN_VARIABLE})"
+            )),
+        }
+    }
+}
+
+/// The variable in Caddy's environment that holds the Postgres connection string for
+/// [`CertificateStorage::Postgresql`].
+pub const STORAGE_DSN_VARIABLE: &str = "CADDY_STORAGE_DSN";
+
 /// The proxy's Caddyfile, for the proxy directory `directory`, enforcing `rules`, with the console served at
-/// `console` (which only the console-only list is rendered against).
-pub fn render(directory: &ProxyDirectory, rules: &AddressRules, console: &Hostname) -> String {
+/// `console` (which only the console-only list is rendered against), keeping certificates in `storage`.
+pub fn render(
+    directory: &ProxyDirectory,
+    rules: &AddressRules,
+    console: &Hostname,
+    storage: CertificateStorage,
+) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str("{\n");
     out.push_str(CERTIFICATES);
+    out.push_str(storage_option(storage));
     out.push_str(ADMIN_COMMENT);
     out.push_str(&admin_line(directory));
     out.push_str(SIP_TLS_OPEN);
@@ -237,6 +283,15 @@ fn site_refusals(rules: &AddressRules, console: &Hostname) -> String {
         out.push_str(&respond("console_address_not_allowed"));
     }
     out
+}
+
+/// The global `storage` option for `storage`: nothing for Caddy's own data volume, so the default render
+/// is unchanged.
+fn storage_option(storage: CertificateStorage) -> &'static str {
+    match storage {
+        CertificateStorage::FileSystem => "",
+        CertificateStorage::Postgresql => POSTGRESQL_STORAGE,
+    }
 }
 
 /// The global `admin` option: the API on the directory's socket, at [`ADMIN_SOCKET_MODE`].
@@ -352,7 +407,7 @@ fn reason_in(body: &[u8]) -> String {
     }
 }
 
-/// Render the proxy's configuration for `rules`, load it into the running Caddy, and write it to the
+/// Render the proxy's configuration for `rules` and `storage`, load it into the running Caddy, and write it to the
 /// directory.
 ///
 /// Loaded first and written only once Caddy has taken it: a render Caddy refuses must not be left as the
@@ -363,8 +418,9 @@ pub async fn apply(
     directory: &ProxyDirectory,
     rules: &AddressRules,
     console: &Hostname,
+    storage: CertificateStorage,
 ) -> Result<Written, ProxyError> {
-    let rendered = render(directory, rules, console);
+    let rendered = render(directory, rules, console, storage);
     let socket = directory.admin_socket();
     if let Err(error) = load(&socket, &rendered).await {
         tracing::error!(socket = %socket.display(), %error, "the TLS proxy did not take its configuration");
@@ -407,6 +463,18 @@ const CERTIFICATES: &str = r#"	cert_issuer {$SIPHON_PBX_CERTIFICATE_ISSUER:acme}
 	# HTTP/1.1 and HTTP/2 only, so there is no UDP port to publish for HTTP/3.
 	servers {
 		protocols h1 h2
+	}
+"#;
+
+/// The global option that keeps Caddy's certificate state in Postgres. The connection string is named by
+/// `{env.CADDY_STORAGE_DSN}` and never written here (see [`CertificateStorage`]).
+const POSTGRESQL_STORAGE: &str = r#"	# Certificates, their keys, the ACME account and the locks around issuing them are kept in Postgres
+	# rather than on this proxy's data volume, so every node serving these names shares one ACME state: a
+	# certificate is issued once and served by all of them, and whichever node the authority reaches
+	# answers its challenge. The connection string is in Caddy's own environment. `{env.*}` is read when
+	# the storage starts, so the password is never in this file or in the autosave.json Caddy writes.
+	storage postgresql {
+		dsn "{env.CADDY_STORAGE_DSN}"
 	}
 "#;
 
@@ -558,7 +626,12 @@ mod tests {
 
     #[test]
     fn no_rules_render_no_matcher_anywhere() {
-        let rendered = render(&stack_directory(), &AddressRules::default(), &console());
+        let rendered = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
         assert!(site_refusal_lines(&rendered).is_empty(), "{rendered}");
         assert!(sip_tls_refusal_lines(&rendered).is_empty(), "{rendered}");
         assert!(!rendered.contains("remote_ip"), "{rendered}");
@@ -570,6 +643,7 @@ mod tests {
             &stack_directory(),
             &rules(&[], &["203.0.113.0/24", "2001:db8::/32"], &[]),
             &console(),
+            CertificateStorage::FileSystem,
         );
         assert_eq!(
             site_refusal_lines(&rendered),
@@ -595,6 +669,7 @@ mod tests {
             &stack_directory(),
             &rules(&["192.0.2.0/24"], &["198.51.100.7"], &[]),
             &console(),
+            CertificateStorage::FileSystem,
         );
         assert_eq!(
             site_refusal_lines(&rendered),
@@ -623,6 +698,7 @@ mod tests {
             &stack_directory(),
             &rules(&[], &[], &["192.0.2.10"]),
             &console(),
+            CertificateStorage::FileSystem,
         );
         assert_eq!(
             site_refusal_lines(&rendered),
@@ -646,6 +722,7 @@ mod tests {
             &stack_directory(),
             &rules(&[], &[], &["2001:db8::1"]),
             &Hostname::parse("[2001:db8::10]").expect("a hostname"),
+            CertificateStorage::FileSystem,
         );
         assert!(rendered.contains("\n\t\thost 2001:db8::10\n"), "{rendered}");
     }
@@ -654,15 +731,125 @@ mod tests {
     fn rules_change_nothing_but_the_two_places_refusals_go() {
         // Everything outside the refusals is the default render, byte for byte: the admin option above all,
         // which a load must always restate.
-        let default = render(&stack_directory(), &AddressRules::default(), &console());
+        let default = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
         let every = rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]);
-        let ruled = render(&stack_directory(), &every, &console());
+        let ruled = render(
+            &stack_directory(),
+            &every,
+            &console(),
+            CertificateStorage::FileSystem,
+        );
         let site = site_refusals(&every, &console());
         let sip = sip_tls_refusals(&every);
         assert!(!site.is_empty() && !sip.is_empty());
         assert_eq!(ruled.matches(site.as_str()).count(), 1);
         assert_eq!(ruled.matches(sip.as_str()).count(), 1);
         assert_eq!(ruled.replacen(&site, "", 1).replacen(&sip, "", 1), default);
+    }
+
+    #[test]
+    fn shared_storage_adds_the_postgresql_option_to_the_global_options_and_nothing_else() {
+        let default = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
+        let shared = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::Postgresql,
+        );
+        let option: Vec<&str> = shared
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .skip_while(|line| *line != "\tstorage postgresql {")
+            .take(3)
+            .collect();
+        assert_eq!(
+            option,
+            vec![
+                "\tstorage postgresql {",
+                "\t\tdsn \"{env.CADDY_STORAGE_DSN}\"",
+                "\t}",
+            ],
+            "{shared}"
+        );
+        // In the global options block, which opens before it and closes before the site opens.
+        let global_opens = shared.find("\n{\n").expect("a global options block");
+        let storage_at = shared
+            .find("\tstorage postgresql {")
+            .expect("the storage option");
+        let site_opens = shared.find("\nhttps:// {").expect("the HTTPS site");
+        assert!(
+            global_opens < storage_at && storage_at < site_opens,
+            "{shared}"
+        );
+        // Everything else is the default render, byte for byte.
+        assert_eq!(shared.matches(POSTGRESQL_STORAGE).count(), 1);
+        assert_eq!(shared.replacen(POSTGRESQL_STORAGE, "", 1), default);
+        // And the default render has no storage option at all: Caddy's own data volume.
+        assert!(!default.contains("storage"), "{default}");
+    }
+
+    #[test]
+    fn the_connection_string_is_named_by_a_placeholder_caddy_resolves_at_start_never_at_adapt() {
+        // `{env.*}` is resolved when the storage is provisioned; `{$*}` is substituted when the file is
+        // adapted, which writes the password into the JSON Caddy autosaves. So the render names the variable
+        // in the first form only, and carries no connection string of its own.
+        let shared = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::Postgresql,
+        );
+        assert!(
+            shared.contains(&format!("dsn \"{{env.{STORAGE_DSN_VARIABLE}}}\"")),
+            "{shared}"
+        );
+        assert!(
+            !shared.contains(&format!("{{${STORAGE_DSN_VARIABLE}")),
+            "{shared}"
+        );
+        for scheme in ["postgres://", "postgresql://", "password="] {
+            assert!(!shared.contains(scheme), "{scheme} in {shared}");
+        }
+    }
+
+    #[test]
+    fn a_storage_is_caddys_own_name_for_it_and_a_refusal_does_not_repeat_the_value() {
+        assert_eq!(
+            CertificateStorage::parse(""),
+            Ok(CertificateStorage::FileSystem)
+        );
+        assert_eq!(
+            CertificateStorage::parse(" "),
+            Ok(CertificateStorage::FileSystem)
+        );
+        assert_eq!(
+            CertificateStorage::parse("file_system"),
+            Ok(CertificateStorage::FileSystem)
+        );
+        assert_eq!(
+            CertificateStorage::parse("postgresql"),
+            Ok(CertificateStorage::Postgresql)
+        );
+        // The likely mistake: the connection string itself, password and all, in the renderer's setting.
+        let refused = CertificateStorage::parse(
+            "postgres://caddy:not-a-real-password@db.example.com/caddy?sslmode=verify-full",
+        )
+        .expect_err("a connection string is not a storage");
+        assert!(!refused.contains("not-a-real-password"), "{refused}");
+        assert!(refused.contains(STORAGE_DSN_VARIABLE), "{refused}");
+        for refused in ["postgres", "file", "PostgreSQL", "redis"] {
+            assert!(CertificateStorage::parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// A fresh directory of its own under the system's temporary directory. Kept short: a unix socket's
@@ -681,14 +868,24 @@ mod tests {
         // such deployment serves, and deploy/caddy/Caddyfile has to say so too.
         let shipped = include_str!("../../../deploy/caddy/Caddyfile");
         assert_eq!(
-            render(&stack_directory(), &AddressRules::default(), &console()),
+            render(
+                &stack_directory(),
+                &AddressRules::default(),
+                &console(),
+                CertificateStorage::FileSystem
+            ),
             shipped
         );
     }
 
     #[test]
     fn the_admin_api_is_on_the_directorys_socket_inside_the_global_options() {
-        let rendered = render(&stack_directory(), &AddressRules::default(), &console());
+        let rendered = render(
+            &stack_directory(),
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
         let admin: Vec<&str> = rendered
             .lines()
             .filter(|line| line.trim_start().starts_with("admin "))
@@ -709,7 +906,12 @@ mod tests {
         // A load replaces the whole configuration, so a render naming no socket, or another directory's,
         // would move the API. The control beside it is the stack's own directory, above.
         let elsewhere = ProxyDirectory::new("/run/siphon-proxy").expect("a plain path");
-        let rendered = render(&elsewhere, &AddressRules::default(), &console());
+        let rendered = render(
+            &elsewhere,
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
         assert!(
             rendered.contains("\n\tadmin unix//run/siphon-proxy/admin.sock|0660\n"),
             "{rendered}"
@@ -816,7 +1018,12 @@ mod tests {
     async fn a_load_posts_the_render_to_load_as_a_caddyfile_down_the_socket() {
         let directory = scratch("load");
         let caddy = caddy_answering(&directory, 200, "");
-        let rendered = render(&directory, &AddressRules::default(), &console());
+        let rendered = render(
+            &directory,
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        );
         assert_eq!(load(&directory.admin_socket(), &rendered).await, Ok(()));
         let seen = caddy.await.expect("the stand-in");
         let head = seen.head.to_ascii_lowercase();
@@ -844,7 +1051,13 @@ mod tests {
         let directory = scratch("apply");
         let caddy = caddy_answering(&directory, 200, "");
         assert_eq!(
-            apply(&directory, &AddressRules::default(), &console()).await,
+            apply(
+                &directory,
+                &AddressRules::default(),
+                &console(),
+                CertificateStorage::FileSystem
+            )
+            .await,
             Ok(Written::Created)
         );
         let seen = caddy.await.expect("the stand-in");
@@ -852,7 +1065,12 @@ mod tests {
         assert_eq!(written, seen.body);
         assert_eq!(
             written,
-            render(&directory, &AddressRules::default(), &console())
+            render(
+                &directory,
+                &AddressRules::default(),
+                &console(),
+                CertificateStorage::FileSystem
+            )
         );
         let _ = std::fs::remove_dir_all(directory.path());
     }
@@ -866,7 +1084,13 @@ mod tests {
             400,
             r#"{"error":"loading new config: adapting config using caddyfile: Caddyfile:3: unrecognized directive: nonsense"}"#,
         );
-        let answer = apply(&directory, &AddressRules::default(), &console()).await;
+        let answer = apply(
+            &directory,
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        )
+        .await;
         assert_eq!(
             answer,
             Err(ProxyError::Refused {
@@ -904,7 +1128,13 @@ mod tests {
     #[tokio::test]
     async fn no_caddy_on_the_socket_is_unreachable_and_writes_nothing() {
         let directory = scratch("absent");
-        let answer = apply(&directory, &AddressRules::default(), &console()).await;
+        let answer = apply(
+            &directory,
+            &AddressRules::default(),
+            &console(),
+            CertificateStorage::FileSystem,
+        )
+        .await;
         assert!(
             matches!(answer, Err(ProxyError::Unreachable(_))),
             "{answer:?}"
@@ -928,6 +1158,8 @@ mod tests {
         group_add: Vec<String>,
         #[serde(default)]
         command: Vec<String>,
+        #[serde(default)]
+        environment: std::collections::BTreeMap<String, String>,
     }
 
     fn tls_layer() -> ComposeFile {
@@ -983,6 +1215,42 @@ mod tests {
             "{:?}",
             layer.services["caddy"].volumes
         );
+    }
+
+    #[test]
+    fn caddy_alone_holds_the_storage_connection_string_and_the_renderers_see_only_which_storage() {
+        // One setting for the operator, SIPHON_PBX_CADDY_STORAGE_DSN. Caddy gets the connection string;
+        // init-proxy and siphon-pbx, which render, get only `postgresql` when it is set and nothing when it
+        // is not, so the two can never disagree and the renderers never hold the password.
+        let layer = tls_layer();
+        assert_eq!(
+            layer.services["caddy"]
+                .environment
+                .get(STORAGE_DSN_VARIABLE)
+                .map(String::as_str),
+            Some("${SIPHON_PBX_CADDY_STORAGE_DSN:-}")
+        );
+        for name in ["init-proxy", "siphon-pbx"] {
+            let environment = &layer.services[name].environment;
+            assert_eq!(
+                environment
+                    .get("SIPHON_PBX_CADDY_STORAGE")
+                    .map(String::as_str),
+                Some("${SIPHON_PBX_CADDY_STORAGE_DSN:+postgresql}"),
+                "{name}"
+            );
+            assert!(
+                !environment.contains_key(STORAGE_DSN_VARIABLE),
+                "{name}: {environment:?}"
+            );
+            for (variable, value) in environment {
+                assert!(
+                    !value.contains("${SIPHON_PBX_CADDY_STORAGE_DSN:-")
+                        && !value.contains("${SIPHON_PBX_CADDY_STORAGE_DSN}"),
+                    "{name} is given the connection string itself as {variable}: {value}"
+                );
+            }
+        }
     }
 
     #[test]
