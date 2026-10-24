@@ -437,6 +437,10 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/external-ref",
             put(routes::operator::set_external_ref),
         )
+        .route(
+            "/operator/organisations/{id}/dialling-plan",
+            get(routes::operator::dialling_plan).put(routes::operator::update_dialling_plan),
+        )
         // An organisation served through an IMS core: its IMS domain, and which extensions are reached at
         // which IMS public identity. The operator's alone, because a binding decides whose flow a call for
         // that identity runs.

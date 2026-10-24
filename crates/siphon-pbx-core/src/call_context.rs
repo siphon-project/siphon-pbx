@@ -18,6 +18,9 @@
 //! **A caller who withheld their identity stays withheld**, whatever the bot's setting: see
 //! [`withheld`] for exactly what the PBX takes as a withheld identity.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::model::FlowDirection;
 use siphon_pbx_flow::numbers::{self, NumberPlan};
@@ -271,6 +274,9 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
         }),
         BotContext::Full => {
             let plan = sources.dialling_plan.as_ref();
+            if plan.is_none() {
+                warn_of_a_missing_plan(&MISSING_PLANS, &sources.organisation);
+            }
             let national = |number: Option<&str>| {
                 plan.zip(number)
                     .and_then(|(plan, number)| numbers::national_form(plan, number))
@@ -307,6 +313,43 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                 trunk: sources.trunk,
             })
         }
+    }
+}
+
+/// The organisations this process has already warned have no dialling plan.
+static MISSING_PLANS: MissingPlans = MissingPlans::new();
+
+/// Which organisations have been warned of, so each is warned of once per process rather than on every call a
+/// busy organisation's bot answers. At most one entry per organisation, so it stays as small as the deployment.
+struct MissingPlans(Mutex<BTreeSet<TenantId>>);
+
+impl MissingPlans {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeSet::new()))
+    }
+
+    /// Whether `tenant` is being warned of for the first time, noting it if so.
+    fn first(&self, tenant: &TenantId) -> bool {
+        // A panic elsewhere while the set was held leaves it as it was: still a set of who was warned.
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tenant.clone())
+    }
+}
+
+/// Say, once per organisation, that a `full` context was built without the number forms that need a dialling
+/// plan. The call is not changed: those fields stay absent, as [`CalledContext::national`] and
+/// [`CallerContext::national`] say, and a delivered national number is passed on as delivered.
+fn warn_of_a_missing_plan(warned: &MissingPlans, organisation: &OrganisationContext) {
+    if warned.first(&organisation.id) {
+        tracing::warn!(
+            organisation = %organisation.id,
+            name = %organisation.name,
+            "this organisation has no dialling plan, so a voice bot's call context leaves out the number forms \
+             that need one (the national form of the called and calling numbers); set its plan in the \
+             organisation's settings or at the operator console. Said once until restart"
+        );
     }
 }
 
@@ -675,6 +718,144 @@ mod tests {
         let context = json(BotContext::Full, &domestic);
         assert_eq!(context["caller"]["national"], "05550142");
         assert_eq!(context["called"]["national"], "05550100");
+    }
+
+    /// The warnings emitted on this thread while it is the default subscriber, each as its message and the
+    /// organisation it names.
+    #[derive(Default)]
+    struct Warnings(Mutex<Vec<(String, String)>>);
+
+    #[derive(Default)]
+    struct Fields {
+        message: String,
+        organisation: String,
+    }
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "message" => self.message = format!("{value:?}"),
+                "organisation" => self.organisation = format!("{value:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The subscriber that collects them.
+    struct Recorder(std::sync::Arc<Warnings>);
+
+    impl tracing::Subscriber for Recorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.0
+                    .0
+                    .lock()
+                    .expect("warnings")
+                    .push((fields.message, fields.organisation));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The warnings `run` emits.
+    fn warnings_of(run: impl FnOnce()) -> Vec<(String, String)> {
+        let warnings = std::sync::Arc::new(Warnings::default());
+        tracing::subscriber::with_default(Recorder(warnings.clone()), run);
+        warnings.0.lock().expect("warnings").clone()
+    }
+
+    #[test]
+    fn a_full_context_for_an_organisation_with_no_plan_warns_once_naming_it() {
+        // Ids no other test uses: which organisations were warned of is the process's, shared by every test.
+        let tenant = TenantId::new("33333333-3333-4333-8333-333333333333");
+        let next = TenantId::new("44444444-4444-4444-8444-444444444444");
+        let without = |id: &TenantId| ContextSources {
+            organisation: OrganisationContext {
+                id: id.clone(),
+                ..organisation()
+            },
+            dialling_plan: None,
+            ..sources()
+        };
+        let emitted = warnings_of(|| {
+            for _ in 0..3 {
+                let context = build(BotContext::Full, &facts(), without(&tenant));
+                // The call is not changed: the context is built, without the national forms.
+                let context = context.expect("a context");
+                assert_eq!(context.called.and_then(|called| called.national), None);
+            }
+        });
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(emitted[0].1, tenant.as_str());
+        assert!(emitted[0].0.contains("no dialling plan"), "{emitted:?}");
+        // Another organisation is warned of in its turn, once.
+        let emitted = warnings_of(|| {
+            build(BotContext::Full, &facts(), without(&next));
+            build(BotContext::Full, &facts(), without(&tenant));
+            build(BotContext::Full, &facts(), without(&next));
+        });
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(emitted[0].1, next.as_str());
+    }
+
+    #[test]
+    fn a_context_that_reads_no_number_or_has_a_plan_warns_of_nothing() {
+        let tenant = TenantId::new("55555555-5555-4555-8555-555555555555");
+        let emitted = warnings_of(|| {
+            // With a plan: nothing is missing.
+            build(
+                BotContext::Full,
+                &facts(),
+                ContextSources {
+                    organisation: OrganisationContext {
+                        id: tenant.clone(),
+                        ..organisation()
+                    },
+                    ..sources()
+                },
+            );
+            // Without one, but at a level that sends no number: nothing is left out.
+            build(
+                BotContext::Organisation,
+                &facts(),
+                ContextSources {
+                    organisation: OrganisationContext {
+                        id: tenant.clone(),
+                        ..organisation()
+                    },
+                    dialling_plan: None,
+                    ..sources()
+                },
+            );
+        });
+        assert!(emitted.is_empty(), "{emitted:?}");
+        // The positive control: the same organisation with no plan and a full context is warned of.
+        let emitted = warnings_of(|| {
+            build(
+                BotContext::Full,
+                &facts(),
+                ContextSources {
+                    organisation: OrganisationContext {
+                        id: tenant.clone(),
+                        ..organisation()
+                    },
+                    dialling_plan: None,
+                    ..sources()
+                },
+            );
+        });
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
     }
 
     #[test]

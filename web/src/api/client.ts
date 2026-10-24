@@ -436,6 +436,12 @@ export const api = {
        *  for any change to one already set, clearing it included. */
       setExternalRef: (id: string, externalRef: string) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/external-ref`, { external_ref: externalRef }),
+      /** Its dialling plan, in the shape its own settings route answers: null for an organisation created
+       *  before one was required. */
+      diallingPlan: (id: string) => get<DiallingPlanState>(`/operator/organisations/${segment(id)}/dialling-plan`),
+      /** Set or replace it; refused (422) as the organisation's own route refuses, a null plan included. */
+      setDiallingPlan: (id: string, plan: NumberPlan) =>
+        put<DiallingPlanState>(`/operator/organisations/${segment(id)}/dialling-plan`, { plan }),
       /** The IMS home domain, which several organisations may share; null takes it away. */
       setImsDomain: (id: string, imsDomain: string | null) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/ims-domain`, { ims_domain: imsDomain }),

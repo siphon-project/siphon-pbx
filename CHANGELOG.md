@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator can set an organisation's dialling plan.** `GET` and `PUT
+  /api/v1/operator/organisations/{id}/dialling-plan`, for an operator session or a token with
+  `organisations:read` / `organisations:write`, read and write the plan in exactly the shape and with exactly
+  the refusals of the organisation's own route; a plan is still never removed. Recorded in the organisation's
+  audit log as the operator, naming the token when one was used. The console's organisation page now edits
+  the plan in place. So an organisation created before a plan was required can be given one by a provisioning
+  program. When a voice bot's `full` call context is built for an organisation with no plan, a warning naming
+  the organisation is logged once per process; the context still leaves the national forms out.
 - **Several nodes can share the TLS proxy's certificates through Postgres.** Set
   `SIPHON_PBX_CADDY_STORAGE_DSN` and Caddy keeps its certificates, keys, ACME account and issuance locks in
   that database rather than on its `caddy-data` volume, so a certificate is issued once and served by every

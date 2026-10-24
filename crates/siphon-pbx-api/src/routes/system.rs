@@ -480,11 +480,31 @@ pub async fn set_outbound_flow(
 }
 
 /// How the organisation's people dial. `plan` is null until an administrator has said.
+///
+/// The body and the answer of both routes that set it: the organisation's own and the operator's
+/// (`routes::operator::update_dialling_plan`), so the two read and answer the same shape.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiallingPlanState {
     #[serde(default)]
     pub plan: Option<NumberPlan>,
+}
+
+impl DiallingPlanState {
+    /// The plan a write carries. A null or absent plan is refused, naming the field: once an organisation has
+    /// a plan it keeps one, since without it a divert or a call out to a full number fails every call. The
+    /// plan itself is checked where it is stored, by `organisation::set_dialling_plan`.
+    ///
+    /// The one reading of a write for both routes that take one, so the operator's cannot come to accept what
+    /// the organisation's refuses.
+    pub(crate) fn into_plan(self) -> Result<NumberPlan, Error> {
+        self.plan.ok_or_else(|| {
+            Error::Invalid(
+                "plan: a dialling plan cannot be removed; send another plan to replace it"
+                    .to_owned(),
+            )
+        })
+    }
 }
 
 /// The dialling conventions of each country in the built-in table, by name, to start the organisation's
@@ -509,12 +529,7 @@ pub async fn update_dialling_plan(
     acting: Acting,
     ApiJson(body): ApiJson<DiallingPlanState>,
 ) -> ApiResult<Json<DiallingPlanState>> {
-    let Some(plan) = body.plan else {
-        return Err(Error::Invalid(
-            "plan: a dialling plan cannot be removed; send another plan to replace it".to_owned(),
-        )
-        .into());
-    };
+    let plan = body.into_plan()?;
     let plan = organisation::set_dialling_plan(
         &state.database,
         acting.audit_actor(),

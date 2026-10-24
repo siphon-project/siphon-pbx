@@ -23543,3 +23543,213 @@ async fn publishing_a_flow_that_claims_an_emergency_number_is_refused_with_the_r
     }
     test.finish().await.expect("cleanup");
 }
+
+// ── an organisation's dialling plan, set by the operator ─────────────────────────────────────────────────────
+
+/// Take `hostname`'s organisation back to having no dialling plan, as one created before a plan was required
+/// has. No route can do it: that is the point of the refusal to remove one.
+async fn without_a_plan(test: &TestDatabase, hostname: &str) -> String {
+    let tenant = tenant_of(test, hostname).await;
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE tenants SET dialling_plan = NULL WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("plan cleared");
+    tenant.as_str().to_owned()
+}
+
+#[tokio::test]
+async fn an_operator_token_with_the_write_scope_gives_an_organisation_without_a_plan_one() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = without_a_plan(&test, "office.test").await;
+    let (writer, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["organisations:read", "organisations:write"],
+    )
+    .await;
+    let (reader, _) = operator_token(&mut operator, "Reader", &["organisations:read"]).await;
+    let path = format!("/api/v1/operator/organisations/{id}/dialling-plan");
+
+    // The list flags it, for the console and for a program alike.
+    let listed = operator
+        .as_a_program("GET", "/api/v1/operator/organisations", &reader, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let row = listed
+        .body
+        .as_array()
+        .expect("organisations")
+        .iter()
+        .find(|row| row["id"] == id.as_str())
+        .expect("the organisation is listed")
+        .clone();
+    assert_eq!(row["dialling_plan"], Value::Null, "{row}");
+
+    // Read with the read scope, in exactly the organisation route's shape.
+    let before = operator.as_a_program("GET", &path, &reader, None).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body, json!({ "plan": null }));
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body,
+        before.body
+    );
+
+    // A token that may only read may not set it, and nothing changes.
+    let refused = operator
+        .as_a_program("PUT", &path, &reader, Some(json!({ "plan": a_plan() })))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "missing_scope");
+    assert_eq!(
+        operator.get(&path).await.body,
+        json!({ "plan": null }),
+        "the refused write changed nothing"
+    );
+
+    // The same request with the write scope sets it: the control that makes the refusal about the scope.
+    let saved = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "plan": a_plan() })))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body, json!({ "plan": a_plan() }));
+    // The organisation sees it, and its row in the list carries it.
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body,
+        json!({ "plan": a_plan() })
+    );
+    assert_eq!(
+        operator
+            .get(&format!("/api/v1/operator/organisations/{id}"))
+            .await
+            .body["dialling_plan"],
+        a_plan()
+    );
+
+    // Recorded in the organisation's own log as the operator, naming the token.
+    let entries = operator_audit(&mut operator, "organisation.dialling_plan_updated").await;
+    let entry = entries
+        .iter()
+        .find(|entry| entry["organisation_id"] == id.as_str() && entry["token"].is_string())
+        .unwrap_or_else(|| panic!("no entry by the token: {entries:?}"));
+    assert_eq!(entry["actor_kind"], "operator", "{entry}");
+    assert_eq!(entry["actor"], "Robin Hale", "{entry}");
+    assert_eq!(entry["token"], "Provisioning", "{entry}");
+    assert_eq!(entry["subject"], "99", "{entry}");
+    let own = office.get("/api/v1/audit").await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body[0]["action"], "organisation.dialling_plan_updated");
+    assert_eq!(own.body[0]["actor_kind"], "operator");
+    assert_eq!(own.body[0]["token"], "Provisioning", "{}", own.body);
+
+    // In the console's own session it is recorded naming no token.
+    let mut replaced = a_plan();
+    replaced["country_code"] = json!("98");
+    let in_session = operator
+        .json("PUT", &path, json!({ "plan": replaced }))
+        .await;
+    assert_eq!(in_session.status, StatusCode::OK, "{}", in_session.body);
+    let entries = operator_audit(&mut operator, "organisation.dialling_plan_updated").await;
+    assert_eq!(entries[0]["subject"], "98", "{entries:?}");
+    assert_eq!(entries[0]["token"], Value::Null, "{entries:?}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operator_route_refuses_a_dialling_plan_exactly_as_the_organisation_route_does() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = tenant_of(&test, "office.test").await.as_str().to_owned();
+    let path = format!("/api/v1/operator/organisations/{id}/dialling-plan");
+    // An extension 113, so a plan naming 113 an emergency number collides with it.
+    let extension = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "113", "name": "Front desk", "voicemail": false }),
+        )
+        .await;
+    assert_eq!(extension.status, StatusCode::CREATED, "{}", extension.body);
+    let mut colliding = a_plan();
+    colliding["emergency_numbers"] = json!(["112", "113"]);
+
+    for body in [
+        json!({ "plan": null }),
+        json!({}),
+        json!({ "plan": { "country_code": "abc", "national_prefix": "0", "international_prefix": "00" } }),
+        json!({ "plan": colliding }),
+        json!({ "plan": a_plan(), "extra": true }),
+    ] {
+        let theirs = office
+            .json("PUT", "/api/v1/organisation/dialling-plan", body.clone())
+            .await;
+        let ours = operator.json("PUT", &path, body.clone()).await;
+        assert!(
+            theirs.status.is_client_error(),
+            "{body}: {} {}",
+            theirs.status,
+            theirs.body
+        );
+        assert_eq!(ours.status, theirs.status, "{body}: {}", ours.body);
+        assert_eq!(ours.body, theirs.body, "{body}");
+    }
+    // Nothing was written by any of them: the plan the organisation was created with stands.
+    assert_eq!(operator.get(&path).await.body, json!({ "plan": a_plan() }));
+    // And a usable plan is taken by both: the control on the loop above.
+    let mut usable = a_plan();
+    usable["country_code"] = json!("98");
+    assert_eq!(
+        operator
+            .json("PUT", &path, json!({ "plan": usable }))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisations_dialling_plan_at_the_operator_address_is_the_operators_alone() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (_other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let other_id = tenant_of(&test, "other.test").await.as_str().to_owned();
+    let path = format!("/api/v1/operator/organisations/{other_id}/dialling-plan");
+
+    // The control: the operator reads and sets it.
+    assert_eq!(operator.get(&path).await.status, StatusCode::OK);
+    // Another organisation's administrator, at their own address, reaches nothing there: answered as a route
+    // that does not exist, so the answer says nothing about the organisation.
+    for reply in [
+        office.get(&path).await,
+        office.json("PUT", &path, json!({ "plan": a_plan() })).await,
+    ] {
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+        assert_eq!(reply.body["error"]["code"], "not_found", "{}", reply.body);
+    }
+    // An organisation that does not exist, and an id that is no id, are not found, as on the sibling routes.
+    for missing in ["00000000-0000-4000-8000-000000000000", "not-an-id"] {
+        let path = format!("/api/v1/operator/organisations/{missing}/dialling-plan");
+        let read = operator.get(&path).await;
+        assert_eq!(read.status, StatusCode::NOT_FOUND, "{}", read.body);
+        let written = operator
+            .json("PUT", &path, json!({ "plan": a_plan() }))
+            .await;
+        assert_eq!(written.status, StatusCode::NOT_FOUND, "{}", written.body);
+        let sibling = operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{missing}/sip-domain"),
+                json!({ "sip_domain": "missing.example.com" }),
+            )
+            .await;
+        assert_eq!(written.body, sibling.body, "{missing}");
+    }
+    test.finish().await.expect("cleanup");
+}

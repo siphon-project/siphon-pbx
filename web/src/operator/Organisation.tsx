@@ -17,6 +17,7 @@ import { serviceActions } from "../organisationState";
 import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
 import { AccessCard } from "./AccessCard";
+import { DiallingPlanCard } from "./DiallingPlanCard";
 import { ImsCard } from "./ImsCard";
 import { TeamsCard } from "./TeamsCard";
 
@@ -243,8 +244,8 @@ export function OrganisationPage({ id }: { id: string }) {
             <Icon name="warning" />
             <span>
               No dialling plan. It was created before one was required, and until it has one a flow cannot tell a
-              number at home from one abroad, so a divert or a call out to a full number fails. Its administrator
-              sets it under Settings, Dialling; you can too, by entering the organisation.
+              number at home from one abroad, so a divert or a call out to a full number fails. Set it below, under
+              Dialling, or its administrator sets it under Settings.
             </span>
           </div>
         )}
@@ -507,6 +508,7 @@ export function OrganisationPage({ id }: { id: string }) {
               )}
             </div>
 
+            <DiallingPlanCard id={id} record={record} onRecord={show} />
             <ImsCard id={id} record={record} onRecord={show} />
 
             <div className="card panel stack">

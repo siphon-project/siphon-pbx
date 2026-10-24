@@ -115,22 +115,16 @@ function countryShown(countries: CountryPlan[], plan: NumberPlan): string {
   return planIsComplete(plan) ? ANOTHER_COUNTRY : "";
 }
 
+/** The organisation's settings panel: its own plan, read and saved through its own routes. */
 export function DiallingPlan() {
   const [stored, setStored] = useState<NumberPlan | null>(null);
-  // The lists' text lives beside the plan, so a separator just typed is not taken away again.
-  const [editing, setEditing] = useState<PlanForm>(() => planForm(NO_PLAN));
   const [countries, setCountries] = useState<CountryPlan[]>([]);
-  // Picked by hand, so a plan typed for another country keeps saying so while it matches none.
-  const [picked, setPicked] = useState<string | null>(null);
-  const form = editing.plan;
   const [loaded, setLoaded] = useState(false);
-  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     api.organisation.diallingPlan().then(
       (state) => {
         setStored(state.plan);
-        setEditing(planForm(state.plan ?? NO_PLAN));
         setLoaded(true);
       },
       (error) => {
@@ -140,6 +134,54 @@ export function DiallingPlan() {
     );
     api.organisation.diallingPlans().then(setCountries, toastError);
   }, []);
+
+  const save = async (plan: NumberPlan) => {
+    const state = await api.organisation.setDiallingPlan(plan);
+    setStored(state.plan);
+  };
+
+  return <DiallingPlanPanel stored={stored} loaded={loaded} countries={countries} onSave={save} />;
+}
+
+/** The warning a page shows beside an organisation's plan while it has none. */
+export function NoDiallingPlan() {
+  return (
+    <div className="notice warn" role="status">
+      <Icon name="warning" />
+      <span>
+        No dialling plan yet. Until there is one, a flow cannot tell a number at home from one abroad, an outbound
+        call has nothing to route on, and a voice bot told the call's numbers is not told them as callers at home
+        say them.
+      </span>
+    </div>
+  );
+}
+
+/** A plan to read and change, with the warning while there is none: the organisation's settings panel and the
+ *  operator's card on an organisation, each saving through its own route. `onSave` throws on a refusal, which
+ *  is shown as it came. */
+export function DiallingPlanPanel({
+  stored,
+  loaded,
+  countries,
+  onSave,
+}: {
+  stored: NumberPlan | null;
+  loaded: boolean;
+  countries: CountryPlan[];
+  onSave: (plan: NumberPlan) => Promise<void>;
+}) {
+  // The lists' text lives beside the plan, so a separator just typed is not taken away again.
+  const [editing, setEditing] = useState<PlanForm>(() => planForm(stored ?? NO_PLAN));
+  // Picked by hand, so a plan typed for another country keeps saying so while it matches none.
+  const [picked, setPicked] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const form = editing.plan;
+
+  // What is stored changed under it (read, or saved): the form starts from it again.
+  useEffect(() => {
+    setEditing(planForm(stored ?? NO_PLAN));
+  }, [stored]);
 
   const changed = planChanged(form, stored);
   const complete = planIsComplete(form);
@@ -155,9 +197,7 @@ export function DiallingPlan() {
   const save = async () => {
     setBusy(true);
     try {
-      const state = await api.organisation.setDiallingPlan(form);
-      setStored(state.plan);
-      setEditing(planForm(state.plan ?? NO_PLAN));
+      await onSave(form);
       toast("Dialling plan saved");
     } catch (error) {
       toastError(error);
@@ -171,15 +211,7 @@ export function DiallingPlan() {
       <div className="panel-head">
         <h2>Dialling</h2>
       </div>
-      {loaded && !stored ? (
-        <div className="notice warn">
-          <Icon name="warning" />
-          <span>
-            No dialling plan yet. Until there is one, a flow cannot tell a number at home from one
-            abroad, and an outbound call has nothing to route on.
-          </span>
-        </div>
-      ) : null}
+      {loaded && !stored ? <NoDiallingPlan /> : null}
       <DiallingPlanFields
         editing={editing}
         onEdit={setEditing}

@@ -29,7 +29,7 @@ use siphon_pbx_flow::schedule::ZoneName;
 
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
-use crate::routes::system::LocaleChoice;
+use crate::routes::system::{DiallingPlanState, LocaleChoice};
 use crate::session::{
     ApiJson, CurrentOperator, end_cookie, operator_cookie, start_cookie, token, with_cookie,
 };
@@ -539,6 +539,41 @@ pub async fn set_external_ref(
     .await?;
     tracing::info!(organisation = %tenant, operator = %operator.operator_id, "external reference set");
     Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+/// An organisation's dialling plan, in exactly the shape its own `GET /organisation/dialling-plan` answers:
+/// `null` for one created before a plan was required, whose plan nobody has set since.
+pub async fn dialling_plan(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<DiallingPlanState>> {
+    let tenant = organisation_id(&id)?;
+    let plan = organisation::dialling_plan(&state.database, &tenant).await?;
+    Ok(Json(DiallingPlanState { plan }))
+}
+
+/// Set an organisation's dialling plan, or replace it: how an operator, or a program with one of their tokens,
+/// gives a plan to an organisation created before one was required. Read, checked and answered exactly as the
+/// organisation's own `PUT /organisation/dialling-plan` is, a null plan refused included, and recorded in the
+/// organisation's own log as the operator, with the token when one was used.
+pub async fn update_dialling_plan(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<DiallingPlanState>,
+) -> ApiResult<Json<DiallingPlanState>> {
+    let tenant = organisation_id(&id)?;
+    let plan = body.into_plan()?;
+    let plan = organisation::set_dialling_plan(
+        &state.database,
+        Actor::Operator(&operator),
+        &tenant,
+        &plan,
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, country_code = %plan.country_code, operator = %operator.operator_id, "dialling plan set");
+    Ok(Json(DiallingPlanState { plan: Some(plan) }))
 }
 
 #[derive(Deserialize)]

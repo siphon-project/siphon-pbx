@@ -127,6 +127,9 @@ pub const ROUTES: &[Route] = &[
     ),
     route("PUT", "/operator/organisations/{id}/sip-domain", WRITE),
     route("PUT", "/operator/organisations/{id}/external-ref", WRITE),
+    // Its dialling plan: how a plan reaches an organisation created before one was required.
+    route("GET", "/operator/organisations/{id}/dialling-plan", READ),
+    route("PUT", "/operator/organisations/{id}/dialling-plan", WRITE),
     // An organisation's own access rules: reading them, and clearing them for an organisation that has shut
     // itself out.
     route("GET", "/operator/organisations/{id}/access", READ),

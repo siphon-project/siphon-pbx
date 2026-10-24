@@ -1333,6 +1333,18 @@ and its own hostnames.
   option). An organisation created before a plan was required has none until it is given one this way. No
   database constraint backs this: a CHECK cannot compare a row with its previous value, and `NOT NULL` would
   refuse those older rows.
+- **The operator sets an organisation's plan too.** `GET` and `PUT
+  /api/v1/operator/organisations/{id}/dialling-plan` read and write the same `{ "plan": … }` the
+  organisation's own route does, refused the same way (one `DiallingPlanState::into_plan` reads the body for
+  both, and `organisation::set_dialling_plan` checks the plan for both, so a null plan is a 422 there too),
+  for an operator session or a token with `organisations:read` / `organisations:write`. It is recorded in the
+  organisation's own audit log as `organisation.dialling_plan_updated` with the country code as its subject,
+  `actor_kind` `operator`, and the token's name when one was used. This is how an organisation created before
+  a plan was required gets one without the operator entering it. The console's organisation list flags one
+  without a plan (`dialling_plan: null` in the list), and its organisation page warns and edits it. When a
+  voice bot set to `full` is briefed on a call for such an organisation, siphon-pbx logs one `warn!` per
+  organisation per process naming it and saying the national number forms were left out; the call and the
+  context are otherwise unchanged.
 - **An emergency number is never an extension.** A phone's dialled number is matched, in order, against
   the organisation's feature codes, then a stored flow's number, then its own extensions (rung directly), and
   only then handed to the outbound flow, whose `emergency` port is where `112` should go. So an extension
@@ -1487,8 +1499,8 @@ the table does not name, and a route missing from it is closed to tokens.
 
 | Scope | Routes |
 | --- | --- |
-| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET …/{id}/access`, `GET /operator/dialling-plans` |
-| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `DELETE …/{id}/access`, `invite` |
+| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET …/{id}/access`, `GET …/{id}/dialling-plan`, `GET /operator/dialling-plans` |
+| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `dialling-plan`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `DELETE …/{id}/access`, `invite` |
 | `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts`, `GET /operator/voice-bot-media` |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |
 
