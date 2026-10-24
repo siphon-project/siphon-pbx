@@ -708,6 +708,23 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 67,
         sql: include_str!("../migrations/0077_proxy_rate_limit.sql"),
     },
+    // Expanding: an id, a source, a format and a channel count on every recording, each with a default an
+    // older release's insert satisfies and none of which it reads. It carries 67 from the contracting
+    // migration 67.
+    Migration {
+        version: 78,
+        name: "recordings across calls",
+        compatible_from: 67,
+        sql: include_str!("../migrations/0078_recordings_across_calls.sql"),
+    },
+    // Contracting: the `recordings:read` token scope. An older release reads a token's scopes into a
+    // closed enum, so one token with the new scope fails its whole token list, as 61's scope did.
+    Migration {
+        version: 79,
+        name: "recordings read scope",
+        compatible_from: 79,
+        sql: include_str!("../migrations/0079_recordings_read_scope.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

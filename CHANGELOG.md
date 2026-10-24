@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Recordings across calls, in the API and the console.** `GET /api/v1/recordings` lists an organisation's
+  recordings newest first, a page at a time on a cursor, filtered by `from`, `to` and `source`, each with its
+  call (caller, called number, direction, start and length); `GET /api/v1/recordings/{id}` reads one and
+  `/audio` serves its bytes with the content type of its format. A Recordings page in the console lists,
+  filters, plays and downloads them and links each to its call. A new token scope, `recordings:read`, lets a
+  program list and download them without a session. An operator acting as an organisation sees the
+  recordings but not their audio, as before. Migration 0078 gives every recording an id, a source, a format
+  and a channel count (expanding); **migration 0079 adds the scope and is contracting**: a release before it
+  fails an organisation's token list once a `recordings:read` token exists, so rolling back past it is a
+  database restore.
 - **The operator can set an organisation's dialling plan.** `GET` and `PUT
   /api/v1/operator/organisations/{id}/dialling-plan`, for an operator session or a token with
   `organisations:read` / `organisations:write`, read and write the plan in exactly the shape and with exactly

@@ -682,6 +682,12 @@ export const api = {
       `/api/v1/calls/${segment(callId)}/recording/${position}`,
     /** Delete every part of a call's recording. */
     remove: (callId: string) => remove(`/calls/${segment(callId)}/recording`),
+    /** The organisation's recordings across calls, newest first; `query` is from `recordingsQuery`. */
+    list: (query: string) => get<import("./types").RecordingPage>(`/recordings${query}`),
+    /** One recording and its call. */
+    get: (id: string) => get<import("./types").Recording>(`/recordings/${segment(id)}`),
+    /** A recording's audio, as a URL for the `<audio>` element and the download link. */
+    fileUrl: (id: string) => `/api/v1/recordings/${segment(id)}/audio`,
   },
   transcripts: {
     /** A call's transcript. 404 is the ordinary answer: a call is transcribed only where its flow had a
@@ -763,6 +769,8 @@ export const api = {
   /** The call history: each call a flow took, how it ended and the path it took, newest first. */
   calls: {
     list: (hours: number, limit: number) => get<CallRecord[]>(`/calls?hours=${hours}&limit=${limit}`),
+    /** The calls carrying one SIP Call-ID, which is how a recording links to its call. */
+    bySipCallId: (sipCallId: string) => get<CallRecord[]>(`/calls?call_id=${encodeURIComponent(sipCallId)}`),
   },
 
   captures: {

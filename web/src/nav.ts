@@ -33,7 +33,10 @@ export interface NavSection {
 const ADMINISTRATOR: NavSection[] = [
   {
     label: "Overview",
-    entries: [{ to: "/calls", label: "Calls", icon: "pulse" }],
+    entries: [
+      { to: "/calls", label: "Calls", icon: "pulse" },
+      { to: "/recordings", label: "Recordings", icon: "record" },
+    ],
   },
   {
     label: "Routing",
@@ -78,6 +81,7 @@ const MEMBER: NavSection[] = [
     entries: [
       { to: "/voicemail", label: "Voicemail", icon: "voicemail" },
       { to: "/calls", label: "Calls", icon: "pulse" },
+      { to: "/recordings", label: "Recordings", icon: "record" },
       { to: "/you", label: "You", icon: "person" },
     ],
   },

@@ -1721,14 +1721,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, and its rate limit. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, and the token scope that reads recordings. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
         ]
     );
     drop(connection);
@@ -3784,14 +3784,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy and its rate limit, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             ]
         );
     }
@@ -16685,7 +16685,8 @@ async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_sa
     let played = call_recordings::audio(database, &viewer, &call_id, 2)
         .await
         .expect("the second part's audio");
-    assert_eq!(played, second);
+    assert_eq!(played.bytes, second);
+    assert_eq!(played.format, call_recordings::Format::Wav);
 
     // A call that was recorded is marked as such without reading any audio at all.
     let marked = call_recordings::which_have_one(database, &tenant, std::slice::from_ref(&call_id))
@@ -16872,6 +16873,21 @@ async fn the_sweep_deletes_recordings_past_the_window_and_keeps_the_rest() {
         1,
         "THE POSITIVE CONTROL: a recording inside the window is kept"
     );
+    // And gone from the list across calls too, which reads the same rows.
+    let listed: Vec<String> = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter::default(),
+        None,
+        10,
+    )
+    .await
+    .expect("the list after the sweep")
+    .recordings
+    .into_iter()
+    .map(|item| item.call.id)
+    .collect();
+    assert_eq!(listed, vec![fresh_call.clone()]);
 
     // Running it again deletes nothing, so the sweep is not quietly eating a day's worth each pass.
     assert_eq!(
@@ -16900,6 +16916,639 @@ async fn the_sweep_deletes_recordings_past_the_window_and_keeps_the_rest() {
             .expect("stored bytes")
             >= 0
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// A call of `tenant`'s that started at `started`, placed by `caller_extension` when one is given, with one
+/// leg to `leg_aor` (an address-of-record, or `None` for a URI dialled as written, as a carrier is), and a
+/// recording of `milliseconds` stored as its first part. Answers the call's id.
+async fn a_recorded_call(
+    database: &siphon_pbx_core::db::Database,
+    tenant: &TenantId,
+    sip_call_id: &str,
+    started: jiff::Timestamp,
+    caller_extension: Option<&str>,
+    leg_aor: Option<Option<&str>>,
+    milliseconds: u32,
+) -> String {
+    let ended = started + jiff::SignedDuration::from_secs(42);
+    let call = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        caller_extension: caller_extension.map(ExtensionId::from),
+        flow_id: None,
+        flow_version: 0,
+        started_at: started,
+        ended_at: ended,
+        final_code: Some(200),
+        outcome: Outcome::HungUp {
+            node: NodeId::from("bye"),
+        },
+        trace: Vec::new(),
+        legs: leg_aor
+            .into_iter()
+            .map(|aor| calls::LegRecord {
+                leg_id: format!("leg-{sip_call_id}"),
+                sip_call_id: format!("b2b-{sip_call_id}"),
+                target: "sip:+15550100@192.0.2.10:5060".to_owned(),
+                aor: aor.map(str::to_owned),
+                extension_number: aor.map(|_| "202".to_owned()),
+                started_at: started,
+                ended: Some(calls::LegEnd {
+                    outcome: calls::LegOutcome::Answered,
+                    code: Some(200),
+                    reason: None,
+                    at: ended,
+                }),
+            })
+            .collect(),
+    };
+    let call_id = calls::record(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &call,
+    )
+    .await
+    .expect("record the call");
+    call_recordings::store(
+        database,
+        tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: started,
+            key: &format!("key-{sip_call_id}"),
+            audio: &wav(milliseconds),
+        },
+    )
+    .await
+    .expect("store the recording");
+    call_id
+}
+
+/// Every page of the list, followed by its cursor, with `limit` recordings to a page.
+async fn every_page(
+    database: &siphon_pbx_core::db::Database,
+    viewer: &Viewer,
+    filter: &call_recordings::Filter,
+    limit: i64,
+) -> Vec<Vec<call_recordings::Recording>> {
+    let mut pages = Vec::new();
+    let mut cursor: Option<call_recordings::Cursor> = None;
+    loop {
+        let page = call_recordings::list(database, viewer, filter, cursor.as_ref(), limit)
+            .await
+            .expect("a page");
+        pages.push(page.recordings);
+        match page.next {
+            Some(next) => {
+                cursor = Some(call_recordings::Cursor::decode(&next).expect("a cursor it gave out"))
+            }
+            None => return pages,
+        }
+        assert!(pages.len() < 100, "the list never ended");
+    }
+}
+
+/// The list across calls reads an organisation's recordings newest first, with each call's facts, filters
+/// them by when they started and where they came from, and pages through them on a cursor that neither
+/// repeats nor skips one — including between two that started in the same microsecond.
+#[tokio::test]
+async fn recordings_are_listed_across_calls_newest_first_filtered_and_paged_without_repeats_or_gaps()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let viewer = Viewer::Everything(tenant.clone());
+    let base: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+    let minute = jiff::SignedDuration::from_mins(1);
+
+    // Seven calls a minute apart, and two more that started at the very same instant as the fourth, so the
+    // order has a tie that only the id breaks.
+    let mut ids = Vec::new();
+    for index in 0..7 {
+        ids.push(
+            a_recorded_call(
+                database,
+                &tenant,
+                &format!("listed-{index}@example.invalid"),
+                base + minute * index,
+                None,
+                None,
+                500 + 100 * u32::try_from(index).expect("small"),
+            )
+            .await,
+        );
+    }
+    for twin in ["twin-a", "twin-b"] {
+        a_recorded_call(
+            database,
+            &tenant,
+            &format!("{twin}@example.invalid"),
+            base + minute * 3,
+            None,
+            None,
+            700,
+        )
+        .await;
+    }
+
+    let all = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter::default(),
+        None,
+        call_recordings::MAX_PAGE,
+    )
+    .await
+    .expect("the whole list");
+    assert_eq!(all.recordings.len(), 9);
+    assert_eq!(
+        all.next, None,
+        "one page holds them all, so there is no next"
+    );
+    // Newest first.
+    assert_eq!(
+        all.recordings[0].call.sip_call_id,
+        "listed-6@example.invalid"
+    );
+    assert!(
+        all.recordings
+            .windows(2)
+            .all(|pair| (pair[0].started_at, &pair[0].id) > (pair[1].started_at, &pair[1].id)),
+        "strictly descending on (started_at, id)"
+    );
+    // Each item carries its call's facts and what the recording is.
+    let newest = &all.recordings[0];
+    assert_eq!(newest.call.id, ids[6]);
+    assert_eq!(newest.call.called_number, "+15550100");
+    assert_eq!(newest.call.caller_number, "+15550142");
+    assert_eq!(newest.call.caller_name, "Test Caller");
+    assert_eq!(newest.call.duration_ms, 42_000);
+    assert_eq!(newest.call.direction, call_recordings::Direction::Inbound);
+    assert_eq!(newest.source, call_recordings::Source::Own);
+    assert_eq!(newest.format, call_recordings::Format::Wav);
+    assert_eq!(newest.channels, 1);
+    assert_eq!(newest.duration_ms, 1_100);
+    assert_eq!(newest.position, 1);
+
+    // Paged two at a time, then three: the concatenation is the whole list in the same order, every
+    // recording exactly once. Two at a time puts a page boundary between the three that tie on started_at.
+    for limit in [1, 2, 3, 4] {
+        let pages = every_page(
+            database,
+            &viewer,
+            &call_recordings::Filter::default(),
+            limit,
+        )
+        .await;
+        let paged: Vec<&str> = pages
+            .iter()
+            .flatten()
+            .map(|item| item.id.as_str())
+            .collect();
+        let whole: Vec<&str> = all.recordings.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(paged, whole, "pages of {limit} repeat or skip a recording");
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.len() <= usize::try_from(limit).expect("small")),
+            "a page longer than asked for"
+        );
+    }
+
+    // A recording stored while somebody pages through the list (newer than everything, so it lands before
+    // the first page) does not shift the later pages: the cursor is a position, not an offset.
+    let first = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter::default(),
+        None,
+        4,
+    )
+    .await
+    .expect("the first page");
+    a_recorded_call(
+        database,
+        &tenant,
+        "arrived-meanwhile@example.invalid",
+        base + minute * 60,
+        None,
+        None,
+        500,
+    )
+    .await;
+    let cursor = call_recordings::Cursor::decode(first.next.as_deref().expect("a next page"))
+        .expect("cursor");
+    let second = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter::default(),
+        Some(&cursor),
+        100,
+    )
+    .await
+    .expect("the rest");
+    let before: Vec<&str> = all.recordings[4..]
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    let after: Vec<&str> = second
+        .recordings
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(after, before, "the rest of the list is what it was");
+
+    // From is inclusive and to exclusive, on when the recording started.
+    let window = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter {
+            from: Some(base + minute),
+            to: Some(base + minute * 3),
+            source: None,
+        },
+        None,
+        100,
+    )
+    .await
+    .expect("a window");
+    let calls_in_window: Vec<&str> = window
+        .recordings
+        .iter()
+        .map(|item| item.call.sip_call_id.as_str())
+        .collect();
+    assert_eq!(
+        calls_in_window,
+        vec!["listed-2@example.invalid", "listed-1@example.invalid"]
+    );
+    // By source: every recording so far is the PBX's own, and none came over SIPREC.
+    let own = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter {
+            source: Some(call_recordings::Source::Own),
+            ..call_recordings::Filter::default()
+        },
+        None,
+        100,
+    )
+    .await
+    .expect("own");
+    assert_eq!(own.recordings.len(), 10);
+    let siprec = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter {
+            source: Some(call_recordings::Source::Siprec),
+            ..call_recordings::Filter::default()
+        },
+        None,
+        100,
+    )
+    .await
+    .expect("siprec");
+    assert!(siprec.recordings.is_empty());
+
+    // What a list refuses: an empty or oversized page, a window that ends before it starts, and a cursor
+    // nobody gave out.
+    for limit in [0, call_recordings::MAX_PAGE + 1] {
+        assert!(matches!(
+            call_recordings::list(
+                database,
+                &viewer,
+                &call_recordings::Filter::default(),
+                None,
+                limit
+            )
+            .await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        call_recordings::list(
+            database,
+            &viewer,
+            &call_recordings::Filter {
+                from: Some(base + minute),
+                to: Some(base),
+                source: None,
+            },
+            None,
+            10,
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    for nonsense in ["", "not a cursor", "MTIz", "MTIzLm5vdC1hLXV1aWQ"] {
+        assert!(
+            matches!(
+                call_recordings::Cursor::decode(nonsense),
+                Err(Error::Invalid(_))
+            ),
+            "{nonsense:?} is not a cursor"
+        );
+    }
+
+    // One by id, with the same facts, and its audio with the format that says how to serve it.
+    let read = call_recordings::get(database, &viewer, &newest.id)
+        .await
+        .expect("by id");
+    assert_eq!(&read, newest);
+    let audio = call_recordings::file(database, &viewer, &newest.id)
+        .await
+        .expect("its audio");
+    assert_eq!(audio.format, call_recordings::Format::Wav);
+    assert_eq!(audio.format.content_type(), "audio/wav");
+    assert_eq!(
+        audio.bytes,
+        call_recordings::audio(database, &viewer, &ids[6], 1)
+            .await
+            .expect("the same part through its call")
+            .bytes,
+        "the same bytes by id as through the call"
+    );
+    assert!(matches!(
+        call_recordings::get(database, &viewer, "not-an-id").await,
+        Err(Error::NotFound(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+/// A recording's direction is worked out from who started its call: a carrier's call came in, one of our
+/// phones calling through a carrier went out, and one of our phones calling another extension stayed in.
+#[tokio::test]
+async fn a_recordings_direction_says_who_started_its_call_and_where_it_went() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let viewer = Viewer::Everything(tenant.clone());
+    let at: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+    let inbound = a_recorded_call(
+        database,
+        &tenant,
+        "in@example.invalid",
+        at,
+        None,
+        Some(Some("sip:202@office.test")),
+        500,
+    )
+    .await;
+    let outbound = a_recorded_call(
+        database,
+        &tenant,
+        "out@example.invalid",
+        at,
+        Some("201"),
+        Some(None),
+        500,
+    )
+    .await;
+    let internal = a_recorded_call(
+        database,
+        &tenant,
+        "internal@example.invalid",
+        at,
+        Some("201"),
+        Some(Some("sip:202@office.test")),
+        500,
+    )
+    .await;
+    let listed = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter::default(),
+        None,
+        10,
+    )
+    .await
+    .expect("list");
+    let direction_of = |call: &str| {
+        listed
+            .recordings
+            .iter()
+            .find(|item| item.call.id == call)
+            .expect("listed")
+            .call
+            .direction
+    };
+    assert_eq!(direction_of(&inbound), call_recordings::Direction::Inbound);
+    assert_eq!(
+        direction_of(&outbound),
+        call_recordings::Direction::Outbound
+    );
+    assert_eq!(
+        direction_of(&internal),
+        call_recordings::Direction::Internal
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// One organisation never lists, reads or hears another's recordings, and a member lists only the
+/// recordings of calls whose content is theirs. Each refusal sits beside the same read succeeding for
+/// someone entitled to it, so a list that returned nothing to anybody could not pass.
+#[tokio::test]
+async fn an_organisation_lists_only_its_own_recordings_and_a_member_only_their_own_calls() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = other_organisation(&test, &operator).await;
+    let at: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+
+    let ours = a_recorded_call(
+        database,
+        &tenant,
+        "ours@example.invalid",
+        at,
+        None,
+        None,
+        500,
+    )
+    .await;
+    let theirs = a_recorded_call(
+        database,
+        &other,
+        "theirs@example.invalid",
+        at,
+        None,
+        None,
+        500,
+    )
+    .await;
+    let (office, elsewhere) = (
+        Viewer::Everything(tenant.clone()),
+        Viewer::Everything(other.clone()),
+    );
+    let ids_for = |viewer: Viewer| async move {
+        call_recordings::list(
+            database,
+            &viewer,
+            &call_recordings::Filter::default(),
+            None,
+            100,
+        )
+        .await
+        .expect("list")
+        .recordings
+        .into_iter()
+        .map(|item| (item.call.id, item.id))
+        .collect::<Vec<_>>()
+    };
+    let office_sees = ids_for(office.clone()).await;
+    let elsewhere_sees = ids_for(elsewhere.clone()).await;
+    assert_eq!(office_sees.len(), 1);
+    assert_eq!(office_sees[0].0, ours, "the office lists its own");
+    assert_eq!(elsewhere_sees.len(), 1);
+    assert_eq!(elsewhere_sees[0].0, theirs, "the other lists its own");
+
+    // By id, the other organisation's recording is not found for the office, and its own is.
+    let their_recording = &elsewhere_sees[0].1;
+    assert!(matches!(
+        call_recordings::get(database, &office, their_recording).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        call_recordings::file(database, &office, their_recording).await,
+        Err(Error::NotFound(_))
+    ));
+    call_recordings::get(database, &elsewhere, their_recording)
+        .await
+        .expect("THE POSITIVE CONTROL: its own organisation reads it");
+    call_recordings::file(database, &elsewhere, their_recording)
+        .await
+        .expect("and hears it");
+
+    // A member: Sam holds 201 and placed a call; a carrier's call answered by nobody of Sam's is not Sam's.
+    let alex = the_administrator(&test, &tenant).await;
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    hold(&test, &tenant, &alex, "201", &sam.user_id).await;
+    let placed = a_recorded_call(
+        database,
+        &tenant,
+        "sams@example.invalid",
+        at + jiff::SignedDuration::from_mins(1),
+        Some("201"),
+        Some(None),
+        500,
+    )
+    .await;
+    let sams = ids_for(Viewer::for_user(&sam)).await;
+    assert_eq!(
+        sams.iter()
+            .map(|(call, _)| call.as_str())
+            .collect::<Vec<_>>(),
+        vec![placed.as_str()],
+        "a member lists the recording of the call they placed and not the office's other one"
+    );
+    let not_sams = &office_sees[0].1;
+    assert!(matches!(
+        call_recordings::get(database, &Viewer::for_user(&sam), not_sams).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        ids_for(Viewer::for_user(&alex)).await.len(),
+        2,
+        "THE POSITIVE CONTROL: the administrator lists both"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Migration 78 gives every recording already stored an id and says truthfully what it is, and a row an
+/// older release still inserts after it (naming none of the new columns) gets the same — which is what
+/// makes it expanding.
+#[tokio::test]
+async fn migration_0078_names_every_stored_recording_and_an_older_releases_insert_still_works() {
+    let (test, tenant, _) = set_up_at(77).await;
+    let database = &test.database;
+    let call_id = a_finished_call(database, &tenant, "before-77@example.invalid").await;
+    let insert_as_77 = "INSERT INTO call_recordings
+             (call_id, position, tenant_id, recording_key, started_at, duration_ms, audio)
+         VALUES ($1::text::uuid, $2, $3::text::uuid, $4, now(), 500, $5)";
+    {
+        let connection = database.get().await.expect("connection");
+        connection
+            .execute(
+                insert_as_77,
+                &[&call_id, &1i32, &tenant.as_str(), &"before", &wav(500)],
+            )
+            .await
+            .expect("a recording as 0046 stored it");
+    }
+    let mut connection = database.get().await.expect("connection");
+    migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    // An instance of the release before, still running mid-upgrade, stores another part.
+    connection
+        .execute(
+            insert_as_77,
+            &[&call_id, &2i32, &tenant.as_str(), &"after", &wav(500)],
+        )
+        .await
+        .expect("an older release's insert still works");
+    drop(connection);
+
+    let listed = call_recordings::list(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        &call_recordings::Filter::default(),
+        None,
+        10,
+    )
+    .await
+    .expect("list");
+    assert_eq!(listed.recordings.len(), 2);
+    for item in &listed.recordings {
+        assert!(siphon_pbx_core::is_uuid(&item.id), "an id: {}", item.id);
+        assert_eq!(item.source, call_recordings::Source::Own);
+        assert_eq!(item.format, call_recordings::Format::Wav);
+        assert_eq!(item.channels, 1);
+    }
+    assert_ne!(listed.recordings[0].id, listed.recordings[1].id);
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 78)
+        .expect("migration 78");
+    assert_eq!(migration.compatible_from, 67, "0078 is expanding");
+    test.finish().await.expect("cleanup");
+}
+
+/// The channel count is read from the file rather than assumed: a stereo part says two.
+#[tokio::test]
+async fn a_recordings_channel_count_is_read_from_its_file() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let call_id = a_finished_call(database, &tenant, "stereo@example.invalid").await;
+    call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "stereo",
+            audio: &pcm_wav(500, 8000, 2),
+        },
+    )
+    .await
+    .expect("a stereo part");
+    let listed = call_recordings::list(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        &call_recordings::Filter::default(),
+        None,
+        10,
+    )
+    .await
+    .expect("list");
+    assert_eq!(listed.recordings[0].channels, 2);
     test.finish().await.expect("cleanup");
 }
 

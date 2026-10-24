@@ -36,6 +36,10 @@ pub enum Scope {
     /// other scope implies it.
     #[serde(rename = "calls:originate")]
     CallsOriginate,
+    /// List the organisation's recordings and download their audio: what a program that takes recordings
+    /// off the PBX needs, and nothing else. It reads what callers said, so no other scope implies it.
+    #[serde(rename = "recordings:read")]
+    RecordingsRead,
 }
 
 impl Scope {
@@ -43,6 +47,7 @@ impl Scope {
         match self {
             Self::FlowsRead => "flows:read",
             Self::CallsOriginate => "calls:originate",
+            Self::RecordingsRead => "recordings:read",
         }
     }
 
@@ -50,6 +55,7 @@ impl Scope {
         match text {
             "flows:read" => Some(Self::FlowsRead),
             "calls:originate" => Some(Self::CallsOriginate),
+            "recordings:read" => Some(Self::RecordingsRead),
             _ => None,
         }
     }
@@ -399,6 +405,19 @@ mod tests {
             Scope::parse(Scope::CallsOriginate.as_str()),
             Some(Scope::CallsOriginate)
         );
+        // Every scope's database name and its API name are one string, and it reads back as itself.
+        for scope in [
+            Scope::FlowsRead,
+            Scope::CallsOriginate,
+            Scope::RecordingsRead,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&scope).expect("json"),
+                format!("\"{}\"", scope.as_str())
+            );
+            assert_eq!(Scope::parse(scope.as_str()), Some(scope));
+        }
+        assert_eq!(Scope::RecordingsRead.as_str(), "recordings:read");
     }
 
     #[test]

@@ -895,6 +895,12 @@ pub fn router(state: AppState) -> Router {
             "/calls/{id}/recording/{position}",
             get(routes::calls::recording_audio),
         )
+        // An organisation's recordings across calls: the console's Recordings page, and a program holding a
+        // token with `recordings:read`. The audio is call content, refused to an operator acting as the
+        // organisation, as a call's own recording audio is.
+        .route("/recordings", get(routes::recordings::list))
+        .route("/recordings/{id}", get(routes::recordings::get))
+        .route("/recordings/{id}/audio", get(routes::recordings::audio))
         .route("/captures", get(routes::captures::list))
         .route("/captures/exchange", get(routes::captures::exchange))
         .route("/captures/exchange.pcap", get(routes::captures::pcap))

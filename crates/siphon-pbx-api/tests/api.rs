@@ -13383,6 +13383,10 @@ fn member_route(method: &str, path: &str) -> bool {
                 // for being a member.
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording"
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording/1"
+                // The recordings across calls, on the same terms: the list, one by id and its audio.
+                || path == "/api/v1/recordings"
+                || path == "/api/v1/recordings/00000000-0000-4000-8000-000000000000"
+                || path == "/api/v1/recordings/00000000-0000-4000-8000-000000000000/audio"
         }
         "DELETE" => {
             path == message
@@ -23541,6 +23545,518 @@ async fn publishing_a_flow_that_claims_an_emergency_number_is_refused_with_the_r
             published.body
         );
     }
+    test.finish().await.expect("cleanup");
+}
+
+// ── recordings across calls ─────────────────────────────────────────────────────────────────────────
+
+impl App {
+    /// A GET of audio: its status, its content type and its bytes exactly, which `Reply` does not keep.
+    /// With `token`, shaped as a program sends it (no cookie); without, as this browser does.
+    async fn audio_bytes(
+        &mut self,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, String, Vec<u8>) {
+        let request = match token {
+            Some(token) => Request::builder()
+                .method("GET")
+                .uri(path)
+                .header(header::HOST, &self.host)
+                .header(header::AUTHORIZATION, format!("Bearer {token}")),
+            None => self.builder("GET", path),
+        }
+        .body(Body::empty())
+        .unwrap();
+        let response = self
+            .router
+            .clone()
+            .oneshot(connected(request))
+            .await
+            .expect("response");
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|value| value.to_str().expect("ascii").to_owned())
+            .unwrap_or_default();
+        let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("body")
+            .to_vec();
+        (status, content_type, bytes)
+    }
+}
+
+/// A finished call of `tenant`'s, started at `at`, with a recording stored as its first part. Answers the
+/// call's id.
+async fn a_recorded_call(
+    test: &TestDatabase,
+    tenant: &siphon_pbx_core::TenantId,
+    sip_call_id: &str,
+    at: jiff::Timestamp,
+) -> String {
+    let call_id = siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: tenant.clone(),
+            sip_call_id: sip_call_id.to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at + jiff::SignedDuration::from_secs(30),
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+    siphon_pbx_core::call_recordings::store(
+        &test.database,
+        tenant,
+        &call_id,
+        &siphon_pbx_core::call_recordings::NewPart {
+            position: 1,
+            started_at: at,
+            key: &format!("key-{sip_call_id}"),
+            audio: &wav(),
+        },
+    )
+    .await
+    .expect("store the recording");
+    call_id
+}
+
+/// Every recording id `app` lists, a page of `limit` at a time, following `next` to the end.
+async fn every_recording(app: &mut App, limit: i64, filter: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..50 {
+        let path = match &cursor {
+            Some(cursor) => format!("/api/v1/recordings?limit={limit}{filter}&cursor={cursor}"),
+            None => format!("/api/v1/recordings?limit={limit}{filter}"),
+        };
+        let page = app.get(&path).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        let items = page.body["recordings"]
+            .as_array()
+            .expect("recordings")
+            .clone();
+        assert!(items.len() <= usize::try_from(limit).expect("small"));
+        ids.extend(
+            items
+                .iter()
+                .map(|item| item["id"].as_str().expect("id").to_owned()),
+        );
+        match page.body["next"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => return ids,
+        }
+    }
+    panic!("the list never ended");
+}
+
+#[tokio::test]
+async fn recordings_are_listed_across_calls_paged_filtered_and_served_with_their_content_type() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let their_tenant = tenant_of(&test, "other.test").await;
+    let base: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+    let mut calls = Vec::new();
+    for index in 0..5 {
+        calls.push(
+            a_recorded_call(
+                &test,
+                &tenant,
+                &format!("listed-{index}@example.invalid"),
+                base + jiff::SignedDuration::from_mins(index),
+            )
+            .await,
+        );
+    }
+    let theirs = a_recorded_call(&test, &their_tenant, "theirs@example.invalid", base).await;
+
+    let whole = office.get("/api/v1/recordings").await;
+    assert_eq!(whole.status, StatusCode::OK, "{}", whole.body);
+    let items = whole.body["recordings"]
+        .as_array()
+        .expect("recordings")
+        .clone();
+    assert_eq!(items.len(), 5, "the office's own five: {}", whole.body);
+    assert_eq!(whole.body["next"], Value::Null);
+    // Newest first, each with its call's facts and what it is.
+    let newest = &items[0];
+    assert_eq!(newest["call"]["id"], json!(calls[4]));
+    assert_eq!(newest["call"]["sip_call_id"], "listed-4@example.invalid");
+    assert_eq!(newest["call"]["caller_number"], "+15550142");
+    assert_eq!(newest["call"]["called_number"], "+15550100");
+    assert_eq!(newest["call"]["direction"], "inbound");
+    assert_eq!(newest["call"]["duration_ms"], 30_000);
+    assert!(newest["call"]["started_at"].is_string());
+    assert_eq!(newest["source"], "own");
+    assert_eq!(newest["format"], "wav");
+    assert_eq!(newest["channels"], 1);
+    assert_eq!(newest["position"], 1);
+    assert_eq!(newest["duration_ms"], 1500);
+    // Nothing the API cannot fill yet is in the answer.
+    assert!(newest.get("transcript").is_none() && newest.get("summary").is_none());
+
+    // Paged one, two and three at a time: the same recordings in the same order, each once.
+    let in_order: Vec<String> = items
+        .iter()
+        .map(|item| item["id"].as_str().expect("id").to_owned())
+        .collect();
+    for limit in [1, 2, 3] {
+        assert_eq!(
+            every_recording(&mut office, limit, "").await,
+            in_order,
+            "pages of {limit}"
+        );
+    }
+
+    // From is inclusive and to exclusive; source narrows by where the audio came from.
+    let window = office
+        .get("/api/v1/recordings?from=2026-10-20T09:01:00Z&to=2026-10-20T09:03:00Z")
+        .await;
+    assert_eq!(window.status, StatusCode::OK, "{}", window.body);
+    let windowed: Vec<&str> = window.body["recordings"]
+        .as_array()
+        .expect("recordings")
+        .iter()
+        .map(|item| item["call"]["sip_call_id"].as_str().expect("call"))
+        .collect();
+    assert_eq!(
+        windowed,
+        vec!["listed-2@example.invalid", "listed-1@example.invalid"]
+    );
+    assert_eq!(
+        every_recording(&mut office, 2, "&source=own").await.len(),
+        5
+    );
+    assert!(
+        every_recording(&mut office, 2, "&source=siprec")
+            .await
+            .is_empty()
+    );
+    for refused in [
+        "/api/v1/recordings?source=elsewhere",
+        "/api/v1/recordings?from=yesterday",
+        "/api/v1/recordings?from=2026-10-20T10:00:00Z&to=2026-10-20T09:00:00Z",
+        "/api/v1/recordings?limit=0",
+        "/api/v1/recordings?limit=201",
+        "/api/v1/recordings?cursor=not-a-cursor",
+        "/api/v1/recordings?colour=blue",
+    ] {
+        assert!(
+            office.get(refused).await.status.is_client_error(),
+            "{refused} is refused"
+        );
+    }
+
+    // One by id, and its audio: the same bytes the call's own route serves, as audio/wav.
+    let id = newest["id"].as_str().expect("id").to_owned();
+    let one = office.get(&format!("/api/v1/recordings/{id}")).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(&one.body, newest);
+    let (status, content_type, bytes) = office
+        .audio_bytes(&format!("/api/v1/recordings/{id}/audio"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type, "audio/wav");
+    let (_, per_call_type, per_call) = office
+        .audio_bytes(&format!("/api/v1/calls/{}/recording/1", calls[4]), None)
+        .await;
+    assert_eq!(bytes, per_call, "the same bytes by id as through the call");
+    assert_eq!(per_call_type, "audio/wav");
+    assert!(bytes.starts_with(b"RIFF"));
+
+    // A recording stored as Ogg Opus is served as one, on both routes.
+    {
+        let connection = test.database.get().await.expect("connection");
+        connection
+            .execute(
+                "UPDATE call_recordings SET format = 'ogg_opus' WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("an ogg recording");
+    }
+    let (_, ogg, _) = office
+        .audio_bytes(&format!("/api/v1/recordings/{id}/audio"), None)
+        .await;
+    assert_eq!(ogg, "audio/ogg; codecs=opus");
+    let (_, ogg_per_call, _) = office
+        .audio_bytes(&format!("/api/v1/calls/{}/recording/1", calls[4]), None)
+        .await;
+    assert_eq!(ogg_per_call, "audio/ogg; codecs=opus");
+    assert_eq!(
+        office.get(&format!("/api/v1/recordings/{id}")).await.body["format"],
+        "ogg_opus"
+    );
+
+    // The other organisation lists only its own, and finds none of the office's by id.
+    let their_list = other.get("/api/v1/recordings").await;
+    let their_items = their_list.body["recordings"]
+        .as_array()
+        .expect("recordings")
+        .clone();
+    assert_eq!(their_items.len(), 1, "{}", their_list.body);
+    assert_eq!(their_items[0]["call"]["id"], json!(theirs));
+    assert_eq!(
+        other.get(&format!("/api/v1/recordings/{id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        other
+            .audio_bytes(&format!("/api/v1/recordings/{id}/audio"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    // THE POSITIVE CONTROL: its own recording by id, which the office does not find either.
+    let their_id = their_items[0]["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        other
+            .get(&format!("/api/v1/recordings/{their_id}"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        other
+            .audio_bytes(&format!("/api/v1/recordings/{their_id}/audio"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/recordings/{their_id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // Without a session, nothing.
+    assert_eq!(
+        office
+            .at("office.test")
+            .get("/api/v1/recordings")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_with_recordings_read_lists_and_downloads_recordings_and_one_without_it_is_refused()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+    let call = a_recorded_call(&test, &tenant, "for-a-receiver@example.invalid", at).await;
+    let reader = token_with(&mut office, "Receiver", json!(["recordings:read"])).await;
+    let flows_only = token_with(&mut office, "Flows", json!(["flows:read"])).await;
+    let placer = token_with(&mut office, "Placer", json!(["calls:originate"])).await;
+    let theirs = token_with(&mut other, "Theirs", json!(["recordings:read"])).await;
+    // The scope reads back on the token list as it was issued.
+    let listed = office.get("/api/v1/tokens").await;
+    assert!(
+        listed
+            .body
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .any(|token| token["name"] == "Receiver"
+                && token["scopes"] == json!(["recordings:read"])),
+        "{}",
+        listed.body
+    );
+
+    let mut program = office.at("office.test");
+    let page = program
+        .as_a_backend("GET", "/api/v1/recordings", Some(&reader), None)
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let items = page.body["recordings"]
+        .as_array()
+        .expect("recordings")
+        .clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["call"]["id"], json!(call));
+    let id = items[0]["id"].as_str().expect("id").to_owned();
+    let one = program
+        .as_a_backend(
+            "GET",
+            &format!("/api/v1/recordings/{id}"),
+            Some(&reader),
+            None,
+        )
+        .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    let (status, content_type, bytes) = program
+        .audio_bytes(&format!("/api/v1/recordings/{id}/audio"), Some(&reader))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type, "audio/wav");
+    let (_, _, through_the_session) = office
+        .audio_bytes(&format!("/api/v1/recordings/{id}/audio"), None)
+        .await;
+    assert_eq!(bytes, through_the_session);
+
+    // Tokens of the organisation without the scope are refused on every one of the three routes, with
+    // the code that says why — beside the token with it succeeding on the same routes above.
+    for token in [&flows_only, &placer] {
+        for path in [
+            "/api/v1/recordings".to_owned(),
+            format!("/api/v1/recordings/{id}"),
+            format!("/api/v1/recordings/{id}/audio"),
+        ] {
+            let refused = program.as_a_backend("GET", &path, Some(token), None).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::FORBIDDEN,
+                "{path}: {}",
+                refused.body
+            );
+            assert_eq!(error_code(&refused), "insufficient_scope");
+        }
+    }
+    // An unknown token, and the other organisation's token on the office's hostname, are no token here.
+    for token in ["spbx_0000000000000000", theirs.as_str()] {
+        let refused = program
+            .as_a_backend("GET", "/api/v1/recordings", Some(token), None)
+            .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    }
+    // The office's token on the other organisation's hostname is no token there; theirs is, and lists
+    // nothing of the office's.
+    let mut elsewhere = office.at("other.test");
+    assert_eq!(
+        elsewhere
+            .as_a_backend("GET", "/api/v1/recordings", Some(&reader), None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let their_page = elsewhere
+        .as_a_backend("GET", "/api/v1/recordings", Some(&theirs), None)
+        .await;
+    assert_eq!(their_page.status, StatusCode::OK, "{}", their_page.body);
+    assert_eq!(their_page.body["recordings"], json!([]));
+    assert_eq!(
+        elsewhere
+            .as_a_backend(
+                "GET",
+                &format!("/api/v1/recordings/{id}"),
+                Some(&theirs),
+                None
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // A token sent by a page in a browser is refused.
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/v1/recordings")
+        .header(header::HOST, "office.test")
+        .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+        .header(header::ORIGIN, "http://office.test")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(program.send(request).await.status, StatusCode::FORBIDDEN);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_the_organisation_lists_recordings_but_cannot_hear_them() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+    a_recorded_call(&test, &tenant, "carved-out@example.invalid", at).await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+
+    // The metadata is not carved out: which recordings there are, and of what.
+    let listed = inside.get("/api/v1/recordings").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let recording = listed.body["recordings"][0]["id"]
+        .as_str()
+        .expect("a recording")
+        .to_owned();
+    assert_eq!(
+        inside
+            .get(&format!("/api/v1/recordings/{recording}"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // The audio is.
+    let refused = inside
+        .get(&format!("/api/v1/recordings/{recording}/audio"))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "call_content_in_a_view");
+    // THE POSITIVE CONTROL: the organisation's own administrator hears it on the same route.
+    let (status, _, bytes) = office
+        .audio_bytes(&format!("/api/v1/recordings/{recording}/audio"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.starts_with(b"RIFF"));
+    test.finish().await.expect("cleanup");
+}
+
+/// A page of recordings as the web app reads it, pinned to `web/src/api/recordings.fixture.json`: one
+/// recording of two, so the page carries a `next`, and every field of a recording and its call reaches the
+/// client as the server emits it.
+#[tokio::test]
+async fn a_page_of_recordings_is_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+    a_recorded_call(&test, &tenant, "older@example.invalid", at).await;
+    a_recorded_call(
+        &test,
+        &tenant,
+        "newer@example.invalid",
+        at + jiff::SignedDuration::from_mins(1),
+    )
+    .await;
+    let reply = office.get("/api/v1/recordings?limit=1").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let mut page = reply.body.clone();
+    assert!(page["next"].is_string(), "{page}");
+    // The only values that differ from run to run.
+    page["next"] = json!("CURSOR");
+    page["recordings"][0]["id"] = json!("00000000-0000-4000-8000-000000000001");
+    page["recordings"][0]["call"]["id"] = json!("00000000-0000-4000-8000-000000000002");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&page).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/recordings.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/recordings.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
     test.finish().await.expect("cleanup");
 }
 

@@ -1470,6 +1470,36 @@ and its own hostnames.
   one. Link and session are both tied by foreign key to the operator session they were made in, so signing
   out of the console ends them. `SECURITY.md` has the rest.
 
+### Recordings across calls
+
+A call is recorded where its flow has a Record step, and its audio is kept in `call_recordings`, one row per
+part (bridging a second party replaces the media engine's session, so the recording carries on as a new
+part). Each part is also a **recording** of its own, with an id, a `source` (`own` for a Record step;
+`siprec` is reserved for sessions another PBX sends), a `format` (`wav` today; `ogg_opus` is what the engine
+can also write) and a channel count read from the file.
+
+- `GET /recordings` lists an organisation's recordings across calls, newest first, a page at a time
+  (`limit` up to 200, 50 by default), with `from` (inclusive) and `to` (exclusive) on when the recording
+  started and `source`. Each item carries its call: id, SIP Call-ID, caller, called number, direction,
+  start, end and length. The page's `next` is a cursor on `(started_at, id)`, a position rather than an
+  offset, so a recording stored or swept while somebody pages neither repeats nor skips one.
+- `GET /recordings/{id}` is one recording and its call; `GET /recordings/{id}/audio` its bytes, served as
+  `audio/wav` or `audio/ogg; codecs=opus` by its format. `GET /calls/{id}/recording` and
+  `/calls/{id}/recording/{position}` keep working, and serve by format too.
+- **Direction** is worked out from the call's record, not stored: placed through the API, or by one of the
+  organisation's phones with a leg dialled to a URI as written (a carrier), is `outbound`; one of its phones
+  calling something that stayed inside the PBX is `internal`; anything else is `inbound`.
+- **Who reads them** is the call's own rule (`call_content_visible`): an administrator everything, a member
+  the recordings of calls whose content is theirs. An operator acting as the organisation reads the list and
+  each recording's metadata, and is refused the audio (`call_content_in_a_view`), as a call's own recording
+  audio is.
+- **A program reads them with an organisation API token carrying `recordings:read`**, which reads every
+  recording of that organisation: listing, by id and the audio. A request presenting `Authorization` is
+  decided by it alone; a token without the scope is 403 `insufficient_scope`, another organisation's or an
+  unknown one 401, and one sent with an `Origin` 403. Like `calls:originate`, no other scope implies it.
+- Retention (`SIPHON_PBX_RECORDING_RETENTION_DAYS`) sweeps these same rows, so a swept recording leaves the
+  list with its audio.
+
 ### Operator tokens
 
 A program, such as a provisioning system, works with the operator address through an **operator token**

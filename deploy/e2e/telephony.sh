@@ -5982,6 +5982,36 @@ done <<<"$engine_durations"
 [ "$closed" -ge 2 ] ||
   fail "siphon-rtp reported $closed closed recordings for a bridged recorded call, not two: $engine_durations"
 
+# The same two parts across calls, as a program that takes recordings off the PBX reads them: listed by a
+# token with recordings:read, each part's audio byte for byte what the call's own route served above. The
+# token that may only place calls is refused on the same route, so the listing is the scope's doing.
+recordings_token="$(api_call POST /tokens '{"name": "Recording receiver", "scopes": ["recordings:read"]}' | jq -r .token)"
+[ -n "$recordings_token" ] && [ "$recordings_token" != null ] || fail "no token that may read recordings was issued"
+# as_a_receiver <token> <path> [output]: a GET as a program holding the token, printing the status.
+as_a_receiver() {
+  curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+    --header "authorization: Bearer $1" --output "${3:-/dev/null}" --write-out '%{http_code}' \
+    "http://office.test:$port/api/v1$2"
+}
+[ "$(as_a_receiver "$recordings_token" "/recordings?limit=200" "$work/recordings.json")" = 200 ] ||
+  fail "a token with recordings:read could not list recordings: $(cat "$work/recordings.json")"
+listed="$(jq -c --arg call "$recorded_call" '[.recordings[] | select(.call.id == $call)] | sort_by(.position)' \
+  "$work/recordings.json")"
+[ "$(jq length <<<"$listed")" = 2 ] ||
+  fail "the recorded call's two parts are not both in GET /recordings: $listed"
+jq -e 'all(.[]; .source == "own" and .format == "wav" and .channels == 1)' <<<"$listed" >/dev/null ||
+  fail "a listed part does not say what it is: $listed"
+for position in 1 2; do
+  recording_id="$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .id' <<<"$listed")"
+  [ "$(as_a_receiver "$recordings_token" "/recordings/$recording_id/audio" "$work/listed-part-$position.wav")" = 200 ] ||
+    fail "the receiver could not download part $position"
+  cmp -s "$work/listed-part-$position.wav" "$work/recorded-part-$position.wav" ||
+    fail "part $position from /recordings/{id}/audio is not the bytes the call's own route served"
+done
+[ "$(as_a_receiver "$originate_token" "/recordings")" = 403 ] ||
+  fail "a token without recordings:read was let into the recordings"
+api_call DELETE "/tokens/$(api_call GET /tokens | jq -r '.[] | select(.name == "Recording receiver") | .id')" >/dev/null
+
 # Nothing is left on the volume: every part was imported and its engine file removed.
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||

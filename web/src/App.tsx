@@ -25,6 +25,7 @@ import { OperatorJoin } from "./operator/OperatorJoin";
 import { OperatorSetup } from "./operator/OperatorSetup";
 import { AiProviders } from "./pages/AiProviders";
 import { Calls } from "./pages/Calls";
+import { Recordings } from "./pages/Recordings";
 import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
 import { Join } from "./pages/Join";
@@ -401,8 +402,10 @@ function Shell({
 
   let page: ReactNode;
   if (path.startsWith("/you") && account) page = <You me={me} account={account} />;
-  else if (role === "member") page = path.startsWith("/calls") ? <Calls member /> : <MemberVoicemail />;
+  else if (role === "member")
+    page = path.startsWith("/calls") ? <Calls member /> : path.startsWith("/recordings") ? <Recordings /> : <MemberVoicemail />;
   else if (path.startsWith("/calls")) page = <Calls />;
+  else if (path.startsWith("/recordings")) page = <Recordings />;
   else if (path.startsWith("/flows")) page = <Flows />;
   else if (path.startsWith("/schedules")) page = <Schedules />;
   else if (path.startsWith("/overrides")) page = <Toggles />;

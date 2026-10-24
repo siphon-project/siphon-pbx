@@ -127,7 +127,7 @@ pub async fn recording(
     ))
 }
 
-/// One part's audio, as a WAV.
+/// One part's audio, served as the format it was stored in.
 ///
 /// [`ReachingCallContent`]: a recording is what the two parties said to each other, the same category as
 /// a voicemail message and a transcript, so an operator acting as the organisation is refused. How many
@@ -145,10 +145,13 @@ pub async fn recording_audio(
         call_recordings::audio(&state.database, &Viewer::for_user(&user), &id, position).await?;
     Ok((
         [
-            (axum::http::header::CONTENT_TYPE, "audio/wav"),
+            (
+                axum::http::header::CONTENT_TYPE,
+                audio.format.content_type(),
+            ),
             (axum::http::header::CACHE_CONTROL, "private, no-store"),
         ],
-        audio,
+        audio.bytes,
     )
         .into_response())
 }

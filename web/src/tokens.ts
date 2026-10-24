@@ -6,6 +6,7 @@ import type { ApiToken, ApiTokenScope } from "./api/types";
 export const TOKEN_SCOPES: { scope: ApiTokenScope; label: string }[] = [
   { scope: "flows:read", label: "Read call flows through MCP" },
   { scope: "calls:originate", label: "Place calls to a voice bot or an extension (POST /api/v1/calls)" },
+  { scope: "recordings:read", label: "List recordings and download their audio (GET /api/v1/recordings)" },
 ];
 
 /** What one of a token's scopes lets it do, in a few words for its row in the list. */
@@ -15,6 +16,8 @@ export function scopeSummary(scope: ApiTokenScope): string {
       return "reads flows";
     case "calls:originate":
       return "places calls";
+    case "recordings:read":
+      return "reads recordings";
   }
 }
 

@@ -20,6 +20,7 @@ pub mod placed_calls;
 pub mod prompts;
 pub mod provisioning;
 pub mod queues;
+pub mod recordings;
 pub mod schedules;
 pub mod second_factor;
 pub mod security;

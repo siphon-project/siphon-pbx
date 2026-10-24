@@ -33,6 +33,7 @@ import { toast, toastError } from "../components/Toasts";
 import { type Directory, extensionName, useDirectory } from "../directory";
 import type { Flow } from "../flow/model";
 import { ago, duration, offset } from "../format";
+import { navigate, useLocation } from "../router";
 import { useViewing, whyUnavailable } from "../view";
 
 /** How many calls a window lists at most; the API allows up to 500. */
@@ -43,11 +44,23 @@ export function Calls({ member = false }: { member?: boolean }) {
   const [hours, setHours] = useState(24);
   const [calls, setCalls] = useState<CallRecord[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  // Opened on one call (from a recording): `call_id` is its SIP Call-ID, `open` its own id, since a caller
+  // who redials can reuse a Call-ID. Read by Call-ID rather than from the window, which may not reach it.
+  const { query } = useLocation();
+  const linkedCall = query.get("call_id");
+  const linkedOpen = query.get("open");
 
   useEffect(() => {
     setCalls(null);
+    if (linkedCall) {
+      api.calls.bySipCallId(linkedCall).then((found) => {
+        setCalls(found);
+        setSelected(found.find((call) => call.id === linkedOpen)?.id ?? found[0]?.id ?? null);
+      }, toastError);
+      return;
+    }
     api.calls.list(hours, LIMIT).then(setCalls, toastError);
-  }, [hours]);
+  }, [hours, linkedCall, linkedOpen]);
 
   const open = calls?.find((call) => call.id === selected);
 
@@ -56,7 +69,16 @@ export function Calls({ member = false }: { member?: boolean }) {
       <Topbar
         title="Calls"
         note={calls ? `${calls.length} ${calls.length === 1 ? "call" : "calls"}` : undefined}
-        actions={<WindowPicker hours={hours} onChange={setHours} />}
+        actions={
+          <WindowPicker
+            hours={hours}
+            onChange={(chosen) => {
+              // A window is a list of calls again, not the one call a recording linked to.
+              if (linkedCall) navigate("/calls");
+              setHours(chosen);
+            }}
+          />
+        }
       />
       <div className="page">
         {calls === null ? (

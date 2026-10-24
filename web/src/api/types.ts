@@ -917,7 +917,7 @@ export interface TrunkRegistration {
 }
 
 /** What an API token may do. */
-export type ApiTokenScope = "flows:read" | "calls:originate";
+export type ApiTokenScope = "flows:read" | "calls:originate" | "recordings:read";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
@@ -1498,6 +1498,50 @@ export interface CallRecordingPart {
   duration_ms: number;
   /** How much storage this part takes, so an operator can see what recording costs them. */
   bytes: number;
+}
+
+/** How a recording's audio reached the PBX: a flow's Record step, or another PBX sending it (SIPREC). */
+export type RecordingSource = "own" | "siprec";
+
+/** How a recording's bytes are encoded. */
+export type RecordingFormat = "wav" | "ogg_opus";
+
+/** Which way a recorded call went: came in, went out through a carrier, or stayed inside the PBX. */
+export type CallDirection = "inbound" | "outbound" | "internal";
+
+/** The call a recording is of. */
+export interface RecordedCall {
+  /** The call's own id, the one `/calls/{id}/recording` takes. */
+  id: string;
+  sip_call_id: string;
+  caller_number: string;
+  caller_name: string;
+  called_number: string;
+  direction: CallDirection;
+  started_at: string;
+  ended_at: string;
+  duration_ms: number;
+}
+
+/** One recording across calls: one part of a call's recording, with its call. */
+export interface Recording {
+  id: string;
+  /** Which part of its call this is, counting from one. */
+  position: number;
+  source: RecordingSource;
+  format: RecordingFormat;
+  channels: number;
+  started_at: string;
+  duration_ms: number;
+  /** How much storage it takes. */
+  bytes: number;
+  call: RecordedCall;
+}
+
+/** A page of recordings, newest first, and the cursor for the next page (null on the last). */
+export interface RecordingPage {
+  recordings: Recording[];
+  next: string | null;
 }
 
 export interface VoicemailMessage {
