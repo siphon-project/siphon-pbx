@@ -30,6 +30,12 @@
 //! **A write may not shut out the address making it.** [`set`] refuses rules that would refuse the
 //! requester at the console. The way back for an operator locked out some other way (a new address, a
 //! provider change) is `siphon-pbx proxy reset`, which is [`remove_all`] followed by a load.
+//!
+//! **The proxy has one configuration.** The deployment's wildcard certificate
+//! ([`crate::wildcard_certificate`]) is rendered into the same file, so a load of either restates the other
+//! as stored, and both are written under the one lock (`lock`) and through the one load-then-commit
+//! (`load_then_commit`). A reset removes the rules and keeps the wildcard: it is not an access rule, and
+//! nothing about it can shut an operator out of the console (a base the console sits under is refused).
 
 use std::net::IpAddr;
 
@@ -38,11 +44,15 @@ use tokio_postgres::GenericClient;
 
 use crate::access_rules::{self, Decision, RuleAction};
 use crate::audit::{self, Actor};
-use crate::caddy::{self, CertificateStorage, ProxyDirectory, ProxyError, Written};
+use crate::caddy::{
+    self, CertificateIssuer, CertificateStorage, ProxyDirectory, ProxyError, Written,
+};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::hostnames::Hostname;
+use crate::seal::MasterKey;
 use crate::trunks::SourceNetwork;
+use crate::wildcard_certificate::{self, Wildcard};
 
 /// The most networks one list may hold. Every one of them is written into the proxy's configuration.
 pub const MAX_ENTRIES: usize = 500;
@@ -239,28 +249,130 @@ pub fn decide(rules: &AddressRules, address: IpAddr, at_console: bool) -> Decisi
 }
 
 /// Where this siphon-pbx's proxy is: the directory its configuration and admin socket are on, the host the
-/// console is served at, which the console-only list is rendered against, and where the proxy keeps its
-/// certificates, which every render restates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// console is served at, which the console-only list is rendered against, where the proxy keeps its
+/// certificates, which every render restates, which authority it issues from, which decides how the wildcard
+/// certificate's site is rendered, and the master key its DNS credentials are opened with.
+#[derive(Debug, Clone)]
 pub struct Proxy {
     pub directory: ProxyDirectory,
     pub console: Hostname,
     pub storage: CertificateStorage,
+    pub issuer: CertificateIssuer,
+    pub master_key: Option<std::sync::Arc<MasterKey>>,
 }
 
 impl Proxy {
-    /// Load the render of `rules` into the proxy and write it as the file it restarts on.
-    async fn apply(&self, rules: &AddressRules) -> std::result::Result<Written, ProxyError> {
-        caddy::apply(&self.directory, rules, &self.console, self.storage).await
+    /// The master key the wildcard certificate's credentials are sealed under, when one is configured.
+    pub fn master_key(&self) -> Option<&MasterKey> {
+        self.master_key.as_deref()
     }
 
-    /// Put the proxy back on `rules` after a write that did not commit. Logged, not returned: the caller
-    /// is already failing with the reason that mattered.
-    async fn restore(&self, rules: &AddressRules) {
-        if let Err(error) = self.apply(rules).await {
-            tracing::error!(%error, "the TLS proxy could not be put back on the stored address rules; run `siphon-pbx proxy apply` or reload the proxy from the console");
+    /// The render of `configuration` for this proxy.
+    pub fn render(&self, configuration: &ProxyConfiguration) -> String {
+        caddy::render(
+            &self.directory,
+            &configuration.rules,
+            configuration.wildcard.as_ref(),
+            &self.console,
+            self.storage,
+            self.issuer,
+        )
+    }
+
+    /// Load the render of `configuration` into the proxy and write it as the file it restarts on.
+    pub async fn apply(
+        &self,
+        configuration: &ProxyConfiguration,
+    ) -> std::result::Result<Written, ProxyError> {
+        caddy::apply(
+            &self.directory,
+            &configuration.rules,
+            configuration.wildcard.as_ref(),
+            &self.console,
+            self.storage,
+            self.issuer,
+        )
+        .await
+    }
+
+    /// Put the proxy back on `configuration` after a write that did not commit. Logged, not returned: the
+    /// caller is already failing with the reason that mattered.
+    async fn restore(&self, configuration: &ProxyConfiguration) {
+        if let Err(error) = self.apply(configuration).await {
+            tracing::error!(%error, "the TLS proxy could not be put back on the stored configuration; run `siphon-pbx proxy apply` or reload the proxy from the console");
         }
     }
+}
+
+/// Everything the deployment configures in its proxy: the address rules and the wildcard certificate. A load
+/// replaces the proxy's whole configuration, so every write renders both, the one it changes and the other
+/// as stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyConfiguration {
+    pub rules: AddressRules,
+    pub wildcard: Option<Wildcard>,
+}
+
+/// Take the proxy's configuration for writing, to the end of `transaction`: one lock for the address rules
+/// and the wildcard certificate, so two writes of either are loaded in the order they commit.
+pub(crate) async fn lock(transaction: &impl GenericClient) -> Result<()> {
+    transaction
+        .execute("LOCK TABLE proxy_address_rules IN EXCLUSIVE MODE", &[])
+        .await?;
+    Ok(())
+}
+
+/// The configuration as stored, the wildcard's credentials opened under `key`.
+pub(crate) async fn stored_configuration(
+    client: &impl GenericClient,
+    key: Option<&MasterKey>,
+) -> Result<ProxyConfiguration> {
+    Ok(ProxyConfiguration {
+        rules: stored(client).await?,
+        wildcard: wildcard_certificate::stored(client, key).await?,
+    })
+}
+
+/// The address rules as stored, for a write of the wildcard certificate that cannot read them with it.
+pub(crate) async fn stored_rules(client: &impl GenericClient) -> Result<AddressRules> {
+    stored(client).await
+}
+
+/// The deployment's whole proxy configuration, the wildcard's credentials opened under `key`.
+pub async fn configuration(
+    database: &Database,
+    key: Option<&MasterKey>,
+) -> Result<ProxyConfiguration> {
+    let connection = database.get().await?;
+    stored_configuration(&*connection, key).await
+}
+
+/// Load `after` into the proxy, then commit `transaction`, which has written it. Nothing loaded rolls the rows
+/// back; a load whose file could not be written, or a commit that fails after the proxy took it, puts the
+/// proxy back on `before`.
+pub(crate) async fn load_then_commit(
+    transaction: tokio_postgres::Transaction<'_>,
+    proxy: &Proxy,
+    before: &ProxyConfiguration,
+    after: &ProxyConfiguration,
+) -> Result<()> {
+    match proxy.apply(after).await {
+        Ok(_) => {}
+        // Caddy took the render, but the file it would restart on could not be written: put it back on the
+        // stored configuration, so a restart does not quietly undo or redo this.
+        Err(error @ (ProxyError::Write(_) | ProxyError::Directory(_))) => {
+            proxy.restore(before).await;
+            return Err(error.into());
+        }
+        // Nothing was loaded: dropping the transaction rolls the rows back.
+        Err(error) => return Err(error.into()),
+    }
+    if let Err(error) = transaction.commit().await {
+        tracing::error!(%error, "a change was loaded into the TLS proxy and could not be committed; putting the proxy back on the stored configuration");
+        proxy.restore(before).await;
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 /// The rate limit as stored.
@@ -351,6 +463,22 @@ pub async fn rules_for_rendering(database: &Database) -> Result<AddressRules> {
         other => other?,
     };
     Ok(rules)
+}
+
+/// The whole configuration to render the proxy's with before siphon-pbx has started: [`rules_for_rendering`],
+/// and the wildcard certificate opened under `key`, or none on a database whose migrations have not made its
+/// table yet. A wildcard that is stored and cannot be opened is an error, because a proxy started without it
+/// would serve no name under its base.
+pub async fn configuration_for_rendering(
+    database: &Database,
+    key: Option<&MasterKey>,
+) -> Result<ProxyConfiguration> {
+    let rules = rules_for_rendering(database).await?;
+    let connection = database.get().await?;
+    Ok(ProxyConfiguration {
+        rules,
+        wildcard: wildcard_certificate::stored_for_rendering(&*connection, key).await?,
+    })
 }
 
 /// Replace every row with `rules` in `transaction`, recording it against `by`.
@@ -445,28 +573,16 @@ async fn write(
     let transaction = connection.transaction().await?;
     // Two writes are loaded and committed one after the other, so the proxy ends on the one that committed
     // last.
-    transaction
-        .execute("LOCK TABLE proxy_address_rules IN EXCLUSIVE MODE", &[])
-        .await?;
-    let before = stored(&transaction).await?;
+    lock(&transaction).await?;
+    let before = stored_configuration(&transaction, proxy.master_key()).await?;
     replace(&transaction, by, &rules, action).await?;
-    match proxy.apply(&rules).await {
-        Ok(_) => {}
-        // Caddy took the render, but the file it would restart on could not be written: put it back on the
-        // stored rules, so a restart does not quietly undo or redo this.
-        Err(error @ (ProxyError::Write(_) | ProxyError::Directory(_))) => {
-            proxy.restore(&before).await;
-            return Err(error.into());
-        }
-        // Nothing was loaded: dropping the transaction rolls the rows back.
-        Err(error) => return Err(error.into()),
-    }
-    if let Err(error) = transaction.commit().await {
-        tracing::error!(%error, "the address rules were loaded into the TLS proxy and could not be committed; putting the proxy back on the stored rules");
-        proxy.restore(&before).await;
-        return Err(error.into());
-    }
-    Ok(rules)
+    // The wildcard certificate goes with every render: a load replaces the whole configuration.
+    let after = ProxyConfiguration {
+        rules,
+        wildcard: before.wildcard.clone(),
+    };
+    load_then_commit(transaction, proxy, &before, &after).await?;
+    Ok(after.rules)
 }
 
 /// Remove every rule, the rate limit with them, from the database alone, recorded against `by`: how many list
@@ -476,9 +592,7 @@ async fn write(
 pub async fn remove_all(database: &Database, by: Actor<'_>) -> Result<Removed> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    transaction
-        .execute("LOCK TABLE proxy_address_rules IN EXCLUSIVE MODE", &[])
-        .await?;
+    lock(&transaction).await?;
     let entries = transaction
         .execute("DELETE FROM proxy_address_rules", &[])
         .await?;
@@ -517,11 +631,12 @@ pub struct Removed {
     pub rate_limit: bool,
 }
 
-/// Load the render of the stored rules into the proxy and write it as the file it restarts on: what to do
-/// after the proxy restarted from a file that went missing, or to check it is running what is stored.
+/// Load the render of the stored configuration, the address rules and the wildcard certificate, into the
+/// proxy and write it as the file it restarts on: what to do after the proxy restarted from a file that went
+/// missing, or to check it is running what is stored.
 pub async fn reapply(database: &Database, proxy: &Proxy) -> Result<Written> {
-    let rules = rules(database).await?;
-    Ok(proxy.apply(&rules).await?)
+    let configuration = configuration(database, proxy.master_key()).await?;
+    Ok(proxy.apply(&configuration).await?)
 }
 
 /// The rules in one line, for the audit log.

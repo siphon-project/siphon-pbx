@@ -389,8 +389,61 @@ Caddy expands from its own environment.
 
 ### `SIPHON_PBX_CERTIFICATE_ISSUER`
 Which authority Caddy issues certificates from: `acme` (Let's Encrypt), `internal` (Caddy's own, for a
-network without one), or a whole issuer directive such as a staging ACME directory.
-- Default: `acme`. Layers: tls. Read by: caddy (the rendered Caddyfile). On change: caddy restarts.
+network without one), or a whole issuer directive such as a staging ACME directory. siphon-pbx and
+init-proxy read it too, for the wildcard certificate's site: `internal` renders that site with Caddy's own
+authority and no DNS provider; anything else renders the ACME issuer with the provider's DNS challenge.
+- Default: `acme`. Layers: tls. Read by: caddy (the rendered Caddyfile), siphon-pbx, init-proxy. On change:
+  init-proxy and caddy restart, and siphon-pbx restarts so its later renders agree.
+
+### The wildcard certificate (console, Security, Certificate)
+Not an environment variable: set by an operator in the console, stored in the database (credentials sealed
+under the master key, so init-proxy reads `SIPHON_PBX_MASTER_KEY_FILE` as siphon-pbx does), and loaded into
+the proxy as it is saved. With a base of `pbx.example.com`, every name one label under it
+(`office.pbx.example.com`, and a SIP domain such as `sip.pbx.example.com`) is served one `*.pbx.example.com`
+certificate obtained by a DNS-01 challenge, and none of them gets a certificate of its own, so none appears
+in the certificate transparency logs. `pbx.example.com` itself, and any name two labels under it, is issued
+on demand as before.
+
+DNS records: point `*.pbx.example.com` at the machine (A/AAAA, or a CNAME to the console's name). Point
+`pbx.example.com` there too only if something is served at it. The base may not be the parent of the
+console's own name (with the console at `admin.pbx.example.com`, `pbx.example.com` is refused): until the
+wildcard is issued, a name under the base is not served at all.
+
+Route 53: an IAM user's access key id and secret access key, a region, and optionally the hosted zone id.
+The machine's own role is not used. The user needs, for the base's hosted zone:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["route53:ListResourceRecordSets", "route53:ChangeResourceRecordSets"],
+      "Resource": "arn:aws:route53:::hostedzone/<hosted zone id>"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "route53:GetChange",
+      "Resource": "arn:aws:route53:::change/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["route53:ListHostedZonesByName", "route53:ListHostedZones"],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+The last statement is only needed when no hosted zone id is given.
+
+Cloudflare: a scoped API token (not the global API key) with `Zone.Zone:Read` and `Zone.DNS:Edit` on the
+base's zone. The older two-token form (an API token with `Zone.DNS:Edit` and a zone token with
+`Zone.Zone:Read`) is accepted, but the plugin marks it deprecated.
+
+Issuance happens in the proxy, which does not report it to siphon-pbx: check Caddy's log for the name. With
+`SIPHON_PBX_CERTIFICATE_ISSUER=internal` the wildcard is issued by Caddy's own authority and the provider is
+not used. Real issuance through Route 53 or Cloudflare has only been proven on a live deployment.
 
 ### `SIPHON_PBX_CADDY_STORAGE_DSN`
 A Postgres connection string Caddy keeps its certificates, keys, ACME account and issuance locks in,

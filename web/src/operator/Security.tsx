@@ -1,9 +1,9 @@
 // The deployment's own security settings, at the console. One card per setting: the country and network
-// rules, and the address rules the TLS proxy enforces, with the wildcard certificate to join them.
+// rules, the address rules the TLS proxy enforces, and the wildcard certificate it serves.
 
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../api/client";
-import type { AddressStatus, GeoStatus } from "../api/types";
+import { ApiError, api } from "../api/client";
+import type { AddressStatus, CertificateStatus, DnsProviderKind, GeoStatus } from "../api/types";
 import {
   ADDRESS_SCOPE_NOTICE,
   addressesWouldRefuseYou,
@@ -17,6 +17,15 @@ import {
   writtenNetworks,
   type RateLimitDraft,
 } from "../addresses";
+import {
+  certificateDraftOf,
+  certificateProblem,
+  describeCertificate,
+  dnsRecordsNotice,
+  providerNotice,
+  writtenOf,
+  type CertificateDraft,
+} from "../certificate";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -44,6 +53,7 @@ export function SecurityPage() {
       <div className="page stack" style={{ maxWidth: 760 }}>
         <GeoCard />
         <AddressesCard />
+        <CertificateCard />
       </div>
     </>
   );
@@ -510,4 +520,229 @@ function AddressesCard() {
       ) : null}
     </div>
   );
+}
+
+function CertificateCard() {
+  const [status, setStatus] = useState<CertificateStatus | null>(null);
+  const [draft, setDraft] = useState<CertificateDraft | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
+
+  const show = useCallback((loaded: CertificateStatus) => {
+    setStatus(loaded);
+    setDraft(certificateDraftOf(loaded.wildcard));
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      show(await api.operator.security.certificate());
+    } catch (failure) {
+      toastError(failure);
+    }
+  }, [show]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (!status || !draft) {
+    return (
+      <div className="card panel">
+        <div className="loading">Loading…</div>
+      </div>
+    );
+  }
+
+  const stored = status.wildcard;
+  const problem = certificateProblem(draft, stored, status.console_host);
+  const sameProvider = stored?.provider === draft.provider;
+  const keepHint = (what: string) => (sameProvider ? `Leave empty to keep the stored ${what}.` : undefined);
+  const set = (change: Partial<CertificateDraft>) => setDraft({ ...draft, ...change });
+
+  const failed = (failure: unknown) => {
+    if ((proxyFailure(failure) || isInvalid(failure)) && failure instanceof Error) setError(failure.message);
+    else toastError(failure);
+  };
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      show(await api.operator.security.setCertificate(writtenOf(draft)));
+      toast("Wildcard certificate saved and loaded into the proxy");
+    } catch (failure) {
+      failed(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clear = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.operator.security.clearCertificate();
+      toast("Wildcard certificate removed");
+      await load();
+    } catch (failure) {
+      failed(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card panel stack">
+      <div className="panel-head">
+        <h2>Certificate</h2>
+      </div>
+      <p className="muted" style={{ margin: 0 }}>
+        One wildcard certificate for every organisation&apos;s hostname under a base you own, obtained through your
+        DNS provider, so their names never appear in the public certificate transparency logs.
+      </p>
+      {!status.configured ? (
+        <div className="notice">
+          <Icon name="shield" />
+          <span>
+            A wildcard certificate is unavailable: this server has no TLS proxy to load it into (SIPHON_PBX_PROXY_DIR,
+            set by the TLS layer).
+          </span>
+        </div>
+      ) : (
+        <>
+          <div className="notice">
+            <Icon name="shield" />
+            <span>{describeCertificate(status)}</span>
+          </div>
+          {stored ? (
+            <div className="notice">
+              <Icon name="lock" />
+              <span>{status.issuance}</span>
+            </div>
+          ) : null}
+          <Field label="Base" hint={dnsRecordsNotice(draft.base)}>
+            <input
+              className="input mono"
+              value={draft.base}
+              onChange={(event) => set({ base: event.target.value })}
+              placeholder="pbx.example.com"
+              spellCheck={false}
+            />
+          </Field>
+          <Field label="DNS provider" hint={providerNotice(draft.provider)}>
+            <select
+              className="input"
+              value={draft.provider}
+              onChange={(event) => set({ provider: event.target.value as DnsProviderKind })}
+            >
+              <option value="cloudflare">Cloudflare</option>
+              <option value="route53">Amazon Route 53</option>
+            </select>
+          </Field>
+          {draft.provider === "route53" ? (
+            <>
+              <Field label="Region">
+                <input
+                  className="input mono"
+                  value={draft.region}
+                  onChange={(event) => set({ region: event.target.value })}
+                  placeholder="us-east-1"
+                  spellCheck={false}
+                />
+              </Field>
+              <Field label="Access key id">
+                <input
+                  className="input mono"
+                  value={draft.accessKeyId}
+                  onChange={(event) => set({ accessKeyId: event.target.value })}
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+              </Field>
+              <Field label="Secret access key" hint={stored?.provider === "route53" && stored.access_key_id === draft.accessKeyId.trim() ? keepHint("secret access key") : undefined}>
+                <input
+                  className="input mono"
+                  type="password"
+                  value={draft.secretAccessKey}
+                  onChange={(event) => set({ secretAccessKey: event.target.value })}
+                  autoComplete="new-password"
+                />
+              </Field>
+              <Field label="Hosted zone id" hint="Optional. Spares the proxy looking the zone up by name.">
+                <input
+                  className="input mono"
+                  value={draft.hostedZoneId}
+                  onChange={(event) => set({ hostedZoneId: event.target.value })}
+                  spellCheck={false}
+                />
+              </Field>
+            </>
+          ) : (
+            <>
+              <Field label="API token" hint={keepHint("token")}>
+                <input
+                  className="input mono"
+                  type="password"
+                  value={draft.apiToken}
+                  onChange={(event) => set({ apiToken: event.target.value })}
+                  autoComplete="new-password"
+                />
+              </Field>
+              <Field label="Zone token" hint={stored?.zone_token_stored && sameProvider ? "Optional. Leave empty to keep the stored one." : "Optional."}>
+                <input
+                  className="input mono"
+                  type="password"
+                  value={draft.zoneToken}
+                  onChange={(event) => set({ zoneToken: event.target.value })}
+                  autoComplete="new-password"
+                />
+              </Field>
+              {stored?.zone_token_stored && sameProvider ? (
+                <SwitchRow
+                  label="Remove the stored zone token"
+                  hint="The API token alone then reads and edits the zone."
+                  on={draft.removeZoneToken}
+                  onChange={(removeZoneToken) => set({ removeZoneToken })}
+                />
+              ) : null}
+            </>
+          )}
+          {error ? (
+            <div className="notice crit">
+              <Icon name="warning" />
+              <span>{error}</span>
+            </div>
+          ) : null}
+        </>
+      )}
+      {status.configured ? (
+        <div className="panel-foot" style={{ alignItems: "center" }}>
+          <span className="faint" style={{ marginRight: "auto", fontSize: 12.5 }}>
+            {problem ?? ""}
+          </span>
+          <button className="btn" type="button" disabled={busy || !stored} onClick={() => setConfirming(true)}>
+            Remove
+          </button>
+          <button className="btn primary" type="button" disabled={busy || problem !== null} onClick={() => void save()}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      ) : null}
+      {confirming ? (
+        <Confirm
+          title="Remove the wildcard certificate?"
+          message="Every name under the base gets a certificate of its own again on its next visit, and each appears in the public certificate transparency logs."
+          confirm="Remove"
+          onConfirm={() => void clear()}
+          onClose={() => setConfirming(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** A 422 from the server: a base or a credential that is not one, said without repeating the credential. */
+function isInvalid(failure: unknown): boolean {
+  return failure instanceof ApiError && failure.status === 422;
 }

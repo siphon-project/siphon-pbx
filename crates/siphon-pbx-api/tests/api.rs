@@ -284,6 +284,8 @@ impl App {
                 directory: caddy.directory.clone(),
                 console: self.state.public_address.host().clone(),
                 storage: siphon_pbx_core::caddy::CertificateStorage::FileSystem,
+                issuer: siphon_pbx_core::caddy::CertificateIssuer::Acme,
+                master_key: self.state.master_key.clone(),
             })),
             ..self.state.clone()
         };
@@ -23056,6 +23058,8 @@ struct StandInCaddy {
     directory: siphon_pbx_core::caddy::ProxyDirectory,
     status: Arc<std::sync::atomic::AtomicU16>,
     loads: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Refuse by quoting the whole load back, the way a DNS provider plugin quotes a credential it refuses.
+    echo: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StandInCaddy {
@@ -23070,7 +23074,8 @@ impl StandInCaddy {
             tokio::net::UnixListener::bind(directory.admin_socket()).expect("bind the socket");
         let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
         let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (answering, keeping) = (status.clone(), loads.clone());
+        let echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (answering, keeping, echoing) = (status.clone(), loads.clone(), echo.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut bytes = Vec::new();
@@ -23101,6 +23106,18 @@ impl StandInCaddy {
                 let status = answering.load(std::sync::atomic::Ordering::SeqCst);
                 let reply = if status == 200 {
                     String::new()
+                } else if echoing.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Quoting the lines that carry a credential, as a DNS provider plugin quotes the token
+                    // it refuses.
+                    let quoted: Vec<&str> = body
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| {
+                            line.starts_with("api_token ") || line.starts_with("secret_access_key ")
+                        })
+                        .collect();
+                    json!({ "error": format!("loading new config: refused: {}", quoted.join("; ")) })
+                        .to_string()
                 } else {
                     r#"{"error":"loading new config: refused by the stand-in"}"#.to_owned()
                 };
@@ -23115,7 +23132,12 @@ impl StandInCaddy {
             directory,
             status,
             loads,
+            echo,
         }
+    }
+
+    fn echo_refusals(&self) {
+        self.echo.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn answer(&self, status: u16) {
@@ -24267,5 +24289,237 @@ async fn an_organisations_dialling_plan_at_the_operator_address_is_the_operators
             .await;
         assert_eq!(written.body, sibling.body, "{missing}");
     }
+    test.finish().await.expect("cleanup");
+}
+
+// ── the deployment's wildcard certificate, which the TLS proxy obtains through a DNS provider ──────────────
+
+const CERTIFICATE: &str = "/api/v1/operator/security/certificate";
+
+/// Visibly fake credentials of each provider's form.
+const FAKE_CLOUDFLARE_TOKEN: &str = "cfut_FAKEtokenFORtestsONLYnotREAL0123456789";
+const FAKE_SECRET_ACCESS_KEY: &str = "FAKEsecretFORtestsONLYnotREAL0000000000+/";
+
+fn cloudflare_wildcard(base: &str) -> Value {
+    json!({ "base": base, "provider": "cloudflare", "api_token": FAKE_CLOUDFLARE_TOKEN })
+}
+
+#[tokio::test]
+async fn the_wildcard_certificate_is_loaded_into_the_proxy_and_its_credential_never_comes_back() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("wildcard");
+    let mut console = operator.with_a_proxy(&caddy);
+    let from = "192.0.2.10";
+
+    let before = get_from(&mut console, CERTIFICATE, from).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body["wildcard"], Value::Null);
+    assert_eq!(before.body["issuer"], "acme");
+
+    let saved = json_from(
+        &mut console,
+        "PUT",
+        CERTIFICATE,
+        cloudflare_wildcard("wild.test"),
+        from,
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["wildcard"]["site"], "*.wild.test");
+    assert_eq!(saved.body["wildcard"]["secret_stored"], true);
+    // The proxy was given the wildcard's site, credential and all, and the file it restarts on says the same.
+    let loads = caddy.loads();
+    assert_eq!(loads.len(), 1);
+    assert!(loads[0].contains("\n*.wild.test {\n"), "{}", loads[0]);
+    assert!(loads[0].contains(&format!("api_token {FAKE_CLOUDFLARE_TOKEN}")));
+    // Never sent back, in the answer to the write or to a read.
+    let read = get_from(&mut console, CERTIFICATE, from).await;
+    for body in [&saved.body, &read.body] {
+        assert!(!body.to_string().contains(FAKE_CLOUDFLARE_TOKEN), "{body}");
+    }
+    // The positive control: the read is the stored setting.
+    assert_eq!(read.body["wildcard"]["base"], "wild.test");
+
+    // An address-rule write restates the wildcard, since a load replaces the whole configuration.
+    let ruled = json_from(
+        &mut console,
+        "PUT",
+        ADDRESSES,
+        address_rules(&[], &["203.0.113.0/24"], &[]),
+        from,
+    )
+    .await;
+    assert_eq!(ruled.status, StatusCode::OK, "{}", ruled.body);
+    let last = caddy.loads().last().cloned().expect("a load");
+    assert!(last.contains("\n*.wild.test {\n"), "{last}");
+    assert!(
+        last.contains("@address_denied remote_ip 203.0.113.0/24"),
+        "{last}"
+    );
+
+    // A write with no token keeps the stored one.
+    let kept = json_from(
+        &mut console,
+        "PUT",
+        CERTIFICATE,
+        json!({ "base": "wild.test", "provider": "cloudflare" }),
+        from,
+    )
+    .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert!(
+        caddy
+            .loads()
+            .last()
+            .is_some_and(|load| load.contains(&format!("api_token {FAKE_CLOUDFLARE_TOKEN}")))
+    );
+
+    // Removed, the proxy is given the render without it.
+    let removed = delete_from(&mut console, CERTIFICATE, from).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    let last = caddy.loads().last().cloned().expect("a load");
+    assert!(!last.contains("wild.test"), "{last}");
+    assert!(!last.contains(FAKE_CLOUDFLARE_TOKEN), "{last}");
+    let again = delete_from(&mut console, CERTIFICATE, from).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_proxy_refusal_that_quotes_a_credential_is_answered_without_it_and_keeps_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("wildcard-refused");
+    let mut console = operator.with_a_proxy(&caddy);
+    caddy.echo_refusals();
+    caddy.answer(400);
+    for (written, secret) in [
+        (cloudflare_wildcard("wild.test"), FAKE_CLOUDFLARE_TOKEN),
+        (
+            json!({
+                "base": "wild.test", "provider": "route53", "region": "eu-central-1",
+                "access_key_id": "AKIAFAKEFORTESTS0000", "secret_access_key": FAKE_SECRET_ACCESS_KEY,
+            }),
+            FAKE_SECRET_ACCESS_KEY,
+        ),
+    ] {
+        let refused = json_from(&mut console, "PUT", CERTIFICATE, written, "192.0.2.10").await;
+        assert_eq!(refused.status, StatusCode::BAD_GATEWAY, "{}", refused.body);
+        assert_eq!(refused.body["error"]["code"], "proxy_refused");
+        let message = refused.body["error"]["message"]
+            .as_str()
+            .expect("a message");
+        assert!(!message.contains(secret), "{message}");
+        // The positive control: the stand-in did quote the load, and the credential was in it.
+        assert!(
+            message.contains(&format!(
+                "refused: {} {}",
+                if secret == FAKE_CLOUDFLARE_TOKEN {
+                    "api_token"
+                } else {
+                    "secret_access_key"
+                },
+                siphon_pbx_core::caddy::REDACTED
+            )),
+            "{message}"
+        );
+        assert!(
+            caddy
+                .loads()
+                .last()
+                .is_some_and(|load| load.contains(secret))
+        );
+    }
+    let state = get_from(&mut console, CERTIFICATE, "192.0.2.10").await;
+    assert_eq!(state.body["wildcard"], Value::Null, "{}", state.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_malformed_credential_is_refused_without_being_repeated_before_the_proxy_is_touched() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("wildcard-malformed");
+    let mut console = operator.with_a_proxy(&caddy);
+    let malformed = "FAKE-but-malformed {token}";
+    let refused = json_from(
+        &mut console,
+        "PUT",
+        CERTIFICATE,
+        json!({ "base": "wild.test", "provider": "cloudflare", "api_token": malformed }),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(!refused.body.to_string().contains("FAKE-but-malformed"));
+    assert!(caddy.loads().is_empty());
+    // The positive control: the same write with a token of the form is taken and loaded. Its base sits under
+    // the console, pbx.test, which is allowed: only a base the console sits one label under is refused.
+    let taken = json_from(
+        &mut console,
+        "PUT",
+        CERTIFICATE,
+        cloudflare_wildcard("tenants.pbx.test"),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    assert_eq!(caddy.loads().len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_name_the_wildcard_covers_gets_no_certificate_of_its_own_and_a_name_outside_it_still_does()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, _office) = onboard(&test).await;
+    let caddy = StandInCaddy::start("wildcard-gate");
+    let mut console = operator.with_a_proxy(&caddy);
+    let organisation = tenant_of(&test, "office.test").await;
+    let added = console
+        .json(
+            "POST",
+            &format!(
+                "/api/v1/operator/organisations/{}/hostnames",
+                organisation.as_str()
+            ),
+            json!({ "hostname": "team.wild.test" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    // Before the wildcard: the organisation's name under the base is issued on demand, as any hostname is.
+    assert_eq!(
+        certificate_allowed(&console, "?domain=team.wild.test").await,
+        StatusCode::OK
+    );
+    let saved = json_from(
+        &mut console,
+        "PUT",
+        CERTIFICATE,
+        cloudflare_wildcard("wild.test"),
+        "192.0.2.10",
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    // Under the base: never a certificate of its own, so never in the transparency logs.
+    assert_eq!(
+        certificate_allowed(&console, "?domain=team.wild.test").await,
+        StatusCode::NOT_FOUND
+    );
+    // Outside it, exactly as before: the organisation's other hostname, and the console.
+    assert_eq!(
+        certificate_allowed(&console, "?domain=office.test").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        certificate_allowed(&console, "?domain=pbx.test").await,
+        StatusCode::OK
+    );
     test.finish().await.expect("cleanup");
 }

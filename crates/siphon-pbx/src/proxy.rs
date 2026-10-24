@@ -1,6 +1,6 @@
 //! `siphon-pbx init-proxy`, `siphon-pbx proxy apply` and `siphon-pbx proxy reset`: the TLS proxy's
-//! configuration, rendered by siphon-pbx-core's `caddy` module from the deployment's address rules, written
-//! onto the proxy volume and loaded into the running Caddy.
+//! configuration, rendered by siphon-pbx-core's `caddy` module from the deployment's address rules and its
+//! wildcard certificate, written onto the proxy volume and loaded into the running Caddy.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -9,7 +9,7 @@ use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::caddy::{self, ProxyDirectory, ProxyError, Written};
 use siphon_pbx_core::config::Config;
 use siphon_pbx_core::db::Database;
-use siphon_pbx_core::proxy_rules::{self, AddressRules, Proxy};
+use siphon_pbx_core::proxy_rules::{self, Proxy, ProxyConfiguration};
 
 use crate::one_shot;
 
@@ -17,8 +17,8 @@ use crate::one_shot;
 /// healthy, so this covers a slow first connection, not a missing database.
 const DATABASE_ATTEMPTS: u32 = 30;
 
-/// The proxy for `directory`, with the console and the certificate storage where the server's configuration
-/// puts them.
+/// The proxy for `directory`, with the console, the certificate storage, the issuer and the master key where
+/// the server's configuration puts them.
 fn proxy_at(directory: &Path, config: &Config) -> Result<Proxy, String> {
     let directory = ProxyDirectory::new(directory).map_err(|error| error.to_string())?;
     let console = config
@@ -26,17 +26,27 @@ fn proxy_at(directory: &Path, config: &Config) -> Result<Proxy, String> {
         .map_err(|error| error.to_string())?
         .host()
         .clone();
+    let master_key = config
+        .master_key()
+        .map_err(|error| format!("cannot read the master key: {error}"))?
+        .map(std::sync::Arc::new);
     Ok(Proxy {
         directory,
         console,
         storage: config.caddy_storage,
+        issuer: config.certificate_issuer,
+        master_key,
     })
 }
 
-/// The address rules a proxy starting now must enforce, read before siphon-pbx has started: none on a
-/// database whose migrations have not made the table yet, and an error for anything else, which keeps the
-/// proxy from starting at all rather than starting without rules that exist.
-async fn rules_to_start_on(config: &Config) -> Result<AddressRules, String> {
+/// The configuration a proxy starting now must run, read before siphon-pbx has started: no rules and no
+/// wildcard on a database whose migrations have not made their tables yet, and an error for anything else,
+/// which keeps the proxy from starting at all rather than starting without rules that exist, or without the
+/// wildcard every name under its base is served by.
+async fn configuration_to_start_on(
+    config: &Config,
+    proxy: &Proxy,
+) -> Result<ProxyConfiguration, String> {
     let database = Database::new(&config.database).map_err(|error| error.to_string())?;
     database
         .wait_until_reachable(DATABASE_ATTEMPTS)
@@ -47,11 +57,12 @@ async fn rules_to_start_on(config: &Config) -> Result<AddressRules, String> {
                  started without them: {error}"
             )
         })?;
-    proxy_rules::rules_for_rendering(&database)
+    proxy_rules::configuration_for_rendering(&database, proxy.master_key())
         .await
         .map_err(|error| {
             format!(
-                "cannot read the deployment's address rules, so the proxy is not started without them: {error}"
+                "cannot read the deployment's address rules and wildcard certificate, so the proxy is not \
+                 started without them: {error}"
             )
         })
 }
@@ -66,7 +77,7 @@ pub async fn init(directory: &Path) -> Result<Written, String> {
     let checked = ProxyDirectory::new(directory).map_err(|error| error.to_string())?;
     let config = one_shot::config()?;
     let proxy = proxy_at(directory, &config)?;
-    let rules = rules_to_start_on(&config).await?;
+    let configuration = configuration_to_start_on(&config, &proxy).await?;
     let path = checked.path();
     std::fs::create_dir_all(path)
         .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
@@ -79,11 +90,7 @@ pub async fn init(directory: &Path) -> Result<Written, String> {
     })?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(caddy::DIRECTORY_MODE))
         .map_err(|error| format!("cannot set the mode of {}: {error}", path.display()))?;
-    caddy::write(
-        &proxy.directory,
-        &caddy::render(&proxy.directory, &rules, &proxy.console, proxy.storage),
-    )
-    .map_err(|error| error.to_string())
+    caddy::write(&proxy.directory, &proxy.render(&configuration)).map_err(|error| error.to_string())
 }
 
 /// [`init`], said in a line.
@@ -157,6 +164,9 @@ pub fn parse_reset(arguments: &[String]) -> Result<String, String> {
 ///
 /// The rules are removed from the database first and whatever the proxy does, since that is what the next
 /// start renders. A proxy that cannot be reached still gets the file written, so it starts without them.
+///
+/// The wildcard certificate stays, and is rendered as stored: it is not an access rule, and it cannot shut an
+/// operator out of the console, since a base the console sits under is refused when it is set.
 pub async fn run_reset(operator: &str) -> Result<Vec<String>, String> {
     let config = one_shot::config()?;
     let directory = config.proxy_dir.clone().ok_or_else(|| {
@@ -172,15 +182,18 @@ pub async fn run_reset(operator: &str) -> Result<Vec<String>, String> {
         .map_err(|error| format!("the address rules were not removed: {error}"))?;
     let cleared = reset_line(removed);
     let file = proxy.directory.config_file().display().to_string();
-    let none = AddressRules::default();
-    match caddy::apply(&proxy.directory, &none, &proxy.console, proxy.storage).await {
+    let configuration = proxy_rules::configuration(&database, proxy.master_key())
+        .await
+        .map_err(|error| {
+            format!(
+                "{cleared}; but the wildcard certificate could not be read to render with them, so nothing \
+                 was loaded: {error}"
+            )
+        })?;
+    match proxy.apply(&configuration).await {
         Ok(written) => Ok(vec![cleared, loaded(&file, written)]),
         Err(ProxyError::Unreachable(reason)) => {
-            caddy::write(
-                &proxy.directory,
-                &caddy::render(&proxy.directory, &none, &proxy.console, proxy.storage),
-            )
-            .map_err(|error| {
+            caddy::write(&proxy.directory, &proxy.render(&configuration)).map_err(|error| {
                 format!("{cleared}; Caddy could not be reached ({reason}) and {file} could not be written: {error}")
             })?;
             Ok(vec![

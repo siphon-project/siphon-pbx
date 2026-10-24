@@ -1977,6 +1977,30 @@ organisation from shutting out another.
   `proxy reset` removes it too. Caddy keeps a zone's counts across loads by its name, so changing the limit
   does not forget what each address sent; clearing it stops counting at once. Counts are per Caddy, so with
   several nodes each node's proxy counts its own.
+- **The wildcard certificate** (`wildcard_certificate`, migration 0080, a one-row table) is rendered as a
+  site of its own, `*.<base>`, beside the on-demand `https://` site, with the same handling (`caddy::site_body`
+  renders both: refusals, rate limit, `reverse_proxy`). Caddy gives the explicit `*.<base>` policy precedence
+  over the on-demand catch-all, and at a handshake certmagic takes a cached exact certificate, then a cached
+  wildcard, before it would issue on demand, so a name one label under the base is served the wildcard and
+  never gets one of its own; caddy-l4's `tls` handler goes through the same automation, so SIP over TLS on
+  5061 does too. `certificates::allowed` also answers 404 for such a name, so even an ask the policy should
+  never make cannot put the name in a transparency log. Its `tls` restates the deployment's issuer: with ACME,
+  `issuer {$SIPHON_PBX_CERTIFICATE_ISSUER:acme} { dns <provider> {...} }`, so a staging directory carries
+  over; with `internal`, `issuer internal` and no credentials at all (which is how `tls.sh` proves the site
+  without a real zone). Hence siphon-pbx and init-proxy read `SIPHON_PBX_CERTIFICATE_ISSUER` too.
+  The credentials are sealed under the master key (bound to the table, column and row id), opened only to
+  render, and written into the proxy's `0640` file as literals rather than `{env.*}`: the setting is changed
+  in the console, and Caddy's environment cannot change without a restart. With a wildcard rendered under
+  ACME the global options gain `persist_config off`, so Caddy's autosave on its own volume is not a second
+  copy. Each value is checked to be one plain Caddyfile token of the provider's own form (Cloudflare's exactly
+  as the plugin checks it, because the plugin quotes a token it refuses into Caddy's log), and
+  `caddy::redact` takes the credentials out of any refusal before it is logged or answered. A write is the
+  same load-then-commit under the same lock as the address rules (`proxy_rules::lock` and
+  `load_then_commit`), and every write of either restates the other, since a load replaces the whole
+  configuration. `proxy reset` keeps it. Limits: a name with its own certificate already in Caddy's cache keeps
+  it until Caddy restarts; until the wildcard is issued, a name under the base is not served (the policy is not
+  on demand), which is why a base the console sits under is refused; `*.<base>` does not cover `<base>` or a
+  name two labels under it, which stay on demand. Real DNS-01 issuance is proven only on a live deployment.
 - What they are rendered into: siphon-pbx renders Caddy's whole configuration (`siphon_pbx_core::caddy`),
   `init-proxy` writes it onto the `proxy` volume before Caddy starts, and `siphon-pbx proxy apply` posts a
   render to Caddy's `/load` and writes it to that volume once Caddy has taken it. A render Caddy refuses

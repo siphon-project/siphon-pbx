@@ -20,8 +20,8 @@
 #
 # A render Caddy refuses is reported and leaves Caddy, and the file it would restart on, as they were.
 #
-# The render carries the deployment's address rules, set in the console's Security section and loaded into
-# Caddy as they are saved. An operator they shut out of the console clears them with
+# The render carries the deployment's address rules and its wildcard certificate, set in the console's
+# Security section and loaded into Caddy as they are saved. An operator they shut out of the console clears them with
 #
 #   docker compose exec siphon-pbx siphon-pbx proxy reset --as operator@example.com
 
@@ -64,6 +64,11 @@ services:
       # Which storage Caddy keeps its certificates in, and never how to reach it: `postgresql` when
       # SIPHON_PBX_CADDY_STORAGE_DSN is set, nothing when it is not. The connection string is Caddy's alone.
       SIPHON_PBX_CADDY_STORAGE: ${SIPHON_PBX_CADDY_STORAGE_DSN:+postgresql}
+      # The issuer Caddy reads, so the wildcard certificate's site restates it: with `internal` the wildcard
+      # comes from Caddy's own authority, with anything else from the ACME one through the DNS provider.
+      SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}
+      # The wildcard certificate's DNS credentials are sealed under the master key, and opened to render.
+      SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
     volumes:
       - proxy:/proxy
       - secrets:/secrets:ro
@@ -125,8 +130,9 @@ services:
       # Where the proxy's render and admin socket are, so the console's address rules are loaded into it as
       # they are saved, and `siphon-pbx proxy reset` knows which proxy to reset.
       SIPHON_PBX_PROXY_DIR: /proxy
-      # Which storage every render it loads names; see init-proxy above.
+      # Which storage and which issuer every render it loads names; see init-proxy above.
       SIPHON_PBX_CADDY_STORAGE: ${SIPHON_PBX_CADDY_STORAGE_DSN:+postgresql}
+      SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}
     # The proxy volume and its group, so siphon-pbx can write the render and load it through Caddy's admin
     # socket.
     group_add: ["10001"]

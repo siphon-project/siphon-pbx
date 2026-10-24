@@ -2158,3 +2158,43 @@ export interface AddressStatus {
   your_address: string;
   rate_limit_bounds: RateLimitBounds;
 }
+
+/** The DNS provider a wildcard certificate's challenge records are written through. */
+export type DnsProviderKind = "route53" | "cloudflare";
+
+/** The wildcard certificate as stored, with no credential: only whether each is stored. */
+export interface WildcardView {
+  base: string;
+  /** `*.<base>`, the site the proxy serves. */
+  site: string;
+  provider: DnsProviderKind;
+  region: string | null;
+  access_key_id: string | null;
+  hosted_zone_id: string | null;
+  secret_stored: boolean;
+  zone_token_stored: boolean;
+}
+
+/** `GET /operator/security/certificate`. `issuer` is the authority the proxy issues from: with `internal` the
+ *  DNS provider is not used. `issuance` says what can be known about issuance, which the proxy does not
+ *  report: never that the certificate was issued. */
+export interface CertificateStatus {
+  configured: boolean;
+  issuer: "acme" | "internal";
+  console_host: string;
+  wildcard: WildcardView | null;
+  issuance: string;
+}
+
+/** `PUT /operator/security/certificate`. A credential left out is kept where it still belongs; `zone_token`
+ *  null removes the stored one. Fields of the other provider must be left out. */
+export interface WrittenWildcard {
+  base: string;
+  provider: DnsProviderKind;
+  region?: string;
+  access_key_id?: string;
+  secret_access_key?: string;
+  hosted_zone_id?: string;
+  api_token?: string;
+  zone_token?: string | null;
+}

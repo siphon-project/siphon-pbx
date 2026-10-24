@@ -1094,6 +1094,9 @@ async fn serve(
                 directory,
                 console: public_address.host().clone(),
                 storage: config.caddy_storage,
+                issuer: config.certificate_issuer,
+                // The wildcard certificate's DNS credentials are opened with it for every render.
+                master_key: master_key.clone(),
             }))
         }
         None => {

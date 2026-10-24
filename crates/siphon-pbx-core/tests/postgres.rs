@@ -1721,14 +1721,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, and the token scope that reads recordings. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, and the operator's wildcard certificate. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
         ]
     );
     drop(connection);
@@ -3784,14 +3784,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
             ]
         );
     }
@@ -29472,6 +29472,10 @@ impl StandInCaddy {
                 directory,
                 console: Hostname::parse("pbx.example.com").expect("hostname"),
                 storage: siphon_pbx_core::caddy::CertificateStorage::FileSystem,
+                issuer: siphon_pbx_core::caddy::CertificateIssuer::Acme,
+                master_key: Some(std::sync::Arc::new(siphon_pbx_core::seal::MasterKey::new(
+                    [7; 32],
+                ))),
             },
             status,
             loads,
@@ -30108,5 +30112,232 @@ async fn a_version_published_claiming_an_emergency_number_before_the_rule_keeps_
         ),
         Ok(_) => panic!("a version claiming 112 was made live"),
     }
+    test.finish().await.expect("cleanup");
+}
+
+// ── the deployment's wildcard certificate, in the database and in the TLS proxy ──────────────────────────────
+
+/// A visibly fake Cloudflare API token of the plugin's form.
+const FAKE_CLOUDFLARE_TOKEN: &str = "cfut_FAKEtokenFORtestsONLYnotREAL0123456789";
+
+fn cloudflare_wildcard(base: &str) -> siphon_pbx_core::wildcard_certificate::WrittenWildcard {
+    siphon_pbx_core::wildcard_certificate::WrittenWildcard {
+        base: base.to_owned(),
+        provider: Some(siphon_pbx_core::wildcard_certificate::ProviderKind::Cloudflare),
+        api_token: Some(FAKE_CLOUDFLARE_TOKEN.to_owned()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn the_wildcard_is_stored_sealed_only_once_the_proxy_took_it_and_every_later_load_restates_it()
+ {
+    use siphon_pbx_core::{proxy_rules, wildcard_certificate};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("wildcard");
+
+    // Refused by the proxy: nothing is stored.
+    caddy.answer(400);
+    let refused = wildcard_certificate::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        &cloudflare_wildcard("tenants.example.com"),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Proxy(_))), "{refused:?}");
+    assert_eq!(
+        wildcard_certificate::view(database).await.expect("view"),
+        None
+    );
+    assert_eq!(caddy.file(), None);
+
+    // Taken: stored, and the proxy's file carries the site.
+    caddy.answer(200);
+    let view = wildcard_certificate::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        &cloudflare_wildcard("tenants.example.com"),
+    )
+    .await
+    .expect("set");
+    assert_eq!(view.site, "*.tenants.example.com");
+    let file = caddy.file().expect("the file");
+    assert!(file.contains("\n*.tenants.example.com {\n"), "{file}");
+    assert!(file.contains(FAKE_CLOUDFLARE_TOKEN), "{file}");
+
+    // At rest the token is sealed: the row holds no plaintext of it.
+    let sealed: Vec<u8> = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT secret FROM proxy_wildcard_certificate", &[])
+        .await
+        .expect("the row")
+        .get(0);
+    assert!(
+        !String::from_utf8_lossy(&sealed).contains(FAKE_CLOUDFLARE_TOKEN),
+        "the token is stored in the clear"
+    );
+    // And it opens again under the key, which is what the next render reads.
+    let stored = proxy_rules::configuration(database, caddy.proxy.master_key())
+        .await
+        .expect("configuration");
+    assert_eq!(
+        stored.wildcard.as_ref().map(|wildcard| wildcard.secrets()),
+        Some(vec![FAKE_CLOUDFLARE_TOKEN])
+    );
+
+    // An address-rule write loads the whole configuration, the wildcard included.
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        address_rules(&[], &["203.0.113.0/24"], &[]),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await
+    .expect("rules");
+    let last = caddy.loads().last().cloned().expect("a load");
+    assert!(last.contains("\n*.tenants.example.com {\n"), "{last}");
+    assert!(
+        last.contains("@address_denied remote_ip 203.0.113.0/24"),
+        "{last}"
+    );
+
+    // A reset removes the rules and keeps the wildcard: it is not an access rule.
+    proxy_rules::remove_all(database, Actor::Operator(&operator))
+        .await
+        .expect("reset");
+    let after_reset = proxy_rules::configuration(database, caddy.proxy.master_key())
+        .await
+        .expect("configuration");
+    assert!(after_reset.rules.is_empty());
+    assert_eq!(after_reset.wildcard, stored.wildcard);
+
+    // Removed through the proxy, the file has no wildcard and no token any more.
+    assert!(
+        wildcard_certificate::clear(database, Actor::Operator(&operator), &caddy.proxy)
+            .await
+            .expect("clear")
+    );
+    let file = caddy.file().expect("the file");
+    assert!(!file.contains("tenants.example.com"), "{file}");
+    assert!(!file.contains(FAKE_CLOUDFLARE_TOKEN), "{file}");
+    assert_eq!(
+        wildcard_certificate::view(database).await.expect("view"),
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_proxy_starting_renders_the_stored_wildcard_and_refuses_to_start_without_the_key_to_open_it()
+ {
+    use siphon_pbx_core::{proxy_rules, wildcard_certificate};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("wildcard-render");
+    // The positive control: nothing stored renders no wildcard, with or without a key.
+    for key in [caddy.proxy.master_key(), None] {
+        let none = proxy_rules::configuration_for_rendering(database, key)
+            .await
+            .expect("configuration");
+        assert_eq!(none.wildcard, None);
+    }
+    wildcard_certificate::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        &cloudflare_wildcard("tenants.example.com"),
+    )
+    .await
+    .expect("set");
+    let rendered = proxy_rules::configuration_for_rendering(database, caddy.proxy.master_key())
+        .await
+        .expect("configuration");
+    assert_eq!(
+        rendered.wildcard.map(|wildcard| wildcard.site()),
+        Some("*.tenants.example.com".to_owned())
+    );
+    // Stored and unopenable: an error, not a proxy started without the site every name under the base needs.
+    let without_key = proxy_rules::configuration_for_rendering(database, None).await;
+    assert!(without_key.is_err(), "{without_key:?}");
+    let other_key = siphon_pbx_core::seal::MasterKey::new([9; 32]);
+    let wrong_key = proxy_rules::configuration_for_rendering(database, Some(&other_key)).await;
+    assert!(
+        matches!(wrong_key, Err(Error::Corrupt { .. })),
+        "{wrong_key:?}"
+    );
+    // On a database whose migrations have not made the table, there is none to render.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute("DROP TABLE proxy_wildcard_certificate", &[])
+        .await
+        .expect("drop");
+    assert_eq!(
+        proxy_rules::configuration_for_rendering(database, None)
+            .await
+            .expect("configuration")
+            .wildcard,
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_wildcard_that_no_longer_opens_can_still_be_removed_and_the_address_rules_then_written() {
+    use siphon_pbx_core::{proxy_rules, wildcard_certificate};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let operator = first_operator(database).await;
+    let caddy = StandInCaddy::start("wildcard-rekeyed");
+    wildcard_certificate::set(
+        database,
+        Actor::Operator(&operator),
+        &caddy.proxy,
+        &cloudflare_wildcard("tenants.example.com"),
+    )
+    .await
+    .expect("set");
+    // The master key was replaced: the stored token no longer opens, so no address rule can be rendered with it.
+    let mut rekeyed = caddy.proxy.clone();
+    rekeyed.master_key = Some(std::sync::Arc::new(siphon_pbx_core::seal::MasterKey::new(
+        [9; 32],
+    )));
+    let blocked = proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &rekeyed,
+        address_rules(&[], &["203.0.113.0/24"], &[]),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await;
+    assert!(matches!(blocked, Err(Error::Corrupt { .. })), "{blocked:?}");
+    // Removing it is the way out.
+    assert!(
+        wildcard_certificate::clear(database, Actor::Operator(&operator), &rekeyed)
+            .await
+            .expect("clear")
+    );
+    assert_eq!(
+        wildcard_certificate::view(database).await.expect("view"),
+        None
+    );
+    proxy_rules::set(
+        database,
+        Actor::Operator(&operator),
+        &rekeyed,
+        address_rules(&[], &["203.0.113.0/24"], &[]),
+        "192.0.2.10".parse().unwrap(),
+    )
+    .await
+    .expect("the rules are written once the wildcard is gone");
     test.finish().await.expect("cleanup");
 }

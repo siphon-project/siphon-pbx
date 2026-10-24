@@ -552,6 +552,13 @@ pub fn router(state: AppState) -> Router {
             "/operator/security/addresses/apply",
             post(routes::security::reload_proxy),
         )
+        // The deployment's wildcard certificate, which the TLS proxy obtains through a DNS provider.
+        .route(
+            "/operator/security/certificate",
+            get(routes::security::certificate)
+                .put(routes::security::set_certificate)
+                .delete(routes::security::clear_certificate),
+        )
         .route("/operator/system", get(routes::system::operator_system))
         // The System view. Mounted per component rather than as one endpoint, so a siphon-sip that is
         // struggling shows as one panel saying so instead of delaying the whole page.

@@ -239,7 +239,7 @@ impl From<Error> for ApiError {
                         (StatusCode::INTERNAL_SERVER_ERROR, "proxy_not_written")
                     }
                 };
-                tracing::error!(%error, "a change to the TLS proxy's address rules was not kept");
+                tracing::error!(%error, "a change to the TLS proxy's configuration was not kept");
                 Self::new(status, code, error.to_string())
             }
             // How this siphon-pbx is set up, not who is asking.

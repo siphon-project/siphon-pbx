@@ -725,6 +725,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 79,
         sql: include_str!("../migrations/0079_recordings_read_scope.sql"),
     },
+    // Expanding: a new table of the deployment's wildcard certificate for the TLS proxy, which an older
+    // release neither reads nor writes, so it renders no wildcard site. It carries 79 from the contracting
+    // migration 79.
+    Migration {
+        version: 80,
+        name: "proxy wildcard certificate",
+        compatible_from: 79,
+        sql: include_str!("../migrations/0080_proxy_wildcard_certificate.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

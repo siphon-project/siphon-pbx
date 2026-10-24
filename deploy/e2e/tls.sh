@@ -23,6 +23,11 @@
 #   the deployment's rate limit: one below the floor is refused; past the limit one address is answered 429
 #     with Retry-After on every site while another is served in the same window and its SIP over TLS is not
 #     limited; init-proxy renders it; clearing it serves the refused address again; `proxy reset` clears it
+#   the wildcard certificate, issued by Caddy's own authority in place of DNS-01: a malformed token is refused
+#     without being repeated; set, an organisation's name under the base and a SIP name under it on 5061 are
+#     served `*.<base>` and none gets a certificate of its own, while names outside it keep or get their own;
+#     its ACME form adapts and provisions in the pinned Caddy for Cloudflare and Route 53; `proxy reset` keeps
+#     it; removed, the proxy is on the default render again
 #
 # TEAMS=1 runs all of it with docker-compose.teams.yml on top, with a throwaway SBC certificate, and then
 # asserts that the Teams listener presents that certificate to a client naming the SBC, a derived trunk,
@@ -857,6 +862,122 @@ else
   docker rm --force "$stranger" >/dev/null 2>&1 || true
   stranger_container=""
 fi
+
+# The deployment's wildcard certificate. A real DNS-01 issuance needs a zone the internet resolves, so this run
+# issues the wildcard from Caddy's own authority (SIPHON_PBX_CERTIFICATE_ISSUER=internal, which the render
+# restates on the wildcard's site), and proves the render, the reload with no restart, and which certificate
+# each name is served; then that the ACME form the same setting renders for a real deployment is one the pinned
+# Caddy adapts and provisions, for both providers. Real issuance through Route 53 or Cloudflare is proven only
+# on a live deployment.
+wildcard_token="cfut_FAKEe2eTOKENnotREALforTESTSonly012345"
+wildcard_secret_key="FAKEe2eSECRETnotREALforTESTSonly00000000"
+# certificate_put <json>: the operator sets the wildcard; prints the HTTP status, the body goes to a file.
+certificate_put() {
+  curl --silent --output "$work/certificate.json" --write-out '%{http_code}' --cacert "$root" \
+    --cookie "$operator_cookies" --cookie-jar "$operator_cookies" --resolve "pbx.test:$https_port:127.0.0.1" \
+    --request PUT --header "x-requested-with: siphon-pbx" --header "content-type: application/json" \
+    --data "$1" "https://pbx.test:$https_port/api/v1/operator/security/certificate" || true
+}
+# served_names <port> <server name>: the DNS names in the certificate whatever answers that port presents for
+# the name, verified against Caddy's root, one per line; nothing when the handshake fails.
+served_names() {
+  echo | timeout 10 openssl s_client -connect "127.0.0.1:$1" -servername "$2" -CAfile "$root" \
+    -verify_return_error 2>/dev/null | openssl x509 -noout -ext subjectAltName 2>/dev/null |
+    grep -oE 'DNS:[^, ]+' | cut -d: -f2 || true
+}
+
+step "a wildcard with a malformed token is refused without repeating it, and nothing reaches the proxy"
+before_wildcard="$(compose exec -T caddy cat /proxy/Caddyfile)"
+status="$(certificate_put '{"base": "wild.test", "provider": "cloudflare", "api_token": "FAKE-e2e malformed {token}"}')"
+[ "$status" = 422 ] || fail "a malformed token answered $status: $(cat "$work/certificate.json")"
+! grep -qF 'FAKE-e2e malformed' "$work/certificate.json" || fail "the refusal repeats the token"
+[ "$(compose exec -T caddy cat /proxy/Caddyfile)" = "$before_wildcard" ] || fail "a refused wildcard changed the proxy's file"
+
+step "a wildcard certificate is loaded with no restart and serves an organisation's name under its base, on HTTPS and on 5061"
+operator_call POST "/operator/organisations/$organisation/hostnames" '{"hostname": "team.wild.test"}' >/dev/null
+status="$(certificate_put "$(jq -cn --arg token "$wildcard_token" '{base: "wild.test", provider: "cloudflare", api_token: $token}')")"
+[ "$status" = 200 ] || fail "setting the wildcard answered $status: $(cat "$work/certificate.json")"
+jq -e '.wildcard.site == "*.wild.test" and .wildcard.secret_stored and .issuer == "internal"' "$work/certificate.json" >/dev/null ||
+  fail "the wildcard is not what was set: $(cat "$work/certificate.json")"
+! grep -qF "$wildcard_token" "$work/certificate.json" || fail "the answer to the write repeats the token"
+read_back="$(operator_call GET /operator/security/certificate)"
+jq -e '.wildcard.base == "wild.test"' <<<"$read_back" >/dev/null || fail "a read of the wildcard is: $read_back"
+! grep -qF "$wildcard_token" <<<"$read_back" || fail "a read of the wildcard repeats the token"
+compose exec -T caddy caddy adapt --config /proxy/Caddyfile --adapter caddyfile --validate >"$work/adapt.log" 2>&1 ||
+  { cat "$work/adapt.log" >&2; fail "Caddy's adapter refuses the render it runs"; }
+running="$(compose exec -T caddy cat /proxy/Caddyfile)"
+grep -qxF '*.wild.test {' <<<"$running" || fail "the file Caddy runs has no wildcard site"
+grep -qxF $'\t\tissuer internal' <<<"$running" || fail "the wildcard's site does not issue from Caddy's own authority"
+# Issued internally, the DNS provider is not used, so its token is not written at all.
+! grep -qF "$wildcard_token" <<<"$running" || fail "the internal render carries the DNS token"
+# The wildcard's site is not on demand: Caddy issues it as soon as the configuration is loaded.
+names=""
+for _ in $(seq 60); do
+  names="$(served_names "$https_port" team.wild.test)"
+  [ "$names" = '*.wild.test' ] && break
+  sleep 1
+done
+[ "$names" = '*.wild.test' ] || fail "team.wild.test was served a certificate for: ${names:-nothing}"
+[ "$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$root" \
+  --resolve "team.wild.test:$https_port:127.0.0.1" "https://team.wild.test:$https_port/api/v1/status")" = 200 ] ||
+  fail "team.wild.test is not served through the wildcard"
+names="$(served_names "$sips_port" phones.wild.test)"
+[ "$names" = '*.wild.test' ] || fail "SIP over TLS naming phones.wild.test was served a certificate for: ${names:-nothing}"
+# None of them got one of their own, which is the point: no name under the base reaches a transparency log.
+held="$(certificate_names)"
+grep -qxF 'wildcard_.wild.test' <<<"$held" || fail "Caddy holds no wildcard certificate, only: $held"
+for name in team.wild.test phones.wild.test; do
+  ! grep -qxF "$name" <<<"$held" || fail "Caddy issued $name a certificate of its own"
+done
+# The positive control, on both ports: a name outside the base keeps its own, and one never visited before
+# gets its own on demand through the same gate.
+[ "$(served_names "$https_port" office.test)" = office.test ] || fail "office.test is not served its own certificate"
+[ "$(served_names "$sips_port" sip.office.test)" = sip.office.test ] || fail "sip.office.test is not served its own certificate"
+operator_call POST "/operator/organisations/$organisation/hostnames" '{"hostname": "branch.test"}' >/dev/null
+[ "$(served_names "$https_port" branch.test)" = branch.test ] || fail "branch.test was not issued its own certificate on demand"
+grep -qxF branch.test <<<"$(certificate_names)" || fail "Caddy holds no certificate of its own for branch.test"
+[ "$(handshake unknown.test)" = 35 ] || fail "a name siphon-pbx does not serve completed a handshake with the wildcard set"
+
+step "the ACME form of the wildcard adapts and provisions in the pinned Caddy, for both providers, and stays in the proxy's own file"
+for provider in cloudflare route53; do
+  if [ "$provider" = cloudflare ]; then
+    setting="$(jq -cn --arg token "$wildcard_token" '{base: "wild.test", provider: "cloudflare", api_token: $token}')"
+    secret="$wildcard_token"
+  else
+    setting="$(jq -cn --arg key "$wildcard_secret_key" '{base: "wild.test", provider: "route53", region: "eu-central-1",
+      access_key_id: "AKIAFAKEE2ENOTREAL00", secret_access_key: $key, hosted_zone_id: "Z0FAKEE2E"}')"
+    secret="$wildcard_secret_key"
+  fi
+  status="$(certificate_put "$setting")"
+  [ "$status" = 200 ] || fail "setting the $provider wildcard answered $status: $(cat "$work/certificate.json")"
+  rendered_acme="$(compose run --rm --no-deps -e SIPHON_PBX_CERTIFICATE_ISSUER=acme \
+    init-proxy init-proxy /proxy/acme-render 2>&1)" ||
+    { printf '%s\n' "$rendered_acme" >&2; fail "init-proxy did not render the ACME form"; }
+  acme_file="$(compose exec -T caddy cat /proxy/acme-render/Caddyfile)"
+  grep -qxF $'\t\t\tdns '"$provider"' {' <<<"$acme_file" || fail "the ACME render names no $provider challenge"
+  grep -qF "$secret" <<<"$acme_file" || fail "the ACME render does not carry the $provider credential"
+  grep -qxF $'\tpersist_config off' <<<"$acme_file" || fail "the ACME render lets Caddy save a copy of the credential"
+  [ "$(compose exec -T caddy stat -c '%a %g' /proxy/acme-render/Caddyfile)" = "640 10001" ] ||
+    fail "the render with the credential is not 0640 and the proxy group's"
+  # --validate provisions every module, Cloudflare's token check included, without touching the network.
+  compose exec -T -e SIPHON_PBX_CERTIFICATE_ISSUER=acme caddy caddy adapt --config /proxy/acme-render/Caddyfile \
+    --adapter caddyfile --validate >"$work/adapt-acme.log" 2>&1 ||
+    { grep -v -F "$secret" "$work/adapt-acme.log" >&2; fail "the pinned Caddy refuses the $provider ACME render"; }
+  compose exec -T caddy rm -rf /proxy/acme-render
+done
+
+step "proxy reset keeps the wildcard, and removing it gives the proxy the render without it"
+reset="$(compose exec -T siphon-pbx siphon-pbx proxy reset --as operator@example.com 2>&1)" ||
+  { printf '%s\n' "$reset" >&2; fail "proxy reset failed"; }
+after_reset="$(compose exec -T caddy cat /proxy/Caddyfile)"
+grep -qxF '*.wild.test {' <<<"$after_reset" || fail "proxy reset removed the wildcard"
+[ "$(served_names "$https_port" team.wild.test)" = '*.wild.test' ] || fail "after proxy reset team.wild.test lost the wildcard"
+removed="$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$root" \
+  --cookie "$operator_cookies" --resolve "pbx.test:$https_port:127.0.0.1" --request DELETE \
+  --header "x-requested-with: siphon-pbx" "https://pbx.test:$https_port/api/v1/operator/security/certificate" || true)"
+[ "$removed" = 204 ] || fail "removing the wildcard answered $removed"
+compose exec -T caddy cat /proxy/Caddyfile | cmp -s - "$deploy/caddy/Caddyfile" ||
+  fail "without a wildcard or rules the proxy's file is not the default render"
 
 # Shared certificate storage: a render with SIPHON_PBX_CADDY_STORAGE=postgresql, run by a second Caddy on the
 # pinned image beside the stack's own (which stays on its volume, as the steps above prove), keeps the

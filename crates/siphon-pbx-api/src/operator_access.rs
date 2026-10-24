@@ -188,6 +188,10 @@ pub const ROUTES: &[Route] = &[
     route("PUT", "/operator/security/addresses", SESSION),
     route("DELETE", "/operator/security/addresses", SESSION),
     route("POST", "/operator/security/addresses/apply", SESSION),
+    // The deployment's wildcard certificate, whose DNS credentials a write sets.
+    route("GET", "/operator/security/certificate", SESSION),
+    route("PUT", "/operator/security/certificate", SESSION),
+    route("DELETE", "/operator/security/certificate", SESSION),
     // The System view, which reads and ends every organisation's live calls.
     route("GET", "/operator/system", SESSION),
     route("GET", "/operator/system/sip", SESSION),
@@ -480,6 +484,9 @@ mod tests {
             ("PUT", "/operator/security/geo"),
             ("PUT", "/operator/security/addresses"),
             ("POST", "/operator/security/addresses/apply"),
+            ("GET", "/operator/security/certificate"),
+            ("PUT", "/operator/security/certificate"),
+            ("DELETE", "/operator/security/certificate"),
         ] {
             assert_eq!(access(method, path), Access::Session, "{method} {path}");
         }

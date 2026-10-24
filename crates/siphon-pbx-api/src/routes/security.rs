@@ -1,6 +1,8 @@
 //! `/operator/security/geo`: the deployment's own country and network rules, and the state of the databases
 //! they place addresses by. `/operator/security/addresses`: the deployment's own address rules, which the TLS
-//! proxy enforces ([`siphon_pbx_core::proxy_rules`]). The operator's alone, at the console, and never an
+//! proxy enforces ([`siphon_pbx_core::proxy_rules`]). `/operator/security/certificate`: the deployment's
+//! wildcard certificate, which the TLS proxy obtains through a DNS provider
+//! ([`siphon_pbx_core::wildcard_certificate`]). The operator's alone, at the console, and never an
 //! operator token's: a rule applies to every organisation, every call and every phone at once.
 //!
 //! The rules are enforced by the site middleware ([`crate::site::resolve`]) on every site, by the call
@@ -14,8 +16,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use serde::Serialize;
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::caddy::CertificateIssuer;
 use siphon_pbx_core::geo::{self, GeoRules, GeoStatus};
 use siphon_pbx_core::proxy_rules::{self, AddressRules, WrittenRules};
+use siphon_pbx_core::wildcard_certificate::{self, WildcardView, WrittenWildcard};
 
 use crate::AppState;
 use crate::client_address::ClientAddress;
@@ -188,4 +192,86 @@ pub async fn reload_proxy(
     }
     tracing::info!(operator = %operator.operator_id, "the TLS proxy was loaded with the stored address rules");
     Ok(Json(address_status(&state, address).await?))
+}
+
+/// The deployment's wildcard certificate as an operator is shown it: never a credential, only whether each is
+/// stored.
+#[derive(Debug, Serialize)]
+pub struct CertificateStatus {
+    /// Whether this siphon-pbx can reach a proxy to load the wildcard into (`SIPHON_PBX_PROXY_DIR`).
+    configured: bool,
+    /// Which kind of authority the proxy issues from: with `internal`, the wildcard is issued by Caddy's
+    /// own authority and the DNS provider is not used.
+    issuer: CertificateIssuer,
+    /// The host the console is served at, which a base may not sit one label above.
+    console_host: String,
+    wildcard: Option<WildcardView>,
+    /// What can be said about issuance. The proxy does not report which certificates it holds through its
+    /// admin API, so this says where to look rather than claim an issuance nobody here saw.
+    issuance: &'static str,
+}
+
+/// What the console says about issuance, for each case.
+const ISSUANCE_NONE: &str =
+    "No wildcard certificate is configured: every name is issued on demand.";
+const ISSUANCE_ACME: &str = "Configured. The proxy obtains the wildcard from its ACME authority through the DNS provider, and siphon-pbx cannot see whether it has: check the proxy's log for the name, and until it is issued a name under the base is not served.";
+const ISSUANCE_INTERNAL: &str = "Configured. The proxy issues the wildcard from its own authority; the DNS provider is not used. siphon-pbx cannot see the issuance itself: check the proxy's log for the name.";
+
+async fn certificate_status(state: &AppState) -> ApiResult<CertificateStatus> {
+    let wildcard = wildcard_certificate::view(&state.database).await?;
+    let issuer = state
+        .proxy
+        .as_deref()
+        .map_or(CertificateIssuer::Acme, |proxy| proxy.issuer);
+    let issuance = match (&wildcard, issuer) {
+        (None, _) => ISSUANCE_NONE,
+        (Some(_), CertificateIssuer::Acme) => ISSUANCE_ACME,
+        (Some(_), CertificateIssuer::Internal) => ISSUANCE_INTERNAL,
+    };
+    Ok(CertificateStatus {
+        configured: state.proxy.is_some(),
+        issuer,
+        console_host: state.public_address.host().as_str().to_owned(),
+        wildcard,
+        issuance,
+    })
+}
+
+/// The wildcard certificate, without its credentials.
+pub async fn certificate(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+) -> ApiResult<Json<CertificateStatus>> {
+    Ok(Json(certificate_status(&state).await?))
+}
+
+/// Set the wildcard certificate, in the database and in the proxy at once. A credential left out is kept as
+/// stored where it still belongs (the same provider, and for Route 53 the same access key id). 409
+/// `proxy_not_configured` without a proxy, 422 for a base or a credential that is not one (never repeating a
+/// credential), and the proxy's own refusal (502 `proxy_refused`, 503 `proxy_unreachable`), cleaned of every
+/// credential, in which case nothing changed.
+pub async fn set_certificate(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(written): ApiJson<WrittenWildcard>,
+) -> ApiResult<Json<CertificateStatus>> {
+    let proxy = proxy(&state)?;
+    let view =
+        wildcard_certificate::set(&state.database, Actor::Operator(&operator), proxy, &written)
+            .await?;
+    tracing::info!(operator = %operator.operator_id, site = %view.site, provider = view.provider.as_str(), "the deployment's wildcard certificate was set and the TLS proxy took it");
+    Ok(Json(certificate_status(&state).await?))
+}
+
+/// Remove the wildcard certificate, in the database and in the proxy at once. 404 when there is none.
+pub async fn clear_certificate(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<StatusCode> {
+    let proxy = proxy(&state)?;
+    if !wildcard_certificate::clear(&state.database, Actor::Operator(&operator), proxy).await? {
+        return Err(siphon_pbx_core::Error::NotFound("wildcard certificate").into());
+    }
+    tracing::info!(operator = %operator.operator_id, "the deployment's wildcard certificate was removed and the TLS proxy took it");
+    Ok(StatusCode::NO_CONTENT)
 }

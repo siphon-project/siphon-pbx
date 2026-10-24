@@ -8,6 +8,33 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A wildcard certificate keeps organisations' hostnames out of the certificate transparency logs.** The
+  console's Security section has a Certificate card: a base you own (`pbx.example.com`), a DNS provider
+  (Route 53 or Cloudflare) and its credentials. The TLS proxy then serves `*.<base>` for every name one label
+  under the base, issued once by an ACME DNS-01 challenge, so an organisation's hostname there never gets a
+  certificate of its own and never appears on crt.sh. The certificate gate refuses such a name too, in case
+  the proxy ever asks. A name outside the base, and the base itself, is issued on demand as before.
+  - The site shares the on-demand site's handling: address refusals, the rate limit, the proxy to siphon-pbx.
+  - Credentials are sealed under the master key, write-only (`/operator/security/certificate`: GET never
+    returns one, a PUT that leaves one out keeps it where it still belongs), and checked to be a single token
+    of the provider's own form before anything is rendered. Cloudflare's plugin repeats a malformed token in
+    its error, so it is never given one, and every proxy refusal is cleaned of the credentials before it is
+    logged or answered.
+  - The render carries them in the proxy's own file (mode 0640, group 10001, on a volume only Caddy and
+    siphon-pbx mount), not in Caddy's environment, so a change applies with no restart. With a wildcard the
+    render adds `persist_config off`, so Caddy keeps no second copy in its autosave.
+  - Written the same way as the address rules: loaded into Caddy, committed only once Caddy took it.
+    `proxy reset` keeps it (it is not an access rule).
+  - Route 53 needs an IAM user's access key; the machine's own role is not offered, since it only works when
+    the instance allows a second metadata hop, which nothing here can check. A base the console sits one label
+    under is refused: the wildcard is not issued on demand, so a failed issuance would lock the console out.
+  - Under `SIPHON_PBX_CERTIFICATE_ISSUER=internal` the wildcard is issued by Caddy's own authority and the DNS
+    provider is not used. init-proxy and siphon-pbx now read that variable too, and init-proxy reads the
+    master key.
+  - **Real issuance through Route 53 or Cloudflare is proven only live.** The e2e proves the render, the
+    reload, and that a tenant name and a SIP domain under the base are served `*.<base>` while a name outside
+    it gets its own, with Caddy's internal issuer in place of DNS-01.
+  - Unset, the proxy's configuration is exactly what it was. Migration 0080, expanding.
 - **Recordings across calls, in the API and the console.** `GET /api/v1/recordings` lists an organisation's
   recordings newest first, a page at a time on a cursor, filtered by `from`, `to` and `source`, each with its
   call (caller, called number, direction, start and length); `GET /api/v1/recordings/{id}` reads one and

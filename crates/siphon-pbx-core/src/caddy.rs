@@ -38,6 +38,7 @@ use crate::hostnames::Hostname;
 use crate::https::{self, Limits, Request};
 use crate::proxy_rules::{AddressRules, RateLimit};
 use crate::trunks::SourceNetwork;
+use crate::wildcard_certificate::{DnsProvider, Wildcard};
 
 /// The rendered file, inside the proxy directory. Caddy is started with it (`--config`).
 pub const CONFIG_FILE: &str = "Caddyfile";
@@ -176,19 +177,54 @@ impl CertificateStorage {
 /// [`CertificateStorage::Postgresql`].
 pub const STORAGE_DSN_VARIABLE: &str = "CADDY_STORAGE_DSN";
 
-/// The proxy's Caddyfile, for the proxy directory `directory`, enforcing `rules`, with the console served at
-/// `console` (which only the console-only list is rendered against), keeping certificates in `storage`.
+/// Which kind of authority the proxy issues certificates from, as far as the render has to know it:
+/// `SIPHON_PBX_CERTIFICATE_ISSUER`, which Caddy itself reads as its `cert_issuer`, said in the one way that
+/// changes what is rendered. The wildcard certificate's site names its own issuer, so it has to restate the
+/// deployment's: an ACME authority with the DNS provider for its challenge, or Caddy's own authority, which
+/// needs no challenge and takes no DNS provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificateIssuer {
+    /// An ACME authority: `acme` (Let's Encrypt), the default, or `acme` with another directory, such as a
+    /// staging one. The wildcard is issued by a DNS-01 challenge through the configured provider.
+    #[default]
+    Acme,
+    /// Caddy's own authority (`internal`), for a closed network. The wildcard is issued by it, and the DNS
+    /// provider is not used.
+    Internal,
+}
+
+impl CertificateIssuer {
+    /// The issuer the value of `SIPHON_PBX_CERTIFICATE_ISSUER` names: `internal` is Caddy's own authority,
+    /// and anything else (blank, `acme` or `acme <directory>`) an ACME one, which is what Caddy makes of it.
+    pub fn classify(text: &str) -> Self {
+        match text.split_whitespace().next() {
+            Some("internal") => Self::Internal,
+            _ => Self::Acme,
+        }
+    }
+}
+
+/// The proxy's Caddyfile, for the proxy directory `directory`, enforcing `rules`, serving `wildcard` when
+/// the deployment has one, with the console served at `console` (which only the console-only list is
+/// rendered against), keeping certificates in `storage`, issuing them from `issuer`.
 pub fn render(
     directory: &ProxyDirectory,
     rules: &AddressRules,
+    wildcard: Option<&Wildcard>,
     console: &Hostname,
     storage: CertificateStorage,
+    issuer: CertificateIssuer,
 ) -> String {
+    let carries_credentials = wildcard.is_some() && issuer == CertificateIssuer::Acme;
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str("{\n");
     out.push_str(CERTIFICATES);
     out.push_str(storage_option(storage));
+    if carries_credentials {
+        out.push_str(NO_AUTOSAVE);
+    }
     out.push_str(ADMIN_COMMENT);
     out.push_str(&admin_line(directory));
     out.push_str(SIP_TLS_OPEN);
@@ -196,6 +232,20 @@ pub fn render(
     out.push_str(SIP_TLS_ROUTE);
     out.push_str("}\n\n");
     out.push_str(SITE_OPEN);
+    out.push_str(&site_body(rules, console));
+    if let Some(wildcard) = wildcard {
+        out.push('\n');
+        out.push_str(&wildcard_site(wildcard, issuer));
+        out.push_str(&site_body(rules, console));
+    }
+    out
+}
+
+/// What every HTTPS site does with a request once its certificate is settled, through to the site's closing
+/// brace: the refusals, the rate limit and the proxy to siphon-pbx. The on-demand site and the wildcard's
+/// share it, so a name served by either is refused, limited and proxied the same way.
+fn site_body(rules: &AddressRules, console: &Hostname) -> String {
+    let mut out = String::new();
     match rules.rate_limit {
         None => {
             out.push_str(&site_refusals(rules, console));
@@ -214,6 +264,67 @@ pub fn render(
         }
     }
     out.push_str(SITE_CLOSE);
+    out
+}
+
+/// The wildcard certificate's site, up to where it handles a request: its address, `*.<base>`, and its
+/// `tls`, which names the deployment's issuer. With an ACME issuer the DNS provider and its credentials go
+/// in the issuer's `dns` option; with Caddy's own authority there is no challenge and they are not rendered.
+fn wildcard_site(wildcard: &Wildcard, issuer: CertificateIssuer) -> String {
+    let mut out = String::new();
+    out.push_str(WILDCARD_COMMENT);
+    out.push_str(&format!("{} {{\n\ttls {{\n", wildcard.site()));
+    match issuer {
+        CertificateIssuer::Internal => {
+            out.push_str(WILDCARD_INTERNAL_COMMENT);
+            out.push_str("\t\tissuer internal\n");
+        }
+        CertificateIssuer::Acme => {
+            out.push_str("\t\tissuer {$SIPHON_PBX_CERTIFICATE_ISSUER:acme} {\n");
+            out.push_str(&dns_option(&wildcard.provider));
+            out.push_str("\t\t}\n");
+        }
+    }
+    out.push_str("\t}\n");
+    out
+}
+
+/// The ACME issuer's `dns` option for `provider`. Every value was checked to be one plain Caddyfile token
+/// of the provider's own form before it was stored ([`crate::wildcard_certificate`]), so none needs quoting
+/// and none can be read as a placeholder or another directive.
+fn dns_option(provider: &DnsProvider) -> String {
+    let mut lines = Vec::new();
+    let name = match provider {
+        DnsProvider::Route53 {
+            region,
+            access_key_id,
+            secret_access_key,
+            hosted_zone_id,
+        } => {
+            lines.push(format!("region {region}"));
+            lines.push(format!("access_key_id {access_key_id}"));
+            lines.push(format!("secret_access_key {}", secret_access_key.expose()));
+            if let Some(zone) = hosted_zone_id {
+                lines.push(format!("hosted_zone_id {zone}"));
+            }
+            "route53"
+        }
+        DnsProvider::Cloudflare {
+            api_token,
+            zone_token,
+        } => {
+            lines.push(format!("api_token {}", api_token.expose()));
+            if let Some(zone) = zone_token {
+                lines.push(format!("zone_token {}", zone.expose()));
+            }
+            "cloudflare"
+        }
+    };
+    let mut out = format!("\t\t\tdns {name} {{\n");
+    for line in lines {
+        out.push_str(&format!("\t\t\t\t{line}\n"));
+    }
+    out.push_str("\t\t\t}\n");
     out
 }
 
@@ -409,11 +520,49 @@ pub fn write(directory: &ProxyDirectory, rendered: &str) -> Result<Written, Prox
     Ok(written)
 }
 
+/// What a refusal says in place of a secret it repeated.
+pub const REDACTED: &str = "[a credential, not repeated here]";
+
+/// `error` with every one of `secrets` taken out of it. Caddy's answer to a load quotes what it refused, and a
+/// DNS provider plugin may quote a credential in it (Cloudflare's does, for a token it finds malformed), so
+/// the reason is cleaned before it is logged or answered to anyone.
+pub fn redact(error: ProxyError, secrets: &[&str]) -> ProxyError {
+    let clean = |text: String| cleaned(text, secrets);
+    match error {
+        ProxyError::Refused { status, reason } => ProxyError::Refused {
+            status,
+            reason: clean(reason),
+        },
+        ProxyError::Unreachable(reason) => ProxyError::Unreachable(clean(reason)),
+        ProxyError::Directory(reason) => ProxyError::Directory(clean(reason)),
+        ProxyError::Write(reason) => ProxyError::Write(clean(reason)),
+    }
+}
+
+/// `text` with every one of `secrets` replaced by [`REDACTED`].
+fn cleaned(mut text: String, secrets: &[&str]) -> String {
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret, REDACTED);
+    }
+    text
+}
+
 /// Post `caddyfile` to the Caddy listening on `socket`, as its whole new configuration.
 ///
 /// `Ok` is Caddy's `200`: it adapted the file, validated it and is running it (or was already running
 /// exactly that). Anything else is an error carrying Caddy's own reason, and Caddy is still on what it had.
+/// The reason is Caddy's own words: a render that carries credentials is loaded with [`load_carrying`].
 pub async fn load(socket: &Path, caddyfile: &str) -> Result<(), ProxyError> {
+    load_carrying(socket, caddyfile, &[]).await
+}
+
+/// [`load`] for a render that carries `secrets`: Caddy's reason is cleaned of them before it is cut to
+/// length, so a credential the cut falls inside is not left half there.
+pub async fn load_carrying(
+    socket: &Path,
+    caddyfile: &str,
+    secrets: &[&str],
+) -> Result<(), ProxyError> {
     let request = Request::post(LOAD_URL, "text/caddyfile", caddyfile.as_bytes().to_vec())
         .map_err(|error| ProxyError::Unreachable(error.to_string()))?;
     let response = https::send_over_unix(
@@ -431,13 +580,13 @@ pub async fn load(socket: &Path, caddyfile: &str) -> Result<(), ProxyError> {
     } else {
         Err(ProxyError::Refused {
             status: response.status,
-            reason: reason_in(&response.body),
+            reason: reason_in(&response.body, secrets),
         })
     }
 }
 
 /// Caddy's `error`, from an answer that is not a success; the text itself when it is not Caddy's JSON.
-fn reason_in(body: &[u8]) -> String {
+fn reason_in(body: &[u8], secrets: &[&str]) -> String {
     #[derive(Deserialize)]
     struct Problem {
         error: String,
@@ -446,6 +595,7 @@ fn reason_in(body: &[u8]) -> String {
         Ok(problem) => problem.error,
         Err(_) => String::from_utf8_lossy(body).trim().to_owned(),
     };
+    let reason = cleaned(reason, secrets);
     if reason.is_empty() {
         return "it gave no reason".to_owned();
     }
@@ -455,26 +605,32 @@ fn reason_in(body: &[u8]) -> String {
     }
 }
 
-/// Render the proxy's configuration for `rules` and `storage`, load it into the running Caddy, and write it to the
-/// directory.
+/// Render the proxy's configuration for `rules`, `wildcard`, `storage` and `issuer`, load it into the
+/// running Caddy, and write it to the directory.
 ///
 /// Loaded first and written only once Caddy has taken it: a render Caddy refuses must not be left as the
 /// file a restarted Caddy would start on, or the refusal would become an outage at the next restart. A
 /// refusal or an unreachable Caddy is logged here with `error!` as well as returned, because the caller of
-/// this is not always a person watching a terminal.
+/// this is not always a person watching a terminal. Either way it is cleaned of the wildcard's credentials
+/// first ([`redact`]), and nothing here ever logs the render itself, which carries them.
 pub async fn apply(
     directory: &ProxyDirectory,
     rules: &AddressRules,
+    wildcard: Option<&Wildcard>,
     console: &Hostname,
     storage: CertificateStorage,
+    issuer: CertificateIssuer,
 ) -> Result<Written, ProxyError> {
-    let rendered = render(directory, rules, console, storage);
+    let rendered = render(directory, rules, wildcard, console, storage, issuer);
+    let secrets = wildcard.map(Wildcard::secrets).unwrap_or_default();
     let socket = directory.admin_socket();
-    if let Err(error) = load(&socket, &rendered).await {
+    if let Err(error) = load_carrying(&socket, &rendered, &secrets).await {
+        let error = redact(error, &secrets);
         tracing::error!(socket = %socket.display(), %error, "the TLS proxy did not take its configuration");
         return Err(error);
     }
     write(directory, &rendered).map_err(|error| {
+        let error = redact(error, &secrets);
         tracing::error!(
             file = %directory.config_file().display(),
             %error,
@@ -607,6 +763,28 @@ const SITE_PROXY: &str = r#"	# The Host header goes through unchanged: it is how
 	reverse_proxy siphon-pbx:8080
 "#;
 
+/// Why the wildcard's site is where it is.
+const WILDCARD_COMMENT: &str = r#"# The deployment's wildcard certificate (siphon-pbx renders it from the console's Security section): every
+# name one label under the base is served this one certificate, issued once by a DNS-01 challenge, and never
+# a certificate of its own, so no organisation's hostname under the base is published in the certificate
+# transparency logs. A name with a certificate of its own already in this proxy's cache keeps it until the
+# proxy restarts. This site is not issued on demand: until the wildcard is issued, a name under the base is
+# not served. The base itself is not under `*.`, and is issued on demand like any other name.
+"#;
+
+/// Why the wildcard's site names Caddy's own authority.
+const WILDCARD_INTERNAL_COMMENT: &str = r#"		# This deployment issues from Caddy's own authority (SIPHON_PBX_CERTIFICATE_ISSUER=internal), which
+		# needs no challenge: the DNS provider is not used, and its credentials are not written here.
+"#;
+
+/// The global option that keeps Caddy from saving its running configuration, which would copy the wildcard's
+/// DNS credentials out of this file onto another volume.
+const NO_AUTOSAVE: &str = r#"	# Caddy saves the configuration it runs as autosave.json on its own config volume, unless told not to.
+	# This file carries the wildcard certificate's DNS credentials, so it is the one copy: the proxy starts
+	# from this file, never from the saved one.
+	persist_config off
+"#;
+
 /// The end of the HTTPS site.
 const SITE_CLOSE: &str = r#"	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.
 	header -Server
@@ -713,8 +891,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert!(site_refusal_lines(&rendered).is_empty(), "{rendered}");
         assert!(sip_tls_refusal_lines(&rendered).is_empty(), "{rendered}");
@@ -726,8 +906,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &rules(&[], &["203.0.113.0/24", "2001:db8::/32"], &[]),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert_eq!(
             site_refusal_lines(&rendered),
@@ -752,8 +934,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &rules(&["192.0.2.0/24"], &["198.51.100.7"], &[]),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert_eq!(
             site_refusal_lines(&rendered),
@@ -781,8 +965,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &rules(&[], &[], &["192.0.2.10"]),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert_eq!(
             site_refusal_lines(&rendered),
@@ -805,8 +991,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &rules(&[], &[], &["2001:db8::1"]),
+            None,
             &Hostname::parse("[2001:db8::10]").expect("a hostname"),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert!(rendered.contains("\n\t\thost 2001:db8::10\n"), "{rendered}");
     }
@@ -818,15 +1006,19 @@ mod tests {
         let default = render(
             &stack_directory(),
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         let every = rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]);
         let ruled = render(
             &stack_directory(),
             &every,
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         let site = site_refusals(&every, &console());
         let sip = sip_tls_refusals(&every);
@@ -841,14 +1033,18 @@ mod tests {
         let default = render(
             &stack_directory(),
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         let shared = render(
             &stack_directory(),
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::Postgresql,
+            CertificateIssuer::Acme,
         );
         let option: Vec<&str> = shared
             .lines()
@@ -890,8 +1086,10 @@ mod tests {
         let shared = render(
             &stack_directory(),
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::Postgresql,
+            CertificateIssuer::Acme,
         );
         assert!(
             shared.contains(&format!("dsn \"{{env.{STORAGE_DSN_VARIABLE}}}\"")),
@@ -941,8 +1139,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert!(!rendered.contains("rate_limit"), "{rendered}");
         assert!(!rendered.contains("route {\n\t\t@"), "{rendered}");
@@ -957,8 +1157,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &limited(rules(&[], &["203.0.113.0/24"], &[]), 120, 60),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert_eq!(
             site_lines(&rendered),
@@ -983,8 +1185,10 @@ mod tests {
         let unlimited = render(
             &stack_directory(),
             &rules(&[], &["203.0.113.0/24"], &[]),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert_eq!(
             sip_tls_refusal_lines(&rendered),
@@ -998,8 +1202,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &limited(AddressRules::default(), 100, 1),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert_eq!(
             site_lines(&rendered),
@@ -1029,19 +1235,271 @@ mod tests {
         let without = render(
             &stack_directory(),
             &every,
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         let with = render(
             &stack_directory(),
             &limited(every, 500, 10),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         let before_site =
             |rendered: &str| rendered[..rendered.find("\nhttps:// {\n").expect("site")].to_owned();
         assert_eq!(before_site(&with), before_site(&without));
         assert_ne!(with, without);
+    }
+
+    const FAKE_TOKEN: &str = "cfut_FAKEtokenFORtestsONLYnotREAL0123456789";
+    const FAKE_ZONE_TOKEN: &str = "cfut_FAKEzoneTOKENforTESTSonlyNOTreal987654";
+    const FAKE_SECRET_KEY: &str = "FAKEsecretFORtestsONLYnotREAL0000000000+/";
+
+    fn cloudflare_wildcard() -> Wildcard {
+        Wildcard {
+            base: Hostname::parse("tenants.example.com").expect("a base"),
+            provider: DnsProvider::Cloudflare {
+                api_token: crate::wildcard_certificate::Credential::new(FAKE_TOKEN),
+                zone_token: Some(crate::wildcard_certificate::Credential::new(
+                    FAKE_ZONE_TOKEN,
+                )),
+            },
+        }
+    }
+
+    fn route53_wildcard() -> Wildcard {
+        Wildcard {
+            base: Hostname::parse("tenants.example.com").expect("a base"),
+            provider: DnsProvider::Route53 {
+                region: "eu-central-1".to_owned(),
+                access_key_id: "AKIAFAKEFORTESTS0000".to_owned(),
+                secret_access_key: crate::wildcard_certificate::Credential::new(FAKE_SECRET_KEY),
+                hosted_zone_id: Some("Z0FAKE0000".to_owned()),
+            },
+        }
+    }
+
+    fn with_wildcard(
+        rules: &AddressRules,
+        wildcard: &Wildcard,
+        issuer: CertificateIssuer,
+    ) -> String {
+        render(
+            &stack_directory(),
+            rules,
+            Some(wildcard),
+            &console(),
+            CertificateStorage::FileSystem,
+            issuer,
+        )
+    }
+
+    /// The wildcard site's lines, from its address to its closing brace, both included.
+    fn wildcard_site_lines(rendered: &str) -> Vec<&str> {
+        let lines: Vec<&str> = rendered.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("*.") && line.ends_with(" {"))
+            .unwrap_or_else(|| panic!("no wildcard site in {rendered}"));
+        let end = lines[start..]
+            .iter()
+            .position(|line| *line == "}")
+            .expect("the site's end");
+        lines[start..=start + end].to_vec()
+    }
+
+    /// A site's handling: its lines after its `tls` block, comments left out.
+    fn handling(site: &[&str]) -> Vec<String> {
+        let after_tls = site
+            .iter()
+            .position(|line| *line == "\t}")
+            .expect("the tls block's end");
+        site[after_tls + 1..]
+            .iter()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .map(|line| (*line).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_cloudflare_wildcard_is_its_own_site_under_the_deployments_acme_issuer() {
+        let rendered = with_wildcard(
+            &AddressRules::default(),
+            &cloudflare_wildcard(),
+            CertificateIssuer::Acme,
+        );
+        let site: Vec<&str> = wildcard_site_lines(&rendered)
+            .into_iter()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        assert_eq!(
+            site,
+            vec![
+                "*.tenants.example.com {",
+                "\ttls {",
+                "\t\tissuer {$SIPHON_PBX_CERTIFICATE_ISSUER:acme} {",
+                "\t\t\tdns cloudflare {",
+                &format!("\t\t\t\tapi_token {FAKE_TOKEN}"),
+                &format!("\t\t\t\tzone_token {FAKE_ZONE_TOKEN}"),
+                "\t\t\t}",
+                "\t\t}",
+                "\t}",
+                "\treverse_proxy siphon-pbx:8080",
+                "\theader -Server",
+                "}",
+            ]
+        );
+        // The on-demand site is still there, for every name outside the base.
+        assert_eq!(
+            rendered
+                .matches("\nhttps:// {\n\ttls {\n\t\ton_demand\n")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_route53_wildcard_names_its_region_key_and_zone() {
+        let rendered = with_wildcard(
+            &AddressRules::default(),
+            &route53_wildcard(),
+            CertificateIssuer::Acme,
+        );
+        let dns: Vec<&str> = wildcard_site_lines(&rendered)
+            .into_iter()
+            .skip_while(|line| !line.contains("dns route53 {"))
+            .take(6)
+            .collect();
+        assert_eq!(
+            dns,
+            vec![
+                "\t\t\tdns route53 {",
+                "\t\t\t\tregion eu-central-1",
+                "\t\t\t\taccess_key_id AKIAFAKEFORTESTS0000",
+                &format!("\t\t\t\tsecret_access_key {FAKE_SECRET_KEY}"),
+                "\t\t\t\thosted_zone_id Z0FAKE0000",
+                "\t\t\t}",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wildcard_site_handles_a_request_exactly_as_the_on_demand_site_does() {
+        // Refusals, rate limit and proxy: one body, shared, so a name under the base is refused and limited
+        // as every other name is.
+        let every = limited(
+            rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]),
+            300,
+            60,
+        );
+        for wildcard in [cloudflare_wildcard(), route53_wildcard()] {
+            let rendered = with_wildcard(&every, &wildcard, CertificateIssuer::Acme);
+            let on_demand = &rendered[rendered.find("\nhttps:// {\n").expect("the site") + 1..];
+            let on_demand: Vec<&str> = on_demand.lines().collect();
+            let on_demand_end = on_demand.iter().position(|line| *line == "}").expect("end");
+            let wildcard_site = wildcard_site_lines(&rendered);
+            assert_eq!(
+                handling(&wildcard_site),
+                handling(&on_demand[..=on_demand_end])
+            );
+            assert!(
+                handling(&wildcard_site)
+                    .iter()
+                    .any(|line| line.contains("rate_limit {")),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wildcard_changes_nothing_else_but_keeps_caddy_from_saving_a_copy_of_its_credentials() {
+        let every = rules(&["192.0.2.0/24"], &["203.0.113.0/24"], &["192.0.2.10"]);
+        let without = render(
+            &stack_directory(),
+            &every,
+            None,
+            &console(),
+            CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
+        );
+        let with = with_wildcard(&every, &cloudflare_wildcard(), CertificateIssuer::Acme);
+        // Everything before the wildcard's site is the render without one, but for the autosave option.
+        let site = with
+            .find("\n# The deployment's wildcard certificate")
+            .expect("the site");
+        assert_eq!(with[..site].replacen(NO_AUTOSAVE, "", 1), without, "{with}");
+        assert_eq!(with.matches("persist_config off").count(), 1);
+        // Without a wildcard nothing is said about saving: the default render is unchanged.
+        assert!(!without.contains("persist_config"), "{without}");
+    }
+
+    #[test]
+    fn under_caddys_own_authority_the_wildcard_is_issued_internally_and_no_credential_is_written() {
+        let rendered = with_wildcard(
+            &AddressRules::default(),
+            &cloudflare_wildcard(),
+            CertificateIssuer::Internal,
+        );
+        let tls: Vec<&str> = wildcard_site_lines(&rendered)
+            .into_iter()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .take(4)
+            .collect();
+        assert_eq!(
+            tls,
+            vec![
+                "*.tenants.example.com {",
+                "\ttls {",
+                "\t\tissuer internal",
+                "\t}"
+            ]
+        );
+        for secret in [FAKE_TOKEN, FAKE_ZONE_TOKEN] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert!(!rendered.contains("persist_config"), "{rendered}");
+    }
+
+    #[test]
+    fn an_issuer_is_caddys_own_authority_only_when_it_says_internal() {
+        assert_eq!(
+            CertificateIssuer::classify("internal"),
+            CertificateIssuer::Internal
+        );
+        for acme in ["", "acme", "acme https://acme.example.com/directory"] {
+            assert_eq!(
+                CertificateIssuer::classify(acme),
+                CertificateIssuer::Acme,
+                "{acme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_credential_the_length_cut_falls_inside_is_not_left_half_there() {
+        // The token starts just before the cut, so cutting first would leave its first part behind.
+        let padding = "x".repeat(MAX_REASON_CHARS - 10);
+        let body = format!(r#"{{"error":"{padding}{FAKE_TOKEN} and more"}}"#);
+        let reason = reason_in(body.as_bytes(), &[FAKE_TOKEN]);
+        assert!(!reason.contains(&FAKE_TOKEN[..10]), "{reason}");
+        // The control: cleaned of nothing, the cut does leave the token's start behind.
+        assert!(reason_in(body.as_bytes(), &[]).contains(&FAKE_TOKEN[..10]));
+    }
+
+    #[test]
+    fn a_reason_is_cleaned_of_every_credential_and_keeps_the_rest() {
+        let refused = ProxyError::Refused {
+            status: 400,
+            reason: format!("API token '{FAKE_TOKEN}' appears invalid; zone {FAKE_ZONE_TOKEN}"),
+        };
+        let cleaned = redact(refused, &cloudflare_wildcard().secrets()).to_string();
+        assert!(!cleaned.contains(FAKE_TOKEN), "{cleaned}");
+        assert!(!cleaned.contains(FAKE_ZONE_TOKEN), "{cleaned}");
+        assert!(cleaned.contains("appears invalid"), "{cleaned}");
+        assert_eq!(cleaned.matches(REDACTED).count(), 2, "{cleaned}");
     }
 
     /// A fresh directory of its own under the system's temporary directory. Kept short: a unix socket's
@@ -1063,8 +1521,10 @@ mod tests {
             render(
                 &stack_directory(),
                 &AddressRules::default(),
+                None,
                 &console(),
-                CertificateStorage::FileSystem
+                CertificateStorage::FileSystem,
+                CertificateIssuer::Acme
             ),
             shipped
         );
@@ -1075,8 +1535,10 @@ mod tests {
         let rendered = render(
             &stack_directory(),
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         let admin: Vec<&str> = rendered
             .lines()
@@ -1101,8 +1563,10 @@ mod tests {
         let rendered = render(
             &elsewhere,
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert!(
             rendered.contains("\n\tadmin unix//run/siphon-proxy/admin.sock|0660\n"),
@@ -1213,8 +1677,10 @@ mod tests {
         let rendered = render(
             &directory,
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         );
         assert_eq!(load(&directory.admin_socket(), &rendered).await, Ok(()));
         let seen = caddy.await.expect("the stand-in");
@@ -1246,8 +1712,10 @@ mod tests {
             apply(
                 &directory,
                 &AddressRules::default(),
+                None,
                 &console(),
-                CertificateStorage::FileSystem
+                CertificateStorage::FileSystem,
+                CertificateIssuer::Acme
             )
             .await,
             Ok(Written::Created)
@@ -1260,8 +1728,10 @@ mod tests {
             render(
                 &directory,
                 &AddressRules::default(),
+                None,
                 &console(),
-                CertificateStorage::FileSystem
+                CertificateStorage::FileSystem,
+                CertificateIssuer::Acme
             )
         );
         let _ = std::fs::remove_dir_all(directory.path());
@@ -1279,8 +1749,10 @@ mod tests {
         let answer = apply(
             &directory,
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         )
         .await;
         assert_eq!(
@@ -1299,6 +1771,33 @@ mod tests {
             std::fs::read_to_string(directory.config_file()).expect("the file"),
             "what Caddy is running\n"
         );
+        let _ = std::fs::remove_dir_all(directory.path());
+    }
+
+    /// What Cloudflare's plugin answers a token it finds malformed, quoting it.
+    const QUOTING_REFUSAL: &str = r#"{"error":"loading new config: provision dns.providers.cloudflare: API token 'cfut_FAKEtokenFORtestsONLYnotREAL0123456789' appears invalid"}"#;
+
+    #[tokio::test]
+    async fn a_refusal_that_quotes_a_credential_is_logged_and_returned_without_it() {
+        let directory = scratch("quoting");
+        let caddy = caddy_answering(&directory, 400, QUOTING_REFUSAL);
+        let answer = apply(
+            &directory,
+            &AddressRules::default(),
+            Some(&cloudflare_wildcard()),
+            &console(),
+            CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
+        )
+        .await;
+        let seen = caddy.await.expect("the stand-in");
+        // The positive control: the load carried the token, and the stand-in quoted it back.
+        assert!(seen.body.contains(FAKE_TOKEN));
+        assert!(QUOTING_REFUSAL.contains(FAKE_TOKEN));
+        let message = answer.expect_err("refused").to_string();
+        assert!(!message.contains(FAKE_TOKEN), "{message}");
+        assert!(message.contains("appears invalid"), "{message}");
+        assert!(!directory.config_file().exists());
         let _ = std::fs::remove_dir_all(directory.path());
     }
 
@@ -1323,8 +1822,10 @@ mod tests {
         let answer = apply(
             &directory,
             &AddressRules::default(),
+            None,
             &console(),
             CertificateStorage::FileSystem,
+            CertificateIssuer::Acme,
         )
         .await;
         assert!(

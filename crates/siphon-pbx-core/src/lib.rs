@@ -100,6 +100,7 @@ pub mod voicemail;
 pub mod voicemail_email;
 pub mod wav;
 pub mod webauthn;
+pub mod wildcard_certificate;
 
 use serde::{Deserialize, Serialize};
 

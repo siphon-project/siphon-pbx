@@ -9,12 +9,19 @@
 //! first visit, an organisation's SIP domain gets one when a phone first connects, and a name anyone
 //! else points at the machine gets none.
 //! An IP address never gets one: nothing is served on an address alone.
+//!
+//! A name the deployment's wildcard certificate covers (one label under its base,
+//! [`siphon_pbx_core::wildcard_certificate`]) never gets one of its own either, even when it is an
+//! organisation's: the proxy serves it the wildcard, and a certificate issued for the name itself would put
+//! it in the certificate transparency logs, which is what the wildcard is there to prevent. The proxy never
+//! asks for such a name while the wildcard's site is rendered; this answer is what holds should it ask
+//! anyway. A name outside the base is decided exactly as before.
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use siphon_pbx_core::hostnames::{self, Hostname};
-use siphon_pbx_core::tenants;
+use siphon_pbx_core::{tenants, wildcard_certificate};
 
 use crate::AppState;
 
@@ -63,21 +70,33 @@ pub async fn allowed(
         Decision::Operator => StatusCode::OK,
         // A hostname siphon-pbx serves, or an organisation's SIP domain (which its phones reach over TLS
         // and which is not always one of its web hostnames), gets a certificate; anything else does not.
-        Decision::LookUp(name) => match hostnames::tenant_for(&state.database, &name).await {
+        Decision::LookUp(name) => match wildcard_certificate::base(&state.database).await {
+            Ok(Some(base)) if wildcard_certificate::covers(&base, &name) => StatusCode::NOT_FOUND,
+            Ok(_) => served(&state, &name).await,
+            Err(error) => {
+                tracing::error!(%error, domain = %name, "cannot tell whether the wildcard certificate covers a name");
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        },
+    }
+}
+
+/// 200 when siphon-pbx serves `name`, as an organisation's hostname or SIP domain; 404 when it does not.
+async fn served(state: &AppState, name: &Hostname) -> StatusCode {
+    match hostnames::tenant_for(&state.database, name).await {
+        Ok(Some(_)) => StatusCode::OK,
+        Ok(None) => match tenants::with_sip_domain(&state.database, name).await {
             Ok(Some(_)) => StatusCode::OK,
-            Ok(None) => match tenants::with_sip_domain(&state.database, &name).await {
-                Ok(Some(_)) => StatusCode::OK,
-                Ok(None) => StatusCode::NOT_FOUND,
-                Err(error) => {
-                    tracing::error!(%error, domain = %name, "cannot tell whether a certificate may be issued");
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
-            },
+            Ok(None) => StatusCode::NOT_FOUND,
             Err(error) => {
                 tracing::error!(%error, domain = %name, "cannot tell whether a certificate may be issued");
                 StatusCode::SERVICE_UNAVAILABLE
             }
         },
+        Err(error) => {
+            tracing::error!(%error, domain = %name, "cannot tell whether a certificate may be issued");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 

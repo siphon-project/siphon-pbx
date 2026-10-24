@@ -246,6 +246,10 @@ pub struct Config {
     /// every node serving the same names. Only which storage: the connection string is Caddy's alone.
     #[serde(default)]
     pub caddy_storage: crate::caddy::CertificateStorage,
+    /// Which kind of authority the TLS proxy issues from, read from the same `SIPHON_PBX_CERTIFICATE_ISSUER`
+    /// Caddy reads ([`crate::caddy::CertificateIssuer`]): the wildcard certificate's site restates it.
+    #[serde(default)]
+    pub certificate_issuer: crate::caddy::CertificateIssuer,
     /// siphon-pbx as an application server on an IMS core's Service Control interface (ISC). Empty, as
     /// it is by default, no call is treated as one an S-CSCF handed over, whatever headers it carries.
     #[serde(default)]
@@ -741,6 +745,7 @@ impl Default for Config {
             geoip_dir: None,
             proxy_dir: None,
             caddy_storage: crate::caddy::CertificateStorage::FileSystem,
+            certificate_issuer: crate::caddy::CertificateIssuer::Acme,
             sip_notify_url: default_sip_notify_url(),
             sip_admin_url: None,
             admin_token_file: None,
@@ -831,6 +836,9 @@ pub mod environment {
     pub const PROXY_DIR: &str = "SIPHON_PBX_PROXY_DIR";
     /// `file_system` or `postgresql`. Blank is `file_system`. See `Config::caddy_storage`.
     pub const CADDY_STORAGE: &str = "SIPHON_PBX_CADDY_STORAGE";
+    /// The TLS proxy's issuer, as Caddy reads it: `internal` is Caddy's own authority, anything else an ACME
+    /// one. See `Config::certificate_issuer`.
+    pub const CERTIFICATE_ISSUER: &str = "SIPHON_PBX_CERTIFICATE_ISSUER";
     /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
@@ -1027,6 +1035,9 @@ impl Config {
                         reason,
                     }
                 })?;
+        }
+        if let Some(issuer) = lookup(environment::CERTIFICATE_ISSUER) {
+            config.certificate_issuer = crate::caddy::CertificateIssuer::classify(&issuer);
         }
         if let Some(sources) = lookup(environment::ISC_TRUSTED_SOURCES) {
             config.isc.trusted_sources = sources
@@ -2582,6 +2593,30 @@ mod tests {
             .to_string();
         assert!(refused.contains(environment::CADDY_STORAGE), "{refused}");
         assert!(!refused.contains("not-a-real-password"), "{refused}");
+    }
+
+    #[test]
+    fn the_proxy_issues_from_acme_unless_told_internal_as_caddy_reads_the_same_variable() {
+        use crate::caddy::CertificateIssuer;
+        let issuer = |value: &str| {
+            Config::load(
+                None,
+                environment(&[(environment::CERTIFICATE_ISSUER, value)]),
+            )
+            .expect("a configuration")
+            .certificate_issuer
+        };
+        assert_eq!(
+            Config::load(None, environment(&[]))
+                .expect("defaults")
+                .certificate_issuer,
+            CertificateIssuer::Acme
+        );
+        assert_eq!(issuer("internal"), CertificateIssuer::Internal);
+        assert_eq!(issuer(" internal "), CertificateIssuer::Internal);
+        for acme in ["", "acme", "acme https://acme.example.com/directory"] {
+            assert_eq!(issuer(acme), CertificateIssuer::Acme, "{acme:?}");
+        }
     }
 
     #[test]

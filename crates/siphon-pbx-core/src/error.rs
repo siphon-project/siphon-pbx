@@ -64,10 +64,10 @@ pub enum Error {
     /// not be written. The change was not kept, and the proxy is still on what it ran.
     #[error("{0}")]
     Proxy(#[from] crate::caddy::ProxyError),
-    /// A change to the proxy's address rules was asked of a siphon-pbx that has no proxy directory, so the
-    /// rules could reach no proxy.
+    /// A change to the proxy's address rules or wildcard certificate was asked of a siphon-pbx that has no
+    /// proxy directory, so the change could reach no proxy.
     #[error(
-        "this siphon-pbx has no proxy directory (SIPHON_PBX_PROXY_DIR), so the address rules could reach no proxy; they need the TLS layer, docker-compose.tls.yml"
+        "this siphon-pbx has no proxy directory (SIPHON_PBX_PROXY_DIR), so the change could reach no proxy; it needs the TLS layer, docker-compose.tls.yml"
     )]
     ProxyNotConfigured,
 }

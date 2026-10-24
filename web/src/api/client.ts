@@ -6,6 +6,7 @@ import type {
   AccessRule,
   AddressRules,
   AddressStatus,
+  WrittenWildcard,
   AiModel,
   AiModelSettings,
   AiProvider,
@@ -24,6 +25,7 @@ import type {
   BrandSettings,
   CallRecord,
   CallTranscript,
+  CertificateStatus,
   CopilotAvailability,
   CopilotDraft,
   CopilotRequest,
@@ -408,6 +410,12 @@ export const api = {
       clearAddresses: () => remove("/operator/security/addresses"),
       /** Load the stored rules into the proxy again, after it restarted or lost its file. */
       reloadProxy: () => post<AddressStatus>("/operator/security/addresses/apply", {}),
+      /** The wildcard certificate, never with its credentials. Saving loads it into the proxy at once, with the
+       *  same 502 `proxy_refused` / 503 `proxy_unreachable` / 409 `proxy_not_configured` as the address rules;
+       *  a base or credential that is not one is a 422 that never repeats a credential. */
+      certificate: () => get<CertificateStatus>("/operator/security/certificate"),
+      setCertificate: (written: WrittenWildcard) => put<CertificateStatus>("/operator/security/certificate", written),
+      clearCertificate: () => remove("/operator/security/certificate"),
     },
     /** The built-in plan of each common country, which a new organisation's plan starts from. */
     diallingPlans: () => get<CountryPlan[]>("/operator/dialling-plans"),
