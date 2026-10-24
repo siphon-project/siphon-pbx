@@ -2,11 +2,13 @@
   "call_id": "b2b-00000000000000a1@example.invalid",
   "context": {
     "called": {
+      "national": "15550100",
       "number": "+15550100",
       "uri": "sip:+15550100@pbx.example.com;user=phone"
     },
     "caller": {
       "display_name": "Test Caller",
+      "national": "15550142",
       "number": "+15550142",
       "privacy": "none"
     },

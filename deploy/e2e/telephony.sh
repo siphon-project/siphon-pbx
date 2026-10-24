@@ -2370,8 +2370,9 @@ jq -e --arg org "$organisation" --arg ref "$external_ref" --arg call "$call_id" 
   | .call_id == $call and .context.version == 1
   and .context.organisation.id == $org and .context.organisation.external_ref == $ref
   and .context.organisation.name == "Example Office" and .context.organisation.locale == "nl"
-  and .context.called.number == "+15550110" and (.context.called.uri | startswith("sip:+15550110@"))
-  and .context.caller == {number: "+15550142", display_name: "Test Caller", privacy: "none"}
+  and .context.called.number == "+15550110" and .context.called.national == "15550110"
+  and (.context.called.uri | startswith("sip:+15550110@"))
+  and .context.caller == {number: "+15550142", national: "15550142", display_name: "Test Caller", privacy: "none"}
   and .context.direction == "inbound"' \
   <"$work/bot-operator.json" >/dev/null ||
   fail "the operator's bot was not told whose call it was: $(jq -c '.[0].brief' <"$work/bot-operator.json")"

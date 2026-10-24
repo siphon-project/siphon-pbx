@@ -12501,12 +12501,16 @@ fn a_full_context(
             time_zone: "Europe/Amsterdam".to_owned(),
             locale: Some(siphon_pbx_core::locale::Locale::Nl),
         },
+        // As the organisations the end-to-end run makes, whose dialling plan is country code 1 with a
+        // national prefix of 1, so both numbers are at home and carry their national form.
         called: Some(CalledContext {
             number: Some("+15550100".to_owned()),
+            national: Some("15550100".to_owned()),
             uri: "sip:+15550100@pbx.example.com;user=phone".to_owned(),
         }),
         caller: Some(CallerContext {
             number: Some("+15550142".to_owned()),
+            national: Some("15550142".to_owned()),
             display_name: Some("Test Caller".to_owned()),
             privacy: CallerPrivacy::None,
         }),

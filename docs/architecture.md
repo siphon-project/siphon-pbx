@@ -1163,8 +1163,10 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   "version": 1,
   "organisation": { "id": "<uuid>", "external_ref": "CUST-0042", "name": "Example Office",
                     "time_zone": "Europe/Amsterdam", "locale": "nl" },
-  "called": { "number": "+15550100", "uri": "sip:+15550100@pbx.example.com;user=phone" },
-  "caller": { "number": "+15550142", "display_name": "Test Caller", "privacy": "none" },
+  "called": { "number": "+15550100", "national": "15550100",
+              "uri": "sip:+15550100@pbx.example.com;user=phone" },
+  "caller": { "number": "+15550142", "national": "15550142", "display_name": "Test Caller",
+              "privacy": "none" },
   "direction": "inbound",
   "trunk": { "id": "<uuid>", "name": "Carrier" }
 }
@@ -1180,6 +1182,13 @@ below), and, depending on the bot's `context` setting, a `context` object saying
     has no user part.
   - `caller.number` and `caller.display_name` are the From header's user part and display name, each absent
     when empty.
+  - `called.national` and `caller.national` are that `number` the way a caller in the organisation's own
+    country says it: the national prefix of its dialling plan, then the national number (the national number
+    alone where the plan has no national prefix). So a bot can read a domestic caller their own number back in
+    the form they know rather than as `+<country code>…`. Present only where `number` is E.164 and in the
+    plan's country; absent for a number abroad, for one that is not E.164, for an organisation with no
+    dialling plan, and always for a withheld caller. Added within version 1, as the contract allows: it is
+    optional and changes nothing about `number`.
   - `direction` is the direction of the flow the call entered, from its entry block.
   - `trunk` is the one trunk of this organisation the call's source address belongs to, for a call that did
     not come from one of its own phones or through an S-CSCF. Absent when no trunk of its own is there, when

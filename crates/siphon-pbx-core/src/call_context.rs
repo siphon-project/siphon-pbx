@@ -28,6 +28,11 @@ use crate::locale::Locale;
 use crate::{TenantId, TrunkId, is_uuid};
 
 /// The version of [`CallContext`]'s shape that this release emits.
+///
+/// Still 1 with `national` on `called` and `caller`: the contract above lets a field be added within a
+/// version, and that one is optional, absent wherever it has no true value, and changes nothing a bot
+/// written against the first shape reads (`number` keeps its meaning). A bot that does not know it passes
+/// over it; one that does must treat it as optional, as it would have to anyway.
 pub const CONTEXT_VERSION: u8 = 1;
 
 /// How much of a call a bot's brief carries.
@@ -150,6 +155,11 @@ pub struct CalledContext {
     /// delivered. Absent when the Request-URI has no user part.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number: Option<String>,
+    /// `number` as a caller in the organisation's own country says it, the national prefix and the national
+    /// number (see [`numbers::national_form`]). Absent unless `number` is E.164 in the country of the
+    /// organisation's dialling plan, and absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub national: Option<String>,
     /// The Request-URI exactly as it arrived.
     pub uri: String,
 }
@@ -161,6 +171,11 @@ pub struct CallerContext {
     /// none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number: Option<String>,
+    /// `number` as a caller in the organisation's own country says it, so a bot can read a domestic caller
+    /// their own number back the way they know it. Absent unless `number` is E.164 in the country of the
+    /// organisation's dialling plan, and always absent for a withheld caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub national: Option<String>,
     /// The From display name. Absent when the caller withheld their identity, and when none was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -255,27 +270,35 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
             trunk: None,
         }),
         BotContext::Full => {
+            let plan = sources.dialling_plan.as_ref();
+            let national = |number: Option<&str>| {
+                plan.zip(number)
+                    .and_then(|(plan, number)| numbers::national_form(plan, number))
+            };
             let caller = if facts.caller_withheld {
                 CallerContext {
                     number: None,
+                    national: None,
                     display_name: None,
                     privacy: CallerPrivacy::Id,
                 }
             } else {
+                let number = non_empty(&facts.caller_number);
                 CallerContext {
-                    number: non_empty(&facts.caller_number),
+                    national: national(number.as_deref()),
+                    number,
                     display_name: non_empty(&facts.caller_name),
                     privacy: CallerPrivacy::None,
                 }
             };
             let called_number = facts.called_number.as_deref().map(|delivered| {
-                numbers::delivered_e164(sources.dialling_plan.as_ref(), delivered)
-                    .unwrap_or_else(|| delivered.to_owned())
+                numbers::delivered_e164(plan, delivered).unwrap_or_else(|| delivered.to_owned())
             });
             Some(CallContext {
                 version: CONTEXT_VERSION,
                 organisation: sources.organisation,
                 called: Some(CalledContext {
+                    national: national(called_number.as_deref()),
                     number: called_number,
                     uri: facts.request_uri.clone(),
                 }),
@@ -417,7 +440,13 @@ mod tests {
                     "locale": "nl",
                 },
                 // Read into E.164 through the organisation's own dialling plan.
-                "called": { "number": "+995550100", "uri": "sip:05550100@pbx.example.com;user=phone" },
+                // In the organisation's own country, so said the domestic way beside it.
+                "called": {
+                    "number": "+995550100",
+                    "national": "05550100",
+                    "uri": "sip:05550100@pbx.example.com;user=phone",
+                },
+                // In another country, so E.164 alone.
                 "caller": { "number": "+15550142", "display_name": "Test Caller", "privacy": "none" },
                 "direction": "inbound",
                 "trunk": { "id": "22222222-2222-4222-8222-222222222222", "name": "Carrier" },
@@ -549,5 +578,123 @@ mod tests {
         }
         assert!(BotContext::from_stored("everything").is_err());
         assert_eq!(BotContext::default(), BotContext::None);
+    }
+
+    #[test]
+    fn a_caller_and_a_number_called_at_home_each_carry_their_national_form() {
+        let domestic = CallFacts {
+            caller_number: "+995550142".to_owned(),
+            ..facts()
+        };
+        let context = json(BotContext::Full, &domestic);
+        assert_eq!(context["caller"]["number"], "+995550142");
+        assert_eq!(context["caller"]["national"], "05550142");
+        assert_eq!(context["called"]["number"], "+995550100");
+        assert_eq!(context["called"]["national"], "05550100");
+    }
+
+    #[test]
+    fn a_caller_in_another_country_has_no_national_form() {
+        let context = json(BotContext::Full, &facts());
+        assert_eq!(context["caller"]["number"], "+15550142");
+        assert!(context["caller"].get("national").is_none(), "{context}");
+        // The positive control: the same call from a caller at home.
+        let domestic = CallFacts {
+            caller_number: "+995550142".to_owned(),
+            ..facts()
+        };
+        assert_eq!(
+            json(BotContext::Full, &domestic)["caller"]["national"],
+            "05550142"
+        );
+    }
+
+    #[test]
+    fn a_withheld_caller_at_home_is_sent_no_national_form_either() {
+        let withheld = CallFacts {
+            caller_number: "+995550142".to_owned(),
+            caller_withheld: true,
+            ..facts()
+        };
+        let context = json(BotContext::Full, &withheld);
+        assert_eq!(context["caller"], serde_json::json!({ "privacy": "id" }));
+        assert!(!context.to_string().contains("5550142"), "{context}");
+        // The positive control: the same caller, not withheld, is told in both forms.
+        let open = CallFacts {
+            caller_withheld: false,
+            ..withheld
+        };
+        assert_eq!(
+            json(BotContext::Full, &open)["caller"]["national"],
+            "05550142"
+        );
+    }
+
+    #[test]
+    fn a_number_that_is_not_e164_has_no_national_form() {
+        let internal = CallFacts {
+            called_number: Some("202".to_owned()),
+            caller_number: "201".to_owned(),
+            ..facts()
+        };
+        let context = json(BotContext::Full, &internal);
+        assert_eq!(context["called"]["number"], "202");
+        assert_eq!(context["caller"]["number"], "201");
+        assert!(context["called"].get("national").is_none(), "{context}");
+        assert!(context["caller"].get("national").is_none(), "{context}");
+        // The positive control: numbers at home in E.164 on the same call.
+        let domestic = CallFacts {
+            caller_number: "+995550142".to_owned(),
+            ..facts()
+        };
+        let context = json(BotContext::Full, &domestic);
+        assert_eq!(context["called"]["national"], "05550100");
+        assert_eq!(context["caller"]["national"], "05550142");
+    }
+
+    #[test]
+    fn without_a_dialling_plan_no_number_has_a_national_form() {
+        let domestic = CallFacts {
+            caller_number: "+995550142".to_owned(),
+            called_number: Some("+995550100".to_owned()),
+            ..facts()
+        };
+        let context = serde_json::to_value(build(
+            BotContext::Full,
+            &domestic,
+            ContextSources {
+                dialling_plan: None,
+                ..sources()
+            },
+        ))
+        .expect("serialize");
+        assert_eq!(context["caller"]["number"], "+995550142");
+        assert!(context["caller"].get("national").is_none(), "{context}");
+        assert!(context["called"].get("national").is_none(), "{context}");
+        // The positive control: the same call, with the organisation's plan.
+        let context = json(BotContext::Full, &domestic);
+        assert_eq!(context["caller"]["national"], "05550142");
+        assert_eq!(context["called"]["national"], "05550100");
+    }
+
+    #[test]
+    fn a_plan_with_no_national_prefix_gives_the_national_number_dialled_whole() {
+        let domestic = CallFacts {
+            caller_number: "+995550142".to_owned(),
+            ..facts()
+        };
+        let context = serde_json::to_value(build(
+            BotContext::Full,
+            &domestic,
+            ContextSources {
+                dialling_plan: Some(NumberPlan {
+                    national_prefix: String::new(),
+                    ..sources().dialling_plan.expect("a plan")
+                }),
+                ..sources()
+            },
+        ))
+        .expect("serialize");
+        assert_eq!(context["caller"]["national"], "5550142");
     }
 }

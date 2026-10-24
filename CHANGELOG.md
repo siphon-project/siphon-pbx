@@ -17,6 +17,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   `SIPHON_PBX_CADDY_STORAGE=postgresql`, so the password is never in the render or in Caddy's autosaved
   config. Give Caddy its own role and schema (`search_path=caddy`) and `sslmode=verify-full`. Unset, nothing
   changes.
+- **A voice bot's call context says a number at home the domestic way too.** `called` and `caller` in a
+  `full` context carry `national` beside `number`: the same number with the organisation's national prefix in
+  place of `+` and the country code, so a bot can read a domestic caller their own number back the way they
+  say it. Only for an E.164 number in the organisation's own country; absent abroad, for a number that is not
+  E.164, without a dialling plan, and for a withheld caller. Additive and optional, so the context stays at
+  `version: 1`.
 
 - **TLS to Postgres.** A database URL with `sslmode=require` now connects over TLS (rustls, ALPN
   `postgresql`), for the server, init-database and the one-shots alike, and verifies the server's certificate

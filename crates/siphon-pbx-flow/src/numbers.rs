@@ -254,10 +254,13 @@ pub fn send_as(plan: &NumberPlan, number: &DialledNumber, form: &NumberForm) -> 
     match form {
         NumberForm::E164 => number.e164.clone(),
         NumberForm::NationalDialling => {
-            let significant = number.e164.as_deref()?.trim_start_matches('+');
-            Some(match significant.strip_prefix(plan.country_code.as_str()) {
-                Some(national) => format!("{}{national}", plan.national_prefix),
-                None => format!("{}{significant}", plan.international_prefix),
+            let e164 = number.e164.as_deref()?;
+            national_form(plan, e164).or_else(|| {
+                Some(format!(
+                    "{}{}",
+                    plan.international_prefix,
+                    e164.trim_start_matches('+')
+                ))
             })
         }
         NumberForm::AsDialled => Some(number.dialled.clone()),
@@ -266,6 +269,27 @@ pub fn send_as(plan: &NumberPlan, number: &DialledNumber, form: &NumberForm) -> 
             prepend,
         } => Some(with_digits_replaced(&number.dialled, strip_prefix, prepend)),
     }
+}
+
+/// A number in E.164 as someone in the plan's own country says and dials it: the national prefix, then
+/// the national significant number. Where the plan has no national prefix that is the national number
+/// alone, which is how such a country dials one at home.
+///
+/// `None` for a number in another country (a person at home dials that one with the international prefix,
+/// which is not how anyone *says* their own number), and for anything that is not E.164: `+` and three to
+/// fifteen digits.
+pub fn national_form(plan: &NumberPlan, e164: &str) -> Option<String> {
+    let digits = e164.strip_prefix('+')?;
+    if !E164_DIGITS.contains(&digits.len()) || !is_digits(digits) {
+        return None;
+    }
+    // A checked plan always has a country code; one that somehow has none must not read every number in
+    // the world as one at home.
+    if plan.country_code.is_empty() {
+        return None;
+    }
+    let national = digits.strip_prefix(plan.country_code.as_str())?;
+    (!national.is_empty()).then(|| format!("{}{national}", plan.national_prefix))
 }
 
 /// Why a number could not be written in the form a trunk asked for.
@@ -834,5 +858,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_number_at_home_has_a_national_form_with_the_national_prefix() {
+        assert_eq!(
+            national_form(&continental(), "+995550100").as_deref(),
+            Some("05550100")
+        );
+        assert_eq!(
+            national_form(&nanp(), "+15550142").as_deref(),
+            Some("15550142")
+        );
+    }
+
+    #[test]
+    fn a_number_in_another_country_has_no_national_form() {
+        let plan = continental();
+        for abroad in ["+15550142", "+15550100", "+15550199"] {
+            assert_eq!(national_form(&plan, abroad), None, "{abroad:?}");
+        }
+        // The positive control: a number at home, under the same plan.
+        assert_eq!(
+            national_form(&plan, "+995550142").as_deref(),
+            Some("05550142")
+        );
+    }
+
+    #[test]
+    fn where_the_plan_has_no_national_prefix_the_national_form_is_the_number_dialled_whole() {
+        let plan = no_national_prefix();
+        assert_eq!(
+            national_form(&plan, "+995550100").as_deref(),
+            Some("5550100")
+        );
+        // And a number abroad still has none.
+        assert_eq!(national_form(&plan, "+15550100"), None);
+    }
+
+    #[test]
+    fn a_number_that_is_not_e164_has_no_national_form() {
+        let plan = continental();
+        for not_e164 in [
+            "05550100",
+            "995550100",
+            "202",
+            "+99555o100",
+            "+99 5550100",
+            "+",
+            "+99",
+            "+9955501001234567",
+            "",
+        ] {
+            assert_eq!(national_form(&plan, not_e164), None, "{not_e164:?}");
+        }
+        // The positive control: the same number written in E.164.
+        assert_eq!(
+            national_form(&plan, "+995550100").as_deref(),
+            Some("05550100")
+        );
+    }
+
+    #[test]
+    fn a_plan_with_no_country_code_places_no_number_at_home() {
+        let plan = NumberPlan {
+            country_code: String::new(),
+            ..continental()
+        };
+        assert_eq!(national_form(&plan, "+995550100"), None);
+        // The control: the same number under the plan with its country code.
+        assert_eq!(
+            national_form(&continental(), "+995550100").as_deref(),
+            Some("05550100")
+        );
+    }
+
+    #[test]
+    fn the_national_form_is_what_a_carrier_asking_for_national_dialling_is_sent_for_a_number_at_home()
+     {
+        let plan = continental();
+        let home = read(&plan, "0343555010");
+        assert_eq!(
+            national_form(&plan, home.e164.as_deref().expect("e164")),
+            send_as(&plan, &home, &NumberForm::NationalDialling)
+        );
     }
 }
