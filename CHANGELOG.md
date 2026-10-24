@@ -572,6 +572,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **siphon-rtp 0.15.3: a voice bot on a line with no echo no longer hears itself.** The engine's echo
+  canceller, on a leg that returns no echo (a carrier line bridged to a bot), used to lock on a noise
+  peak and add a filtered copy of the bot's own audio to what the bot hears, so a bot with its own
+  voice detection interrupted itself 1 to 2 s into every sentence. 0.15.3 passes such a leg through
+  untouched until it finds a real echo, which makes the `engine_turns` and `bot_turns` presets usable
+  again on those lines. It also takes the webpki, webpki-roots and tokio advisory fixes on the
+  engine's own TLS paths.
+
 - **rustls-webpki is 0.103.16**, which fixes RUSTSEC-2026-0382 (distrusted intermediates); it matters now
   that a database certificate is verified. A lockfile-only patch bump.
 - **siphon-sip no longer warns at start that the internal TLS certificate lacks the address it
