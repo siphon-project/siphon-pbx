@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  The destination of a voice bot's warm transfer, which does not take the call: rung on a consult of its own,
+  it talks to the bot (whose decline is the stub's to report), and the consult is then hung up.
+
+    recv INVITE -> 180 -> 200 -> ACK -> (the bot asks) -> recv BYE (the consult is over) -> 200
+
+  No re-INVITE: a consult that is declined is never joined to the caller, and a bridge reaching this leg
+  would be the fault the warm transfer exists to prevent.
+-->
+<scenario name="A warm transfer's destination that will not take the call">
+
+  <recv request="INVITE" timeout="90000">
+    <action>
+      <!-- Shown the caller it is being asked about, at the organisation's own SIP domain. -->
+      <ereg regexp="@office\.test&gt;" search_in="hdr" header="From:"
+            check_it="true" assign_to="caller_at_our_domain" />
+      <log message="consulted about the caller at the organisation's domain: [$caller_at_our_domain]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=desk[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <pause milliseconds="500" />
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=desk[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-phone
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=desk 4361 4361 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The destination talks to the consult's bot, so the engine has its audio to carry. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="90000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

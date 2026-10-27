@@ -119,10 +119,15 @@
 #   a voice bot transfers the        cold to an extension: the phone is rung beside the bot, bridged on
 #     caller                           answer, the bot's socket closed, the call `transferred`; nobody
 #                                      answering is `no_answer` with the caller still at the bot; an
-#                                      unlisted name, a number with "any number" off and warm are each 403
+#                                      unlisted name and a number with "any number" off are each 403
 #                                      with their reason; a number with it on goes out through the outbound
 #                                      flow's trunk and number to a carrier, audio all four ways; a REFER
 #                                      the caller's side declines is `refused` and the caller stays
+#   a voice bot's warm transfer      the caller is taken off the bot and hears the hold prompt looping; the
+#                                      same bot consults the destination on a `kind: consult` session told the
+#                                      summary and no destinations; accepted, the two are joined with audio
+#                                      both ways and both bot streams closed; declined, the caller is back with
+#                                      the bot within a second and it is told `declined`; unanswered, `no_answer`
 #   a brief read without the         404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
@@ -5754,7 +5759,7 @@ for _ in $(seq 40); do
   sleep 0.5
 done
 [ "$registered" = 1 ] || fail "the bot's transfer destination did not reach siphon-pbx as registered"
-# `support` lists warm as well: a brief never offers it, and the route refuses it, until warm is carried out.
+# `support` lists every mode; the warm transfer to it has a step of its own below.
 transfer_settings() { # <allow any number>
   api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$bot_desk" --argjson any "$1" '{
     destinations: [{name: "support", description: "Problems with something already bought",
@@ -5912,11 +5917,10 @@ jq -e '.final_code == 200 and .outcome.outcome == "hung_up" and .outcome.node ==
   and (.trace | any(.step == "left" and .node == "talk" and .port == "completed"))' <<<"$record" >/dev/null ||
   fail "the call whose transfer was not answered was kept as $record"
 
-# ── 3. Refusals, all on one call: a name the organisation does not list, a number while "any number" is off,
-# and warm. Each is answered 403 with its own reason, nothing rings, and the bot keeps the caller.
+# ── 3. Refusals, both on one call: a name the organisation does not list, and a number while "any number" is
+# off. Each is answered 403 with its own reason, nothing rings, and the bot keeps the caller.
 start_transfer_bot '[{"destination": "billing", "mode": "cold"},
-  {"number": "+15550118", "mode": "cold"},
-  {"destination": "support", "mode": "warm"}]'
+  {"number": "+15550118", "mode": "cold"}]'
 call_id="e2e-bot-refused-$run@example.invalid"
 transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
   tail -n 40 "$work/sipp-$call_id.log" >&2
@@ -5925,11 +5929,11 @@ transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
 }
 seen="$(transfer_bot_saw "$call_id")"
 jq -e '[.transfers[] | [.status, .body.reason]]
-  == [[403, "unknown_destination"], [403, "any_number_not_allowed"], [403, "warm_not_yet_supported"]]
+  == [[403, "unknown_destination"], [403, "any_number_not_allowed"]]
   and .report_status == 204' <<<"$seen" >/dev/null ||
   fail "the bot's refused transfers were not each answered 403 with their reason: $seen"
 record="$(call_record "$call_id")"
-# The two refusals the call checked are on its record; warm is refused at the route and never reaches it.
+# Both refusals the call checked are on its record.
 jq -e '(.legs | length) == 0 and .outcome.node == "done"
   and ([.trace[] | select(.step == "transfer") | [.to, .verdict]]
     == [["billing", "refused"], ["+15550118", "refused"]])' <<<"$record" >/dev/null ||
@@ -6014,6 +6018,194 @@ record="$(call_record "$call_id")"
 jq -e '.outcome.node == "done"
   and (.trace | any(.step == "transfer" and .mode == "refer" and .verdict == "refused"))' \
   <<<"$record" >/dev/null || fail "the call whose REFER was refused was kept as $record"
+
+step "a voice bot's warm transfer: the caller on hold music while the bot consults the destination, joined on accept, given back on decline and on no answer"
+# **Consult, then connect.** The bot asks for `support` warm. The caller is taken off the bot and hears the
+# organisation's hold prompt looping on its own anchor (never siphon-sip's `hold`), while the same bot is dialled
+# again for a consult the PBX places to the destination's extension, on a session of its own whose brief says
+# `kind: consult`. The stub plays both roles: the caller's bot holds its transfer request open, and the consult's
+# bot reports `accept` or `decline`. Everything is read from the stub's own summaries, the wire and the record.
+#
+# The destination is the cold step's extension, registered on 5140; the caller is 5141. The phone scenarios
+# answer in plain RTP, so after the join the engine's own counters say whether the pair carries audio.
+cp "$here/phone_takes_consult_uas.xml" "$work/scenarios/phone_takes_consult_uas.xml"
+cp "$here/phone_declines_consult_uas.xml" "$work/scenarios/phone_declines_consult_uas.xml"
+cp "$here/phone_ignores_consult_uas.xml" "$work/scenarios/phone_ignores_consult_uas.xml"
+warm_settings() { # <hold prompt id, or empty for none>
+  api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$bot_desk" --arg hold "$1" '{
+    destinations: [{name: "support", description: "Problems with something already bought",
+      target: {extension: $desk}, modes: ["cold", "warm", "refer"]}],
+    allow_any_number: false,
+    hold_prompt: (if $hold == "" then null else $hold end)}')"
+}
+warm_settings "$prompt_id" | jq -e --arg hold "$prompt_id" '.hold_prompt == $hold' >/dev/null ||
+  fail "the organisation's hold prompt was not set"
+# start_warm_bot <consult verdict> <connections>: the stub, asking for one warm transfer to `support`, serving
+# every connection that transfer brings (the caller's, the consult's, and the caller's again if given back).
+start_warm_bot() {
+  bot_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+    --finish --listen-secs 2 --linger-secs 1 --calls "$2" --consult "$1" \
+    --transfer '[{"destination": "support", "mode": "warm", "summary": "wants to change an order"}]')"
+  local listening=""
+  for _ in $(seq 40); do
+    if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || fail "the stub bot did not start listening"
+}
+# warm_bot_saw <call id>: every connection the stub served, as one JSON array. Bounded: a stub still waiting
+# for a connection that never came is a failure the assertions then name.
+warm_bot_saw() {
+  timeout 120 docker wait "$bot_container" >/dev/null 2>&1 || true
+  docker logs "$bot_container" >"$work/bot-$1.log" 2>&1 || true
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+  sed -n 's/^served: //p' "$work/bot-$1.log" | jq -s -c .
+}
+
+# ── 1. Accepted. The caller hears the hold prompt, the destination is consulted by the bot and takes the call,
+# and the caller and the destination are joined with both bot streams closed.
+hold_lines_before="$(logged siphon-pbx "the hold prompt is playing to the caller while the bot consults")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_takes_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot accept 2
+call_id="e2e-bot-warm-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+transfer_bot_call invite_transferred_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's warm transfer that the destination accepted did not join the caller to it"
+}
+phone_passed "$phone_container" "the destination a voice bot consulted and that took the call"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+# The caller's own bot: told `completed`, and its socket closed by the engine (taken off for the hold).
+jq -e '[.[] | select(.consult != true and .reattached != true)] | length == 1 and (.[0]
+  | .transfers[0].status == 200 and .transfers[0].body == {outcome: "completed"}
+  and .closed_by_engine == true and .report == null)' <<<"$seen" >/dev/null ||
+  fail "the caller's bot was not told its warm transfer completed: $seen"
+# The consult's bot: a session of its own that says so, the summary to tell, no destinations, its verdict
+# taken, the destination's audio heard, and its socket closed by the engine as the two were joined.
+jq -e '[.[] | select(.consult == true)] | length == 1 and (.[0] | .brief_status == 200
+  and .brief.kind == "consult" and .brief.summary == "wants to change an order"
+  and ((.brief.context.destinations // []) | length) == 0
+  and .report == {outcome: "accept"} and .report_status == 204
+  and .closed_by_engine == true and .audio_frames_in > 25)' <<<"$seen" >/dev/null ||
+  fail "the consult's bot did not consult and accept on a session of its own: $seen"
+# In the shape the server's own test pins for a consult's brief. This bot is set to be told nothing about whose
+# call it is, so the context is left out of both sides: the fixture's carries one, and the API test that writes
+# it is where its shape (no destinations) is pinned.
+[ "$(jq -c '[.[] | select(.consult == true)][0].brief | del(.context)' <<<"$seen" | jq -cS "$brief_shape")" = \
+  "$(jq -c 'del(.context)' <"$here/voice-consult-brief.fixture.json" | jq -cS "$brief_shape")" ] ||
+  fail "the brief a real consult handed the bot is not the published shape: $seen"
+# Never given back: a warm transfer that went through has no third connection.
+jq -e '[.[] | select(.reattached == true)] | length == 0' <<<"$seen" >/dev/null ||
+  fail "a warm transfer that completed gave the caller back to the bot as well: $seen"
+# The hold music: the looping play went out on the caller's leg, as siphon-sip accepted it.
+[ "$(logged siphon-pbx "the hold prompt is playing to the caller while the bot consults")" -gt \
+  "$hold_lines_before" ] || fail "the caller was not played the hold prompt while the bot consulted"
+record="$(call_record "$call_id")"
+jq -e --arg desk "$bot_desk" '.final_code == 200
+  and .outcome == {outcome: "transferred", to: "support", mode: "warm"}
+  and (.trace | any(.step == "transfer" and .node == "talk" and .mode == "warm" and .verdict == "completed"
+    and .consult == {answered: true, accepted: true}))
+  and (.trace | any(.step == "left" and .node == "talk" and .port == "transferred"))
+  and (.legs | any(.extension_number == $desk and .outcome == "answered"))' <<<"$record" >/dev/null ||
+  fail "the call a bot transferred warm was kept as $record"
+# Audio across the pair, from the engine's own per-leg counters: plain RTP on both sides, so all four ways.
+bot_warm_legs="$(engine_legs_since "$engine_lines_before")"
+for counter in "$(engine_leg_field "$bot_warm_legs" 6244 packets_in)" \
+  "$(engine_leg_field "$bot_warm_legs" 6240 packets_out)"; do
+  [ -n "$counter" ] && [ "$counter" -gt 0 ] ||
+    fail "the pair a bot's warm transfer joined did not carry the caller's audio to the destination: $bot_warm_legs"
+done
+printf '   (warm to %s: consulted and accepted, the caller sent %s and the destination was sent %s)\n' \
+  "$bot_desk" "$(engine_leg_field "$bot_warm_legs" 6244 packets_in)" \
+  "$(engine_leg_field "$bot_warm_legs" 6240 packets_out)"
+
+# ── 2. Declined. The consult's bot reports `decline`: the consult is hung up, the music stopped, the caller
+# given back to the bot on the same session within about a second, which is told `declined` and carries on.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_declines_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot decline 3
+call_id="e2e-bot-warm-declined-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's warm transfer the destination declined did not give the caller back to the bot"
+}
+phone_passed "$phone_container" "the destination a voice bot consulted and that declined"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+jq -e '[.[] | select(.consult != true and .reattached != true)][0]
+  | .transfers[0].status == 200 and .transfers[0].body.outcome == "declined" and .given_back == true' \
+  <<<"$seen" >/dev/null || fail "the caller's bot was not told declined: $seen"
+# Declined, the consult is hung up from our side, which is the engine taking the consult's socket down: the
+# stub waits for that rather than closing it itself.
+jq -e '[.[] | select(.consult == true)][0] | .report.outcome == "decline" and .report_status == 204
+  and .closed_by_engine == true' \
+  <<<"$seen" >/dev/null || fail "the consult's bot did not decline, or its socket was not closed for it: $seen"
+# Back with the bot: the same session's token, reattached, hearing the caller and reporting on the call.
+jq -e '[.[] | select(.reattached == true)] | length == 1 and (.[0] | .audio_frames_in > 25
+  and .report == {outcome: "finished"} and .report_status == 204)' <<<"$seen" >/dev/null ||
+  fail "the caller was not given back to the bot after the decline: $seen"
+# Within about a second of the verdict (the two clocks are this one container's).
+jq -e '([.[] | select(.verdict_at != null)][0].verdict_at) as $verdict
+  | ([.[] | select(.reattached == true)][0].reattached_at) as $back
+  | ($back - $verdict) | fabs < 2' <<<"$seen" >/dev/null ||
+  fail "the caller was not back with the bot within a second or so of the decline: $seen"
+record="$(call_record "$call_id")"
+jq -e '.final_code == 200 and .outcome.outcome == "hung_up" and .outcome.node == "done"
+  and (.trace | any(.step == "transfer" and .mode == "warm" and .verdict == "declined"
+    and .consult == {answered: true, accepted: false}))
+  and (.trace | any(.step == "left" and .node == "talk" and .port == "completed"))' <<<"$record" >/dev/null ||
+  fail "the call whose warm transfer was declined was kept as $record"
+
+# ── 3. Nobody answers. The consult rings out (siphon-sip CANCELs it), the bot is told `no_answer`, and the
+# caller is given back to it and the call goes on.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_ignores_consult_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 150s)"
+start_warm_bot silent 2
+call_id="e2e-bot-warm-no-answer-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's warm transfer nobody answered did not give the caller back to the bot"
+}
+phone_passed "$phone_container" "the destination a voice bot's consult rang and nobody answered"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(warm_bot_saw "$call_id")"
+jq -e '([.[] | select(.reattached != true)][0] | .transfers[0].body.outcome == "no_answer")
+  and ([.[] | select(.consult == true)] | length == 0)
+  and ([.[] | select(.reattached == true)][0] | .report_status == 204)' <<<"$seen" >/dev/null ||
+  fail "a warm transfer nobody answered did not come back no_answer with the caller at the bot: $seen"
+record="$(call_record "$call_id")"
+jq -e '.outcome.node == "done"
+  and (.trace | any(.step == "transfer" and .mode == "warm" and .verdict == "no_answer"
+    and .consult == {answered: false, accepted: false}))' <<<"$record" >/dev/null ||
+  fail "the call whose warm transfer nobody answered was kept as $record"
+# The hold prompt is unset again, so nothing after this step holds the prompt and cannot delete it.
+warm_settings "" | jq -e '.hold_prompt == null' >/dev/null || fail "the hold prompt could not be unset"
 
 step "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"
 # **An organisation's own backend asks the PBX to place a call**, with an API token that may, and the PBX

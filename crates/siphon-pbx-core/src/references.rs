@@ -1,6 +1,6 @@
 //! Who uses what: deleting an extension, prompt, mailbox, schedule, toggle or queue is refused while
-//! a flow (its draft or its live version), a queue, a mailbox or a transfer destination still names it, and
-//! the refusal says which ones.
+//! a flow (its draft or its live version), a queue, a mailbox, a transfer destination or the transfer
+//! settings' hold prompt still names it, and the refusal says which ones.
 
 use serde::Serialize;
 use siphon_pbx_flow::model::{Flow, Reference};
@@ -128,6 +128,16 @@ pub async fn users_of(
                 "mailbox \u{201c}{}\u{201d}",
                 row.get::<_, String>(0)
             ));
+        } // The organisation's hold prompt for a warm transfer: deleting it would leave a caller whose bot is
+        // consulting somebody waiting in silence, and the key on `tenants` refuses it anyway.
+        let holds = client
+            .query_opt(
+                "SELECT 1 FROM tenants WHERE id = $1::text::uuid AND transfer_hold_prompt = $2::text::uuid",
+                &[&tenant.as_str(), &prompt.as_str()],
+            )
+            .await?;
+        if holds.is_some() {
+            users.push("the transfer settings' hold prompt".to_owned());
         }
     }
     Ok(users)

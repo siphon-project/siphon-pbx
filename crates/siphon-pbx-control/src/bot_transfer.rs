@@ -44,8 +44,6 @@ impl Refused {
     }
 }
 
-pub use siphon_pbx_core::transfer_destinations::WARM_NOT_YET_SUPPORTED;
-
 /// Whether `asked` may be transferred to in `mode`, given the organisation's destinations `listed`, the
 /// voice block's subset of them (`None` for all of them, as the block says) and whether any number is
 /// allowed (the organisation's choice, already off where the operator forbids it).
@@ -56,12 +54,6 @@ pub fn authorise(
     subset: Option<&[TransferDestinationName]>,
     any_number: bool,
 ) -> Result<Authorised, Refused> {
-    if !mode.is_served() {
-        return Err(Refused::new(
-            WARM_NOT_YET_SUPPORTED,
-            "a warm transfer cannot be carried out by this release; ask for cold or refer",
-        ));
-    }
     match asked {
         TransferAsked::Destination(name) => {
             // A name outside the block's subset is refused exactly as one the organisation does not list:
@@ -97,6 +89,15 @@ pub fn authorise(
                         ),
                     ))
                 }
+                // A consult asks one person whether they take the call, and a ring of several has none:
+                // whichever phone answered first would be speaking for all of them. The write refuses this
+                // too, so a brief never offers it; this is the check that does not trust the row.
+                TransferTarget::RingGroup(_) if mode == TransferMode::Warm => Err(Refused::new(
+                    "not_consultable",
+                    format!(
+                        "{name} rings several extensions, and a warm transfer consults one person"
+                    ),
+                )),
                 TransferTarget::RingGroup(members) => Ok(Authorised::Extensions(members.clone())),
                 TransferTarget::Number(number) => Ok(Authorised::Number(number.clone())),
                 // A queue is a block in a flow: its failover and breakout are ports the flow draws, and a
@@ -288,13 +289,43 @@ mod tests {
     }
 
     #[test]
-    fn a_warm_transfer_is_refused_with_its_own_code_even_to_a_destination_that_lists_warm() {
-        let refused = authorise(&named("manager"), TransferMode::Warm, &listed(), None, true)
-            .expect_err("refused");
-        assert_eq!(refused.code, WARM_NOT_YET_SUPPORTED);
+    fn a_warm_transfer_is_authorised_where_the_destination_lists_warm_and_only_there() {
+        assert_eq!(
+            authorise(
+                &named("manager"),
+                TransferMode::Warm,
+                &listed(),
+                None,
+                false
+            ),
+            Ok(Authorised::Extensions(vec![ExtensionId::from("204")]))
+        );
+        // A destination that does not list warm refuses it as it refuses any mode it does not list.
         let refused = authorise(&named("support"), TransferMode::Warm, &listed(), None, true)
             .expect_err("refused");
-        assert_eq!(refused.code, WARM_NOT_YET_SUPPORTED);
+        assert_eq!(refused.code, "mode_not_allowed");
+        // A number under "any number" may be consulted too, as it may be called cold.
+        assert_eq!(
+            authorise(
+                &TransferAsked::Number("+15550142".to_owned()),
+                TransferMode::Warm,
+                &listed(),
+                None,
+                true
+            ),
+            Ok(Authorised::Number("+15550142".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_warm_transfer_to_a_ring_of_several_is_refused_even_if_the_row_says_warm() {
+        let mut listed = listed();
+        listed[1].modes.push(TransferMode::Warm);
+        let refused = authorise(&named("desk"), TransferMode::Warm, &listed, None, false)
+            .expect_err("refused");
+        assert_eq!(refused.code, "not_consultable");
+        // The control: the same ring, cold, is authorised.
+        assert!(authorise(&named("desk"), TransferMode::Cold, &listed, None, false).is_ok());
     }
 
     #[test]

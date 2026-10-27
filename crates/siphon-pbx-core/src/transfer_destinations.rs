@@ -25,7 +25,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
-use siphon_pbx_flow::ids::{ExtensionId, QueueId, TransferDestinationName};
+use siphon_pbx_flow::ids::{ExtensionId, PromptId, QueueId, TransferDestinationName};
 use siphon_pbx_flow::model::Reference;
 use tokio_postgres::GenericClient;
 
@@ -48,9 +48,6 @@ pub const MAX_DESCRIPTION_CHARS: usize = 500;
 /// The most extensions one ring may name.
 pub const MAX_RING_MEMBERS: usize = 32;
 
-/// The reason a warm transfer is refused with until this release carries one out.
-pub const WARM_NOT_YET_SUPPORTED: &str = "warm_not_yet_supported";
-
 /// How a bot may hand a caller to a destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,17 +63,6 @@ pub enum TransferMode {
 impl TransferMode {
     /// Every mode, in the order a list of them is kept and told in.
     pub const ALL: [Self; 3] = [Self::Cold, Self::Warm, Self::Refer];
-
-    /// Whether a bot can be served a transfer in this mode by this release. A bot is told only the modes it
-    /// can use: a brief is a promise, and one that offers `warm` before anything carries a warm transfer out
-    /// has the bot ask for something that is then refused on every call. An administrator may still list
-    /// `warm` on a destination, so the list is ready when it is served; until then it is kept and not told.
-    pub fn is_served(self) -> bool {
-        match self {
-            Self::Cold | Self::Refer => true,
-            Self::Warm => false,
-        }
-    }
 
     /// The name stored and sent.
     pub fn as_str(self) -> &'static str {
@@ -127,13 +113,19 @@ pub struct TransferDestination {
     pub modes: Vec<TransferMode>,
 }
 
-/// An organisation's transfer settings, as written: the whole list and whether any number is allowed.
+/// An organisation's transfer settings, as written: the whole list, whether any number is allowed, and what a
+/// caller hears while the bot consults a destination.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransferSettings {
     pub destinations: Vec<TransferDestination>,
     #[serde(default)]
     pub allow_any_number: bool,
+    /// The organisation's prompt played to the caller, in a loop, while its bot consults a destination before
+    /// connecting them (a warm transfer). `None` leaves the caller waiting in silence. Left out of a write,
+    /// it is unset, as every other field of this whole-settings write is.
+    #[serde(default)]
+    pub hold_prompt: Option<PromptId>,
 }
 
 /// An organisation's transfer settings, as read back.
@@ -146,6 +138,17 @@ pub struct TransferSettingsView {
     /// Whether the operator lets organisations allow any number. While it is false, `allow_any_number` is
     /// treated as off whatever it says, and cannot be turned on.
     pub any_number_permitted: bool,
+    /// What a caller hears while the bot consults a destination; `None` is silence.
+    pub hold_prompt: Option<PromptId>,
+}
+
+/// What a call reads when its bot asks for a transfer: the organisation's destinations, targets and all,
+/// whether any number is allowed (off while the operator forbids it), and the hold prompt for a warm one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForATransfer {
+    pub destinations: Vec<TransferDestination>,
+    pub any_number: bool,
+    pub hold_prompt: Option<PromptId>,
 }
 
 /// One destination as a bot is told it: no target.
@@ -333,6 +336,18 @@ pub fn check(settings: &TransferSettings, targets: &Targets) -> Result<Vec<Trans
         let description = check_description(&destination.name, &destination.description)?;
         let modes = check_modes(&destination.name, &destination.modes)?;
         check_target(&destination.name, &destination.target, targets)?;
+        // A warm transfer is the bot talking to one person before it connects the caller, and a ring of
+        // several has no one person: whichever phone answered first would be asked on behalf of all of them.
+        // Refused here, so a brief never offers what the call would then refuse.
+        if matches!(destination.target, TransferTarget::RingGroup(_))
+            && modes.contains(&TransferMode::Warm)
+        {
+            return Err(Error::Invalid(format!(
+                "transfer destination {} rings several extensions, and a warm transfer consults one person: \
+                 point it at one extension or a number, or leave warm off",
+                destination.name
+            )));
+        }
         checked.push(TransferDestination {
             name: destination.name.clone(),
             description,
@@ -457,20 +472,33 @@ pub async fn set_policy(
     Ok(policy)
 }
 
-async fn view(client: &impl GenericClient, tenant: &TenantId) -> Result<TransferSettingsView> {
+/// The organisation's own choices on `tenants`: whether any number is allowed, and its hold prompt.
+async fn chosen(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<(bool, Option<PromptId>)> {
     let row = client
         .query_opt(
-            "SELECT allow_any_number FROM tenants WHERE id = $1::text::uuid",
+            "SELECT allow_any_number, transfer_hold_prompt::text FROM tenants WHERE id = $1::text::uuid",
             &[&tenant.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("organisation"))?;
+    Ok((
+        row.get(0),
+        row.get::<_, Option<String>>(1).map(PromptId::from),
+    ))
+}
+
+async fn view(client: &impl GenericClient, tenant: &TenantId) -> Result<TransferSettingsView> {
+    let (allow_any_number, hold_prompt) = chosen(client, tenant).await?;
     Ok(TransferSettingsView {
         destinations: destinations(client, tenant).await?,
-        allow_any_number: row.get(0),
+        allow_any_number,
         any_number_permitted: policy_of(client, false)
             .await?
             .organisations_may_allow_any_number,
+        hold_prompt,
     })
 }
 
@@ -508,7 +536,11 @@ async fn targets_of(client: &impl GenericClient, tenant: &TenantId) -> Result<Ta
 
 /// A one-line account of the settings for the audit log: every name with its modes, and any number. Never a
 /// target's number: the log says what changed, and the settings page says where each one leads.
-fn summary(destinations: &[TransferDestination], allow_any_number: bool) -> String {
+fn summary(
+    destinations: &[TransferDestination],
+    allow_any_number: bool,
+    hold_prompt: Option<&PromptId>,
+) -> String {
     let listed = if destinations.is_empty() {
         "no destinations".to_owned()
     } else {
@@ -530,8 +562,9 @@ fn summary(destinations: &[TransferDestination], allow_any_number: bool) -> Stri
             .join(", ")
     };
     format!(
-        "{listed}; any number {}",
-        if allow_any_number { "on" } else { "off" }
+        "{listed}; any number {}; hold prompt {}",
+        if allow_any_number { "on" } else { "off" },
+        hold_prompt.map_or("none", PromptId::as_str)
     )
 }
 
@@ -567,6 +600,23 @@ pub async fn replace(
     }
     let targets = targets_of(&transaction, tenant).await?;
     let checked = check(settings, &targets)?;
+    // The organisation's own prompt, or nothing: named by the pair, so another organisation's prompt reads
+    // as one that does not exist, and the key on `tenants` refuses it again if this were ever skipped.
+    if let Some(prompt) = &settings.hold_prompt {
+        let ours = is_uuid(prompt.as_str())
+            && transaction
+                .query_opt(
+                    "SELECT 1 FROM prompts WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                    &[&tenant.as_str(), &prompt.as_str()],
+                )
+                .await?
+                .is_some();
+        if !ours {
+            return Err(Error::Invalid(format!(
+                "the hold prompt names prompt {prompt}, which this organisation does not have"
+            )));
+        }
+    }
     let kept: HashSet<&TransferDestinationName> = checked
         .iter()
         .map(|destination| &destination.name)
@@ -624,8 +674,13 @@ pub async fn replace(
     }
     transaction
         .execute(
-            "UPDATE tenants SET allow_any_number = $2 WHERE id = $1::text::uuid",
-            &[&tenant.as_str(), &settings.allow_any_number],
+            "UPDATE tenants SET allow_any_number = $2, transfer_hold_prompt = $3::text::uuid
+             WHERE id = $1::text::uuid",
+            &[
+                &tenant.as_str(),
+                &settings.allow_any_number,
+                &settings.hold_prompt.as_ref().map(PromptId::as_str),
+            ],
         )
         .await?;
     audit::record(
@@ -633,7 +688,11 @@ pub async fn replace(
         Some(tenant),
         by,
         "transfer-destinations.replaced",
-        &summary(&checked, settings.allow_any_number),
+        &summary(
+            &checked,
+            settings.allow_any_number,
+            settings.hold_prompt.as_ref(),
+        ),
     )
     .await?;
     let written = view(&transaction, tenant).await?;
@@ -659,54 +718,41 @@ pub async fn for_brief(client: &impl GenericClient, tenant: &TenantId) -> Result
     Ok(brief_of(listed, chosen && permitted))
 }
 
-/// The brief for `listed`: each destination with only the modes this release serves
-/// ([`TransferMode::is_served`]), and a destination none of whose modes it serves left out altogether, so a
-/// bot is never offered a destination it cannot reach.
+/// The brief for `listed`: each destination with every mode it lists, warm included, and without its
+/// target. Every mode a destination may be written with is one a call carries out (a warm transfer to a ring
+/// of several is refused at the write, [`check`]), so nothing is offered that the call then refuses.
 fn brief_of(listed: Vec<TransferDestination>, any_number: bool) -> TransferBrief {
     TransferBrief {
         destinations: listed
             .into_iter()
-            .filter_map(|destination| {
-                let modes: Vec<TransferMode> = destination
-                    .modes
-                    .into_iter()
-                    .filter(|mode| mode.is_served())
-                    .collect();
-                (!modes.is_empty()).then_some(BriefDestination {
-                    name: destination.name,
-                    description: destination.description,
-                    modes,
-                })
+            .map(|destination| BriefDestination {
+                name: destination.name,
+                description: destination.description,
+                modes: destination.modes,
             })
             .collect(),
         any_number,
     }
 }
 
-/// What a call of `tenant` may be transferred to: the organisation's destinations, targets and all, and
-/// whether it may go to any number (off while the operator forbids it). Read once per transfer a bot asks
-/// for, for the call's own organisation and no other.
-pub async fn for_a_transfer(
-    database: &Database,
-    tenant: &TenantId,
-) -> Result<(Vec<TransferDestination>, bool)> {
+/// What a call of `tenant` may be transferred to: the organisation's destinations, targets and all, whether
+/// it may go to any number (off while the operator forbids it), and the hold prompt a warm transfer plays.
+/// Read once per transfer a bot asks for, for the call's own organisation and no other.
+pub async fn for_a_transfer(database: &Database, tenant: &TenantId) -> Result<ForATransfer> {
     if !is_uuid(tenant.as_str()) {
         return Err(Error::NotFound("organisation"));
     }
     let connection = database.get().await?;
     let listed = destinations(&*connection, tenant).await?;
-    let chosen: bool = connection
-        .query_opt(
-            "SELECT allow_any_number FROM tenants WHERE id = $1::text::uuid",
-            &[&tenant.as_str()],
-        )
-        .await?
-        .ok_or(Error::NotFound("organisation"))?
-        .get(0);
+    let (allow_any_number, hold_prompt) = chosen(&*connection, tenant).await?;
     let permitted = policy_of(&*connection, false)
         .await?
         .organisations_may_allow_any_number;
-    Ok((listed, chosen && permitted))
+    Ok(ForATransfer {
+        destinations: listed,
+        any_number: allow_any_number && permitted,
+        hold_prompt,
+    })
 }
 
 /// The names of the organisation's destinations, for the directory a flow is validated against.
@@ -745,25 +791,52 @@ mod tests {
         TransferSettings {
             destinations,
             allow_any_number: false,
+            hold_prompt: None,
         }
     }
 
     #[test]
-    fn a_brief_offers_only_the_modes_this_release_serves_and_no_destination_it_cannot_reach() {
+    fn a_brief_offers_warm_where_a_destination_lists_it_and_never_a_target() {
         let mut warm_and_cold = destination("support", TransferTarget::Extension("201".into()));
         warm_and_cold.modes = vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer];
-        let mut warm_only = destination("sales", TransferTarget::Extension("202".into()));
+        let mut warm_only = destination("sales", TransferTarget::Number("+15550100".to_owned()));
         warm_only.modes = vec![TransferMode::Warm];
-        let brief = brief_of(vec![warm_and_cold, warm_only], false);
-        // The control: a destination with a served mode is told, with exactly those.
-        assert_eq!(brief.destinations.len(), 1, "{brief:?}");
-        assert_eq!(brief.destinations[0].name.as_str(), "support");
+        let cold_only = destination("desk", TransferTarget::Extension("202".into()));
+        let brief = brief_of(vec![warm_and_cold, warm_only, cold_only], false);
+        assert_eq!(brief.destinations.len(), 3, "{brief:?}");
         assert_eq!(
             brief.destinations[0].modes,
-            vec![TransferMode::Cold, TransferMode::Refer]
+            vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer]
         );
+        assert_eq!(brief.destinations[1].modes, vec![TransferMode::Warm]);
+        // The control: a destination that does not list warm is not offered it.
+        assert_eq!(brief.destinations[2].modes, vec![TransferMode::Cold]);
         let json = serde_json::to_string(&brief).expect("json");
-        assert!(!json.contains("warm"), "{json}");
+        assert!(json.contains("\"warm\""), "{json}");
+        assert!(
+            !json.contains("+15550100") && !json.contains("201"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_warm_transfer_to_a_ring_of_several_is_refused_at_the_write() {
+        let mut ring = destination(
+            "desk",
+            TransferTarget::RingGroup(vec!["202".into(), "203".into()]),
+        );
+        ring.modes = vec![TransferMode::Cold, TransferMode::Warm];
+        let refused = check(&settings(vec![ring.clone()]), &targets()).expect_err("refused");
+        assert!(
+            refused.to_string().contains("consults one person"),
+            "{refused}"
+        );
+        // The control: the same ring, cold only, is taken; and warm to one extension is too.
+        ring.modes = vec![TransferMode::Cold];
+        assert!(check(&settings(vec![ring]), &targets()).is_ok());
+        let mut one = destination("support", TransferTarget::Extension("201".into()));
+        one.modes = vec![TransferMode::Warm];
+        assert!(check(&settings(vec![one]), &targets()).is_ok());
     }
 
     #[test]
@@ -983,9 +1056,13 @@ mod tests {
             modes: vec![TransferMode::Cold, TransferMode::Warm],
             ..destination("sales", TransferTarget::Number("+15550100".to_owned()))
         }];
-        let line = summary(&listed, true);
-        assert_eq!(line, "sales (cold/warm); any number on");
+        let line = summary(&listed, true, None);
+        assert_eq!(line, "sales (cold/warm); any number on; hold prompt none");
         assert!(!line.contains("5550100"));
-        assert_eq!(summary(&[], false), "no destinations; any number off");
+        let hold = PromptId::from("33333333-3333-4333-8333-333333333333");
+        assert_eq!(
+            summary(&[], false, Some(&hold)),
+            "no destinations; any number off; hold prompt 33333333-3333-4333-8333-333333333333"
+        );
     }
 }

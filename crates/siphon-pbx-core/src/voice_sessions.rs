@@ -149,6 +149,41 @@ pub struct SessionBrief {
     /// bot set to `none`: a bot written before this existed must not find a field it was never told about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<CallContext>,
+    /// What the bot is on this session for: serving a caller, or consulting a destination on a caller's
+    /// behalf. Always sent, because the two are answered with different reports.
+    pub kind: SessionKind,
+    /// On a consult, what the bot that asked for the transfer said the call is about, for this bot to tell
+    /// the destination. Left out of every other brief.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// What a voice session is for.
+///
+/// **A consult is the bot calling a destination on a caller's behalf** — the first half of a warm transfer,
+/// while the caller hears hold music on the call it came in on. Its bot has one thing to find out, whether
+/// the destination takes the call, and reports [`VoiceReport::Accept`] or [`VoiceReport::Decline`]; a
+/// session serving a caller reports what the caller wanted instead. Neither may report the other's, which
+/// [`VoiceSessions::report`] enforces: a caller's bot that could say "accept" would be connecting the caller
+/// to whoever it liked, and a consult's bot that could transfer would be placing calls from a call that is
+/// itself only a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Serving the caller of a call: a flow's voice block, or a call placed through the API.
+    Call,
+    /// Asking a destination whether it takes a caller, before the caller is connected.
+    Consult,
+}
+
+/// What a consult's bot is told to do, in words, for a destination called `to` (a destination's name or a
+/// number).
+pub fn consult_instructions(to: &str) -> String {
+    format!(
+        "You are calling {to} on behalf of a caller who is waiting on hold. Say who is calling and why, \
+         using the summary, and ask whether they will take the call now. Report accept if they will and \
+         decline if they will not; say nothing to them about anything else."
+    )
 }
 
 /// What a bot reported for one call.
@@ -161,6 +196,10 @@ pub enum VoiceReport {
     Finished,
     /// The bot cannot serve the call.
     Failed { reason: String },
+    /// On a consult: the destination takes the call, so the caller is to be connected to it.
+    Accept,
+    /// On a consult: the destination will not take the call, and this is what the caller's bot is told.
+    Decline { reason: String },
     /// The bot asks for the caller to be transferred, and is waiting on the answer. Untrusted like every
     /// report: the call's actor checks it against the organisation's own destinations before anything
     /// rings.
@@ -283,6 +322,22 @@ pub enum ReportError {
     /// had to say.
     #[error("that call is no longer waiting for a report")]
     NotWaiting,
+    /// The report is one this kind of session does not take: a verdict on a session serving a caller, or a
+    /// choice or a transfer on a consult. See [`SessionKind`].
+    #[error("that report is not one this session takes")]
+    NotForThisSession,
+}
+
+impl VoiceReport {
+    /// Whether a session of `kind` takes this report. Finishing and failing are any bot's to say; a verdict
+    /// is a consult's alone, and a choice or a transfer a caller's bot's alone.
+    pub fn is_for(&self, kind: SessionKind) -> bool {
+        match self {
+            Self::Finished | Self::Failed { .. } => true,
+            Self::Accept | Self::Decline { .. } => kind == SessionKind::Consult,
+            Self::Chose { .. } | Self::Transfer(_) => kind == SessionKind::Call,
+        }
+    }
 }
 
 /// Every voice session live on this instance.
@@ -434,6 +489,10 @@ impl VoiceSessions {
             if !session.belongs_to(owner) {
                 return Err(ReportError::WrongBot);
             }
+            // Checked after the owner, so a stranger learns nothing about what a session is for.
+            if !report.is_for(session.brief.kind) {
+                return Err(ReportError::NotForThisSession);
+            }
             session.reports.clone()
         };
         // Never blocking while the lock is held, and never blocking at all: a bot that reports twice
@@ -468,6 +527,8 @@ mod tests {
             deadline_secs: 60,
             media: BotMedia::EngineTurns,
             context: None,
+            kind: SessionKind::Call,
+            summary: None,
         }
     }
 
@@ -738,6 +799,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_verdict_is_taken_only_on_a_consult_and_a_choice_or_transfer_only_on_a_callers_session()
+     {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let owner = owner(&office, &assistant);
+        let caller = SessionToken::new("caller");
+        let consult = SessionToken::new("consult");
+        let mut callers = sessions.open(caller.clone(), &owner, brief());
+        let mut consults = sessions.open(
+            consult.clone(),
+            &owner,
+            SessionBrief {
+                kind: SessionKind::Consult,
+                summary: Some("wants to change an order".to_owned()),
+                ..brief()
+            },
+        );
+        // The caller's session refuses a verdict, of either kind.
+        for verdict in [
+            VoiceReport::Accept,
+            VoiceReport::Decline {
+                reason: "busy".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                sessions.report(&caller, &owner, verdict),
+                Err(ReportError::NotForThisSession)
+            );
+        }
+        // The consult refuses a choice and a transfer, and the transfer's waiting request is closed rather
+        // than left to time out.
+        assert_eq!(
+            sessions.report(
+                &consult,
+                &owner,
+                VoiceReport::Chose {
+                    option: "sales".to_owned()
+                }
+            ),
+            Err(ReportError::NotForThisSession)
+        );
+        let (reply, waiting) = TransferReply::new();
+        assert_eq!(
+            sessions.report(
+                &consult,
+                &owner,
+                VoiceReport::Transfer(TransferRequest {
+                    to: TransferAsked::Number("+15550142".to_owned()),
+                    mode: TransferMode::Cold,
+                    summary: String::new(),
+                    reply,
+                })
+            ),
+            Err(ReportError::NotForThisSession)
+        );
+        assert!(waiting.await.is_err());
+        assert!(callers.try_recv().is_err() && consults.try_recv().is_err());
+        // The controls: each takes its own, and both take finishing.
+        sessions
+            .report(&consult, &owner, VoiceReport::Accept)
+            .expect("a consult takes its verdict");
+        assert_eq!(consults.recv().await, Some(VoiceReport::Accept));
+        sessions
+            .report(
+                &caller,
+                &owner,
+                VoiceReport::Chose {
+                    option: "sales".to_owned(),
+                },
+            )
+            .expect("a caller's session takes a choice");
+        assert!(matches!(
+            callers.recv().await,
+            Some(VoiceReport::Chose { .. })
+        ));
+        sessions
+            .report(&consult, &owner, VoiceReport::Finished)
+            .expect("a consult may finish without a verdict");
+    }
+
+    #[test]
+    fn a_consult_brief_says_so_and_carries_the_summary_and_a_callers_carries_neither() {
+        let consult = serde_json::to_value(SessionBrief {
+            kind: SessionKind::Consult,
+            summary: Some("wants to change an order".to_owned()),
+            ..brief()
+        })
+        .expect("json");
+        assert_eq!(consult["kind"], "consult");
+        assert_eq!(consult["summary"], "wants to change an order");
+        let caller = serde_json::to_value(brief()).expect("json");
+        assert_eq!(caller["kind"], "call");
+        assert!(caller.get("summary").is_none(), "{caller}");
+    }
+
+    #[tokio::test]
     async fn a_closed_session_names_nothing() {
         let sessions = VoiceSessions::default();
         let (office, _) = tenants();
@@ -838,6 +996,8 @@ mod tests {
             deadline_secs: 30,
             media: BotMedia::EngineTurns,
             context: None,
+            kind: SessionKind::Call,
+            summary: None,
         };
         let json = serde_json::to_value(&brief).expect("serialize");
         assert!(
@@ -862,6 +1022,7 @@ mod tests {
                 "call_id",
                 "deadline_secs",
                 "instructions",
+                "kind",
                 "media",
                 "options"
             ]
@@ -873,14 +1034,14 @@ mod tests {
     #[test]
     fn a_brief_with_no_context_is_what_it_was_with_the_media_setting_added_and_no_null_anywhere() {
         // Pinned as text rather than compared as a value: an endpoint bot parses this document. A bot set to
-        // `none` gets no `context` key, not even a `null` it could trip on; the one field added since is
-        // `media`, sent to every bot, which a parser that reads the fields it knows passes over.
+        // `none` gets no `context` key, not even a `null` it could trip on; the fields added since are
+        // `media` and `kind`, sent to every bot, which a parser that reads the fields it knows passes over.
         assert_eq!(
             serde_json::to_string(&brief()).expect("serialize"),
             concat!(
                 r#"{"call_id":"b2b-1@example.invalid","instructions":"Ask what they want.","#,
                 r#""options":[{"option":"sales","means":"buying something"}],"deadline_secs":60,"#,
-                r#""media":"engine_turns"}"#
+                r#""media":"engine_turns","kind":"call"}"#
             )
         );
     }

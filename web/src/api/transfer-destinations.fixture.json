@@ -37,7 +37,8 @@
           ]
         }
       }
-    ]
+    ],
+    "hold_prompt": null
   },
   "refused": {
     "error": {
@@ -84,6 +85,7 @@
           ]
         }
       }
-    ]
+    ],
+    "hold_prompt": null
   }
 }

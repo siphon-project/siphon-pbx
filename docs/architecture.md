@@ -1260,10 +1260,12 @@ caller" below).
 - **A voice block may narrow its bot** to some of the organisation's names (`destinations` on `voice_bot` and
   `voice_menu`). Absent is every one, including any added later; an empty list is none. A name the
   organisation does not list, or one named twice, is refused at publish.
-- **A brief offers only the modes this release carries out.** `warm` may be listed on a destination and is
-  kept, but a bot is told only `cold` and `refer` until a warm transfer exists, and a destination with no
-  other mode is left out of the brief altogether. A brief is a promise: one offering `warm` would have every
-  bot ask for something refused on every call.
+- **A brief offers every mode a destination lists**, warm included. A warm transfer consults one person, so a
+  destination ringing several extensions may not list `warm` (refused at the write, and again at the call if a
+  row ever says otherwise): a brief is a promise, and nothing is offered that the call then refuses.
+- **The hold prompt** (`hold_prompt`, migration 0082, a column on `tenants` keyed with the organisation as a
+  mailbox greeting is) is one of the organisation's own prompts, played to the caller while its bot consults.
+  Unset is silence. A prompt it names cannot be deleted under it.
 
 ### A voice bot transfers the caller
 
@@ -1272,9 +1274,10 @@ report is (the session token, that session's bot's own secret; any miss is the s
 only while the call is at the voice block the session was opened for.
 
 - **Answered once the transfer is settled**, as a long request: `200 {outcome, reason?}` with `outcome` one of
-  `completed`, `declined`, `no_answer`, `busy`, `refused`, `failed`. Held for at most 150 s, which clears the
-  call's own bounds (a cold transfer rings at most 120 s, a REFER waits at most 60 s for a verdict), so the
-  verdict always arrives first; a bot's client has to allow that long. Every outcome but `completed` leaves
+  `completed`, `declined`, `no_answer`, `busy`, `refused`, `failed`. Held for at most 210 s, which clears the
+  call's own bounds (a cold transfer rings at most 120 s, a REFER waits at most 60 s for a verdict, a warm one
+  rings at most 120 s and then consults for at most 60 s, on one timer), so the verdict always arrives first;
+  a bot's client has to allow that long. Every outcome but `completed` leaves
   the caller with the bot, which can say so and carry on.
 - **`403 {reason, message}` when it is not allowed**, with nothing placed: `unknown_destination` (not listed,
   or outside the block's subset, worded the same), `mode_not_allowed`, `any_number_not_allowed`,
@@ -1282,7 +1285,8 @@ only while the call is at the voice block the session was opened for.
   not place), `call_limit` (the organisation's cap on calls this PBX places, shared with
   `POST /api/v1/calls`), `queue_not_yet_supported` (a queue is a block in a flow, and a destination draws no
   failover for it), `not_referable` (a REFER names one address; a ring of several has none),
-  `transfer_under_way` and `warm_not_yet_supported`. `400 {reason: "bad_request"}` for a body naming both or
+  `not_consultable` (a warm transfer to a ring of several), `transfer_under_way` and `not_on_a_consult` (a
+  consult's own bot asking to transfer). `400 {reason: "bad_request"}` for a body naming both or
   neither of `destination` and `number`.
 - **The check is the call actor's** (`siphon_pbx_control::bot_transfer::authorise`, pure), against the call's
   own organisation's destinations read when the bot asks, never against what the bot was told. A number goes
@@ -1298,14 +1302,45 @@ only while the call is at the voice block the session was opened for.
   `TransferFailed` that follows (RFC 3515's NOTIFY, read by siphon-sip): the far side refusing the REFER
   itself is `refused`; a failure it reports after trying is read by its status. A completed REFER hangs this
   leg up, since the caller's side has placed the call itself.
+- **`warm`** is consult, then connect, and every step of it is the executor's (`TransferLeg::Consult`), so the
+  simulator runs it on its logical clock:
+  1. The bot is taken off the caller (`DetachVoiceBot`) and the organisation's hold prompt loops on the
+     caller's own anchor (`PlayOnHold`, siphon-sip's `play {repeat: "inf"}`, the verb a queue's music uses).
+     **Never siphon-sip's `hold` verb**, which to 1.13 at least silenced the whole call both ways and sent no
+     SIP, so it would have muted the music too.
+  2. The consult is placed (`PlaceConsult`): an `originate` on the caller's own control connection, through
+     `Services::placer`, to the destination's extension at every phone registered for it (`{aor}`), or to a
+     number through the first of the outbound flow's trunks that resolves, under the same cap a cold
+     transfer to a number counts against. The engine dials **the same bot** when it answers, on a new
+     **consult session** whose brief says `kind: consult`, carries the asking bot's `summary` and the caller
+     facts its context setting allows, and no destinations.
+  3. The consult's bot reports `{outcome: "accept"}` or `{outcome: "decline", reason?}` on its session's
+     report route. Those two are taken on a consult only, and a consult takes no `chose` and no transfer
+     (`SessionKind`, checked in `VoiceSessions::report`, so a stranger learns nothing about what a session
+     is for).
+  4. **Accepted**: the music stops, the consult's bot is detached from its leg, and the caller's channel is
+     bridged to the consult's (`bridge {with}`, the caller the anchor so its recording and tee are re-applied).
+     Both legs are this application's own channels, so siphon-sip's `Replaces` gap does not arise. Only the
+     join settles it `completed`: a bridge refused, or a destination that hangs up between its accept and
+     the join, is a transfer that did not go through.
+  5. **Anything else** — declined, busy, nobody answered, the destination hanging up, its bot ending without a
+     verdict, the consult not placeable — hangs the consult up, stops the music and gives the caller back to
+     the bot on **the session it already has** (`ReattachVoiceBot`, the same address, so the bot that asked
+     carries on), and only then answers the bot. A bot whose pipeline ends with its socket must keep its
+     transfer request open across the hold: it is answered on the HTTP request, not on the socket.
+  - **Bounded by one timer**, the ring time plus `CONSULT_MS` (60 s) from the moment the consult is placed.
+    Its firing hangs the consult up and gives the caller back, so a caller is never left on hold with nothing
+    driving the call. A caller who hangs up mid-consult has the consult hung up and the bot answered `failed`.
+  - The record's `transfer` line carries `consult {answered, accepted}`, and the consult's leg is on the call's
+    legs against the extension it rang.
 - **The call leaves the block by `transferred`**, a port of `voice_bot` and `voice_menu` that leads nowhere:
   the validator refuses a cable from it (`transferred_port_connected`) and an option named `transferred`,
   because a caller who was put through is no longer the flow's. The outcome is `transferred {to, mode}`.
 - **Recorded on the call**, every attempt including refused ones, as a `transfer {to, mode, verdict,
-  reason?}` line of its path, plus the legs a cold transfer placed. **Not in the audit log**, and that is
-  deliberate rather than missing: the log's actor is a user or an operator (migration 0009's `CHECK`), an
-  older release reads any other kind as a corrupt entry and fails the whole audit page on it, and a transfer
-  is a call event whose record is the call's own, as a feature code's is. No migration.
+  reason?, consult?}` line of its path, plus the legs a cold or warm transfer placed. **Not in the audit log
+  yet**; audit rows for a bot's transfers are the next change, and they need care: the log's actor is a user
+  or an operator (migration 0009's `CHECK`), and an older release reads any other kind as a corrupt entry and
+  fails the whole audit page on it.
 - **A call placed through the API** (`destination.voice_bot`) is driven without a flow, and its bot's
   transfer is refused (`not_yet_supported_on_placed_calls`) rather than left unanswered.
 

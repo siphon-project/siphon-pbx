@@ -123,6 +123,42 @@ describe("the call log", () => {
     );
   });
 
+  it("says how a warm transfer's consult went, a decline apart from a phone nobody answered", () => {
+    expect(outcomeSentence({ outcome: "transferred", to: "manager", mode: "warm" }, directory)).toBe(
+      "The voice bot asked manager first, who took the call.",
+    );
+    const at = "2026-10-27T09:00:00Z";
+    const path = callPath(
+      [
+        { at, node: "talk", step: "entered", block: "voice_bot" },
+        {
+          at,
+          node: "talk",
+          step: "transfer",
+          to: "manager",
+          mode: "warm",
+          verdict: "declined",
+          reason: "in a meeting",
+          consult: { answered: true, accepted: false },
+        },
+        {
+          at,
+          node: "talk",
+          step: "transfer",
+          to: "manager",
+          mode: "warm",
+          verdict: "no_answer",
+          consult: { answered: false, accepted: false },
+        },
+      ],
+      at,
+    );
+    expect(path.steps[0]?.notes.map((note) => note.text)).toEqual([
+      "warm transfer to manager: declined (in a meeting); the destination answered and did not accept",
+      "warm transfer to manager: no answer; the destination never answered",
+    ]);
+  });
+
   it("keeps every transfer a bot asked for on the step it was asked from, refused ones included", () => {
     const at = "2026-10-27T09:00:00Z";
     const path = callPath(

@@ -158,6 +158,11 @@ pub struct Scenario {
     /// offers, not something every one does.
     #[serde(default)]
     pub refer: Option<ReferAnswer>,
+    /// What the destination of a voice bot's warm transfer says, once its phone has answered the consult
+    /// (whether it answers is the phone's or the carrier's, as for any ring). Nothing said means it never
+    /// decides, so the consult's own deadline does.
+    #[serde(default)]
+    pub consult: Option<ConsultAnswer>,
     #[serde(default = "default_max_call_ms")]
     pub max_call_ms: u64,
 }
@@ -278,6 +283,10 @@ enum Pending {
         event: Event,
     },
     DivertSettled {
+        generation: u64,
+        event: Event,
+    },
+    ConsultSettled {
         generation: u64,
         event: Event,
     },
@@ -402,6 +411,20 @@ pub enum BotAnswer {
     },
 }
 
+/// What the destination of a warm transfer's consult says, this long after it answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "does", rename_all = "snake_case")]
+pub enum ConsultAnswer {
+    /// Takes the call.
+    Accepts { after_ms: u64 },
+    /// Will not take it.
+    Declines { after_ms: u64 },
+    /// Hangs up without saying.
+    HangsUp { after_ms: u64 },
+    /// Never says anything, so the consult's own deadline decides.
+    Never,
+}
+
 /// What the caller's own side does with a REFER.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "does", rename_all = "snake_case")]
@@ -422,6 +445,8 @@ struct World<'scenario> {
     ring: u64,
     dial_out: u64,
     divert: u64,
+    /// The consult under way, bumped when it is hung up so whatever it had scheduled is dropped.
+    consult: u64,
     bot: u64,
     /// The deadline of the voice block now running, for a bot that carries on after a transfer.
     bot_timeout_ms: u64,
@@ -527,6 +552,105 @@ impl<'scenario> World<'scenario> {
         self.schedule(
             offset(now, after_ms)?,
             Pending::BotReported { generation, event },
+        );
+        Ok(())
+    }
+
+    /// What a warm transfer's consult comes to: its leg rings as any ring or call out does, and once it is
+    /// answered the destination says what [`Scenario::consult`] says it does.
+    fn consult_settles(
+        &mut self,
+        now: Timestamp,
+        target: &crate::executor::ConsultTarget,
+        timeout_ms: u64,
+    ) -> Result<(), SimulationError> {
+        self.consult += 1;
+        let generation = self.consult;
+        let failed = |verdict: TransferVerdict, reason: &str| Event::ConsultFailed {
+            verdict,
+            reason: reason.to_owned(),
+        };
+        let answered_after = match target {
+            crate::executor::ConsultTarget::Extension { extension } => {
+                match self.ring_outcome(std::slice::from_ref(extension)) {
+                    RingOutcome::Answered { after_ms, .. } if after_ms <= timeout_ms => {
+                        Ok(after_ms)
+                    }
+                    RingOutcome::NobodyRings { busy: true } => {
+                        Err((0, failed(TransferVerdict::Busy, "the destination is busy")))
+                    }
+                    RingOutcome::NobodyRings { busy: false } => Err((
+                        0,
+                        failed(
+                            TransferVerdict::Failed,
+                            "no phone at the destination could be reached",
+                        ),
+                    )),
+                    RingOutcome::Answered { .. } | RingOutcome::Ringing => Err((
+                        timeout_ms,
+                        failed(
+                            TransferVerdict::NoAnswer,
+                            "nobody answered at the destination",
+                        ),
+                    )),
+                }
+            }
+            crate::executor::ConsultTarget::Number { .. } => match self.scenario.outside {
+                Some(OutsideAnswer::Answers { after_ms }) if after_ms <= timeout_ms => Ok(after_ms),
+                None | Some(OutsideAnswer::Answers { .. }) | Some(OutsideAnswer::NoAnswer) => {
+                    Err((
+                        timeout_ms,
+                        failed(TransferVerdict::NoAnswer, "nobody answered the number"),
+                    ))
+                }
+                Some(OutsideAnswer::Busy) => {
+                    Err((0, failed(TransferVerdict::Busy, "the number is busy")))
+                }
+                Some(OutsideAnswer::Rejects { .. }) | Some(OutsideAnswer::NoRoute) => Err((
+                    0,
+                    failed(TransferVerdict::Failed, "the number could not be reached"),
+                )),
+            },
+        };
+        let answered_after = match answered_after {
+            Ok(after_ms) => after_ms,
+            Err((after_ms, event)) => {
+                self.schedule(
+                    offset(now, after_ms)?,
+                    Pending::ConsultSettled { generation, event },
+                );
+                return Ok(());
+            }
+        };
+        let answered = offset(now, answered_after)?;
+        self.schedule(
+            answered,
+            Pending::ConsultSettled {
+                generation,
+                event: Event::ConsultAnswered,
+            },
+        );
+        let (after_ms, event) = match self.scenario.consult {
+            None | Some(ConsultAnswer::Never) => return Ok(()),
+            Some(ConsultAnswer::Accepts { after_ms }) => (after_ms, Event::ConsultAccepted),
+            Some(ConsultAnswer::Declines { after_ms }) => (
+                after_ms,
+                failed(
+                    TransferVerdict::Declined,
+                    "the destination will not take the call",
+                ),
+            ),
+            Some(ConsultAnswer::HangsUp { after_ms }) => (
+                after_ms,
+                failed(
+                    TransferVerdict::Failed,
+                    "the destination hung up before saying whether it takes the call",
+                ),
+            ),
+        };
+        self.schedule(
+            offset(answered, after_ms)?,
+            Pending::ConsultSettled { generation, event },
         );
         Ok(())
     }
@@ -694,6 +818,27 @@ impl<'scenario> World<'scenario> {
                 // The bot is told to stop; nothing in the simulated world waits on it, and a report
                 // already scheduled is dropped by the generation bump.
                 Command::StopVoiceBot => self.bot += 1,
+                // Music loops until it is stopped, so it schedules nothing; it is in the command log, which
+                // is where a test reads that the caller was held with it.
+                Command::PlayOnHold { .. } => {}
+                Command::PlaceConsult {
+                    target, timeout_ms, ..
+                } => self.consult_settles(now, target, *timeout_ms)?,
+                // Joined at once: the simulated world has no media to refuse a bridge with.
+                Command::ConnectConsult => {
+                    let generation = self.consult;
+                    self.schedule(
+                        now,
+                        Pending::ConsultSettled {
+                            generation,
+                            event: Event::ConsultConnected,
+                        },
+                    );
+                }
+                Command::HangUpConsult => self.consult += 1,
+                // The same bot on the same session: whatever it does next is what the scenario says it does
+                // after a transfer that did not happen, scheduled by the verdict that follows.
+                Command::ReattachVoiceBot => {}
                 // Nothing in the simulated world holds the caller's audio, so there is nothing to take
                 // back. It is in the command log all the same, which is where a test reads it: a
                 // hand-back the flow should have asked for and did not is invisible on a live call until
@@ -1025,6 +1170,9 @@ impl<'scenario> World<'scenario> {
                     Pending::DivertSettled { generation, event } => {
                         (generation == self.divert).then_some(Delivery::Call(event))
                     }
+                    Pending::ConsultSettled { generation, event } => {
+                        (generation == self.consult).then_some(Delivery::Call(event))
+                    }
                     Pending::BotReported { generation, event } => {
                         (generation == self.bot).then_some(Delivery::Call(event))
                     }
@@ -1214,6 +1362,7 @@ pub fn simulate(
         playback: 0,
         ring: 0,
         dial_out: 0,
+        consult: 0,
         divert: 0,
         bot: 0,
         bot_timeout_ms: 0,

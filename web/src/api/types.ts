@@ -1819,7 +1819,7 @@ export type Outcome =
   | { outcome: "dialled_out"; number: string }
   | { outcome: "caller_hung_up"; node?: string }
   | { outcome: "flow_error"; node?: string; message: string }
-  /** A voice bot transferred the caller, to a destination's name or a number, `cold` or by `refer`. */
+  /** A voice bot transferred the caller, to a destination's name or a number, `cold`, `warm` or by `refer`. */
   | { outcome: "transferred"; to: string; mode: string };
 
 /** What came of a voice bot's transfer. */
@@ -1831,7 +1831,15 @@ export type Step =
   | { step: "note"; text: string }
   | { step: "connected"; extension: string }
   /** One transfer a voice bot asked for, refused or failed ones included. */
-  | { step: "transfer"; to: string; mode: string; verdict: TransferVerdict; reason?: string }
+  | {
+      step: "transfer";
+      to: string;
+      mode: string;
+      verdict: TransferVerdict;
+      reason?: string;
+      /** A warm transfer's consult: whether the destination answered, and whether it took the call. */
+      consult?: { answered: boolean; accepted: boolean };
+    }
   | { step: "finished"; outcome: Outcome };
 
 export type TraceEntry = { offset_ms: number; at: string; node?: string } & Step;
@@ -2095,10 +2103,12 @@ export interface TransferDestination {
   modes: TransferMode[];
 }
 
-/** The organisation's transfer settings as written: the whole list, and whether any number is allowed. */
+/** The organisation's transfer settings as written: the whole list, whether any number is allowed, and the
+ *  prompt a caller hears on hold while the bot consults a destination (null: silence). */
 export interface TransferSettings {
   destinations: TransferDestination[];
   allow_any_number: boolean;
+  hold_prompt: string | null;
 }
 
 /** As read back: also whether the operator lets organisations allow any number at all. */

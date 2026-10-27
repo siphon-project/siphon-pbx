@@ -67,6 +67,24 @@ pub enum Action {
     Refer {
         to: String,
     },
+    /// Loop the organisation's hold prompt to the caller while the bot consults: `play {repeat: "inf"}`,
+    /// stopped by [`Action::Stop`]. Never the `hold` verb.
+    PlayOnHold {
+        prompt: PromptId,
+    },
+    /// Place a warm transfer's consult on a leg of its own, answered by the caller's bot on a consult
+    /// session of its own. See [`crate::consult`].
+    PlaceConsult {
+        target: siphon_pbx_flow::executor::ConsultTarget,
+        summary: String,
+        timeout_ms: u64,
+    },
+    /// Join the caller to the consult's destination: the consult's bot lets go, and the two are bridged.
+    ConnectConsult,
+    /// Hang the consult's leg up and close its session.
+    HangUpConsult,
+    /// Give the caller back to its bot, on the session it already has.
+    ReattachVoiceBot,
     /// Answer the voice bot's transfer request. Touches no leg: the bot is holding a request open for it.
     AnswerTransfer {
         verdict: siphon_pbx_flow::executor::TransferVerdict,
@@ -286,6 +304,21 @@ pub fn translate(command: &Command) -> Action {
             beside_the_bot: true,
         },
         Command::Refer { to } => Action::Refer { to: to.clone() },
+        Command::PlayOnHold { prompt } => Action::PlayOnHold {
+            prompt: prompt.clone(),
+        },
+        Command::PlaceConsult {
+            target,
+            summary,
+            timeout_ms,
+        } => Action::PlaceConsult {
+            target: target.clone(),
+            summary: summary.clone(),
+            timeout_ms: *timeout_ms,
+        },
+        Command::ConnectConsult => Action::ConnectConsult,
+        Command::HangUpConsult => Action::HangUpConsult,
+        Command::ReattachVoiceBot => Action::ReattachVoiceBot,
         Command::AnswerTransfer { verdict, reason } => Action::AnswerTransfer {
             verdict: *verdict,
             reason: reason.clone(),

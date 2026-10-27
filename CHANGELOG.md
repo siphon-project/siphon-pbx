@@ -8,6 +8,24 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot can transfer the caller warm: it consults the destination before connecting them.** Asked
+  for with `{"mode": "warm"}` on the same transfer route. The caller is taken off the bot and hears the
+  organisation's hold prompt in a loop (a looping play, never siphon-sip's `hold` verb), while the same bot
+  calls the destination on a consult session of its own, whose brief says `kind: consult` and carries the
+  summary the bot sent and no destinations. That bot reports `accept` or `decline` (new report outcomes,
+  taken on a consult only; a consult may not choose or transfer, `403 not_on_a_consult`).
+  - Accepted: the music stops and the caller and the destination are joined, both bot streams closed;
+    the bot is answered `completed` and the call leaves by `transferred`.
+  - Declined, busy, unanswered, hung up, or the consult's bot ending without a verdict: the consult is hung
+    up, the music stopped, the caller given back to the bot on the same session, and the bot told
+    `declined`, `busy`, `no_answer` or `failed`. A caller who hangs up mid-consult has it hung up too.
+  - Bounded by the ring time plus 60 s on one timer; the route now holds a transfer for at most 210 s.
+  - The hold prompt is a new organisation setting beside the destinations (`hold_prompt`, migration 0082,
+    expanding); unset, the caller waits in silence. A warm transfer to a ring of several extensions is refused
+    at the write, since a consult asks one person.
+  - The call's path records the consult (answered, accepted) and its leg. Briefs now say `kind` (`call` or
+    `consult`) and offer `warm` where a destination lists it. Audit rows for a bot's transfers come next.
+
 - **A voice bot can transfer the caller, cold or by REFER.** The bot asks over its own session route,
   `POST /voice/sessions/{token}/transfer {destination | number, mode, summary}`, with its own secret, and is
   answered once the transfer is settled: `{outcome: completed | declined | no_answer | busy | refused |
@@ -17,8 +35,7 @@ All notable changes to siphon-pbx are documented here. The format follows
     calls this PBX places. Anything else is `403 {reason}` and nothing rings.
   - `cold` rings the destination while the caller stays with the bot, and joins them on the answer (the bot's
     stream closes then). `refer` sends a REFER on the caller's own leg and reads the far side's verdict.
-  - `warm` is refused (`warm_not_yet_supported`), and a brief no longer offers it until it is carried out.
-    A queue destination is refused for now (`queue_not_yet_supported`), as is a transfer from a call placed
+  - A queue destination is refused for now (`queue_not_yet_supported`), as is a transfer from a call placed
     through the API.
   - Voice bot and spoken menu blocks gain a `transferred` port, which ends the flow: it cannot be wired.
   - Every attempt is on the call's path in the call log, refused ones included; the call ends `transferred`.

@@ -29,6 +29,15 @@ harness can assert on what the bot actually saw rather than only on what the PBX
 can tell a bot the engine runs the turns for (`speech_started` and `speech_stopped` arrive) from one left to
 run its own (they never do).
 
+**A warm transfer is three connections, and they overlap**, so each connection is served on a thread of its
+own. The caller's: it asks for `{"mode": "warm"}` and the engine closes its socket as the caller is put on
+hold, while its transfer request stays open. The consult's: the same bot dialled again for the destination,
+whose brief says `kind: consult`; it reports `--consult accept` or `decline` (or, with `silent`, never
+decides). And, after a consult that did not go through, the caller's again: the same session's token,
+reattached, which reports as told — the bot carrying on with the caller after `declined`. The summary of
+each says which it was (`consult`, `reattached`), and the caller's first one says when its verdict came
+(`verdict_at`) so the harness can measure how soon the caller was back (`reattached_at`).
+
 `--other-secret` is for the one thing only a real bot on a real session can show: an organisation may have
 several bots, each with a secret of its own, and one bot's secret must not open another's session. Given
 another bot's secret, this re-reads its **own** live session with it and records the status under
@@ -62,6 +71,11 @@ OPCODE_BINARY = 0x2
 OPCODE_CLOSE = 0x8
 OPCODE_PING = 0x9
 OPCODE_PONG = 0xA
+
+# Every session token this bot has served a connection for, and when the verdict of a transfer asked from it
+# arrived: a second connection on a token already seen is the caller given back after a warm transfer.
+SESSIONS: dict[str, dict] = {}
+SESSIONS_LOCK = threading.Lock()
 
 # How loud the tone is, as a fraction of full scale. Quiet enough not to clip after the engine resamples
 # and re-encodes it, loud enough to be unmistakably not silence.
@@ -305,6 +319,17 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
             )
             seen["other_secret_status"] = other
 
+    kind = (seen.get("brief") or {}).get("kind", "call")
+    with SESSIONS_LOCK:
+        returning = token in SESSIONS
+        session = SESSIONS.setdefault(token, {})
+        if returning:
+            seen["reattached"] = True
+            seen["reattached_at"] = time.time()
+            session["reattached_at"] = seen["reattached_at"]
+    if kind == "consult":
+        seen["consult"] = True
+
     # `start` is always the engine's first text frame, and its media format is authoritative: never assume
     # 8000, because this profile asks the engine to run the wire at 16 kHz over an 8 kHz call.
     sample_rate = 16000
@@ -341,14 +366,35 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
 
     # Listen for a moment, so the engine has really carried the caller's audio up before anything is
     # reported: a decision sent before a single frame arrived would prove nothing about the uplink.
-    listen(connection, arguments.listen_secs, seen)
+    closed_early = listen(connection, arguments.listen_secs, seen)
+
+    # A consult: one question, one verdict, and then the leg is the PBX's to join or hang up — either way the
+    # engine takes this socket down, which is the consult's bot stream closing.
+    if kind == "consult":
+        if arguments.consult in ("accept", "decline") and token and arguments.pbx:
+            report = (
+                {"outcome": "accept"}
+                if arguments.consult == "accept"
+                else {"outcome": "decline", "reason": "not now"}
+            )
+            seen["report"] = report
+            status, _ = call_pbx(
+                arguments.pbx, f"/voice/sessions/{token}/report", arguments.secret, report
+            )
+            seen["report_status"] = status
+        seen["closed_by_engine"] = closed_early or wait_for_close(
+            connection, arguments.close_wait_secs, seen
+        )
+        speaking.clear()
+        voice.join(timeout=2)
+        return seen
 
     # Transfers, when asked for: each request in turn, held open until the PBX answers with its verdict,
     # while the tone carries on — the caller is still with the bot while the destination rings. A
     # transfer that went through hands the caller on and the engine closes this socket; one that did not
     # leaves the caller here, which the frames still arriving after the verdict prove, and the bot then
     # reports as it would have.
-    if arguments.transfer and token and arguments.pbx:
+    if arguments.transfer and token and arguments.pbx and not returning:
         seen["transfers"] = []
         outcome: dict = {"completed": False, "closed": False}
 
@@ -362,6 +408,9 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
                     timeout=arguments.transfer_timeout_secs,
                 )
                 seen["transfers"].append({"asked": asked, "status": status, "body": body})
+                with SESSIONS_LOCK:
+                    seen["verdict_at"] = time.time()
+                    session["verdict_at"] = seen["verdict_at"]
                 if status == 200 and (body or {}).get("outcome") == "completed":
                     outcome["completed"] = True
                     return
@@ -377,6 +426,14 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
                 asking.join(timeout=arguments.transfer_timeout_secs)
                 break
         completed = outcome["completed"]
+        # The socket closed while the transfer was still under way and the caller was not put through: a
+        # warm transfer that held the caller and gave them back. The caller is on a new connection to this
+        # same session now, which carries on and reports; this one has nobody on it to report for.
+        if not completed and outcome["closed"]:
+            seen["given_back"] = True
+            speaking.clear()
+            voice.join(timeout=2)
+            return seen
         if completed and outcome["closed"]:
             seen["closed_by_engine"] = True
             speaking.clear()
@@ -445,7 +502,13 @@ def main() -> int:
         help="a JSON list of transfer requests to make, in order, after listening; stops at the first "
         "that completes, and otherwise reports as told",
     )
-    parser.add_argument("--transfer-timeout-secs", type=float, default=180.0)
+    parser.add_argument("--transfer-timeout-secs", type=float, default=240.0)
+    parser.add_argument(
+        "--consult",
+        default="accept",
+        choices=["accept", "decline", "silent"],
+        help="what the bot reports on a consult: the destination takes the call, will not, or never says",
+    )
     parser.add_argument("--close-wait-secs", type=float, default=30.0)
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")
     arguments = parser.parse_args()
@@ -456,22 +519,36 @@ def main() -> int:
     listener.listen(4)
     print(f"the stub bot is listening on ws://{arguments.host}:{arguments.port}/", flush=True)
 
-    served = []
-    for _ in range(arguments.calls):
-        connection, _peer = listener.accept()
+    served: list = []
+    served_lock = threading.Lock()
+
+    def serve(connection: socket.socket) -> None:
         with connection:
             try:
-                served.append(serve_one_call(connection, arguments))
+                summary = serve_one_call(connection, arguments)
             except (ConnectionError, OSError, ValueError) as error:
                 print(f"the call could not be served: {error}", file=sys.stderr, flush=True)
-                served.append({"error": str(error)})
-        print(f"served: {json.dumps(served[-1])}", flush=True)
-        if arguments.result:
-            # Written after every call, so a harness that gives up early still has what happened.
-            temporary = arguments.result + ".partial"
-            with open(temporary, "w", encoding="utf-8") as file:
-                json.dump(served, file)
-            os.replace(temporary, arguments.result)
+                summary = {"error": str(error)}
+        with served_lock:
+            served.append(summary)
+            print(f"served: {json.dumps(summary)}", flush=True)
+            if arguments.result:
+                # Written after every call, so a harness that gives up early still has what happened.
+                temporary = arguments.result + ".partial"
+                with open(temporary, "w", encoding="utf-8") as file:
+                    json.dump(served, file)
+                os.replace(temporary, arguments.result)
+
+    # Each connection on a thread of its own: a warm transfer's consult arrives while the caller's own
+    # connection is still waiting on its transfer request.
+    serving = []
+    for _ in range(arguments.calls):
+        connection, _peer = listener.accept()
+        thread = threading.Thread(target=serve, args=(connection,), daemon=True)
+        thread.start()
+        serving.append(thread)
+    for thread in serving:
+        thread.join()
     return 0
 
 

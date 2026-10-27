@@ -144,6 +144,43 @@ pub const MAX_TRANSFER_RING_MS: u64 = 120_000;
 /// simply never report on; nothing else ends the wait.
 pub const REFER_VERDICT_MS: u64 = 60_000;
 
+/// How long a warm transfer's consult may go on, past its ring, before it is given up and the caller is
+/// back with the bot.
+///
+/// **The whole of a warm transfer is bounded by its ring time plus this**, on one timer the executor keeps
+/// from the moment the consult is placed: the destination's phone rings for at most the ring time (the
+/// backend's own ring timeout reports a no-answer first), and the bot that answered it then has this long
+/// to say who is calling and why and to hear whether the destination takes the call. A caller is on hold
+/// for all of it, and a consult that drags on past a minute is a destination that is not deciding; the
+/// caller is better served by the bot saying so than by more music. So the timer firing is never a call
+/// left on hold: it hangs the consult up and gives the caller back to the bot.
+pub const CONSULT_MS: u64 = 60_000;
+
+/// Where a warm transfer's consult goes, already authorised and resolved by the backend: one person,
+/// because a consult asks one person whether they take the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "to", rename_all = "snake_case")]
+pub enum ConsultTarget {
+    /// One of the organisation's extensions, rung at every phone registered for it.
+    Extension { extension: ExtensionId },
+    /// A number outside, through these trunks as the organisation's outbound flow decided.
+    Number {
+        trunks: Vec<TrunkId>,
+        number: String,
+        caller_id: CallerId,
+    },
+}
+
+impl ConsultTarget {
+    /// The extension a consult rings, where it rings one: what the call's record names once it connects.
+    fn extension(&self) -> Option<&ExtensionId> {
+        match self {
+            Self::Extension { extension } => Some(extension),
+            Self::Number { .. } => None,
+        }
+    }
+}
+
 /// Where a voice bot's transfer goes, already authorised and resolved by the backend.
 ///
 /// **The executor never decides whether a transfer is allowed.** That needs the organisation's
@@ -166,6 +203,14 @@ pub enum TransferLeg {
     },
     /// Ask the caller's own side to place the call itself, with a SIP REFER naming `to`.
     Refer { to: String },
+    /// Hold the caller with `hold_prompt` looping (silence for `None`), and have the bot call `target` on a
+    /// consult of its own to ask whether it takes the call, telling it `summary` (a warm transfer).
+    Consult {
+        target: ConsultTarget,
+        summary: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hold_prompt: Option<PromptId>,
+    },
 }
 
 impl TransferLeg {
@@ -174,6 +219,7 @@ impl TransferLeg {
         match self {
             Self::Ring { .. } | Self::DialOut { .. } => "cold",
             Self::Refer { .. } => "refer",
+            Self::Consult { .. } => "warm",
         }
     }
 }
@@ -442,6 +488,29 @@ pub enum Command {
     /// Send a REFER on the caller's own leg, asking its side to call `to` itself.
     /// [`Event::ReferCompleted`] or [`Event::ReferFailed`] follows.
     Refer { to: String },
+    /// Play `prompt` to the caller over and over until [`Command::StopPlayback`]: the hold music of a warm
+    /// transfer, while the bot is away consulting. No [`Event::PlaybackFinished`] follows, ever, so nothing
+    /// waits for one.
+    PlayOnHold { prompt: PromptId },
+    /// Place a warm transfer's consult: call `target` on a leg of its own, answered by **the same bot** on a
+    /// new consult session that is told `summary`, while the caller waits on hold. Ringing lasts at most
+    /// `timeout_ms`. [`Event::ConsultAnswered`], then [`Event::ConsultAccepted`] or
+    /// [`Event::ConsultFailed`], follow.
+    PlaceConsult {
+        target: ConsultTarget,
+        summary: String,
+        timeout_ms: u64,
+    },
+    /// Join the caller to the consult's destination, which accepted: the consult's bot lets go of its leg,
+    /// the two legs are bridged, and the consult session closes. [`Event::ConsultConnected`] or
+    /// [`Event::ConsultFailed`] follows.
+    ConnectConsult,
+    /// Hang the consult's leg up and close its session: the destination did not take the call, or the
+    /// caller is gone. Nothing follows; a consult already over is left alone.
+    HangUpConsult,
+    /// Give the caller back to the bot the flow was waiting on, on the session it already has, after a warm
+    /// transfer that did not go through. [`Event::VoiceUnavailable`] follows only if that fails.
+    ReattachVoiceBot,
     /// Answer the voice bot's transfer request with its verdict. Nothing reaches the call: it is the
     /// bot that is waiting on this, holding a request open.
     AnswerTransfer {
@@ -644,6 +713,18 @@ pub enum Event {
         mode: String,
         reason: String,
     },
+    /// A warm transfer's consult was answered at the destination, and the bot is talking to it.
+    ConsultAnswered,
+    /// The destination of a warm transfer's consult takes the call.
+    ConsultAccepted,
+    /// The caller and the consult's destination are joined.
+    ConsultConnected,
+    /// A warm transfer's consult did not end in the caller being connected, and this is what to tell the
+    /// bot: the destination declined, was busy, never answered, hung up, or its bot ended without a verdict.
+    ConsultFailed {
+        verdict: TransferVerdict,
+        reason: String,
+    },
     /// The caller's side carried out the REFER: the caller is with the destination.
     ReferCompleted,
     /// The REFER did not transfer the caller, and this is what to tell the bot.
@@ -708,8 +789,17 @@ pub enum Outcome {
         message: String,
     },
     /// A voice bot transferred the caller: to `to`, a destination's name or a number, in `mode`
-    /// (`cold` or `refer`). The call left the flow there.
+    /// (`cold`, `warm` or `refer`). The call left the flow there.
     Transferred { to: String, mode: String },
+}
+
+/// How a warm transfer's consult went, as the call's record keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ConsultRecord {
+    /// The destination answered the consult's leg.
+    pub answered: bool,
+    /// The destination took the call.
+    pub accepted: bool,
 }
 
 /// One line of a call's path through the flow.
@@ -737,12 +827,17 @@ pub enum Step {
     /// A voice bot's transfer was settled: where to (a destination's name or a number), how, and what
     /// came of it. One line per attempt, a refused or failed one included, so the call's history says
     /// every transfer the bot asked for and not only the one that worked.
+    ///
+    /// A warm one says as well how its consult went (`consult`): whether the destination answered, and
+    /// whether it accepted, so a `declined` the bot heard can be told from a phone nobody picked up.
     Transfer {
         to: String,
         mode: String,
         verdict: TransferVerdict,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        consult: Option<ConsultRecord>,
     },
     /// The call ended.
     Finished { outcome: Outcome },
@@ -871,6 +966,28 @@ struct TransferInFlight {
     /// — a phone about to answer should still be put through — but a transfer that then fails has no
     /// bot to give the caller back to, so the block takes its unavailable port with this.
     bot_gone: Option<String>,
+    /// A warm transfer's own progress; `None` for a cold one or a REFER.
+    consult: Option<ConsultInFlight>,
+}
+
+/// A warm transfer's consult, from the moment it is placed.
+#[derive(Debug)]
+struct ConsultInFlight {
+    /// The extension it rings, for the record once it connects.
+    extension: Option<ExtensionId>,
+    /// Whether the caller is hearing hold music, which has to be stopped whichever way this ends.
+    on_hold_music: bool,
+    answered: bool,
+    accepted: bool,
+}
+
+impl ConsultInFlight {
+    fn record(&self) -> ConsultRecord {
+        ConsultRecord {
+            answered: self.answered,
+            accepted: self.accepted,
+        }
+    }
 }
 
 /// Which family of outcome a transfer under way is waiting for.
@@ -879,6 +996,7 @@ enum TransferKind {
     Ring,
     DialOut,
     Refer,
+    Warm,
 }
 
 impl TransferKind {
@@ -886,6 +1004,7 @@ impl TransferKind {
         match self {
             Self::Ring | Self::DialOut => "cold",
             Self::Refer => "refer",
+            Self::Warm => "warm",
         }
     }
 }
@@ -2711,6 +2830,7 @@ impl CallExecutor {
         }
         let timeout_ms = timeout_ms.clamp(1_000, MAX_TRANSFER_RING_MS);
         let mode = leg.mode();
+        let mut consult = None;
         let (kind, timer) = match leg {
             TransferLeg::Ring { targets } => {
                 out.push(Command::RingBesideTheBot {
@@ -2739,6 +2859,54 @@ impl CallExecutor {
                     Some(self.start_timer(REFER_VERDICT_MS, out)),
                 )
             }
+            // A warm transfer: the bot lets go of the caller, who hears the organisation's hold music, and
+            // the same bot calls the destination on a consult of its own. The bot is taken off the caller
+            // rather than left on it, because the engine cannot play to a leg a bot holds; and the hold is
+            // a looping play on the caller's own anchor rather than siphon-sip's `hold`, which (to 1.13 at
+            // least) silenced the whole call both ways, music included, and sent no SIP.
+            //
+            // One timer bounds all of it: the ring, and the consult after it. See [`CONSULT_MS`].
+            TransferLeg::Consult {
+                target,
+                summary,
+                hold_prompt,
+            } => {
+                out.push(Command::DetachVoiceBot);
+                self.bot_holds_the_audio = false;
+                let on_hold_music = match hold_prompt {
+                    Some(prompt) => {
+                        out.push(Command::PlayOnHold { prompt });
+                        true
+                    }
+                    None => {
+                        self.record(
+                            now,
+                            Some(&state.node),
+                            Step::Note {
+                                text: "the organisation has no hold prompt, so the caller waits in silence \
+                                       while the bot consults"
+                                    .to_owned(),
+                            },
+                        );
+                        false
+                    }
+                };
+                consult = Some(ConsultInFlight {
+                    extension: target.extension().cloned(),
+                    on_hold_music,
+                    answered: false,
+                    accepted: false,
+                });
+                out.push(Command::PlaceConsult {
+                    target,
+                    summary,
+                    timeout_ms,
+                });
+                (
+                    TransferKind::Warm,
+                    Some(self.start_timer(timeout_ms + CONSULT_MS, out)),
+                )
+            }
         };
         self.record(
             now,
@@ -2752,6 +2920,7 @@ impl CallExecutor {
             kind,
             timer,
             bot_gone: None,
+            consult,
         });
         self.phase = Phase::Voice(state);
     }
@@ -2811,6 +2980,92 @@ impl CallExecutor {
             }
             (TransferKind::DialOut, Event::DialOutNoRoute) => {
                 not(TransferVerdict::Failed, "no trunk would take the call")
+            }
+            (TransferKind::Warm, Event::ConsultAnswered) => {
+                if let Some(consult) = &mut transfer.consult
+                    && !consult.answered
+                {
+                    consult.answered = true;
+                    self.record(
+                        now,
+                        Some(&state.node),
+                        Step::Note {
+                            text: format!(
+                                "{} answered, and the bot is asking whether they take the call",
+                                said(&transfer.to)
+                            ),
+                        },
+                    );
+                }
+                state.transfer = Some(transfer);
+                self.phase = Phase::Voice(state);
+                return;
+            }
+            // Accepted: the music stops and the two legs are joined. The verdict waits for the join, because
+            // a bridge refused, or a destination that hangs up in the moment between, is not a transfer that
+            // went through, and the caller must then go back to the bot rather than be left with nobody.
+            (TransferKind::Warm, Event::ConsultAccepted) => {
+                if let Some(consult) = &mut transfer.consult
+                    && !consult.accepted
+                {
+                    consult.accepted = true;
+                    consult.answered = true;
+                    if consult.on_hold_music {
+                        consult.on_hold_music = false;
+                        out.push(Command::StopPlayback);
+                    }
+                    out.push(Command::ConnectConsult);
+                    self.record(
+                        now,
+                        Some(&state.node),
+                        Step::Note {
+                            text: format!(
+                                "{} takes the call; connecting the caller",
+                                said(&transfer.to)
+                            ),
+                        },
+                    );
+                }
+                state.transfer = Some(transfer);
+                self.phase = Phase::Voice(state);
+                return;
+            }
+            (TransferKind::Warm, Event::ConsultConnected)
+                if transfer
+                    .consult
+                    .as_ref()
+                    .is_some_and(|consult| consult.accepted) =>
+            {
+                TransferSettled::Completed {
+                    by: transfer
+                        .consult
+                        .as_ref()
+                        .and_then(|consult| consult.extension.clone()),
+                }
+            }
+            (TransferKind::Warm, Event::ConsultFailed { verdict, reason }) => {
+                TransferSettled::NotCompleted { verdict, reason }
+            }
+            (TransferKind::Warm, Event::TimerFired { timer }) if Some(timer) == transfer.timer => {
+                transfer.timer = None;
+                let answered = transfer
+                    .consult
+                    .as_ref()
+                    .is_some_and(|consult| consult.answered);
+                if answered {
+                    TransferSettled::NotCompleted {
+                        verdict: TransferVerdict::Failed,
+                        reason: format!(
+                            "the destination did not say whether it takes the call within {} s",
+                            CONSULT_MS / 1000
+                        ),
+                    }
+                } else {
+                    not(
+                        TransferVerdict::NoAnswer,
+                        "nobody answered at the destination",
+                    )
+                }
             }
             (TransferKind::Refer, Event::ReferCompleted) => TransferSettled::Completed { by: None },
             (TransferKind::Refer, Event::ReferFailed { verdict, reason }) => {
@@ -2886,6 +3141,7 @@ impl CallExecutor {
             out.push(Command::CancelTimer { timer });
         }
         let mode = transfer.kind.mode();
+        let consult = transfer.consult.as_ref().map(ConsultInFlight::record);
         match settled {
             TransferSettled::Completed { by } => {
                 out.push(Command::AnswerTransfer {
@@ -2904,6 +3160,7 @@ impl CallExecutor {
                         mode: mode.to_owned(),
                         verdict: TransferVerdict::Completed,
                         reason: None,
+                        consult,
                     },
                 );
                 // Left by `transferred`, which leads nowhere: the call is no longer the flow's. The
@@ -2923,7 +3180,7 @@ impl CallExecutor {
                 match transfer.kind {
                     // The caller is talking to the destination through this PBX, as a ring that was
                     // answered is: the flow parks, and the call's end closes it.
-                    TransferKind::Ring | TransferKind::DialOut => {
+                    TransferKind::Ring | TransferKind::DialOut | TransferKind::Warm => {
                         if let Some(extension) = by {
                             self.record(now, None, Step::Connected { extension });
                         }
@@ -2941,6 +3198,20 @@ impl CallExecutor {
                 }
             }
             TransferSettled::NotCompleted { verdict, reason } => {
+                // A warm transfer that did not go through leaves the caller on hold with the bot away, so
+                // all of it is undone before the bot hears the verdict: the consult's leg is hung up, the
+                // music stopped, and the caller handed back to the bot on the session it already has. Never
+                // a caller left listening to music with nothing driving the call.
+                if let Some(warm) = &transfer.consult {
+                    out.push(Command::HangUpConsult);
+                    if warm.on_hold_music {
+                        out.push(Command::StopPlayback);
+                    }
+                    if transfer.bot_gone.is_none() {
+                        out.push(Command::ReattachVoiceBot);
+                        self.bot_holds_the_audio = true;
+                    }
+                }
                 out.push(Command::AnswerTransfer {
                     verdict,
                     reason: Some(reason.clone()),
@@ -2953,6 +3224,7 @@ impl CallExecutor {
                         mode: mode.to_owned(),
                         verdict,
                         reason: Some(reason),
+                        consult,
                     },
                 );
                 match transfer.bot_gone {
@@ -3015,6 +3287,7 @@ impl CallExecutor {
                     mode,
                     verdict: TransferVerdict::Refused,
                     reason: Some(reason),
+                    consult: None,
                 },
             );
             self.phase = Phase::Voice(state);
@@ -3549,6 +3822,11 @@ impl CallExecutor {
     fn abandon_transfer(transfer: &TransferInFlight, reason: &str, out: &mut Vec<Command>) {
         if matches!(transfer.kind, TransferKind::Ring | TransferKind::DialOut) {
             out.push(Command::CancelRing);
+        }
+        // The consult's own leg, whichever state it is in: a destination left ringing, or talking to the bot
+        // about a caller who is gone, would be a call nobody drives.
+        if transfer.kind == TransferKind::Warm {
+            out.push(Command::HangUpConsult);
         }
         out.push(Command::AnswerTransfer {
             verdict: TransferVerdict::Failed,

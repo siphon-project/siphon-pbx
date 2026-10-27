@@ -70,7 +70,9 @@ export function outcomeSentence(outcome: Outcome, directory: Directory): string 
     case "transferred":
       return outcome.mode === "refer"
         ? `The voice bot transferred the call to ${outcome.to}, and the caller's side placed it.`
-        : `The voice bot transferred the call to ${outcome.to}, and it was answered.`;
+        : outcome.mode === "warm"
+          ? `The voice bot asked ${outcome.to} first, who took the call.`
+          : `The voice bot transferred the call to ${outcome.to}, and it was answered.`;
   }
   return `The call ended: ${unknownOutcome(outcome)}.`;
 }
@@ -97,10 +99,24 @@ export interface CallPath {
 }
 
 /** One transfer a voice bot asked for, as a line of the step it was asked from. */
-export function transferNote(entry: { to: string; mode: string; verdict: string; reason?: string }): string {
+export function transferNote(entry: {
+  to: string;
+  mode: string;
+  verdict: string;
+  reason?: string;
+  consult?: { answered: boolean; accepted: boolean };
+}): string {
   const verdict = entry.verdict.replaceAll("_", " ");
   const line = `${entry.mode} transfer to ${entry.to}: ${verdict}`;
-  return entry.reason ? `${line} (${entry.reason})` : line;
+  const withReason = entry.reason ? `${line} (${entry.reason})` : line;
+  if (!entry.consult) return withReason;
+  // How the consult went, so a decline the bot heard reads differently from a phone nobody picked up.
+  const consult = entry.consult.accepted
+    ? "the destination accepted"
+    : entry.consult.answered
+      ? "the destination answered and did not accept"
+      : "the destination never answered";
+  return `${withReason}; ${consult}`;
 }
 
 /** Milliseconds from one instant to another, never below zero: a clock can read a little behind. */

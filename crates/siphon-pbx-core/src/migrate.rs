@@ -743,6 +743,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 79,
         sql: include_str!("../migrations/0081_transfer_destinations.sql"),
     },
+    // Expanding: a nullable column on `tenants` naming the prompt a caller hears while a voice bot consults a
+    // destination, which an older release neither reads nor writes; such a release refuses a warm transfer
+    // and plays nothing. It carries 79 from the contracting migration 79.
+    Migration {
+        version: 82,
+        name: "transfer hold prompt",
+        compatible_from: 79,
+        sql: include_str!("../migrations/0082_transfer_hold_prompt.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

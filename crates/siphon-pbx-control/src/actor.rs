@@ -13,6 +13,7 @@ use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
 use siphon_pbx_core::calls::CallRecord;
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
+use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_sessions::{
     BriefOption, SessionBrief, SessionOwner, SessionToken, TransferAnswer, VoiceReport,
     VoiceSessions,
@@ -160,6 +161,10 @@ pub enum CallInput {
     /// The bot reported what it made of the conversation. Untrusted: the executor checks it against the
     /// block's declared options before routing anything.
     VoiceReported { report: VoiceReport },
+    /// Something happened on the consult a voice bot's warm transfer placed: its leg, or its session's
+    /// verdict. Carried here so the consult, like everything else about this call, is decided in this
+    /// call's own actor. See [`crate::consult`].
+    Consult(crate::consult::ConsultInput),
     /// The caller's side carried out the REFER this call sent for a voice bot's transfer.
     ReferCompleted,
     /// The REFER this call sent for a voice bot's transfer did not transfer the caller, and this is what
@@ -331,6 +336,9 @@ pub struct Services {
     /// The per-organisation caps on calls this PBX places itself, which a voice bot's transfer to a number
     /// counts against as a call placed through the API does: the same limits, shared with the originator.
     pub call_limits: Arc<siphon_pbx_core::originate::Limits>,
+    /// Places a second call on the control connection this call is on: the consult of a voice bot's warm
+    /// transfer, which has to be one of this application's own channels for the two to be bridged.
+    pub placer: Arc<dyn crate::originate::Placer>,
 }
 
 /// How a call ended.
@@ -410,6 +418,12 @@ pub struct CallSummary {
 struct ActiveVoice {
     token: SessionToken,
     forwarding: tokio::task::JoinHandle<()>,
+    /// Which bot holds the session, the address the engine dials it at for this session, and its media
+    /// setting: what giving the caller back to it after a warm transfer that did not go through reattaches,
+    /// on the same session, and what the consult is placed with.
+    bot: VoiceBotId,
+    ws_uri: String,
+    media: BotMedia,
     /// The voice block's own subset of the organisation's transfer destinations, `None` for every one of
     /// them: a transfer the bot asks for is checked against this, not against what it was told.
     destinations: Option<Vec<TransferDestinationName>>,
@@ -775,6 +789,7 @@ pub async fn run(
         final_code: None,
         unsupported: Vec::new(),
         transfer_permit: None,
+        consult: None,
     };
     calling
         .carry_out(
@@ -873,6 +888,23 @@ pub async fn run(
                             Some(event) => event,
                             None => continue,
                         }
+                    }
+                    // The consult of a warm transfer: its leg and its bot's verdict, read here into what the
+                    // flow is told, or nothing for one that is no longer the flow's to decide.
+                    Some(CallInput::Consult(input)) => match calling.consult_heard(input, services) {
+                        Some(event) => event,
+                        None => continue,
+                    },
+                    // A verdict on the caller's own session. The session refuses these before they are
+                    // sent; this is the check that does not trust it, and it moves nothing.
+                    Some(CallInput::VoiceReported {
+                        report: VoiceReport::Accept | VoiceReport::Decline { .. },
+                    }) => {
+                        tracing::warn!(
+                            sip_call_id,
+                            "a consult's verdict reached a caller's own voice session; ignoring it"
+                        );
+                        continue;
                     }
                     // A phone asked to transfer the call. Answered here and not handed to the flow: a
                     // connected call is past its flow, and the answer leaves the call untouched either
@@ -1072,6 +1104,10 @@ pub async fn run(
     // still present, so "every path" is not a thing to take on trust. Idempotent, and the adapter's tests
     // assert the store is empty by the time a call is over.
     calling.release_voice(services);
+    // And the consult of a warm transfer, which the executor hangs up on every ending it sees. Joined to the
+    // caller it ends with the caller's call anyway; this is the backstop that leaves no destination on a line
+    // to a caller who has gone, and no consult session behind.
+    calling.end_the_consult(services).await;
     // The same, one level up, and for a sharper reason: a queue holds the caller's own mailbox, so a
     // caller left in a line is one the queue goes on offering to agents after the call is over. Two
     // paths reach here without the executor having pushed `LeaveQueue` — a connected call, where this
@@ -1248,6 +1284,28 @@ struct Calling<'a> {
     /// This call's place under its organisation's cap on calls placed out, held from a voice bot's transfer
     /// to a number that was put through until the call is over.
     transfer_permit: Option<siphon_pbx_core::originate::Permit>,
+    /// The consult of a voice bot's warm transfer, from the moment it is placed until it is hung up or,
+    /// joined to the caller, the call is over.
+    consult: Option<ActiveConsult>,
+}
+
+/// A warm transfer's consult: its own leg, placed on this call's control connection, and the consult
+/// session its bot reports on.
+struct ActiveConsult {
+    control: Box<dyn CallControl>,
+    /// The leg's own channel, which the caller's `bridge` names.
+    channel: String,
+    sip_call_id: String,
+    token: SessionToken,
+    pump: tokio::task::JoinHandle<()>,
+    /// What the leg was placed to, for the log.
+    target: String,
+    started_at: jiff::Timestamp,
+    answered: bool,
+    /// Joined to the caller: from here it is half of the caller's own call, and ends with it.
+    joined: bool,
+    /// The leg has ended.
+    over: bool,
 }
 
 /// What this call is doing in a queue.
@@ -4083,6 +4141,45 @@ impl Calling<'_> {
                 self.answer_the_bots_transfer(verdict, reason);
                 Step::Next
             }
+            Action::PlayOnHold { prompt } => {
+                self.play_on_hold(prompt, services, tenant).await;
+                Step::Next
+            }
+            Action::PlaceConsult {
+                target,
+                summary,
+                timeout_ms,
+            } => {
+                match self
+                    .place_the_consult(target, summary, timeout_ms, services, tenant)
+                    .await
+                {
+                    Ok(()) => Step::Next,
+                    Err((verdict, reason)) => Step::Restart(executor.handle(
+                        services.clock.now(),
+                        Event::ConsultFailed { verdict, reason },
+                        directory,
+                    )),
+                }
+            }
+            Action::ConnectConsult => {
+                let event = match self.connect_the_consult(services).await {
+                    Ok(()) => Event::ConsultConnected,
+                    Err(reason) => Event::ConsultFailed {
+                        verdict: siphon_pbx_flow::executor::TransferVerdict::Failed,
+                        reason,
+                    },
+                };
+                Step::Restart(executor.handle(services.clock.now(), event, directory))
+            }
+            Action::HangUpConsult => {
+                self.end_the_consult(services).await;
+                Step::Next
+            }
+            Action::ReattachVoiceBot => match self.reattach_the_bot().await {
+                Ok(()) => Step::Next,
+                Err(reason) => self.bot_unavailable(&reason, executor, services, directory),
+            },
             Action::StartVoiceBot {
                 bot,
                 instructions,
@@ -4435,6 +4532,8 @@ impl Calling<'_> {
             deadline_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
             media: reached.media,
             context,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            summary: None,
         };
         let ws_uri = endpoint.for_call(token.as_str());
         // A bot already on the line loses its session before the new one opens, so a late report from the
@@ -4458,6 +4557,9 @@ impl Calling<'_> {
         self.voice = Some(ActiveVoice {
             token: token.clone(),
             forwarding,
+            bot: bot.clone(),
+            ws_uri: ws_uri.clone(),
+            media: reached.media,
             destinations: destinations.clone(),
             transfer: None,
         });
@@ -4743,6 +4845,510 @@ impl Calling<'_> {
         true
     }
 
+    // ── a voice bot's warm transfer: the consult ─────────────────────────────────────────────────────────
+
+    /// Loop the organisation's hold prompt to the caller while its bot is away consulting the destination.
+    ///
+    /// **A looping play on the caller's own anchor, never siphon-sip's `hold` verb**, which (to 1.13 at
+    /// least) silenced the whole call in both directions and sent no SIP, so it would have muted this music
+    /// too. This is the queue's hold music, the same verb (`play {repeat: "inf"}`), stopped by the flow's
+    /// own `StopPlayback` whichever way the consult ends.
+    ///
+    /// Not the call's problem when it fails, as a queue's music is not: a caller waiting in silence is
+    /// worse served than one hearing music and far better served than one whose transfer was abandoned
+    /// over it. Said at error level, so the silence is explained.
+    async fn play_on_hold(&mut self, prompt: PromptId, services: &Services, tenant: &TenantId) {
+        let path = match services.prompts.file(tenant, &prompt).await {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %prompt,
+                    %error,
+                    "the hold prompt could not be put where the media engine reads it; the caller waits \
+                     in silence while the bot consults"
+                );
+                return;
+            }
+        };
+        match self.control.play_looping(path).await {
+            Ok(()) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                prompt = prompt.as_str(),
+                "the hold prompt is playing to the caller while the bot consults the destination"
+            ),
+            Err(error) => tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %prompt,
+                %error,
+                "the hold prompt could not be started; the caller waits in silence while the bot consults"
+            ),
+        }
+    }
+
+    /// Place a warm transfer's consult: call the destination on a leg of its own, answered by the caller's
+    /// bot on a new consult session, which is told the summary and the caller facts its context setting
+    /// allows, and no destinations.
+    ///
+    /// `Err` is the verdict for a consult that could not be placed at all; the flow takes it as the
+    /// transfer not going through and gives the caller back to the bot.
+    async fn place_the_consult(
+        &mut self,
+        target: siphon_pbx_flow::executor::ConsultTarget,
+        summary: String,
+        timeout_ms: u64,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Result<(), (siphon_pbx_flow::executor::TransferVerdict, String)> {
+        use siphon_pbx_core::calls::{LegEnd, LegOutcome, LegRecord};
+        use siphon_pbx_flow::executor::{ConsultTarget, TransferVerdict};
+        let failed = |reason: String| (TransferVerdict::Failed, reason);
+        let Some(voice) = self.voice.as_ref() else {
+            return Err(failed(
+                "the call has no voice session to consult for".to_owned(),
+            ));
+        };
+        let bot = voice.bot.clone();
+        let to = voice
+            .transfer
+            .as_ref()
+            .map(|transfer| transfer.to.clone())
+            .unwrap_or_default();
+        let reached = match services.resolver.voice_bot(tenant, bot.as_str()).await {
+            Ok(Some(reached)) => reached,
+            Ok(None) => return Err(failed("the voice bot is no longer configured".to_owned())),
+            Err(error) => {
+                return Err(failed(format!(
+                    "the voice bot's address could not be read: {error}"
+                )));
+            }
+        };
+        // The caller's facts, as the bot's own setting allows, with nothing of where else a call may go: a
+        // consult is a question, and its bot may not transfer anyone (the session refuses it as well).
+        let context = match reached.context {
+            BotContext::None => None,
+            level => {
+                let trunk_source = (level == BotContext::Full
+                    && self.caller_origin == CallerOrigin::Elsewhere
+                    && self.ims.is_none())
+                .then_some(self.source_address)
+                .flatten();
+                match services
+                    .resolver
+                    .context_sources(tenant, trunk_source, services.clock.now())
+                    .await
+                {
+                    Ok(mut sources) => {
+                        sources.transfer = Default::default();
+                        call_context::build(level, &self.call_facts, sources)
+                    }
+                    Err(error) => {
+                        return Err(failed(format!(
+                            "what the consult's bot is to be told about the call could not be read: {error}"
+                        )));
+                    }
+                }
+            }
+        };
+        let domain = services.resolver.sip_domain(tenant).await.ok().flatten();
+        let channel = match siphon_pbx_core::password::random_hex(8) {
+            Ok(random) => format!("{}consult-{random}", crate::originate::CHANNEL_PREFIX),
+            Err(error) => return Err(failed(format!("the consult could not be named: {error}"))),
+        };
+        let token = match services.voice_sessions.mint() {
+            Ok(token) => token,
+            Err(error) => {
+                return Err(failed(format!(
+                    "a consult session could not be opened: {error}"
+                )));
+            }
+        };
+        let timeout_secs = timeout_ms.div_ceil(1000).max(1);
+        // Where the leg goes, as the consult would be placed by a call placed through the API: an extension
+        // at every phone registered for it, over the flow each registered on; a number through the first of
+        // the outbound flow's trunks that resolves, built by the same leg a call out uses.
+        let (
+            placement_target,
+            extension,
+            profile,
+            from,
+            from_display,
+            pai,
+            next_hop,
+            headers,
+            contact_host,
+        ) = match &target {
+            ConsultTarget::Extension { extension } => {
+                let Some(domain) = domain.as_deref() else {
+                    return Err(failed(
+                        "the organisation has no SIP domain, so its extensions cannot be rung"
+                            .to_owned(),
+                    ));
+                };
+                let aor = match services
+                    .resolver
+                    .registered_aor(tenant, extension.as_str())
+                    .await
+                {
+                    Ok(Some(aor)) => aor,
+                    Ok(None) => format!("sip:{extension}@{domain}"),
+                    Err(error) => {
+                        return Err(failed(format!(
+                            "the destination's registration could not be read: {error}"
+                        )));
+                    }
+                };
+                // The phone is shown the caller it is being asked about, at the organisation's domain.
+                let shown = PresentedCaller::at(&self.caller_number, &self.caller_name, domain);
+                (
+                    crate::originate::Target::Aor(aor),
+                    Some(extension.clone()),
+                    siphon_pbx_core::siphon_sip::voice_bot_profile_name(reached.media, true),
+                    shown.as_ref().map(|shown| shown.uri.clone()),
+                    shown.map(|_| {
+                        if self.caller_name.is_empty() {
+                            self.caller_number.clone()
+                        } else {
+                            self.caller_name.clone()
+                        }
+                    }),
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                )
+            }
+            ConsultTarget::Number {
+                trunks,
+                number,
+                caller_id,
+            } => {
+                let mut leg = None;
+                for trunk in trunks {
+                    match services
+                        .resolver
+                        .trunk_route(tenant, trunk.as_str(), services.clock.now())
+                        .await
+                    {
+                        Ok(Some(route)) => {
+                            if let Ok(built) = outbound_leg(
+                                number,
+                                route,
+                                caller_id,
+                                &self.caller_number,
+                                domain.as_deref(),
+                            ) {
+                                leg = Some(built);
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            trunk = trunk.as_str(),
+                            %error,
+                            "a trunk could not be looked up for a warm transfer's consult"
+                        ),
+                    }
+                }
+                let Some(leg) = leg else {
+                    return Err(failed(
+                        "no trunk the outbound flow names can be reached".to_owned(),
+                    ));
+                };
+                if trunks.len() > 1 {
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        trunks = trunks.len(),
+                        "a warm transfer's consult is placed through the first trunk that resolves, not \
+                             hunted across the rest"
+                    );
+                }
+                (
+                    crate::originate::Target::Uri(leg.uri.clone()),
+                    None,
+                    siphon_pbx_core::siphon_sip::voice_bot_profile_name(reached.media, false),
+                    leg.from.clone(),
+                    None,
+                    leg.p_asserted_identity.clone(),
+                    Some(leg.next_hop.clone()),
+                    leg.headers.clone(),
+                    leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
+                )
+            }
+        };
+        let target_text = match &placement_target {
+            crate::originate::Target::Uri(uri) | crate::originate::Target::Aor(uri) => uri.clone(),
+        };
+        let brief = SessionBrief {
+            // Named once siphon-sip has placed the leg.
+            call_id: String::new(),
+            instructions: crate::consult::instructions(&said_to(&to)),
+            options: Vec::new(),
+            deadline_secs: u16::try_from(siphon_pbx_flow::executor::CONSULT_MS / 1000)
+                .unwrap_or(u16::MAX),
+            media: reached.media,
+            context,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
+            summary: Some(summary),
+        };
+        let owner = SessionOwner {
+            tenant: tenant.clone(),
+            bot: siphon_pbx_core::VoiceBotId::new(bot.as_str()),
+        };
+        let reports = services.voice_sessions.open(token.clone(), &owner, brief);
+        let placement = crate::originate::Placement {
+            channel: channel.clone(),
+            target: placement_target,
+            profile,
+            ws_uri: Some(reached.endpoint.for_call(token.as_str())),
+            from,
+            from_display,
+            p_asserted_identity: pai,
+            next_hop,
+            headers,
+            timeout_secs,
+            contact_host,
+        };
+        let started_at = services.clock.now();
+        let placed = match services.placer.place(placement).await {
+            Ok(placed) => placed,
+            Err(error) => {
+                services.voice_sessions.close(&token);
+                self.legs.created(LegRecord {
+                    leg_id: channel.clone(),
+                    sip_call_id: channel.clone(),
+                    target: target_text,
+                    aor: None,
+                    extension_number: extension.as_ref().map(|e| e.as_str().to_owned()),
+                    started_at,
+                    ended: Some(LegEnd {
+                        outcome: LegOutcome::Unsent,
+                        code: None,
+                        reason: None,
+                        at: started_at,
+                    }),
+                });
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    channel,
+                    %error,
+                    "a warm transfer's consult could not be placed"
+                );
+                return Err(match error {
+                    VerbError::TargetNotFound(_) => {
+                        failed("no phone is registered at the destination".to_owned())
+                    }
+                    other => failed(format!("the consult could not be placed: {other}")),
+                });
+            }
+        };
+        services
+            .voice_sessions
+            .name_call(&token, &placed.sip_call_id);
+        let crate::originate::Placed {
+            control,
+            events,
+            sip_call_id,
+        } = placed;
+        self.legs.created(LegRecord {
+            leg_id: channel.clone(),
+            sip_call_id: sip_call_id.clone(),
+            target: target_text.clone(),
+            aor: matches!(target, ConsultTarget::Extension { .. }).then(|| target_text.clone()),
+            extension_number: extension.as_ref().map(|e| e.as_str().to_owned()),
+            started_at,
+            ended: None,
+        });
+        let pump = tokio::spawn(crate::consult::pump(events, reports, self.inputs.clone()));
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            consult_sip_call_id = sip_call_id,
+            channel,
+            target = target_text,
+            "a warm transfer's consult is ringing the destination while the caller is on hold"
+        );
+        self.consult = Some(ActiveConsult {
+            control,
+            channel,
+            sip_call_id,
+            token,
+            pump,
+            target: target_text,
+            started_at,
+            answered: false,
+            joined: false,
+            over: false,
+        });
+        Ok(())
+    }
+
+    /// What the consult said, as the flow is to hear it, or nothing for news that is no longer the flow's.
+    fn consult_heard(
+        &mut self,
+        input: crate::consult::ConsultInput,
+        services: &Services,
+    ) -> Option<Event> {
+        use crate::consult::ConsultInput;
+        let consult = self.consult.as_mut()?;
+        if let ConsultInput::Ended { reason, code } = &input {
+            let outcome = if consult.answered {
+                siphon_pbx_core::calls::LegOutcome::Answered
+            } else if reason == "ring timeout" {
+                siphon_pbx_core::calls::LegOutcome::Timeout
+            } else if code.is_some() {
+                siphon_pbx_core::calls::LegOutcome::Rejected
+            } else {
+                siphon_pbx_core::calls::LegOutcome::Cancelled
+            };
+            let code = if consult.answered { Some(200) } else { *code };
+            consult.over = true;
+            services.voice_sessions.close(&consult.token);
+            let (channel, at) = (consult.channel.clone(), services.clock.now());
+            self.legs.ended(
+                &channel,
+                siphon_pbx_core::calls::LegEnd {
+                    outcome,
+                    code,
+                    reason: None,
+                    at,
+                },
+            );
+        }
+        let consult = self.consult.as_mut()?;
+        // Joined, the leg is half of the caller's own call, and its end arrives on the caller's channel too.
+        if consult.joined {
+            return None;
+        }
+        match input {
+            ConsultInput::Answered => {
+                consult.answered = true;
+                Some(Event::ConsultAnswered)
+            }
+            ConsultInput::Accepted => Some(Event::ConsultAccepted),
+            other => crate::consult::verdict_of(&other, consult.answered)
+                .map(|(verdict, reason)| Event::ConsultFailed { verdict, reason }),
+        }
+    }
+
+    /// Join the caller to the consult's destination, which accepted: the consult's bot lets go of its leg,
+    /// and the two legs are bridged with the caller's as the anchor, so whatever the caller's call has
+    /// attached to its audio is re-applied afterwards.
+    async fn connect_the_consult(&mut self, services: &Services) -> Result<(), String> {
+        let Some(consult) = self.consult.as_mut() else {
+            return Err("the destination's leg is gone".to_owned());
+        };
+        if consult.over {
+            return Err("the destination hung up before the caller could be connected".to_owned());
+        }
+        match consult.control.detach_bot().await {
+            Ok(()) => {}
+            Err(VerbError::Gone) => {
+                return Err(
+                    "the destination hung up before the caller could be connected".to_owned(),
+                );
+            }
+            Err(error) => {
+                return Err(format!(
+                    "the consult's bot could not be taken off the destination's leg: {error}"
+                ));
+            }
+        }
+        self.control
+            .bridge(consult.channel.clone())
+            .await
+            .map_err(|error| {
+                format!("the caller and the destination could not be joined: {error}")
+            })?;
+        consult.joined = true;
+        services.voice_sessions.close(&consult.token);
+        self.anchored = false;
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            consult_sip_call_id = consult.sip_call_id,
+            "the destination took the call, and the caller is joined to it"
+        );
+        Ok(())
+    }
+
+    /// Hang the consult's leg up, if it is still up, and close its session. Idempotent: every ending of a
+    /// call calls it, a consult the flow already hung up included.
+    async fn end_the_consult(&mut self, services: &Services) {
+        let Some(consult) = self.consult.take() else {
+            return;
+        };
+        services.voice_sessions.close(&consult.token);
+        if !consult.over {
+            match consult.control.hangup().await {
+                Ok(()) | Err(VerbError::Gone) => {}
+                Err(error) => tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    consult_sip_call_id = consult.sip_call_id,
+                    %error,
+                    "a warm transfer's consult could not be hung up"
+                ),
+            }
+            if !consult.joined {
+                let at = services.clock.now().max(consult.started_at);
+                self.legs.ended(
+                    &consult.channel,
+                    siphon_pbx_core::calls::LegEnd {
+                        outcome: if consult.answered {
+                            siphon_pbx_core::calls::LegOutcome::Answered
+                        } else {
+                            siphon_pbx_core::calls::LegOutcome::Cancelled
+                        },
+                        code: consult.answered.then_some(200),
+                        reason: None,
+                        at,
+                    },
+                );
+            }
+        }
+        // A joined leg's end is the caller's call's; its record shows it answered.
+        if consult.joined {
+            let at = services.clock.now().max(consult.started_at);
+            self.legs.ended(
+                &consult.channel,
+                siphon_pbx_core::calls::LegEnd {
+                    outcome: siphon_pbx_core::calls::LegOutcome::Answered,
+                    code: Some(200),
+                    reason: None,
+                    at,
+                },
+            );
+        }
+        consult.pump.abort();
+        tracing::debug!(
+            sip_call_id = self.sip_call_id,
+            target = consult.target,
+            "the warm transfer's consult is over"
+        );
+    }
+
+    /// Give the caller back to its bot after a warm transfer that did not go through, on the session it
+    /// already has: the same address the engine dialled it at, so the bot that asked hears its verdict and
+    /// carries on with the same caller.
+    async fn reattach_the_bot(&mut self) -> Result<(), String> {
+        let Some(voice) = self.voice.as_ref() else {
+            return Err("the call has no voice session to give the caller back to".to_owned());
+        };
+        if self.bot_attached {
+            return Ok(());
+        }
+        self.control
+            .attach_bot(self.caller_origin, voice.media, voice.ws_uri.clone())
+            .await
+            .map_err(|error| format!("the caller could not be given back to the bot: {error}"))?;
+        self.bot_attached = true;
+        self.anchored = false;
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            "the warm transfer did not go through, and the caller is back with the bot"
+        );
+        Ok(())
+    }
+
     /// A voice bot asks for the caller to be transferred: check it against the organisation's own settings,
     /// resolve where it goes, and give the flow the transfer to place — or refuse it, answering the bot at
     /// once and leaving the caller with it.
@@ -4795,7 +5401,11 @@ impl Calling<'_> {
             );
         }
         let subset = voice.destinations.clone();
-        let (listed, any_number) = match services.resolver.transfer_settings(tenant).await {
+        let siphon_pbx_core::transfer_destinations::ForATransfer {
+            destinations: listed,
+            any_number,
+            hold_prompt,
+        } = match services.resolver.transfer_settings(tenant).await {
             Ok(settings) => settings,
             Err(error) => {
                 tracing::error!(
@@ -4822,6 +5432,24 @@ impl Calling<'_> {
         let (leg, timeout_ms, permit) = match (authorised, request.mode) {
             (crate::bot_transfer::Authorised::Extensions(targets), TransferMode::Cold) => {
                 (TransferLeg::Ring { targets }, TRANSFER_RING_MS, None)
+            }
+            // A consult rings the one extension the destination names, answered by this same bot.
+            (crate::bot_transfer::Authorised::Extensions(targets), TransferMode::Warm) => {
+                let Some(extension) = targets.into_iter().next() else {
+                    return refused(
+                        "not_consultable",
+                        "the destination names no extension".to_owned(),
+                    );
+                };
+                (
+                    TransferLeg::Consult {
+                        target: siphon_pbx_flow::executor::ConsultTarget::Extension { extension },
+                        summary: request.summary.clone(),
+                        hold_prompt: hold_prompt.clone(),
+                    },
+                    TRANSFER_RING_MS,
+                    None,
+                )
             }
             (crate::bot_transfer::Authorised::Extensions(targets), _) => {
                 let Some(extension) = targets.first() else {
@@ -4912,15 +5540,26 @@ impl Calling<'_> {
                         Ok(permit) => permit,
                         Err(refusal) => return refused("call_limit", refusal.to_string()),
                     };
-                    (
+                    // A consult to a number goes out through the same trunks a cold transfer would, and
+                    // counts against the same cap: it is a call this PBX places either way.
+                    let leg = if mode == TransferMode::Warm {
+                        TransferLeg::Consult {
+                            target: siphon_pbx_flow::executor::ConsultTarget::Number {
+                                trunks,
+                                number: number_out,
+                                caller_id,
+                            },
+                            summary: request.summary.clone(),
+                            hold_prompt: hold_prompt.clone(),
+                        }
+                    } else {
                         TransferLeg::DialOut {
                             trunks,
                             number: number_out,
                             caller_id,
-                        },
-                        u64::from(ring_secs) * 1000,
-                        Some(permit),
-                    )
+                        }
+                    };
+                    (leg, u64::from(ring_secs) * 1000, Some(permit))
                 }
             }
         };
@@ -4929,7 +5568,7 @@ impl Calling<'_> {
             sip_call_id = self.sip_call_id,
             to,
             mode,
-            "a voice bot's transfer is allowed; placing it while the caller stays with the bot"
+            "a voice bot's transfer is allowed; placing it"
         );
         if let Some(voice) = self.voice.as_mut() {
             voice.transfer = Some(PendingTransfer {
@@ -5225,6 +5864,11 @@ impl Calling<'_> {
                 VoiceReport::Chose { option } => Event::VoiceChose { option },
                 VoiceReport::Finished => Event::VoiceFinished,
                 VoiceReport::Failed { reason } => Event::VoiceUnavailable { reason },
+                // Taken off the call's own path before this, always, and refused by the session before
+                // that: a verdict is a consult's to give.
+                VoiceReport::Accept | VoiceReport::Decline { .. } => Event::CommandFailed {
+                    reason: "a consult's verdict reached the flow".to_owned(),
+                },
                 // Taken off the call's own path before this, always: a transfer is checked against the
                 // organisation's settings before the flow hears of it, and reaching here would be an
                 // unchecked one. Answered and refused rather than given to the flow.
@@ -5237,6 +5881,10 @@ impl Calling<'_> {
                         reason: "an unchecked transfer request reached the flow".to_owned(),
                     }
                 }
+            },
+            // Read on the call's own path, where it arrives.
+            Some(CallInput::Consult(_)) => Event::CommandFailed {
+                reason: "a consult's news reached the flow unread".to_owned(),
             },
             Some(CallInput::ReferCompleted) => Event::ReferCompleted,
             Some(CallInput::ReferSettled { verdict, reason }) => {
@@ -5285,6 +5933,15 @@ impl Calling<'_> {
                 reason: "the control connection closed".to_owned(),
             },
         }
+    }
+}
+
+/// A destination's name or a number as a consult's bot is told it: "support", or "+15550100".
+fn said_to(to: &str) -> String {
+    if to.is_empty() {
+        "the destination".to_owned()
+    } else {
+        to.to_owned()
     }
 }
 
@@ -5732,6 +6389,11 @@ fn command_name(command: &Command) -> &'static str {
         Command::RingBesideTheBot { .. } => "ring_beside_the_bot",
         Command::DialOutBesideTheBot { .. } => "dial_out_beside_the_bot",
         Command::Refer { .. } => "refer",
+        Command::PlayOnHold { .. } => "play_on_hold",
+        Command::PlaceConsult { .. } => "place_consult",
+        Command::ConnectConsult => "connect_consult",
+        Command::HangUpConsult => "hang_up_consult",
+        Command::ReattachVoiceBot => "reattach_voice_bot",
         Command::AnswerTransfer { .. } => "answer_transfer",
     }
 }
@@ -5770,6 +6432,10 @@ fn command_arguments(command: &Command) -> String {
                 .join(",")
         ),
         Command::Refer { to } => format!("to={to}"),
+        Command::PlayOnHold { prompt } => format!("prompt={prompt}"),
+        Command::PlaceConsult {
+            target, timeout_ms, ..
+        } => format!("target={target:?} timeout_ms={timeout_ms}"),
         Command::DialOut {
             trunks,
             number,
@@ -5836,6 +6502,9 @@ fn command_arguments(command: &Command) -> String {
         | Command::StopRecording
         | Command::StopVoiceBot
         | Command::DetachVoiceBot
+        | Command::ConnectConsult
+        | Command::HangUpConsult
+        | Command::ReattachVoiceBot
         | Command::LeaveQueue => String::new(),
     }
 }
@@ -6263,12 +6932,15 @@ mod tests {
         /// What the bot does once the engine has its socket, delivered as this call's inputs. Nothing
         /// said means a bot that takes the call and never reports.
         after_bot: Vec<CallInput>,
-        /// The organisation's transfer destinations and whether any number is allowed, as a bot's transfer
-        /// reads them. `None` is a database that cannot be read.
-        transfer_settings: Option<(
-            Vec<siphon_pbx_core::transfer_destinations::TransferDestination>,
-            bool,
-        )>,
+        /// The organisation's transfer destinations, whether any number is allowed and its hold prompt, as
+        /// a bot's transfer reads them. `None` is a database that cannot be read.
+        transfer_settings: Option<siphon_pbx_core::transfer_destinations::ForATransfer>,
+        /// What placing a warm transfer's consult does: refused with this, or placed and then followed by
+        /// `after_consult`, delivered as this call's inputs (the consult's own news among them).
+        consult_refused: Option<VerbError>,
+        after_consult: Vec<CallInput>,
+        /// What the consult's leg answers its bot being taken off it with.
+        consult_detach: Option<VerbError>,
         /// What the rail answers a REFER with, and the verdict events that follow one it sent.
         refer: Option<VerbError>,
         after_refer: Vec<CallInput>,
@@ -7418,11 +8090,8 @@ mod tests {
         /// The source each request for a context's organisation half asked a trunk to be found at, in
         /// order: one entry per voice block that needed one.
         context_asks: Arc<Mutex<Vec<Option<std::net::IpAddr>>>>,
-        /// What a bot's transfer reads: the destinations and whether any number is allowed. `None` fails.
-        transfer_settings: Option<(
-            Vec<siphon_pbx_core::transfer_destinations::TransferDestination>,
-            bool,
-        )>,
+        /// What a bot's transfer reads: the destinations, any number and the hold prompt. `None` fails.
+        transfer_settings: Option<siphon_pbx_core::transfer_destinations::ForATransfer>,
     }
 
     impl FakeResolver {
@@ -7452,7 +8121,7 @@ mod tests {
                 bot_media: BotMedia::EngineTurns,
                 context_sources_fail: false,
                 context_asks: Arc::default(),
-                transfer_settings: Some((Vec::new(), false)),
+                transfer_settings: Some(Default::default()),
             }
         }
 
@@ -10139,8 +10808,218 @@ mod tests {
         handover
     }
 
+    /// A warm transfer's consult leg, as the actor drives it: every verb it was sent, in order.
+    struct FakeConsultLeg {
+        channel: String,
+        verbs: Arc<Mutex<Vec<&'static str>>>,
+        detach: Result<(), VerbError>,
+    }
+
+    impl FakeConsultLeg {
+        fn did(&self, verb: &'static str) -> VerbFuture<'_> {
+            self.verbs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(verb);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl CallControl for FakeConsultLeg {
+        fn channel_id(&self) -> &str {
+            &self.channel
+        }
+        fn bridge(&self, _with: String) -> VerbFuture<'_> {
+            self.did("bridge")
+        }
+        fn record_start(
+            &self,
+            _path: String,
+            _max_secs: u32,
+        ) -> crate::control::RecordingFuture<'_> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn record_stop(&self, _recording_id: &str) -> VerbFuture<'_> {
+            self.did("record_stop")
+        }
+        fn answer_anchored(&self, _caller: CallerOrigin) -> VerbFuture<'_> {
+            self.did("answer")
+        }
+        fn play(&self, _path: String) -> VerbFuture<'_> {
+            self.did("play")
+        }
+        fn play_looping(&self, _path: String) -> VerbFuture<'_> {
+            self.did("play_looping")
+        }
+        fn stop(&self) -> VerbFuture<'_> {
+            self.did("stop")
+        }
+        fn hangup(&self) -> VerbFuture<'_> {
+            self.did("hangup")
+        }
+        fn reject(&self, _code: u16, _phrase: &'static str) -> VerbFuture<'_> {
+            self.did("reject")
+        }
+        fn drop_call(&self, _reason: &'static str) -> VerbFuture<'_> {
+            self.did("drop")
+        }
+        fn dial(
+            &self,
+            _targets: Vec<RingTarget>,
+            _timeout_ms: u64,
+            _headers: Vec<(String, String)>,
+            _presented: Option<PresentedCaller>,
+            _when_answered: WhenAnswered,
+            _caller: CallerOrigin,
+        ) -> VerbFuture<'_> {
+            self.did("dial")
+        }
+        fn caller_through_teams(&self, _caller: crate::control::TeamsCaller) {}
+        fn caller_reaches_us_at(&self, _host: String) {}
+        fn cancel_dial(&self, _reason: &'static str) -> VerbFuture<'_> {
+            self.did("cancel_dial")
+        }
+        fn dial_out(
+            &self,
+            _legs: Vec<OutboundLeg>,
+            _caller: CallerOrigin,
+            _timeout_ms: u64,
+            _when_answered: WhenAnswered,
+        ) -> VerbFuture<'_> {
+            self.did("dial_out")
+        }
+        fn answer_with_bot(
+            &self,
+            _caller: CallerOrigin,
+            _media: BotMedia,
+            _ws_uri: String,
+        ) -> VerbFuture<'_> {
+            self.did("answer_with_bot")
+        }
+        fn attach_bot(
+            &self,
+            _caller: CallerOrigin,
+            _media: BotMedia,
+            _ws_uri: String,
+        ) -> VerbFuture<'_> {
+            self.did("attach_bot")
+        }
+        fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
+            self.did("reject_refer")
+        }
+        fn refer(&self, _to: String) -> VerbFuture<'_> {
+            self.did("refer")
+        }
+        fn accept_refer_to_aor(
+            &self,
+            _aor: String,
+            _presented: Option<PresentedCaller>,
+        ) -> VerbFuture<'_> {
+            self.did("accept_refer")
+        }
+        fn accept_refer_out(&self, _leg: OutboundLeg, _survivor: CallerOrigin) -> VerbFuture<'_> {
+            self.did("accept_refer")
+        }
+        fn detach_bot(&self) -> VerbFuture<'_> {
+            self.verbs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push("detach_bot");
+            let result = self.detach.clone();
+            Box::pin(async move { result })
+        }
+        fn attach_tee(&self, _ws_uri: String) -> VerbFuture<'_> {
+            self.did("attach_tee")
+        }
+        fn detach_tee(&self) -> VerbFuture<'_> {
+            self.did("detach_tee")
+        }
+        fn continue_session(&self, _onward: crate::control::ImsLeg) -> VerbFuture<'_> {
+            self.did("continue_session")
+        }
+    }
+
+    /// Places a warm transfer's consult as the plan says, and delivers what follows into the call's mailbox.
+    struct FakePlacer {
+        refused: Option<VerbError>,
+        detach: Option<VerbError>,
+        after: Mutex<Vec<CallInput>>,
+        inputs: mpsc::Sender<CallInput>,
+        placements: Arc<Mutex<Vec<crate::originate::Placement>>>,
+        leg_verbs: Arc<Mutex<Vec<&'static str>>>,
+        /// The consult leg's own event stream, held open so it does not read as a lost connection.
+        held: Mutex<Vec<mpsc::Sender<crate::originate::Heard>>>,
+        /// What each consult's bot is told, read off its session as the bot would read it.
+        sessions: Arc<VoiceSessions>,
+        briefs: Arc<Mutex<Vec<(String, SessionBrief)>>>,
+    }
+
+    impl crate::originate::Placer for FakePlacer {
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn place(
+            &self,
+            placement: crate::originate::Placement,
+        ) -> crate::originate::PlaceFuture<'_> {
+            let channel = placement.channel.clone();
+            if let Some(ws_uri) = &placement.ws_uri
+                && let Some((_, token)) = ws_uri.rsplit_once("session=")
+            {
+                let token = SessionToken::new(token);
+                if let Some(owner) = self.sessions.owner(&token)
+                    && let Ok(brief) = self.sessions.brief(&token, &owner)
+                {
+                    self.briefs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((ws_uri.clone(), brief));
+                }
+            }
+            self.placements
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(placement);
+            if let Some(refused) = self.refused.clone() {
+                return Box::pin(async move { Err(refused) });
+            }
+            let (heard, events) = mpsc::channel(8);
+            self.held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(heard);
+            let after =
+                std::mem::take(&mut *self.after.lock().unwrap_or_else(PoisonError::into_inner));
+            let inputs = self.inputs.clone();
+            let leg = FakeConsultLeg {
+                channel: channel.clone(),
+                verbs: Arc::clone(&self.leg_verbs),
+                detach: self.detach.clone().map_or(Ok(()), Err),
+            };
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    for input in after {
+                        let _ = inputs.send(input).await;
+                    }
+                });
+                Ok(crate::originate::Placed {
+                    control: Box::new(leg),
+                    events,
+                    sip_call_id: "consult-1@example.invalid".to_owned(),
+                })
+            })
+        }
+    }
+
     struct Finished {
         summary: CallSummary,
+        /// Every consult a warm transfer placed, as it was asked for.
+        consult_placements: Vec<crate::originate::Placement>,
+        /// Every verb the consult's leg was sent, in order.
+        consult_verbs: Vec<&'static str>,
+        /// What each consult's bot was told, by the address it was dialled at.
+        consult_briefs: Vec<(String, SessionBrief)>,
         /// How many voice sessions were still open when the call ended. Always zero: a session names one
         /// live call, so one that outlives the call names nothing and is a leak.
         live_voice_sessions: usize,
@@ -10303,6 +11182,20 @@ mod tests {
                 }
             }));
         }
+        let placements = Arc::new(Mutex::new(Vec::new()));
+        let leg_verbs = Arc::new(Mutex::new(Vec::new()));
+        let consult_briefs = Arc::new(Mutex::new(Vec::new()));
+        let placer = Arc::new(FakePlacer {
+            refused: plan.consult_refused.clone(),
+            detach: plan.consult_detach.clone(),
+            after: Mutex::new(plan.after_consult.clone()),
+            inputs: sender.clone(),
+            placements: Arc::clone(&placements),
+            leg_verbs: Arc::clone(&leg_verbs),
+            held: Mutex::new(Vec::new()),
+            sessions: Arc::clone(&voice_sessions),
+            briefs: Arc::clone(&consult_briefs),
+        });
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -10327,6 +11220,7 @@ mod tests {
                 100,
                 Duration::from_secs(60),
             ),
+            placer: Arc::clone(&placer) as Arc<dyn crate::originate::Placer>,
         };
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
         drop(sender);
@@ -10336,6 +11230,18 @@ mod tests {
         }
         Finished {
             summary,
+            consult_placements: placements
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            consult_verbs: leg_verbs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            consult_briefs: consult_briefs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             // A session store that has not drained by the time a call is over is a leak, and every call
             // in this suite passes through here — so the check rides on all of them rather than on one.
             live_voice_sessions: voice_sessions.live(),
@@ -13776,6 +14682,8 @@ mod tests {
                     deadline_secs: 60,
                     media: BotMedia::EngineTurns,
                     context: None,
+                    kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+                    summary: None,
                 },
             );
             sessions.brief(&token, &owner).expect("the brief")
@@ -15666,9 +16574,11 @@ mod tests {
     }
 
     /// The organisation's destinations: `support` rings 201 (cold or by REFER), `sales` is a number.
-    fn destinations(any_number: bool) -> Option<(Vec<TransferDestination>, bool)> {
-        Some((
-            vec![
+    fn destinations(
+        any_number: bool,
+    ) -> Option<siphon_pbx_core::transfer_destinations::ForATransfer> {
+        Some(siphon_pbx_core::transfer_destinations::ForATransfer {
+            destinations: vec![
                 TransferDestination {
                     name: "support".into(),
                     description: "Problems with an order".to_owned(),
@@ -15681,9 +16591,16 @@ mod tests {
                     target: TransferTarget::Number("+15550199".to_owned()),
                     modes: vec![TransferMode::Cold],
                 },
+                TransferDestination {
+                    name: "manager".into(),
+                    description: "Somebody who can decide".to_owned(),
+                    target: TransferTarget::Extension(ExtensionId::from("204")),
+                    modes: vec![TransferMode::Warm],
+                },
             ],
             any_number,
-        ))
+            hold_prompt: Some(PromptId::from("hold")),
+        })
     }
 
     /// The bot asks for `to` in `mode` once it has the caller, and the receiver its answer reaches.
@@ -16073,9 +16990,14 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_warm_transfer_reaching_the_call_is_refused_and_rings_nothing() {
-        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Warm);
+    /// The consult's news as the pump would carry it.
+    fn consult(input: crate::consult::ConsultInput) -> CallInput {
+        CallInput::Consult(input)
+    }
+
+    /// A warm transfer to `manager` (extension 204), with the consult then doing `after_consult`.
+    async fn warm_call(after_consult: Vec<CallInput>, plan: Plan) -> (Finished, TransferAnswer) {
+        let (after_bot, answer) = bot_transferring(named("manager"), TransferMode::Warm);
         let finished = run_call(
             Lookup::Live(conversation_flow()),
             handover(Some(NUMBER)),
@@ -16083,16 +17005,411 @@ mod tests {
                 voice_bots: vec![(BOT_ID, BOT)],
                 after_bot,
                 transfer_settings: destinations(false),
-                ..Plan::default()
+                after_consult,
+                ..plan
             },
             FakeHistory::default(),
         )
         .await;
+        (finished, answer.await.expect("the bot was answered"))
+    }
+
+    /// The caller's own verbs from the moment the bot was taken off it, with everything but the warm
+    /// transfer's left out.
+    fn warm_verbs(finished: &Finished) -> Vec<Verb> {
+        finished
+            .verbs
+            .iter()
+            .skip_while(|verb| !matches!(verb, Verb::DetachBot))
+            .filter(|verb| {
+                matches!(
+                    verb,
+                    Verb::DetachBot
+                        | Verb::PlayLooping(_)
+                        | Verb::Stop
+                        | Verb::Bridge(_)
+                        | Verb::AttachBot(..)
+                        | Verb::Hangup
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_holds_the_caller_consults_the_destination_on_its_own_session_and_joins_them()
+     {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        // One consult, to the destination's own extension at every phone registered for it, answered by
+        // the same bot on a session of its own.
+        assert_eq!(finished.consult_placements.len(), 1);
+        let placement = &finished.consult_placements[0];
         assert_eq!(
-            refused_with(answer.await.expect("answered")),
-            siphon_pbx_core::transfer_destinations::WARM_NOT_YET_SUPPORTED
+            placement.target,
+            crate::originate::Target::Aor("sip:204@office.test".to_owned())
         );
-        assert!(finished.dials.is_empty());
+        assert!(
+            placement
+                .channel
+                .starts_with(crate::originate::CHANNEL_PREFIX)
+        );
+        let consult_ws = placement.ws_uri.clone().expect("the consult names the bot");
+        assert!(
+            finished
+                .bot_addresses
+                .first()
+                .is_some_and(|first| first != &consult_ws),
+            "the consult has a session of its own: {:?} / {consult_ws}",
+            finished.bot_addresses
+        );
+        // The caller: the bot taken off, the hold prompt looped, the music stopped, then joined to the
+        // consult's own channel. Never the `hold` verb, and never a hang-up of the caller.
+        let channel = placement.channel.clone();
+        assert_eq!(
+            warm_verbs(&finished)
+                .into_iter()
+                .filter(|verb| !matches!(verb, Verb::Hangup))
+                .collect::<Vec<_>>(),
+            vec![
+                Verb::DetachBot,
+                Verb::PlayLooping("/prompts/hold.wav".to_owned()),
+                Verb::Stop,
+                Verb::Bridge(channel),
+            ],
+            "{:?}",
+            finished.verbs
+        );
+        // The consult's bot is taken off its leg before the two are joined: both bot streams are closed.
+        assert_eq!(finished.consult_verbs.first(), Some(&"detach_bot"));
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "manager".to_owned(),
+                "warm".to_owned(),
+                TransferVerdict::Completed
+            )]
+        );
+        let record = finished.records.first().expect("recorded");
+        // The consult's leg is on the call's record, answered, against the extension it rang.
+        assert!(
+            record
+                .legs
+                .iter()
+                .any(|leg| leg.extension_number.as_deref() == Some("204")
+                    && leg
+                        .ended
+                        .as_ref()
+                        .is_some_and(|end| end.outcome == LegOutcome::Answered)),
+            "{:?}",
+            record.legs
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_declined_warm_transfer_hangs_the_consult_up_stops_the_music_and_gives_the_caller_back()
+     {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Declined {
+                    reason: "in a meeting".to_owned(),
+                }),
+                CallInput::VoiceReported {
+                    report: VoiceReport::Finished,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        match answer {
+            TransferAnswer::Settled { verdict, reason } => {
+                assert_eq!(verdict, TransferVerdict::Declined);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("the destination will not take the call: in a meeting")
+                );
+            }
+            other => panic!("expected a verdict, got {other:?}"),
+        }
+        assert_eq!(finished.consult_verbs, vec!["hangup"]);
+        let verbs = warm_verbs(&finished);
+        assert_eq!(
+            &verbs[..4],
+            &[
+                Verb::DetachBot,
+                Verb::PlayLooping("/prompts/hold.wav".to_owned()),
+                Verb::Stop,
+                Verb::AttachBot(
+                    CallerOrigin::RegisteredPhone,
+                    BotMedia::EngineTurns,
+                    finished.bot_addresses[0].clone()
+                ),
+            ],
+            "{:?}",
+            finished.verbs
+        );
+        // Given back on the same session, so its report afterwards reaches the flow: the completed port.
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_)))
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_that_rings_out_or_is_busy_or_whose_bot_ends_gives_the_caller_back_with_its_verdict()
+     {
+        use crate::consult::ConsultInput;
+        for (after, verdict) in [
+            (
+                vec![consult(ConsultInput::Ended {
+                    reason: "ring timeout".to_owned(),
+                    code: None,
+                })],
+                TransferVerdict::NoAnswer,
+            ),
+            (
+                vec![consult(ConsultInput::Ended {
+                    reason: "rejected".to_owned(),
+                    code: Some(486),
+                })],
+                TransferVerdict::Busy,
+            ),
+            (
+                vec![
+                    consult(ConsultInput::Answered),
+                    consult(ConsultInput::BotEnded {
+                        reason: "the bot closed its connection".to_owned(),
+                    }),
+                ],
+                TransferVerdict::Failed,
+            ),
+        ] {
+            let mut after = after;
+            after.push(CallInput::VoiceReported {
+                report: VoiceReport::Finished,
+            });
+            let (finished, answer) = warm_call(after, Plan::default()).await;
+            assert_eq!(settled(answer), verdict);
+            assert!(
+                finished
+                    .verbs
+                    .iter()
+                    .any(|verb| matches!(verb, Verb::AttachBot(..))),
+                "{verdict:?}: {:?}",
+                finished.verbs
+            );
+            assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+            assert_eq!(finished.live_voice_sessions, 0);
+        }
+    }
+
+    /// The bounded backstop: a consult that is answered and never decides is given up by the flow's own
+    /// deadline, never left with the caller on hold.
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_that_never_decides_is_given_up_on_its_deadline_and_the_caller_is_given_back()
+    {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = tokio::time::timeout(
+            Duration::from_millis(
+                siphon_pbx_flow::executor::TRANSFER_RING_MS
+                    + siphon_pbx_flow::executor::CONSULT_MS
+                    + 120_000,
+            ),
+            warm_call(vec![consult(ConsultInput::Answered)], Plan::default()),
+        )
+        .await
+        .expect("the consult's deadline ended it");
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert_eq!(finished.consult_verbs, vec!["hangup"]);
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_mid_consult_has_the_consult_hung_up_and_the_bot_answered_failed()
+    {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert_eq!(finished.consult_verbs, vec!["hangup"]);
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..))),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_that_hangs_up_after_accepting_sends_the_caller_back_rather_than_bridging_nobody()
+     {
+        use crate::consult::ConsultInput;
+        // The leg ends before the join can be asked for: what the actor holds says so, and the join is not
+        // attempted on a leg that is gone.
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                }),
+                CallInput::VoiceReported {
+                    report: VoiceReport::Finished,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_)))
+        );
+        // And a leg that refuses to let its bot go is a join that did not happen, given back the same way.
+        let (refused, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::VoiceReported {
+                    report: VoiceReport::Finished,
+                },
+            ],
+            Plan {
+                consult_detach: Some(VerbError::Gone),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert!(
+            !refused
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_)))
+        );
+        assert!(
+            refused
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_that_cannot_be_placed_gives_the_caller_back_at_once() {
+        let (finished, answer) = warm_call(
+            vec![CallInput::VoiceReported {
+                report: VoiceReport::Finished,
+            }],
+            Plan {
+                consult_refused: Some(VerbError::TargetNotFound("no contact".to_owned())),
+                ..Plan::default()
+            },
+        )
+        .await;
+        match answer {
+            TransferAnswer::Settled { verdict, reason } => {
+                assert_eq!(verdict, TransferVerdict::Failed);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("no phone is registered at the destination")
+                );
+            }
+            other => panic!("expected a verdict, got {other:?}"),
+        }
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..)))
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consult_brief_says_consult_carries_the_summary_and_offers_no_destinations() {
+        use crate::consult::ConsultInput;
+        let (finished, _) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                },
+            ],
+            Plan {
+                bot_context: BotContext::Full,
+                ..Plan::default()
+            },
+        )
+        .await;
+        let consult_ws = finished.consult_placements[0]
+            .ws_uri
+            .clone()
+            .expect("named");
+        let brief = finished
+            .consult_briefs
+            .iter()
+            .find(|(address, _)| address == &consult_ws)
+            .map(|(_, brief)| brief.clone())
+            .expect("the consult's brief was read");
+        assert_eq!(
+            brief.kind,
+            siphon_pbx_core::voice_sessions::SessionKind::Consult
+        );
+        assert_eq!(brief.summary.as_deref(), Some("wants to change an order"));
+        let context = brief
+            .context
+            .expect("the bot's setting tells it whose call");
+        assert!(context.destinations.is_empty() && !context.any_number);
+        assert!(context.caller.is_some(), "the caller's facts are told");
+        // The control: the caller's own brief offers destinations, warm among them.
+        let caller = finished.briefs.first().expect("the caller's brief");
+        assert_eq!(
+            caller.kind,
+            siphon_pbx_core::voice_sessions::SessionKind::Call
+        );
+        assert!(caller.summary.is_none());
     }
 
     #[test]

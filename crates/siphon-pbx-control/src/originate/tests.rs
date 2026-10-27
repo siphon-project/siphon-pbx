@@ -270,7 +270,7 @@ impl FlowResolver for FakeResolver {
         &'a self,
         _tenant: &'a TenantId,
     ) -> crate::resolve::TransferSettingsFuture<'a> {
-        Box::pin(async { Ok((Vec::new(), false)) })
+        Box::pin(async { Ok(Default::default()) })
     }
 
     fn context_sources<'a>(

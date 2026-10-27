@@ -15,10 +15,10 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, DivertTo, Event, HangupCause, MEDIA_SETTLE_MS,
-    OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS, Step,
-    TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg, TransferVerdict,
-    VOICEMAIL_BEEP_GAP_MS, VoiceOption,
+    CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord, ConsultTarget, DivertTo, Event,
+    HangupCause, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
+    REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg,
+    TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -41,8 +41,8 @@ use siphon_pbx_flow::schedule::{
 };
 use siphon_pbx_flow::sim::{AttachmentAnswer, OverrideAnswer, PickUpAnswer};
 use siphon_pbx_flow::sim::{
-    BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer, Scenario,
-    Simulation, simulate,
+    BEEP_MS, BotAnswer, ConsultAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer,
+    Scenario, Simulation, simulate,
 };
 use siphon_pbx_flow::validate::{
     IssueCode, MAX_RECORDING_SECS, MAX_VOICE_SECS, Severity, validate,
@@ -332,6 +332,7 @@ fn scenario(start: &str) -> Scenario {
         outside: None,
         bot: None,
         refer: None,
+        consult: None,
         max_call_ms: 3_600_000,
     }
 }
@@ -7067,6 +7068,412 @@ fn a_bot_that_goes_away_while_its_transfer_rings_takes_unavailable_if_the_transf
         answered.outcome(),
         Some(Outcome::Transferred { .. })
     ));
+}
+
+// ── a voice bot's warm transfer: it consults the destination before connecting the caller ──────────────
+
+fn consult_201(hold: bool) -> TransferLeg {
+    TransferLeg::Consult {
+        target: ConsultTarget::Extension {
+            extension: ExtensionId::from("201"),
+        },
+        summary: "wants to change an order".to_owned(),
+        hold_prompt: hold.then(|| PromptId::from("hold")),
+    }
+}
+
+/// The commands a warm transfer issues, in order, with everything else left out.
+fn warm_commands(simulation: &Simulation) -> Vec<Command> {
+    simulation
+        .commands
+        .iter()
+        .map(|timed| timed.command.clone())
+        .filter(|command| {
+            matches!(
+                command,
+                Command::DetachVoiceBot
+                    | Command::PlayOnHold { .. }
+                    | Command::PlaceConsult { .. }
+                    | Command::StopPlayback
+                    | Command::ConnectConsult
+                    | Command::HangUpConsult
+                    | Command::ReattachVoiceBot
+                    | Command::AnswerTransfer { .. }
+                    | Command::StopVoiceBot
+            )
+        })
+        .collect()
+}
+
+/// When the bot was answered, as an offset from the start of the call.
+fn answered_at_ms(simulation: &Simulation, scenario: &Scenario) -> i128 {
+    simulation
+        .commands
+        .iter()
+        .find(|timed| matches!(timed.command, Command::AnswerTransfer { .. }))
+        .map(|timed| timed.at.duration_since(scenario.start).as_millis())
+        .expect("the bot was answered")
+}
+
+fn consult_recorded(simulation: &Simulation) -> Option<ConsultRecord> {
+    simulation.trace.iter().find_map(|entry| match &entry.step {
+        Step::Transfer { consult, .. } => *consult,
+        _ => None,
+    })
+}
+
+#[test]
+fn a_warm_transfer_holds_the_caller_consults_the_destination_and_connects_it_when_it_accepts() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(5_000, consult_201(true), None);
+    scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 4_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Transferred {
+            to: "support".to_owned(),
+            mode: "warm".to_owned()
+        }
+    );
+    assert_eq!(
+        left_by(&simulation, port::TRANSFERRED),
+        "transferred to support"
+    );
+    // The caller is taken off the bot and held with music before anything rings, and the music stops before
+    // the two legs are joined; only then is the bot told, and its session closed.
+    assert_eq!(
+        warm_commands(&simulation),
+        vec![
+            Command::DetachVoiceBot,
+            Command::PlayOnHold {
+                prompt: PromptId::from("hold")
+            },
+            Command::PlaceConsult {
+                target: ConsultTarget::Extension {
+                    extension: ExtensionId::from("201")
+                },
+                summary: "wants to change an order".to_owned(),
+                timeout_ms: TRANSFER_RING_MS,
+            },
+            Command::StopPlayback,
+            Command::ConnectConsult,
+            Command::AnswerTransfer {
+                verdict: TransferVerdict::Completed,
+                reason: None
+            },
+            Command::StopVoiceBot,
+        ]
+    );
+    assert_eq!(
+        consult_recorded(&simulation),
+        Some(ConsultRecord {
+            answered: true,
+            accepted: true
+        })
+    );
+    assert!(simulation.trace.iter().any(|entry| entry.step
+        == Step::Connected {
+            extension: ExtensionId::from("201")
+        }));
+    // Not the hold verb, and never a consult left up: nothing hangs the consult up or gives the caller back.
+    assert!(!issued(&simulation, |command| matches!(
+        command,
+        Command::HangUpConsult | Command::ReattachVoiceBot | Command::Hangup { .. }
+    )));
+    assert_eq!(
+        answered_at_ms(&simulation, &scenario),
+        5_000 + 3_000 + 4_000
+    );
+}
+
+#[test]
+fn a_warm_transfer_the_destination_declines_gives_the_caller_back_to_the_bot_at_once() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        consult_201(true),
+        Some(BotAnswer::Finishes { after_ms: 2_000 }),
+    );
+    scenario.consult = Some(ConsultAnswer::Declines { after_ms: 4_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    // Every part of the hold undone, in the same moment the destination said no, and only then the verdict:
+    // the consult hung up, the music stopped, the caller handed back to the bot.
+    let commands = warm_commands(&simulation);
+    let verdict = commands
+        .iter()
+        .position(|command| matches!(command, Command::AnswerTransfer { .. }))
+        .expect("the bot was answered");
+    let tail = &commands[verdict - 3..=verdict];
+    assert_eq!(
+        tail,
+        &[
+            Command::HangUpConsult,
+            Command::StopPlayback,
+            Command::ReattachVoiceBot,
+            Command::AnswerTransfer {
+                verdict: TransferVerdict::Declined,
+                reason: Some("the destination will not take the call".to_owned())
+            },
+        ],
+        "{commands:#?}"
+    );
+    assert_eq!(
+        answered_at_ms(&simulation, &scenario),
+        5_000 + 3_000 + 4_000
+    );
+    // The positive control that the caller really was given back: the bot's own report after the verdict
+    // takes the block's completed port, which a caller left on hold could not.
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(5_000 + 3_000 + 4_000 + 2_000)
+    );
+    assert_eq!(
+        consult_recorded(&simulation),
+        Some(ConsultRecord {
+            answered: true,
+            accepted: false
+        })
+    );
+    assert_eq!(
+        recorded_transfers(&simulation),
+        vec![(
+            "support".to_owned(),
+            "warm".to_owned(),
+            TransferVerdict::Declined
+        )]
+    );
+}
+
+#[test]
+fn a_warm_transfer_nobody_answers_or_that_is_busy_gives_the_caller_back_with_the_verdict() {
+    for (state, answer_after_ms, verdict, at_ms) in [
+        (
+            PhoneState::Available,
+            None,
+            TransferVerdict::NoAnswer,
+            TRANSFER_RING_MS,
+        ),
+        (PhoneState::Busy, None, TransferVerdict::Busy, 0),
+        (PhoneState::Unavailable, None, TransferVerdict::Failed, 0),
+    ] {
+        let mut scenario = with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(state, answer_after_ms))],
+        );
+        scenario.bot = transfers(
+            5_000,
+            consult_201(true),
+            Some(BotAnswer::Finishes { after_ms: 1_000 }),
+        );
+        let simulation = run(bot_flow(300), &scenario);
+        assert_eq!(verdicts(&simulation), vec![verdict], "{state:?}");
+        assert!(
+            issued(&simulation, |command| *command == Command::ReattachVoiceBot),
+            "{state:?}"
+        );
+        assert!(issued(&simulation, |command| *command == Command::HangUpConsult));
+        assert_eq!(
+            answered_at_ms(&simulation, &scenario),
+            i128::from(5_000 + at_ms),
+            "{state:?}"
+        );
+        assert_eq!(ended_at_node(&simulation), "end:bot:completed", "{state:?}");
+        assert_eq!(
+            consult_recorded(&simulation),
+            Some(ConsultRecord {
+                answered: false,
+                accepted: false
+            })
+        );
+    }
+}
+
+#[test]
+fn a_consult_whose_destination_never_decides_is_given_up_on_its_deadline_and_the_caller_is_given_back()
+ {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        consult_201(true),
+        Some(BotAnswer::Finishes { after_ms: 1_000 }),
+    );
+    scenario.consult = Some(ConsultAnswer::Never);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
+    // Bounded by the ring time plus the consult time, from the moment it was placed, and never longer.
+    assert_eq!(
+        answered_at_ms(&simulation, &scenario),
+        i128::from(5_000 + TRANSFER_RING_MS + CONSULT_MS)
+    );
+    assert!(issued(&simulation, |command| *command == Command::ReattachVoiceBot));
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+}
+
+#[test]
+fn a_destination_that_hangs_up_mid_consult_is_a_failed_transfer_and_the_caller_goes_back() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        consult_201(false),
+        Some(BotAnswer::Finishes { after_ms: 1_000 }),
+    );
+    scenario.consult = Some(ConsultAnswer::HangsUp { after_ms: 2_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
+    assert!(issued(&simulation, |command| *command == Command::ReattachVoiceBot));
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+}
+
+#[test]
+fn a_warm_transfer_with_no_hold_prompt_plays_and_stops_nothing() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(5_000, consult_201(false), None);
+    scenario.consult = Some(ConsultAnswer::Accepts { after_ms: 1_000 });
+    let simulation = run(bot_flow(300), &scenario);
+    assert!(matches!(simulation.outcome, Outcome::Transferred { .. }));
+    assert!(!issued(&simulation, |command| matches!(
+        command,
+        Command::PlayOnHold { .. } | Command::StopPlayback
+    )));
+    assert!(simulation.trace.iter().any(|entry| matches!(
+        &entry.step,
+        Step::Note { text } if text.contains("waits in silence")
+    )));
+}
+
+#[test]
+fn a_caller_who_hangs_up_mid_consult_has_the_consult_torn_down_and_the_bot_answered() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(3_000)))],
+    );
+    scenario.bot = transfers(5_000, consult_201(true), None);
+    scenario.consult = Some(ConsultAnswer::Never);
+    scenario.caller_hangs_up_at_ms = Some(10_000);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("bot"))
+        }
+    );
+    assert!(issued(&simulation, |command| *command == Command::HangUpConsult));
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
+    // Nobody to give back to: the caller is gone.
+    assert!(!issued(&simulation, |command| *command == Command::ReattachVoiceBot));
+}
+
+/// Driven by hand: the two cases the simulator's one consult answer cannot reach.
+fn warm_by_hand() -> (CallExecutor, StaticDirectory, Timestamp) {
+    let flow = bot_flow(300);
+    let start = at(WEDNESDAY_1728);
+    let call = CallInfo {
+        caller_number: "+15550142".to_owned(),
+        caller_name: String::new(),
+        dialled_number: "+15550100".to_owned(),
+        caller_withheld: false,
+    };
+    let directory = directory();
+    let (mut executor, _) = CallExecutor::start(flow, call, start, &directory);
+    executor.handle(
+        start,
+        Event::VoiceTransferRequested {
+            to: "support".to_owned(),
+            leg: consult_201(true),
+            timeout_ms: TRANSFER_RING_MS,
+        },
+        &directory,
+    );
+    executor.handle(start, Event::ConsultAnswered, &directory);
+    (executor, directory, start)
+}
+
+#[test]
+fn a_destination_that_hangs_up_after_accepting_and_before_the_join_sends_the_caller_back() {
+    let (mut executor, directory, start) = warm_by_hand();
+    let accepted = executor.handle(start, Event::ConsultAccepted, &directory);
+    assert_eq!(
+        accepted,
+        vec![Command::StopPlayback, Command::ConnectConsult]
+    );
+    let gone = executor.handle(
+        start,
+        Event::ConsultFailed {
+            verdict: TransferVerdict::Failed,
+            reason: "the destination hung up".to_owned(),
+        },
+        &directory,
+    );
+    // The music has already stopped, so it is not stopped twice; the caller goes back to the bot.
+    assert!(gone.contains(&Command::HangUpConsult), "{gone:?}");
+    assert!(gone.contains(&Command::ReattachVoiceBot), "{gone:?}");
+    assert!(!gone.contains(&Command::StopPlayback), "{gone:?}");
+    assert!(gone.contains(&Command::AnswerTransfer {
+        verdict: TransferVerdict::Failed,
+        reason: Some("the destination hung up".to_owned())
+    }));
+    assert!(!executor.is_finished());
+    // The control: a join after the accept is a transfer that went through.
+    let (mut joined, directory, start) = warm_by_hand();
+    joined.handle(start, Event::ConsultAccepted, &directory);
+    joined.handle(start, Event::ConsultConnected, &directory);
+    assert!(matches!(
+        joined.outcome(),
+        Some(Outcome::Transferred { mode, .. }) if mode == "warm"
+    ));
+}
+
+#[test]
+fn a_join_reported_before_any_accept_is_not_a_transfer() {
+    let (mut executor, directory, start) = warm_by_hand();
+    let early = executor.handle(start, Event::ConsultConnected, &directory);
+    assert!(early.is_empty(), "{early:?}");
+    assert!(executor.outcome().is_none());
+}
+
+#[test]
+fn a_bot_that_goes_away_during_a_consult_that_then_fails_takes_unavailable_and_is_not_reattached() {
+    let (mut executor, directory, start) = warm_by_hand();
+    executor.handle(
+        start,
+        Event::VoiceUnavailable {
+            reason: "the bot closed its connection".to_owned(),
+        },
+        &directory,
+    );
+    let failed = executor.handle(
+        start,
+        Event::ConsultFailed {
+            verdict: TransferVerdict::Declined,
+            reason: "no".to_owned(),
+        },
+        &directory,
+    );
+    assert!(!failed.contains(&Command::ReattachVoiceBot), "{failed:?}");
+    assert!(failed.contains(&Command::HangUpConsult));
+    assert!(failed.contains(&Command::StopPlayback));
+    assert_eq!(
+        executor.outcome(),
+        Some(&Outcome::HungUp {
+            node: NodeId::from("end:bot:unavailable")
+        })
+    );
 }
 
 #[test]

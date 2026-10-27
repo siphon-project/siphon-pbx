@@ -39,6 +39,7 @@
   },
   "deadline_secs": 30,
   "instructions": "Ask what the caller wants.",
+  "kind": "call",
   "media": "engine_turns",
   "options": []
 }

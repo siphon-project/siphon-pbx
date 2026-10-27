@@ -304,6 +304,13 @@ enum Report {
         #[serde(default)]
         reason: String,
     },
+    /// On a consult: the destination takes the call.
+    Accept,
+    /// On a consult: the destination will not take it.
+    Decline {
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 /// Nothing, said the only way a session route says anything went wrong.
@@ -340,22 +347,30 @@ enum SessionRoute {
     Transfer,
 }
 
-/// The longest a transfer request is held open waiting for its verdict.
+/// The longest a transfer request is held open waiting for its verdict: 210 s.
 ///
 /// Above the longest a transfer can take on the call's side — a cold transfer rings for at most
-/// [`siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS`] and a REFER waits at most
-/// [`siphon_pbx_flow::executor::REFER_VERDICT_MS`] — so a verdict always arrives first and this bound is only
-/// ever reached by a call that has stopped answering for itself. A bot's own client must allow at least this
-/// long; the stack's proxy sets no response deadline on this route.
-pub const TRANSFER_ANSWER_DEADLINE: std::time::Duration =
-    std::time::Duration::from_millis(siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS + 30_000);
+/// [`siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS`], a REFER waits at most
+/// [`siphon_pbx_flow::executor::REFER_VERDICT_MS`], and a warm one rings for at most the same and then consults
+/// for at most [`siphon_pbx_flow::executor::CONSULT_MS`], on one timer the call keeps — so a verdict always
+/// arrives first and this bound is only ever reached by a call that has stopped answering for itself. The 30 s
+/// over the longest of them is the room for a verdict to cross from the call to here. A bot's own client must
+/// allow at least this long; the stack's proxy sets no response deadline on this route.
+pub const TRANSFER_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(
+    siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS
+        + siphon_pbx_flow::executor::CONSULT_MS
+        + 30_000,
+);
 
-// The bound has to clear both of the call's own deadlines, or a bot would be told `failed` about a transfer
-// that then went through.
+// The bound has to clear every one of the call's own deadlines, or a bot would be told `failed` about a
+// transfer that then went through.
 const _: () = {
     let deadline = TRANSFER_ANSWER_DEADLINE.as_millis();
     if deadline <= siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS as u128
         || deadline <= siphon_pbx_flow::executor::REFER_VERDICT_MS as u128
+        || deadline
+            <= (siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS
+                + siphon_pbx_flow::executor::CONSULT_MS) as u128
     {
         panic!("a transfer's answer deadline must outlast the call's own transfer deadlines");
     }
@@ -699,6 +714,10 @@ pub async fn report(
         }
         Report::Chose { option } => VoiceReport::Chose { option },
         Report::Finished => VoiceReport::Finished,
+        Report::Accept => VoiceReport::Accept,
+        Report::Decline { reason } => VoiceReport::Decline {
+            reason: reason.chars().take(MAX_REPORTED_REASON).collect(),
+        },
         Report::Failed { reason } => VoiceReport::Failed {
             reason: if reason.trim().is_empty() {
                 "the bot reported that it could not serve the call".to_owned()
@@ -791,8 +810,10 @@ fn transfer_settled(outcome: &'static str, reason: Option<String>) -> Response {
 /// "any number" is off, a number the organisation's outbound flow will not place — with nothing placed and
 /// the caller left with the bot.
 ///
-/// `warm` is refused (`warm_not_yet_supported`) and is not offered in any brief until this release carries
-/// a warm transfer out.
+/// `warm` holds the caller with the organisation's hold prompt while the same bot calls the destination on a
+/// consult session of its own (`kind: consult`) and reports `accept` or `decline` there; the verdict comes
+/// back here once the caller is joined (`completed`) or given back to the bot. A consult's own bot asking for a
+/// transfer is refused `403 not_on_a_consult`.
 pub async fn transfer(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -840,13 +861,6 @@ pub async fn transfer(
             );
         }
     };
-    if !asked.mode.is_served() {
-        return transfer_refused(
-            StatusCode::FORBIDDEN,
-            siphon_pbx_core::transfer_destinations::WARM_NOT_YET_SUPPORTED,
-            "a warm transfer cannot be carried out by this release; ask for cold or refer",
-        );
-    }
     let (reply, verdict) = TransferReply::new();
     let request = TransferRequest {
         to,
@@ -858,6 +872,15 @@ pub async fn transfer(
         .voice_sessions
         .report(&token, &owner, VoiceReport::Transfer(request))
     {
+        // A consult's bot asks for a transfer. Its session is proven, so saying why is no disclosure; and a
+        // consult is a question put to a destination, which places nothing.
+        if error == siphon_pbx_core::voice_sessions::ReportError::NotForThisSession {
+            return transfer_refused(
+                StatusCode::FORBIDDEN,
+                "not_on_a_consult",
+                "a bot consulting a destination cannot transfer anyone; report accept or decline",
+            );
+        }
         tracing::debug!(
             organisation = %owner.tenant,
             bot = %owner.bot,

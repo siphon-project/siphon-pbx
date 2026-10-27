@@ -10,6 +10,7 @@ pub mod actor;
 pub mod bot_transfer;
 pub mod clock;
 pub mod cluster;
+pub mod consult;
 pub mod control;
 pub mod diversion;
 pub mod history;

@@ -1,0 +1,37 @@
+{
+  "call_id": "consult-00000000000000d1@example.invalid",
+  "context": {
+    "any_number": false,
+    "called": {
+      "national": "15550100",
+      "number": "+15550100",
+      "uri": "sip:+15550100@pbx.example.com;user=phone"
+    },
+    "caller": {
+      "display_name": "Test Caller",
+      "national": "15550142",
+      "number": "+15550142",
+      "privacy": "none"
+    },
+    "destinations": [],
+    "direction": "inbound",
+    "organisation": {
+      "external_ref": "CUST-0042",
+      "id": "00000000-0000-4000-8000-00000000000a",
+      "locale": "nl",
+      "name": "Example Office",
+      "time_zone": "Europe/Amsterdam"
+    },
+    "trunk": {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "name": "Carrier"
+    },
+    "version": 1
+  },
+  "deadline_secs": 60,
+  "instructions": "You are calling support on behalf of a caller who is waiting on hold. Say who is calling and why, using the summary, and ask whether they will take the call now. Report accept if they will and decline if they will not; say nothing to them about anything else.",
+  "kind": "consult",
+  "media": "engine_turns",
+  "options": [],
+  "summary": "wants to change an order"
+}

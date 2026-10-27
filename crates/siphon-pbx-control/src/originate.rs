@@ -812,6 +812,8 @@ impl Run<'_> {
                 deadline_secs: u16::try_from(CONVERSATION_SECS).unwrap_or(u16::MAX),
                 media: reached.media,
                 context,
+                kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+                summary: None,
             };
             let mut reports = services.voice_sessions.open(token.clone(), &owner, brief);
             let channel = self.next_channel();
@@ -983,6 +985,9 @@ impl Run<'_> {
                             message: "a call placed through the API cannot be transferred yet".to_owned(),
                         });
                     }
+                    // A verdict is a consult's to give, and the session refuses it on this one before it is
+                    // ever sent here.
+                    Some(VoiceReport::Accept | VoiceReport::Decline { .. }) => {}
                     // The session is closed only by this driver, so this does not happen. If it does, the bot
                     // can no longer report and the call's own end, or the conversation's limit, ends it.
                     None => reports_open = false,

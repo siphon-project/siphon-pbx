@@ -12456,6 +12456,34 @@ fn open_a_session(
             deadline_secs: 30,
             media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
             context: None,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            summary: None,
+        },
+    )
+}
+
+/// A live consult session of `bot` for a warm transfer of one call of `organisation`.
+fn open_a_consult(
+    app: &App,
+    token: &str,
+    organisation: &str,
+    bot: &str,
+) -> tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport> {
+    app.state.voice_sessions.open(
+        siphon_pbx_core::voice_sessions::SessionToken::new(token),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(organisation),
+            bot: siphon_pbx_core::VoiceBotId::new(bot),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            call_id: format!("consult-{token}@example.invalid"),
+            instructions: "Ask whether they take the call.".to_owned(),
+            options: Vec::new(),
+            deadline_secs: 60,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            context: None,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
+            summary: Some("wants to change an order".to_owned()),
         },
     )
 }
@@ -12481,6 +12509,8 @@ fn open_a_session_with_context(
             deadline_secs: 30,
             media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
             context: Some(context),
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            summary: None,
         },
     )
 }
@@ -12609,17 +12639,17 @@ async fn a_bots_transfer_request_is_held_until_its_verdict_and_refused_with_its_
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     assert_eq!(refused.body["reason"], "unknown_destination");
 
-    // Warm is refused here, before the call is asked anything.
+    // Warm reaches the call as every other mode does, and is answered with the call's verdict.
     let warm = office
         .session_request(
             path,
             secret,
-            Some(json!({"destination": "support", "mode": "warm"})),
+            Some(json!({"destination": "support", "mode": "warm", "summary": "an order"})),
             None,
         )
         .await;
-    assert_eq!(warm.status, StatusCode::FORBIDDEN, "{}", warm.body);
-    assert_eq!(warm.body["reason"], "warm_not_yet_supported");
+    assert_eq!(warm.status, StatusCode::OK, "{}", warm.body);
+    assert_eq!(warm.body["outcome"], "no_answer");
 
     // A request naming both, or neither, is not one this can read.
     for body in [
@@ -12650,8 +12680,8 @@ async fn a_bots_transfer_request_is_held_until_its_verdict_and_refused_with_its_
         .await;
     assert_eq!(wrong.status, StatusCode::NOT_FOUND);
 
-    // Only the two well-formed, authenticated, served requests reached the call: the warm one, the
-    // unreadable ones and the wrong secret did not.
+    // Only the three well-formed, authenticated requests reached the call: the unreadable ones and the wrong
+    // secret did not.
     office
         .state
         .voice_sessions
@@ -12664,9 +12694,17 @@ async fn a_bots_transfer_request_is_held_until_its_verdict_and_refused_with_its_
             .iter()
             .map(|(to, _, _)| to.as_str().to_owned())
             .collect::<Vec<_>>(),
-        vec!["support".to_owned(), "billing".to_owned()]
+        vec![
+            "support".to_owned(),
+            "billing".to_owned(),
+            "support".to_owned()
+        ]
     );
     assert_eq!(asked[0].2, "an order");
+    assert_eq!(
+        asked[2].1,
+        siphon_pbx_core::transfer_destinations::TransferMode::Warm
+    );
     // After the session is gone, a transfer names nothing.
     let gone = office
         .session_request(
@@ -12677,6 +12715,163 @@ async fn a_bots_transfer_request_is_held_until_its_verdict_and_refused_with_its_
         )
         .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+/// The hold prompt a warm transfer plays is one of the organisation's own: set and read back, another
+/// organisation's refused as one that does not exist, and a prompt it names cannot be deleted under it.
+#[tokio::test]
+async fn the_hold_prompt_is_the_organisations_own_and_cannot_be_deleted_while_it_is_set() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _other_id) =
+        onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let upload = |app: &App| {
+        app.builder("POST", "/api/v1/prompts?name=Hold%20music")
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .body(Body::from(wav()))
+            .unwrap()
+    };
+    let ours = office.send(upload(&office)).await;
+    assert_eq!(ours.status, StatusCode::CREATED, "{}", ours.body);
+    let ours = ours.body["id"].as_str().expect("id").to_owned();
+    let theirs = other.send(upload(&other)).await;
+    let theirs = theirs.body["id"].as_str().expect("id").to_owned();
+    let path = "/api/v1/settings/transfer-destinations";
+    let set = |prompt: &str| json!({ "destinations": [], "allow_any_number": false, "hold_prompt": prompt });
+
+    let written = office.json("PUT", path, set(&ours)).await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    assert_eq!(written.body["hold_prompt"], ours.as_str());
+    assert_eq!(office.get(path).await.body["hold_prompt"], ours.as_str());
+
+    // Another organisation's prompt is refused, and the setting is left as it was.
+    let refused = office.json("PUT", path, set(&theirs)).await;
+    assert!(refused.status.is_client_error(), "{}", refused.body);
+    assert_eq!(office.get(path).await.body["hold_prompt"], ours.as_str());
+
+    // Named by the setting, the prompt cannot be deleted; unset, it can.
+    let delete = format!("/api/v1/prompts/{ours}");
+    let held = office.delete(&delete).await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    assert!(
+        held.body.to_string().contains("hold prompt"),
+        "{}",
+        held.body
+    );
+    let unset = office
+        .json(
+            "PUT",
+            path,
+            json!({ "destinations": [], "allow_any_number": false }),
+        )
+        .await;
+    assert_eq!(unset.body["hold_prompt"], Value::Null);
+    assert!(office.delete(&delete).await.status.is_success());
+}
+
+/// A consult takes a verdict and nothing else, and a caller's session takes no verdict: `accept` and
+/// `decline` reach the consult's call, a consult's transfer is refused `403 not_on_a_consult`, and a verdict
+/// on a caller's own session is the `404` any report that reaches nothing gets.
+#[tokio::test]
+async fn a_verdict_is_taken_on_a_consult_only_and_a_consult_may_not_transfer() {
+    use siphon_pbx_core::voice_sessions::VoiceReport;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-assistants-own-secret",
+            }),
+        )
+        .await;
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    let secret = "the-assistants-own-secret";
+    let mut consult = open_a_consult(&office, "00000000000000c1", &office_id, &bot_id);
+    let mut caller = open_a_session(&office, "00000000000000c2", &office_id, &bot_id);
+
+    // The consult's brief says what it is for.
+    let brief = office
+        .session_request("/voice/sessions/00000000000000c1", secret, None, None)
+        .await;
+    assert_eq!(brief.status, StatusCode::OK, "{}", brief.body);
+    assert_eq!(brief.body["kind"], "consult");
+    assert_eq!(brief.body["summary"], "wants to change an order");
+
+    let accepted = office
+        .session_request(
+            "/voice/sessions/00000000000000c1/report",
+            secret,
+            Some(json!({"outcome": "accept"})),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::NO_CONTENT);
+    assert_eq!(consult.recv().await, Some(VoiceReport::Accept));
+    let declined = office
+        .session_request(
+            "/voice/sessions/00000000000000c1/report",
+            secret,
+            Some(json!({"outcome": "decline", "reason": "in a meeting"})),
+            None,
+        )
+        .await;
+    assert_eq!(declined.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        consult.recv().await,
+        Some(VoiceReport::Decline {
+            reason: "in a meeting".to_owned()
+        })
+    );
+    // A consult cannot choose, nor transfer.
+    let chose = office
+        .session_request(
+            "/voice/sessions/00000000000000c1/report",
+            secret,
+            Some(json!({"outcome": "chose", "option": "sales"})),
+            None,
+        )
+        .await;
+    assert_eq!(chose.status, StatusCode::NOT_FOUND);
+    let transfer = office
+        .session_request(
+            "/voice/sessions/00000000000000c1/transfer",
+            secret,
+            Some(json!({"destination": "support", "mode": "cold"})),
+            None,
+        )
+        .await;
+    assert_eq!(transfer.status, StatusCode::FORBIDDEN, "{}", transfer.body);
+    assert_eq!(transfer.body["reason"], "not_on_a_consult");
+    assert!(consult.try_recv().is_err());
+
+    // The caller's own session refuses a verdict, and takes a choice: the control on the same route.
+    let verdict = office
+        .session_request(
+            "/voice/sessions/00000000000000c2/report",
+            secret,
+            Some(json!({"outcome": "accept"})),
+            None,
+        )
+        .await;
+    assert_eq!(verdict.status, StatusCode::NOT_FOUND);
+    assert!(caller.try_recv().is_err());
+    let chose = office
+        .session_request(
+            "/voice/sessions/00000000000000c2/report",
+            secret,
+            Some(json!({"outcome": "chose", "option": "sales"})),
+            None,
+        )
+        .await;
+    assert_eq!(chose.status, StatusCode::NO_CONTENT);
+    assert!(matches!(
+        caller.recv().await,
+        Some(VoiceReport::Chose { .. })
+    ));
 }
 
 /// A transfer the call stops answering for — it ended, or left the bot — is answered `failed` rather than
@@ -12772,6 +12967,74 @@ async fn a_brief_with_a_full_context_is_the_shape_published_for_bot_authors() {
     assert!(
         actual == expected,
         "deploy/e2e/voice-brief.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A consult's brief, as the consult's bot reads it over the route, pinned to
+/// `deploy/e2e/voice-consult-brief.fixture.json`: `kind: consult`, the summary, the caller's facts the bot's
+/// setting allows and no destinations. The live run checks the brief a real consult handed the stub against
+/// the same file. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_consult_brief_is_the_shape_published_for_bot_authors() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-assistants-own-secret", "context": "full",
+            }),
+        )
+        .await;
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    let mut context = a_full_context(&office_id, Some("CUST-0042"));
+    // A consult is told no destinations, whatever the caller's bot was told.
+    context.destinations = Vec::new();
+    context.any_number = false;
+    let _session = office.state.voice_sessions.open(
+        siphon_pbx_core::voice_sessions::SessionToken::new("00000000000000d1"),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(&office_id),
+            bot: siphon_pbx_core::VoiceBotId::new(&bot_id),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            call_id: "consult-00000000000000d1@example.invalid".to_owned(),
+            instructions: siphon_pbx_core::voice_sessions::consult_instructions("support"),
+            options: Vec::new(),
+            deadline_secs: u16::try_from(siphon_pbx_flow::executor::CONSULT_MS / 1000)
+                .expect("seconds"),
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            context: Some(context),
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Consult,
+            summary: Some("wants to change an order".to_owned()),
+        },
+    );
+    let read = office
+        .as_a_bot(
+            "/voice/sessions/00000000000000d1",
+            Some("the-assistants-own-secret"),
+            false,
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let mut brief = read.body.clone();
+    assert_eq!(brief["kind"], "consult");
+    assert_eq!(brief["context"]["destinations"], json!([]));
+    brief["context"]["organisation"]["id"] = json!("00000000-0000-4000-8000-00000000000a");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&brief).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/e2e/voice-consult-brief.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "deploy/e2e/voice-consult-brief.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }
@@ -24796,7 +25059,10 @@ async fn an_administrator_sets_transfer_destinations_checked_against_its_own_dir
     assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
     assert_eq!(
         empty.body,
-        json!({ "destinations": [], "allow_any_number": false, "any_number_permitted": true })
+        json!({
+            "destinations": [], "allow_any_number": false, "any_number_permitted": true,
+            "hold_prompt": null
+        })
     );
 
     // Another organisation's extension is not a target this one may name, nor is one nobody has.

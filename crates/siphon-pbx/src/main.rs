@@ -911,6 +911,7 @@ async fn serve(
                 config.originate_calls_per_minute,
                 siphon_pbx_core::originate::RATE_WINDOW,
             );
+            let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
             let services = Services {
                 recordings: Arc::new(siphon_pbx_control::recordings::DatabaseRecordings::new(
                     database.clone(),
@@ -981,8 +982,12 @@ async fn serve(
                 // is not any one call's own state, and a pickup is one call reaching another.
                 ringing: Arc::new(siphon_pbx_control::ringing::RingingCalls::new()),
                 call_limits: Arc::clone(&call_limits),
+                // The same control connection every call arrives on, so a warm transfer's consult is one of
+                // this application's channels and can be bridged to the caller.
+                placer: Arc::new(siphon_pbx_control::originate::LivePlacer::new(Arc::clone(
+                    &slot,
+                ))),
             };
-            let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
             let originator = siphon_pbx_control::originate::Originator::new(
                 siphon_pbx_control::originate::Facilities::from(&services),
                 Arc::new(siphon_pbx_control::originate::LivePlacer::new(Arc::clone(

@@ -532,15 +532,12 @@ pub type TrunkRouteFuture<'a> =
 
 /// An organisation's published outbound flow, once it has been looked up.
 /// What a call of an organisation may be transferred to by its voice bot: the organisation's destinations
-/// with their targets, and whether any number is allowed.
+/// with their targets, whether any number is allowed, and what a caller hears while the bot consults.
 pub type TransferSettingsFuture<'a> = Pin<
     Box<
         dyn Future<
                 Output = Result<
-                    (
-                        Vec<siphon_pbx_core::transfer_destinations::TransferDestination>,
-                        bool,
-                    ),
+                    siphon_pbx_core::transfer_destinations::ForATransfer,
                     siphon_pbx_core::Error,
                 >,
             > + Send
@@ -755,7 +752,8 @@ pub trait FlowResolver: Send + Sync + 'static {
         now: Timestamp,
     ) -> ContextSourcesFuture<'a>;
     /// What a voice bot on a call of `tenant` may transfer the caller to: the organisation's own
-    /// destinations, targets and all, and whether any number is allowed (off where the operator forbids it).
+    /// destinations, targets and all, whether any number is allowed (off where the operator forbids it), and
+    /// the hold prompt a warm transfer plays to the caller.
     ///
     /// Asked only when a bot asks for a transfer, and for the call's own organisation, which the
     /// resolution settled: one organisation's list is never read for another's call.
