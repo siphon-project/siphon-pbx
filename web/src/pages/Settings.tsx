@@ -12,6 +12,7 @@ import { MailServer } from "../components/MailServer";
 import { Topbar } from "../components/Page";
 import { Passkeys } from "../components/Passkeys";
 import { toast, toastError } from "../components/Toasts";
+import { TransferDestinationsCard } from "../components/TransferDestinationsCard";
 import { TwoStepSignIn } from "../components/TwoStepSignIn";
 import { avatarTint, initials } from "../format";
 import { type Locale, LOCALES, isLocale, t } from "../i18n";
@@ -85,6 +86,8 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
             <MailCard />
 
             <AccessCard />
+
+            <TransferDestinationsCard />
 
             <div className="card panel stack">
               <div className="panel-head">

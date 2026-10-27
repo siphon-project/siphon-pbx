@@ -48,6 +48,12 @@ pub enum Error {
         "the operator lets organisations use only the voice bot it provides (the operator setting \u{201c}organisations may add their own voice bot\u{201d} is off), so this organisation cannot add one"
     )]
     OrganisationBotsNotAllowed,
+    /// An organisation tried to let its voice bot send a caller to any number while the deployment's operator
+    /// forbids it for every organisation.
+    #[error(
+        "the operator does not let organisations allow their voice bot to send a caller to any number, so this organisation cannot turn it on; its named destinations are unaffected"
+    )]
+    AnyNumberNotAllowed,
     /// A change to an organisation's access rules would refuse the address the change was asked from, so
     /// whoever asked could not reach the organisation to undo it.
     #[error(

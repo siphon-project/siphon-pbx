@@ -395,6 +395,8 @@ mod tests {
                 caller: None,
                 direction: None,
                 trunk: None,
+                destinations: Vec::new(),
+                any_number: false,
             }),
             ..brief()
         }

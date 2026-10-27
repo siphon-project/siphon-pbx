@@ -12,6 +12,7 @@ import type {
   QueueRecord,
   ScheduleRecord,
   Toggle,
+  TransferDestination,
   Trunk,
   VoiceBot,
 } from "./api/types";
@@ -31,6 +32,8 @@ export interface Directory {
   /** The bot the operator provides, when there is one: none or one entry. A list, so it is loaded, emptied on
    *  sign-out and refreshed by the same machinery as every other part. */
   providedVoiceBot: ProvidedVoiceBot[];
+  /** The organisation's transfer destinations, which a voice block may narrow its bot to by name. */
+  transferDestinations: TransferDestination[];
 }
 
 type Part = Exclude<keyof Directory, "loaded">;
@@ -52,6 +55,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
     const provided = await api.providedVoiceBot.get();
     return provided ? [provided] : [];
   },
+  transferDestinations: async () => (await api.transferDestinations.get()).destinations,
 };
 
 /**

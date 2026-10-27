@@ -467,6 +467,7 @@ describe("the directory with nothing loaded", () => {
         "queues",
         "schedules",
         "toggles",
+        "transferDestinations",
         "trunks",
         "voiceBots",
       ].sort(),

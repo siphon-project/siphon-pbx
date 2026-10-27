@@ -12521,6 +12521,17 @@ fn a_full_context(
             id: siphon_pbx_core::TrunkId::new("22222222-2222-4222-8222-222222222222"),
             name: "Carrier".to_owned(),
         }),
+        // One transfer destination, by name, description and modes: what a bot author writes against. Its
+        // target is never in a brief.
+        destinations: vec![siphon_pbx_core::transfer_destinations::BriefDestination {
+            name: "support".into(),
+            description: "Problems with something already bought".to_owned(),
+            modes: vec![
+                siphon_pbx_core::transfer_destinations::TransferMode::Cold,
+                siphon_pbx_core::transfer_destinations::TransferMode::Warm,
+            ],
+        }],
+        any_number: false,
     }
 }
 
@@ -24521,5 +24532,352 @@ async fn a_name_the_wildcard_covers_gets_no_certificate_of_its_own_and_a_name_ou
         certificate_allowed(&console, "?domain=pbx.test").await,
         StatusCode::OK
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── transfer destinations ───────────────────────────────────────────────────────────────────────────
+
+fn transfer_settings(destinations: Value, allow_any_number: bool) -> Value {
+    json!({ "destinations": destinations, "allow_any_number": allow_any_number })
+}
+
+async fn create_extension(app: &mut App, number: &str) {
+    let created = app
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": number, "name": format!("Desk {number}"), "voicemail": false }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+}
+
+/// A draft whose one voice block narrows its bot to `destinations`, saved over the API as the editor saves
+/// one. The saved draft's validation, as the editor reads it.
+async fn save_a_voice_draft(app: &mut App, destinations: Value) -> Value {
+    let name = format!("Assistant line {destinations}");
+    let created = app
+        .json("POST", "/api/v1/flows", json!({ "name": name }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow_id = created.body["id"].as_str().expect("id").to_owned();
+    let flow = json!({
+        "name": name,
+        "nodes": [
+            { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550109"] } },
+            { "id": "bot", "position": { "x": 200, "y": 0 }, "block": { "type": "voice_bot",
+                "instructions": "Help the caller.", "max_secs": 300, "destinations": destinations } },
+            { "id": "bye", "position": { "x": 400, "y": 0 }, "block": { "type": "hang_up" } }
+        ],
+        "edges": [
+            { "from": "inbound", "port": "next", "to": "bot" },
+            { "from": "bot", "port": "completed", "to": "bye" },
+            { "from": "bot", "port": "unavailable", "to": "bye" }
+        ]
+    });
+    let saved = app
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow_id}/draft"),
+            json!({ "revision": 1, "flow": flow }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    saved.body["validation"].clone()
+}
+
+fn issue_codes(validation: &Value) -> Vec<String> {
+    validation["issues"]
+        .as_array()
+        .expect("issues")
+        .iter()
+        .map(|issue| issue["code"].as_str().expect("code").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_administrator_sets_transfer_destinations_checked_against_its_own_directory() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _other_id) =
+        onboard_other(&mut operator, "other.test", "them@example.com").await;
+    create_extension(&mut office, "301").await;
+    create_extension(&mut office, "303").await;
+    create_extension(&mut other, "302").await;
+    let path = "/api/v1/settings/transfer-destinations";
+
+    // Nothing until one is set, and the operator does not forbid any number.
+    let empty = office.get(path).await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(
+        empty.body,
+        json!({ "destinations": [], "allow_any_number": false, "any_number_permitted": true })
+    );
+
+    // Another organisation's extension is not a target this one may name, nor is one nobody has.
+    for target in [
+        json!({ "extension": "302" }),
+        json!({ "ring_group": ["301", "302"] }),
+        json!({ "extension": "999" }),
+        json!({ "number": "call me" }),
+    ] {
+        let refused = office
+            .json(
+                "PUT",
+                path,
+                transfer_settings(
+                    json!([{ "name": "support", "description": "Support", "target": target, "modes": ["cold"] }]),
+                    false,
+                ),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{target}: {}",
+            refused.body
+        );
+    }
+    // The positive control: the organisation's own extension, a number and its own ring.
+    let settings = transfer_settings(
+        json!([
+            { "name": "support", "description": "Problems with something already bought",
+              "target": { "extension": "301" }, "modes": ["warm", "cold"] },
+            { "name": "sales", "description": "Buying something new",
+              "target": { "number": "+15550188" }, "modes": ["cold"] },
+            { "name": "desks", "description": "Anyone at the front desk",
+              "target": { "ring_group": ["301", "303"] }, "modes": ["cold", "refer"] }
+        ]),
+        true,
+    );
+    let written = office.json("PUT", path, settings).await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    // Modes come back as a set in one order, whatever order they were written in.
+    assert_eq!(
+        written.body["destinations"][0]["modes"],
+        json!(["cold", "warm"])
+    );
+    assert_eq!(written.body["allow_any_number"], true);
+    let read = office.get(path).await;
+    assert_eq!(read.body, written.body);
+
+    // Another organisation reads its own, empty, list: nothing of the office's.
+    let theirs = other.get(path).await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert_eq!(theirs.body["destinations"], json!([]));
+    assert!(
+        !theirs.body.to_string().contains("support"),
+        "{}",
+        theirs.body
+    );
+
+    // In the organisation's own audit log, by name and never by number.
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.body[0]["action"], "transfer-destinations.replaced");
+    assert_eq!(log.body[0]["actor"], "Alex Morgan");
+    let subject = log.body[0]["subject"].as_str().expect("subject");
+    assert!(subject.contains("support (cold/warm)"), "{subject}");
+    assert!(!subject.contains("5550188"), "{subject}");
+
+    // An extension a destination leads to cannot be deleted from under it; one none leads to can.
+    create_extension(&mut office, "304").await;
+    let held = office.delete("/api/v1/extensions/303").await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    assert!(
+        held.body.to_string().contains("transfer destination"),
+        "{}",
+        held.body
+    );
+    let free = office.delete("/api/v1/extensions/304").await;
+    assert!(free.status.is_success(), "{}", free.body);
+
+    // A flow names its block's destinations: a listed name validates, one the organisation does not list does
+    // not, and removing a destination a draft names is refused.
+    let named = save_a_voice_draft(&mut office, json!(["support"])).await;
+    assert!(
+        !issue_codes(&named).contains(&"unknown_transfer_destination".to_owned()),
+        "{named}"
+    );
+    let unknown = save_a_voice_draft(&mut office, json!(["billing"])).await;
+    assert!(
+        issue_codes(&unknown).contains(&"unknown_transfer_destination".to_owned()),
+        "{unknown}"
+    );
+    let dropped = office
+        .json(
+            "PUT",
+            path,
+            transfer_settings(
+                json!([{ "name": "sales", "description": "Buying something new",
+                         "target": { "number": "+15550188" }, "modes": ["cold"] }]),
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(dropped.status, StatusCode::CONFLICT, "{}", dropped.body);
+    assert!(
+        dropped.body.to_string().contains("support"),
+        "{}",
+        dropped.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operator_forbids_any_number_for_every_organisation_and_its_named_destinations_stay() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/settings/transfer-destinations";
+    // One of each kind of target the app draws, on the extensions every new organisation starts with.
+    let some_number = |allow: bool| {
+        transfer_settings(
+            json!([
+                { "name": "sales", "description": "Buying something new",
+                  "target": { "number": "+15550188" }, "modes": ["cold"] },
+                { "name": "support", "description": "Problems with something already bought",
+                  "target": { "extension": "201" }, "modes": ["cold", "warm"] },
+                { "name": "desks", "description": "Anyone at the front desk",
+                  "target": { "ring_group": ["201", "202"] }, "modes": ["refer"] }
+            ]),
+            allow,
+        )
+    };
+    // Allowed by default: the organisation turns it on.
+    assert_eq!(
+        operator.get("/api/v1/operator/transfer-policy").await.body,
+        json!({ "organisations_may_allow_any_number": true })
+    );
+    let on = office.json("PUT", path, some_number(true)).await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+
+    // The operator forbids it.
+    let forbidden = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/transfer-policy",
+            json!({ "organisations_may_allow_any_number": false }),
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::OK, "{}", forbidden.body);
+    let entries = operator_audit(
+        &mut operator,
+        "transfer_policy.organisations_may_allow_any_number",
+    )
+    .await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["subject"], "off");
+
+    // What the organisation had stays stored, read as not permitted.
+    let read = office.get(path).await;
+    assert_eq!(read.body["allow_any_number"], true);
+    assert_eq!(read.body["any_number_permitted"], false);
+    // It cannot be turned on while forbidden...
+    let refused = office.json("PUT", path, some_number(true)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "any_number_not_allowed");
+    // ...while the same destinations with it off are taken.
+    let off = office.json("PUT", path, some_number(false)).await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(off.body["destinations"][0]["name"], "sales");
+
+    // The fixture the app's tests read: a set of settings and the refusal, as answered here.
+    let fixture = json!({
+        "settings": on.body,
+        "forbidden": off.body,
+        "refused": { "status": refused.status.as_u16(), "error": refused.body["error"] },
+    });
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/transfer-destinations.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&fixture_path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&fixture_path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/transfer-destinations.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+
+    // Allowed again, the organisation turns it on again.
+    let allowed = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/transfer-policy",
+            json!({ "organisations_may_allow_any_number": true }),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(
+        office.json("PUT", path, some_number(true)).await.status,
+        StatusCode::OK
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_provisioning_token_sets_an_organisations_destinations_recorded_in_the_organisations_log()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) = operator_token(&mut operator, "Provisioning", &["organisations:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Reader", &["organisations:read"]).await;
+    let path = format!("/api/v1/operator/organisations/{office_id}/transfer-destinations");
+    let body = transfer_settings(
+        json!([{ "name": "sales", "description": "Buying something new",
+                 "target": { "number": "+15550188" }, "modes": ["cold", "warm"] }]),
+        false,
+    );
+
+    // A token that only reads cannot write them...
+    let refused = operator
+        .as_a_program("PUT", &path, &reader, Some(body.clone()))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "missing_scope");
+    // ...and the one with the write scope does.
+    let written = operator
+        .as_a_program("PUT", &path, &writer, Some(body))
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    assert_eq!(written.body["destinations"][0]["name"], "sales");
+    let read = operator.as_a_program("GET", &path, &reader, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body, written.body);
+    // The organisation reads them as its own, and its own audit log says the operator set them.
+    let own = office.get("/api/v1/settings/transfer-destinations").await;
+    assert_eq!(own.body, written.body);
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(
+        log.body[0]["action"], "transfer-destinations.replaced",
+        "{}",
+        log.body
+    );
+    assert_eq!(log.body[0]["actor_kind"], "operator", "{}", log.body);
+
+    // The deployment-wide policy is not a token's to change.
+    let policy = operator
+        .as_a_program(
+            "PUT",
+            "/api/v1/operator/transfer-policy",
+            &writer,
+            Some(json!({ "organisations_may_allow_any_number": false })),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::FORBIDDEN, "{}", policy.body);
+    assert_eq!(policy.body["error"]["code"], "session_only");
+    // An organisation that does not exist is a 404, not an empty list.
+    let missing = operator
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/organisations/00000000-0000-4000-8000-000000000000/transfer-destinations",
+            &reader,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
     test.finish().await.expect("cleanup");
 }

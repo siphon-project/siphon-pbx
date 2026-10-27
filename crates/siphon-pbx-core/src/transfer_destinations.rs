@@ -1,0 +1,919 @@
+//! Where an organisation's voice bot may hand a caller on: its transfer destinations, whether it may also send
+//! a caller to any number, and the operator's say over that.
+//!
+//! **A destination is a name a model chooses, and a target the model never sees.** The name and the
+//! description are what a bot is told ([`TransferBrief`]); the target is where the PBX takes the call when the
+//! bot asks for the name, and it stays here. So a bot cannot be talked into naming a target, because it never
+//! holds one: the most it can do is name a destination the organisation listed, in a mode the destination
+//! allows.
+//!
+//! **One organisation's list never reaches another's call.** A brief is read for the call's own organisation
+//! ([`for_brief`]), and that is the only read a call makes. The operator's bot serves every organisation, which
+//! is why the list belongs to the organisation rather than to the bot.
+//!
+//! **Every target is checked against the organisation's own directory on every write** ([`check`]): an
+//! extension and a ring's members must be the organisation's extensions, a queue its queue, and a number a
+//! number a phone could dial. Deleting an extension or a queue a destination names is refused while it does
+//! (`references::users_of`), and removing a destination a flow's voice block names is refused here, so a
+//! target does not go stale behind the list.
+//!
+//! **Any number is the organisation's choice and the operator's to forbid.** The organisation turns
+//! `allow_any_number` on; the operator can forbid it for every organisation ([`set_policy`]). While it is
+//! forbidden an organisation cannot turn it on, and one that had it on is told it is off ([`for_brief`]), as an
+//! organisation's own bots are simply not used while the operator lets organisations use only its own.
+
+use std::collections::{BTreeSet, HashSet};
+
+use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::ids::{ExtensionId, QueueId, TransferDestinationName};
+use siphon_pbx_flow::model::Reference;
+use tokio_postgres::GenericClient;
+
+use crate::audit::{self, Actor};
+use crate::db::Database;
+use crate::error::{Error, Result, parse_stored};
+use crate::operators::SessionOperator;
+use crate::{TenantId, is_uuid, references};
+
+/// The most destinations one organisation may list. A bot is told every one of them on every call, so this
+/// also bounds what a brief carries.
+pub const MAX_DESTINATIONS: usize = 50;
+
+/// The longest name, in characters. The database holds the same limit.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// The longest description, in characters. The database holds the same limit.
+pub const MAX_DESCRIPTION_CHARS: usize = 500;
+
+/// The most extensions one ring may name.
+pub const MAX_RING_MEMBERS: usize = 32;
+
+/// How a bot may hand a caller to a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferMode {
+    /// The PBX rings the destination while the caller stays with the bot, and joins them when it answers.
+    Cold,
+    /// The bot speaks to the destination first, and the caller is joined only if the destination accepts.
+    Warm,
+    /// The caller's own side is asked to place the call itself (a SIP REFER).
+    Refer,
+}
+
+impl TransferMode {
+    /// Every mode, in the order a list of them is kept and told in.
+    pub const ALL: [Self; 3] = [Self::Cold, Self::Warm, Self::Refer];
+
+    /// The name stored and sent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Warm => "warm",
+            Self::Refer => "refer",
+        }
+    }
+
+    fn from_stored(stored: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == stored)
+            .ok_or_else(|| Error::Corrupt {
+                what: "transfer destination",
+                reason: format!("{stored:?} is not a transfer mode this release knows"),
+            })
+    }
+}
+
+/// Where a destination takes the call. The PBX's alone: never in a brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TransferTarget {
+    /// One of the organisation's extensions.
+    Extension(ExtensionId),
+    /// A number outside, digits with an optional leading `+`, placed through the organisation's outbound flow
+    /// as a phone's call out would be.
+    Number(String),
+    /// Several of the organisation's extensions, rung together.
+    RingGroup(Vec<ExtensionId>),
+    /// One of the organisation's queues.
+    Queue(QueueId),
+}
+
+/// One destination as an administrator writes it and reads it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferDestination {
+    /// What the bot names to choose it: lowercase letters, digits, `-` and `_`, unique within the
+    /// organisation.
+    pub name: TransferDestinationName,
+    /// What the bot is told the destination is for.
+    pub description: String,
+    pub target: TransferTarget,
+    /// The ways it may be reached, at least one.
+    pub modes: Vec<TransferMode>,
+}
+
+/// An organisation's transfer settings, as written: the whole list and whether any number is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferSettings {
+    pub destinations: Vec<TransferDestination>,
+    #[serde(default)]
+    pub allow_any_number: bool,
+}
+
+/// An organisation's transfer settings, as read back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransferSettingsView {
+    /// In the order they were listed, which is the order a bot is told them in.
+    pub destinations: Vec<TransferDestination>,
+    /// What the organisation chose.
+    pub allow_any_number: bool,
+    /// Whether the operator lets organisations allow any number. While it is false, `allow_any_number` is
+    /// treated as off whatever it says, and cannot be turned on.
+    pub any_number_permitted: bool,
+}
+
+/// One destination as a bot is told it: no target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BriefDestination {
+    pub name: TransferDestinationName,
+    pub description: String,
+    pub modes: Vec<TransferMode>,
+}
+
+/// What a bot is told about where it may hand the caller on: the call's own organisation's destinations, and
+/// whether it may name any number.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TransferBrief {
+    pub destinations: Vec<BriefDestination>,
+    /// The organisation allows any number and the operator does not forbid it.
+    pub any_number: bool,
+}
+
+impl TransferBrief {
+    /// Only the destinations `subset` names, in the organisation's order; every one of them for `None`. A name
+    /// the organisation no longer lists names nothing, so it is simply not there. `any_number` is not the
+    /// block's to narrow: it is the organisation's setting, and a number is checked against the outbound flow
+    /// whoever asks.
+    pub fn narrowed(self, subset: Option<&[TransferDestinationName]>) -> Self {
+        match subset {
+            None => self,
+            Some(names) => Self {
+                destinations: self
+                    .destinations
+                    .into_iter()
+                    .filter(|destination| names.contains(&destination.name))
+                    .collect(),
+                any_number: self.any_number,
+            },
+        }
+    }
+}
+
+/// The operator's policy, deployment-wide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferPolicy {
+    /// Whether organisations may let their voice bot send a caller to any number.
+    pub organisations_may_allow_any_number: bool,
+}
+
+/// What an organisation's directory holds that a target may name: its extensions and its queues.
+#[derive(Debug, Clone, Default)]
+pub struct Targets {
+    pub extensions: HashSet<String>,
+    pub queues: HashSet<String>,
+}
+
+fn check_name(name: &TransferDestinationName) -> Result<()> {
+    let text = name.as_str();
+    let mut characters = text.chars();
+    let well_formed = characters
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && characters.all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '-'
+                || character == '_'
+        })
+        && text.chars().count() <= MAX_NAME_CHARS;
+    if well_formed {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "a transfer destination's name is 1 to {MAX_NAME_CHARS} lowercase letters, digits, - and _, \
+             starting with a letter or a digit: {text:?} is not"
+        )))
+    }
+}
+
+fn check_description(name: &TransferDestinationName, description: &str) -> Result<String> {
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Invalid(format!(
+            "transfer destination {name} needs a description: it is what the bot is told the destination is for"
+        )));
+    }
+    if trimmed.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(Error::Invalid(format!(
+            "transfer destination {name}'s description may have at most {MAX_DESCRIPTION_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(Error::Invalid(format!(
+            "transfer destination {name}'s description is one line of text"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn check_modes(
+    name: &TransferDestinationName,
+    modes: &[TransferMode],
+) -> Result<Vec<TransferMode>> {
+    let set: BTreeSet<TransferMode> = modes.iter().copied().collect();
+    if set.is_empty() {
+        return Err(Error::Invalid(format!(
+            "transfer destination {name} needs at least one mode (cold, warm or refer)"
+        )));
+    }
+    if set.len() != modes.len() {
+        return Err(Error::Invalid(format!(
+            "transfer destination {name} names a mode twice"
+        )));
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn check_target(
+    name: &TransferDestinationName,
+    target: &TransferTarget,
+    targets: &Targets,
+) -> Result<()> {
+    let extension = |extension: &ExtensionId| {
+        if targets.extensions.contains(extension.as_str()) {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!(
+                "transfer destination {name} names extension {extension}, which this organisation does not have"
+            )))
+        }
+    };
+    match target {
+        TransferTarget::Extension(target) => extension(target),
+        TransferTarget::Number(number) => {
+            if siphon_pbx_flow::validate::is_dialable(number) {
+                Ok(())
+            } else {
+                Err(Error::Invalid(format!(
+                    "transfer destination {name}'s number {number:?} is not a number: digits, with an optional leading +"
+                )))
+            }
+        }
+        TransferTarget::RingGroup(members) => {
+            if members.is_empty() || members.len() > MAX_RING_MEMBERS {
+                return Err(Error::Invalid(format!(
+                    "transfer destination {name}'s ring group names 1 to {MAX_RING_MEMBERS} extensions"
+                )));
+            }
+            let distinct: HashSet<&ExtensionId> = members.iter().collect();
+            if distinct.len() != members.len() {
+                return Err(Error::Invalid(format!(
+                    "transfer destination {name}'s ring group names an extension twice"
+                )));
+            }
+            members.iter().try_for_each(extension)
+        }
+        TransferTarget::Queue(queue) => {
+            if targets.queues.contains(queue.as_str()) {
+                Ok(())
+            } else {
+                Err(Error::Invalid(format!(
+                    "transfer destination {name} names queue {queue}, which this organisation does not have"
+                )))
+            }
+        }
+    }
+}
+
+/// `settings`' destinations as they are kept, or why they are refused: each name well formed and unique, each
+/// description one line, each mode list a set, and every target one of `targets`' or a dialable number.
+pub fn check(settings: &TransferSettings, targets: &Targets) -> Result<Vec<TransferDestination>> {
+    if settings.destinations.len() > MAX_DESTINATIONS {
+        return Err(Error::Invalid(format!(
+            "an organisation may have at most {MAX_DESTINATIONS} transfer destinations"
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut checked = Vec::with_capacity(settings.destinations.len());
+    for destination in &settings.destinations {
+        check_name(&destination.name)?;
+        if !seen.insert(destination.name.clone()) {
+            return Err(Error::Invalid(format!(
+                "transfer destination {} is listed twice: a name is what the bot chooses, so it is unique",
+                destination.name
+            )));
+        }
+        let description = check_description(&destination.name, &destination.description)?;
+        let modes = check_modes(&destination.name, &destination.modes)?;
+        check_target(&destination.name, &destination.target, targets)?;
+        checked.push(TransferDestination {
+            name: destination.name.clone(),
+            description,
+            target: destination.target.clone(),
+            modes,
+        });
+    }
+    Ok(checked)
+}
+
+/// Whether `target` names `reference`: what keeps an extension or a queue a destination leads to from being
+/// deleted under it.
+pub fn target_names(target: &TransferTarget, reference: &Reference<'_>) -> bool {
+    match (target, reference) {
+        (TransferTarget::Extension(extension), Reference::Extension(named)) => extension == *named,
+        (TransferTarget::RingGroup(members), Reference::Extension(named)) => {
+            members.iter().any(|member| member == *named)
+        }
+        (TransferTarget::Queue(queue), Reference::Queue(named)) => queue == *named,
+        _ => false,
+    }
+}
+
+const COLUMNS: &str = "name, description, target::text, modes";
+
+fn from_row(row: &tokio_postgres::Row) -> Result<TransferDestination> {
+    let modes: Vec<String> = row.get(3);
+    Ok(TransferDestination {
+        name: TransferDestinationName::new(row.get::<_, String>(0)),
+        description: row.get(1),
+        target: parse_stored("transfer destination", row.get(2))?,
+        modes: modes
+            .iter()
+            .map(|mode| TransferMode::from_stored(mode))
+            .collect::<Result<_>>()?,
+    })
+}
+
+/// The organisation's destinations, in the order they were listed.
+pub async fn destinations(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<Vec<TransferDestination>> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {COLUMNS} FROM transfer_destinations
+                 WHERE tenant_id = $1::text::uuid ORDER BY position"
+            ),
+            &[&tenant.as_str()],
+        )
+        .await?;
+    rows.iter().map(from_row).collect()
+}
+
+async fn policy_of(client: &impl GenericClient, lock: bool) -> Result<TransferPolicy> {
+    let sql = if lock {
+        "SELECT organisations_may_allow_any_number FROM deployment_transfer_policy FOR SHARE"
+    } else {
+        "SELECT organisations_may_allow_any_number FROM deployment_transfer_policy"
+    };
+    // The migration writes the one row; a database without it is read as the default, allowed.
+    let allowed = client
+        .query_opt(sql, &[])
+        .await?
+        .is_none_or(|row| row.get::<_, bool>(0));
+    Ok(TransferPolicy {
+        organisations_may_allow_any_number: allowed,
+    })
+}
+
+/// The operator's policy.
+pub async fn policy(database: &Database) -> Result<TransferPolicy> {
+    let connection = database.get().await?;
+    policy_of(&*connection, false).await
+}
+
+/// Set the operator's policy, recorded in the deployment's audit log when it changes. Organisations that had
+/// any number on keep it stored and are treated as off while it is forbidden.
+pub async fn set_policy(
+    database: &Database,
+    by: &SessionOperator,
+    policy: TransferPolicy,
+) -> Result<TransferPolicy> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let before = transaction
+        .query_opt(
+            "SELECT organisations_may_allow_any_number FROM deployment_transfer_policy FOR UPDATE",
+            &[],
+        )
+        .await?
+        .map(|row| row.get::<_, bool>(0));
+    transaction
+        .execute(
+            "INSERT INTO deployment_transfer_policy (singleton, organisations_may_allow_any_number)
+             VALUES (true, $1)
+             ON CONFLICT (singleton) DO UPDATE
+               SET organisations_may_allow_any_number = EXCLUDED.organisations_may_allow_any_number,
+                   updated_at = now()",
+            &[&policy.organisations_may_allow_any_number],
+        )
+        .await?;
+    if before != Some(policy.organisations_may_allow_any_number) {
+        audit::record(
+            &transaction,
+            None,
+            Actor::Operator(by),
+            "transfer_policy.organisations_may_allow_any_number",
+            if policy.organisations_may_allow_any_number {
+                "on"
+            } else {
+                "off"
+            },
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(policy)
+}
+
+async fn view(client: &impl GenericClient, tenant: &TenantId) -> Result<TransferSettingsView> {
+    let row = client
+        .query_opt(
+            "SELECT allow_any_number FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    Ok(TransferSettingsView {
+        destinations: destinations(client, tenant).await?,
+        allow_any_number: row.get(0),
+        any_number_permitted: policy_of(client, false)
+            .await?
+            .organisations_may_allow_any_number,
+    })
+}
+
+/// The organisation's transfer settings. 404 for an organisation that does not exist, rather than an empty
+/// list that reads as "none set".
+pub async fn get(database: &Database, tenant: &TenantId) -> Result<TransferSettingsView> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let connection = database.get().await?;
+    view(&*connection, tenant).await
+}
+
+async fn targets_of(client: &impl GenericClient, tenant: &TenantId) -> Result<Targets> {
+    let extensions = client
+        .query(
+            "SELECT number FROM extensions WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    let queues = client
+        .query(
+            "SELECT id::text FROM queues WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    Ok(Targets { extensions, queues })
+}
+
+/// A one-line account of the settings for the audit log: every name with its modes, and any number. Never a
+/// target's number: the log says what changed, and the settings page says where each one leads.
+fn summary(destinations: &[TransferDestination], allow_any_number: bool) -> String {
+    let listed = if destinations.is_empty() {
+        "no destinations".to_owned()
+    } else {
+        destinations
+            .iter()
+            .map(|destination| {
+                format!(
+                    "{} ({})",
+                    destination.name,
+                    destination
+                        .modes
+                        .iter()
+                        .map(|mode| mode.as_str())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "{listed}; any number {}",
+        if allow_any_number { "on" } else { "off" }
+    )
+}
+
+/// Replace the organisation's transfer settings with `settings`, recorded in its own audit log as `by`.
+///
+/// Refused, with nothing changed, when a destination does not pass [`check`] against the organisation's own
+/// extensions and queues; when it turns any number on while the operator forbids it
+/// ([`Error::AnyNumberNotAllowed`]); and when it drops a destination one of the organisation's flows still
+/// names in a voice block.
+pub async fn replace(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    settings: &TransferSettings,
+) -> Result<TransferSettingsView> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // The organisation's lock, so two writes are decided one after the other, each against what the other
+    // left; and the operator's policy held as read, so it cannot be turned off between this check and commit.
+    transaction
+        .query_opt(
+            "SELECT 1 FROM tenants WHERE id = $1::text::uuid FOR NO KEY UPDATE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    let policy = policy_of(&transaction, true).await?;
+    if settings.allow_any_number && !policy.organisations_may_allow_any_number {
+        return Err(Error::AnyNumberNotAllowed);
+    }
+    let targets = targets_of(&transaction, tenant).await?;
+    let checked = check(settings, &targets)?;
+    let kept: HashSet<&TransferDestinationName> = checked
+        .iter()
+        .map(|destination| &destination.name)
+        .collect();
+    for held in destinations(&transaction, tenant).await? {
+        if kept.contains(&held.name) {
+            continue;
+        }
+        let users = references::users_of(
+            &transaction,
+            tenant,
+            Reference::TransferDestination(&held.name),
+        )
+        .await?;
+        if !users.is_empty() {
+            return Err(Error::Conflict(format!(
+                "transfer destination {} is still named by {}",
+                held.name,
+                users.join(", ")
+            )));
+        }
+    }
+    transaction
+        .execute(
+            "DELETE FROM transfer_destinations WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    for (position, destination) in checked.iter().enumerate() {
+        let position = i32::try_from(position).map_err(|_| {
+            Error::Invalid(format!(
+                "an organisation may have at most {MAX_DESTINATIONS} transfer destinations"
+            ))
+        })?;
+        let target =
+            serde_json::to_string(&destination.target).map_err(|error| Error::Corrupt {
+                what: "transfer destination",
+                reason: error.to_string(),
+            })?;
+        let modes: Vec<&str> = destination.modes.iter().map(|mode| mode.as_str()).collect();
+        transaction
+            .execute(
+                "INSERT INTO transfer_destinations (tenant_id, name, description, target, modes, position)
+                 VALUES ($1::text::uuid, $2, $3, $4::text::jsonb, $5, $6)",
+                &[
+                    &tenant.as_str(),
+                    &destination.name.as_str(),
+                    &destination.description,
+                    &target,
+                    &modes,
+                    &position,
+                ],
+            )
+            .await?;
+    }
+    transaction
+        .execute(
+            "UPDATE tenants SET allow_any_number = $2 WHERE id = $1::text::uuid",
+            &[&tenant.as_str(), &settings.allow_any_number],
+        )
+        .await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "transfer-destinations.replaced",
+        &summary(&checked, settings.allow_any_number),
+    )
+    .await?;
+    let written = view(&transaction, tenant).await?;
+    transaction.commit().await?;
+    Ok(written)
+}
+
+/// What a voice bot on a call of `tenant` is told: the organisation's destinations without their targets, and
+/// whether it may name any number, which is off while the operator forbids it whatever the organisation chose.
+pub async fn for_brief(client: &impl GenericClient, tenant: &TenantId) -> Result<TransferBrief> {
+    let listed = destinations(client, tenant).await?;
+    let chosen: bool = client
+        .query_opt(
+            "SELECT allow_any_number FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    let permitted = policy_of(client, false)
+        .await?
+        .organisations_may_allow_any_number;
+    Ok(TransferBrief {
+        destinations: listed
+            .into_iter()
+            .map(|destination| BriefDestination {
+                name: destination.name,
+                description: destination.description,
+                modes: destination.modes,
+            })
+            .collect(),
+        any_number: chosen && permitted,
+    })
+}
+
+/// The names of the organisation's destinations, for the directory a flow is validated against.
+pub async fn names(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<Vec<TransferDestinationName>> {
+    Ok(destinations(client, tenant)
+        .await?
+        .into_iter()
+        .map(|destination| destination.name)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn targets() -> Targets {
+        Targets {
+            extensions: ["201", "202", "203"].map(str::to_owned).into(),
+            queues: ["11111111-1111-4111-8111-111111111111".to_owned()].into(),
+        }
+    }
+
+    fn destination(name: &str, target: TransferTarget) -> TransferDestination {
+        TransferDestination {
+            name: TransferDestinationName::new(name),
+            description: "Questions about an order".to_owned(),
+            target,
+            modes: vec![TransferMode::Cold],
+        }
+    }
+
+    fn settings(destinations: Vec<TransferDestination>) -> TransferSettings {
+        TransferSettings {
+            destinations,
+            allow_any_number: false,
+        }
+    }
+
+    #[test]
+    fn every_kind_of_target_the_organisation_has_is_taken() {
+        let taken = check(
+            &settings(vec![
+                destination("support", TransferTarget::Extension("201".into())),
+                destination("sales", TransferTarget::Number("+15550100".to_owned())),
+                destination(
+                    "desk",
+                    TransferTarget::RingGroup(vec!["202".into(), "203".into()]),
+                ),
+                destination(
+                    "queue_1",
+                    TransferTarget::Queue("11111111-1111-4111-8111-111111111111".into()),
+                ),
+            ]),
+            &targets(),
+        )
+        .expect("taken");
+        assert_eq!(taken.len(), 4);
+    }
+
+    #[test]
+    fn a_target_the_organisation_does_not_have_is_refused() {
+        for target in [
+            TransferTarget::Extension("999".into()),
+            TransferTarget::RingGroup(vec!["201".into(), "999".into()]),
+            TransferTarget::Queue("22222222-2222-4222-8222-222222222222".into()),
+            TransferTarget::Number("not a number".to_owned()),
+            TransferTarget::Number(String::new()),
+            TransferTarget::RingGroup(Vec::new()),
+            TransferTarget::RingGroup(vec!["201".into(), "201".into()]),
+        ] {
+            let refused = check(
+                &settings(vec![destination("support", target.clone())]),
+                &targets(),
+            );
+            assert!(matches!(refused, Err(Error::Invalid(_))), "{target:?}");
+        }
+        // The positive control: the same destination with a target the organisation has is taken.
+        assert!(
+            check(
+                &settings(vec![destination(
+                    "support",
+                    TransferTarget::Extension("201".into())
+                )]),
+                &targets()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_name_is_a_lowercase_slug_and_unique() {
+        for refused in [
+            "",
+            "Support",
+            "-support",
+            "sup port",
+            "support!",
+            &"x".repeat(65),
+        ] {
+            let result = check(
+                &settings(vec![destination(
+                    refused,
+                    TransferTarget::Extension("201".into()),
+                )]),
+                &targets(),
+            );
+            assert!(result.is_err(), "{refused:?}");
+        }
+        let twice = check(
+            &settings(vec![
+                destination("support", TransferTarget::Extension("201".into())),
+                destination("support", TransferTarget::Extension("202".into())),
+            ]),
+            &targets(),
+        );
+        assert!(twice.is_err());
+        for taken in ["support", "2nd-line", "after_hours", &"x".repeat(64)] {
+            assert!(
+                check(
+                    &settings(vec![destination(
+                        taken,
+                        TransferTarget::Extension("201".into())
+                    )]),
+                    &targets()
+                )
+                .is_ok(),
+                "{taken:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modes_are_a_non_empty_set_kept_in_one_order() {
+        let mut written = destination("support", TransferTarget::Extension("201".into()));
+        written.modes = vec![TransferMode::Refer, TransferMode::Cold];
+        let kept = check(&settings(vec![written.clone()]), &targets()).expect("kept");
+        assert_eq!(kept[0].modes, vec![TransferMode::Cold, TransferMode::Refer]);
+        written.modes = Vec::new();
+        assert!(check(&settings(vec![written.clone()]), &targets()).is_err());
+        written.modes = vec![TransferMode::Warm, TransferMode::Warm];
+        assert!(check(&settings(vec![written]), &targets()).is_err());
+    }
+
+    #[test]
+    fn a_description_is_one_trimmed_line_that_is_not_empty() {
+        let mut written = destination("support", TransferTarget::Extension("201".into()));
+        written.description = "  Orders  ".to_owned();
+        assert_eq!(
+            check(&settings(vec![written.clone()]), &targets()).expect("kept")[0].description,
+            "Orders"
+        );
+        for refused in ["   ", "two\nlines", &"x".repeat(MAX_DESCRIPTION_CHARS + 1)] {
+            written.description = refused.to_owned();
+            assert!(
+                check(&settings(vec![written.clone()]), &targets()).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_is_written_with_its_kind_as_the_key() {
+        assert_eq!(
+            serde_json::to_value(TransferTarget::Extension("201".into())).expect("json"),
+            serde_json::json!({ "extension": "201" })
+        );
+        assert_eq!(
+            serde_json::to_value(TransferTarget::RingGroup(vec!["201".into()])).expect("json"),
+            serde_json::json!({ "ring_group": ["201"] })
+        );
+        let read: TransferTarget =
+            serde_json::from_value(serde_json::json!({ "number": "+15550100" })).expect("read");
+        assert_eq!(read, TransferTarget::Number("+15550100".to_owned()));
+        assert!(
+            serde_json::from_value::<TransferTarget>(serde_json::json!({ "trunk": "x" })).is_err()
+        );
+    }
+
+    fn brief() -> TransferBrief {
+        TransferBrief {
+            destinations: ["support", "sales", "billing"]
+                .into_iter()
+                .map(|name| BriefDestination {
+                    name: TransferDestinationName::new(name),
+                    description: format!("{name} desk"),
+                    modes: vec![TransferMode::Cold],
+                })
+                .collect(),
+            any_number: true,
+        }
+    }
+
+    #[test]
+    fn a_brief_narrowed_to_a_subset_keeps_only_those_in_the_organisations_order() {
+        let subset = [
+            TransferDestinationName::new("billing"),
+            TransferDestinationName::new("support"),
+            TransferDestinationName::new("gone"),
+        ];
+        let narrowed = brief().narrowed(Some(&subset));
+        let names: Vec<&str> = narrowed
+            .destinations
+            .iter()
+            .map(|destination| destination.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["support", "billing"]);
+        assert!(narrowed.any_number);
+        // The control: no subset is every one of them; an empty subset is none.
+        assert_eq!(brief().narrowed(None), brief());
+        assert!(brief().narrowed(Some(&[])).destinations.is_empty());
+    }
+
+    #[test]
+    fn a_brief_destination_carries_no_target() {
+        let told = serde_json::to_value(brief()).expect("json");
+        assert_eq!(
+            told["destinations"][0],
+            serde_json::json!({ "name": "support", "description": "support desk", "modes": ["cold"] })
+        );
+        assert_eq!(told["any_number"], true);
+    }
+
+    #[test]
+    fn a_target_names_the_extensions_and_queue_it_leads_to_and_nothing_else() {
+        let alex = ExtensionId::new("201");
+        let sam = ExtensionId::new("202");
+        let queue = QueueId::new("11111111-1111-4111-8111-111111111111");
+        assert!(target_names(
+            &TransferTarget::Extension(alex.clone()),
+            &Reference::Extension(&alex)
+        ));
+        assert!(!target_names(
+            &TransferTarget::Extension(alex.clone()),
+            &Reference::Extension(&sam)
+        ));
+        assert!(target_names(
+            &TransferTarget::RingGroup(vec![alex.clone(), sam.clone()]),
+            &Reference::Extension(&sam)
+        ));
+        assert!(target_names(
+            &TransferTarget::Queue(queue.clone()),
+            &Reference::Queue(&queue)
+        ));
+        assert!(!target_names(
+            &TransferTarget::Number("201".to_owned()),
+            &Reference::Extension(&alex)
+        ));
+    }
+
+    #[test]
+    fn the_audit_summary_names_each_destination_and_never_a_target() {
+        let listed = vec![TransferDestination {
+            modes: vec![TransferMode::Cold, TransferMode::Warm],
+            ..destination("sales", TransferTarget::Number("+15550100".to_owned()))
+        }];
+        let line = summary(&listed, true);
+        assert_eq!(line, "sales (cold/warm); any number on");
+        assert!(!line.contains("5550100"));
+        assert_eq!(summary(&[], false), "no destinations; any number off");
+    }
+}

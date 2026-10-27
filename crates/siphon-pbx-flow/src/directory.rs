@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId, VoiceBotId,
+    ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TransferDestinationName,
+    TrunkId, VoiceBotId,
 };
 use crate::numbers::NumberPlan;
 use crate::queue::QueueSettings;
@@ -124,6 +125,13 @@ pub trait Directory {
     /// the rest and forgot this would answer "no Teams user anywhere", and a call would then ring a desk
     /// address nobody registers at instead of the Teams user the extension belongs to.
     fn rings_teams(&self, extension: &ExtensionId) -> bool;
+    /// Whether the organisation lists this transfer destination. A voice block that narrows its bot to a
+    /// name the organisation does not list is refused at publish.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "no such destination" for every name, and every flow narrowing a
+    /// bot would be refused although the organisation lists what it names.
+    fn has_transfer_destination(&self, name: &TransferDestinationName) -> bool;
 }
 
 /// Which bot a voice block hands the caller to, or why it hands them to none.
@@ -232,6 +240,7 @@ pub struct StaticDirectory {
     /// Inverted so the derived default is the setting's own default: organisations may add bots.
     operator_bot_only: bool,
     teams_lines: BTreeSet<ExtensionId>,
+    transfer_destinations: BTreeSet<TransferDestinationName>,
 }
 
 impl StaticDirectory {
@@ -361,6 +370,12 @@ impl StaticDirectory {
         self.teams_lines.insert(extension.into());
         self
     }
+
+    /// List one of the organisation's transfer destinations, by name.
+    pub fn with_transfer_destination(mut self, name: impl Into<TransferDestinationName>) -> Self {
+        self.transfer_destinations.insert(name.into());
+        self
+    }
 }
 
 impl Directory for StaticDirectory {
@@ -447,6 +462,10 @@ impl Directory for StaticDirectory {
 
     fn rings_teams(&self, extension: &ExtensionId) -> bool {
         self.teams_lines.contains(extension)
+    }
+
+    fn has_transfer_destination(&self, name: &TransferDestinationName) -> bool {
+        self.transfer_destinations.contains(name)
     }
 }
 

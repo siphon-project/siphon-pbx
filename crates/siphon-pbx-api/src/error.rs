@@ -213,6 +213,11 @@ impl From<Error> for ApiError {
                 "organisation_bots_not_allowed",
                 error.to_string(),
             ),
+            error @ Error::AnyNumberNotAllowed => Self::new(
+                StatusCode::CONFLICT,
+                "any_number_not_allowed",
+                error.to_string(),
+            ),
             // 409, not 403: nothing is wrong with who is asking, only with what the rules would be after.
             error @ Error::WouldRefuseTheRequester(_) => Self::new(
                 StatusCode::CONFLICT,

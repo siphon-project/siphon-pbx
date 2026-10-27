@@ -91,6 +91,7 @@ pub fn document(organisation_name: &str) -> Flow {
                     bot: None,
                     instructions: instructions(organisation_name),
                     max_secs: MAX_VOICE_SECS,
+                    destinations: None,
                 }),
             ),
             node(FINISHED, 680.0, 80.0, Block::HangUp),

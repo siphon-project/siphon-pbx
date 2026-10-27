@@ -9,7 +9,9 @@
 //! then asks this call for the hold music, the announcements and the rings — see [`crate::queues`].
 
 use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId, VoiceOption};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId, VoiceBotId};
+use siphon_pbx_flow::ids::{
+    ExtensionId, MailboxId, PromptId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
+};
 use siphon_pbx_flow::model::{CallerId, DivertReason, ToggleSetting};
 
 /// What the adapter does for one command.
@@ -76,6 +78,8 @@ pub enum Action {
         bot: VoiceBotId,
         instructions: String,
         options: Vec<VoiceOption>,
+        /// Which of the organisation's transfer destinations the bot is told about; `None` for every one.
+        destinations: Option<Vec<TransferDestinationName>>,
         timeout_ms: u64,
     },
     /// Let go of the bot's session: the flow has left the block it was serving. The socket stays where it
@@ -257,11 +261,13 @@ pub fn translate(command: &Command) -> Action {
             bot,
             instructions,
             options,
+            destinations,
             timeout_ms,
         } => Action::StartVoiceBot {
             bot: bot.clone(),
             instructions: instructions.clone(),
             options: options.clone(),
+            destinations: destinations.clone(),
             timeout_ms: *timeout_ms,
         },
         Command::StopVoiceBot => Action::StopVoiceBot,

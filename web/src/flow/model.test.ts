@@ -67,9 +67,14 @@ describe("a voice block's bot", () => {
    * would start out saying nothing at all rather than saying "no bot".
    */
   it("carries exactly the fields a voice block made here carries", () => {
+    // `destinations` is the one optional field: absent is every one of the organisation's transfer
+    // destinations, which is what a new block starts with, so a new block leaves it out rather than writing it.
+    const required = (keys: string[]) => keys.filter((key) => key !== "destinations").sort();
     for (const block of voice) {
-      expect(Object.keys(block).sort(), block.type).toEqual(Object.keys(newBlock(block.type, {})).sort());
+      expect(required(Object.keys(block)), block.type).toEqual(Object.keys(newBlock(block.type, {})).sort());
     }
+    expect(voice.some((block) => "destinations" in block)).toBe(true);
+    expect(Object.keys(newBlock("voice_bot", {}))).not.toContain("destinations");
   });
 });
 

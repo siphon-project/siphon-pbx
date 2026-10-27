@@ -46,6 +46,7 @@ function directoryWith(bots: VoiceBot[], provided: string | null = null): Direct
     trunks: [],
     voiceBots: bots,
     providedVoiceBot: provided === null ? [] : [{ name: provided, organisations_may_add_bots: true }],
+    transferDestinations: [],
   };
 }
 

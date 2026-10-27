@@ -1,6 +1,7 @@
 {
   "call_id": "b2b-00000000000000a1@example.invalid",
   "context": {
+    "any_number": false,
     "called": {
       "national": "15550100",
       "number": "+15550100",
@@ -12,6 +13,16 @@
       "number": "+15550142",
       "privacy": "none"
     },
+    "destinations": [
+      {
+        "description": "Problems with something already bought",
+        "modes": [
+          "cold",
+          "warm"
+        ],
+        "name": "support"
+      }
+    ],
     "direction": "inbound",
     "organisation": {
       "external_ref": "CUST-0042",

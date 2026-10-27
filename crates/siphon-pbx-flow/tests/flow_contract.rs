@@ -56,9 +56,9 @@ fn samples() -> Vec<Value> {
                 "digit_timeout_ms": 3000, "invalid_prompt": "sorry",
                 "options": [ { "port": "sales", "digits": "1" }, { "port": "support", "digits": "*2#" } ] }),
         json!({ "type": "voice_bot", "instructions": "Answer questions about opening hours.",
-                "max_secs": 300 }),
+                "max_secs": 300, "destinations": ["support", "sales"] }),
         json!({ "type": "voice_menu", "instructions": "Ask what the caller is calling about.",
-                "max_secs": 60,
+                "max_secs": 60, "destinations": [],
                 "options": [ { "port": "sales", "description": "buying something new" },
                              { "port": "support", "description": "" } ] }),
         // Both arms of a pickup's target, because they are two policies rather than a field that may be
@@ -169,6 +169,20 @@ fn pattern_holds(pattern: &str, text: &str) -> bool {
             (1..=64).contains(&text.len())
                 && text.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' || byte == b'-'
+                })
+        }
+        // A transfer destination's name, as `transfer_destinations::check_name` holds it.
+        "^[a-z0-9][a-z0-9_-]{0,63}$" => {
+            (1..=64).contains(&text.len())
+                && text
+                    .bytes()
+                    .next()
+                    .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+                && text.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'_'
+                        || byte == b'-'
                 })
         }
         other => panic!("this test has no check for the pattern {other}"),

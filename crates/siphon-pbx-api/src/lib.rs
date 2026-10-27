@@ -478,6 +478,17 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/access",
             get(routes::access::operator_list).delete(routes::access::operator_clear),
         )
+        // An organisation's transfer destinations, which a provisioning system sets from its own records. Written
+        // into the organisation's own audit log as the operator.
+        .route(
+            "/operator/organisations/{id}/transfer-destinations",
+            get(routes::transfer::operator_get).put(routes::transfer::operator_put),
+        )
+        // Whether organisations may let their voice bot send a caller to any number: one setting for all of them.
+        .route(
+            "/operator/transfer-policy",
+            get(routes::transfer::operator_policy).put(routes::transfer::operator_set_policy),
+        )
         .route(
             "/operator/organisations/{id}/invite",
             post(routes::operator::invite),
@@ -631,6 +642,12 @@ pub fn router(state: AppState) -> Router {
             get(routes::access::list).post(routes::access::add),
         )
         .route("/settings/access/{id}", delete(routes::access::remove))
+        // Where the organisation's voice bot may hand a caller on: its named destinations and whether it may name
+        // any number. Told to the bot by name and description, never by target.
+        .route(
+            "/settings/transfer-destinations",
+            get(routes::transfer::get).put(routes::transfer::put),
+        )
         .route(
             "/organisation/outbound-flow",
             get(routes::system::outbound_flow).put(routes::system::set_outbound_flow),

@@ -4,6 +4,9 @@ import type { Flow } from "../flow/model";
 import type { Locale } from "../i18n";
 import type {
   AccessRule,
+  TransferPolicy,
+  TransferSettings,
+  TransferSettingsView,
   AddressRules,
   AddressStatus,
   WrittenWildcard,
@@ -311,6 +314,13 @@ export const api = {
     add: (rule: NewAccessRule) => post<AccessRule>("/settings/access", rule),
     remove: (id: string) => remove(`/settings/access/${segment(id)}`),
   },
+  /** Where the organisation's voice bot may hand a caller on. A write replaces the whole list; it is a 422 for a
+   *  target the organisation does not have, a 409 `any_number_not_allowed` while the operator forbids any
+   *  number, and a 409 for leaving out a destination a flow still names. */
+  transferDestinations: {
+    get: () => get<TransferSettingsView>("/settings/transfer-destinations"),
+    set: (settings: TransferSettings) => put<TransferSettingsView>("/settings/transfer-destinations", settings),
+  },
   organisation: {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
@@ -434,6 +444,12 @@ export const api = {
       accessRules: (id: string) => get<AccessRule[]>(`/operator/organisations/${segment(id)}/access`),
       /** Remove every one of its access rules, which opens it to every address again. */
       clearAccessRules: (id: string) => remove(`/operator/organisations/${segment(id)}/access`),
+      /** Its transfer destinations, read and set as the organisation's administrator would, recorded in its own
+       *  audit log as the operator. */
+      transferDestinations: (id: string) =>
+        get<TransferSettingsView>(`/operator/organisations/${segment(id)}/transfer-destinations`),
+      setTransferDestinations: (id: string, settings: TransferSettings) =>
+        put<TransferSettingsView>(`/operator/organisations/${segment(id)}/transfer-destinations`, settings),
       addHostname: (id: string, hostname: string) =>
         post<OrganisationRecord>(`/operator/organisations/${segment(id)}/hostnames`, { hostname }),
       removeHostname: (id: string, hostname: string) =>
@@ -501,6 +517,11 @@ export const api = {
       remove: () => remove("/operator/mail"),
       /** Sends a fixed test message; a server that refuses comes back as a 502 carrying its own words. */
       test: (to: string) => post<MailTestSent>("/operator/mail/test", { to }),
+    },
+    /** Whether organisations may let their voice bot send a caller to any number: one setting for all of them. */
+    transferPolicy: {
+      get: () => get<TransferPolicy>("/operator/transfer-policy"),
+      set: (policy: TransferPolicy) => put<TransferPolicy>("/operator/transfer-policy", policy),
     },
     /** The voice bot the deployment provides for every organisation. Its secret goes in and never comes
      *  back out; the first save needs one. */

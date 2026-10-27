@@ -28,6 +28,7 @@ use tokio_postgres::GenericClient;
 
 use crate::error::{Error, Result, parse_stored};
 use crate::locale::Locale;
+use crate::transfer_destinations::{BriefDestination, TransferBrief};
 use crate::{TenantId, TrunkId, is_uuid};
 
 /// The version of [`CallContext`]'s shape that this release emits.
@@ -36,6 +37,11 @@ use crate::{TenantId, TrunkId, is_uuid};
 /// version, and that one is optional, absent wherever it has no true value, and changes nothing a bot
 /// written against the first shape reads (`number` keeps its meaning). A bot that does not know it passes
 /// over it; one that does must treat it as optional, as it would have to anyway.
+///
+/// Still 1 with `destinations` and `any_number` too, for the same reason: two fields added beside the
+/// others, with no existing field renamed, retyped or given a new meaning. A bot written against the earlier
+/// shape never reads them; one written against this one may rely on both being present at `organisation`
+/// and `full`.
 pub const CONTEXT_VERSION: u8 = 1;
 
 /// How much of a call a bot's brief carries.
@@ -74,10 +80,10 @@ impl BotContext {
                 "The bot is told the block's instructions and the call's identifier, and nothing about whose call it is."
             }
             Self::Organisation => {
-                "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference. Nothing about the caller."
+                "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference, and the names and descriptions of its transfer destinations (never where they lead). Nothing about the caller."
             }
             Self::Full => {
-                "The bot is also told the organisation, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
+                "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
             }
         }
     }
@@ -135,6 +141,13 @@ pub struct CallContext {
     /// exactly one of this organisation's trunks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trunk: Option<TrunkContext>,
+    /// Where the bot may hand the caller on: the call's own organisation's transfer destinations, narrowed to
+    /// the ones the voice block names, each by name, description and modes. Never a destination's target,
+    /// which the PBX keeps. Always present at `organisation` and `full`; empty when there are none.
+    pub destinations: Vec<BriefDestination>,
+    /// Whether the bot may name any number rather than a destination: the organisation allows it and the
+    /// operator does not forbid it.
+    pub any_number: bool,
 }
 
 /// Whose call it is.
@@ -227,6 +240,9 @@ pub struct ContextSources {
     /// How the organisation's people dial, which is what reads a delivered national number into E.164.
     pub dialling_plan: Option<NumberPlan>,
     pub trunk: Option<TrunkContext>,
+    /// The organisation's transfer destinations and whether it allows any number, already narrowed to what
+    /// the voice block names.
+    pub transfer: TransferBrief,
 }
 
 /// Whether a caller withheld their identity, from what their INVITE says.
@@ -272,6 +288,8 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
             caller: None,
             direction: None,
             trunk: None,
+            destinations: sources.transfer.destinations,
+            any_number: sources.transfer.any_number,
         }),
         BotContext::Full => {
             let plan = sources.dialling_plan.as_ref();
@@ -307,6 +325,8 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                 caller: Some(caller),
                 direction: facts.direction,
                 trunk: sources.trunk,
+                destinations: sources.transfer.destinations,
+                any_number: sources.transfer.any_number,
             })
         }
     }
@@ -440,6 +460,17 @@ mod tests {
                 id: TrunkId::new("22222222-2222-4222-8222-222222222222"),
                 name: "Carrier".to_owned(),
             }),
+            transfer: TransferBrief {
+                destinations: vec![BriefDestination {
+                    name: "support".into(),
+                    description: "Problems with something already bought".to_owned(),
+                    modes: vec![
+                        crate::transfer_destinations::TransferMode::Cold,
+                        crate::transfer_destinations::TransferMode::Warm,
+                    ],
+                }],
+                any_number: false,
+            },
         }
     }
 
@@ -467,7 +498,10 @@ mod tests {
     fn organisation_carries_whose_call_it_is_and_nothing_about_the_call() {
         let context = json(BotContext::Organisation, &facts());
         let fields: Vec<&String> = context.as_object().expect("an object").keys().collect();
-        assert_eq!(fields, vec!["organisation", "version"]);
+        assert_eq!(
+            fields,
+            vec!["any_number", "destinations", "organisation", "version"]
+        );
         assert_eq!(context["version"], 1);
         assert_eq!(
             context["organisation"],
@@ -506,8 +540,26 @@ mod tests {
                 "caller": { "number": "+15550142", "display_name": "Test Caller", "privacy": "none" },
                 "direction": "inbound",
                 "trunk": { "id": "22222222-2222-4222-8222-222222222222", "name": "Carrier" },
+                "destinations": [{
+                    "name": "support",
+                    "description": "Problems with something already bought",
+                    "modes": ["cold", "warm"],
+                }],
+                "any_number": false,
             })
         );
+    }
+
+    #[test]
+    fn both_levels_that_carry_a_context_carry_the_organisations_destinations_and_none_carries_nothing()
+     {
+        for level in [BotContext::Organisation, BotContext::Full] {
+            let context = json(level, &facts());
+            assert_eq!(context["destinations"][0]["name"], "support", "{level:?}");
+            assert_eq!(context["any_number"], false, "{level:?}");
+        }
+        // `none` is told nothing, destinations included: the setting governs what the bot is told.
+        assert_eq!(build(BotContext::None, &facts(), sources()), None);
     }
 
     #[test]

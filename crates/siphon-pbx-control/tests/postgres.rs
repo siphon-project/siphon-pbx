@@ -3248,6 +3248,92 @@ async fn the_operators_bot_is_reached_with_its_own_setting_and_told_the_calling_
         .await
         .expect("the organisation's half");
     assert_eq!(sources.trunk, None);
+
+    // **Each organisation's transfer destinations reach its own calls and no other's.** Both organisations
+    // list destinations through the one operator bot; each call's brief is built for the organisation the call
+    // belongs to, as a live call's is, and carries that organisation's names and never the other's, and no
+    // target of either.
+    use siphon_pbx_core::transfer_destinations::{
+        self, TransferDestination, TransferMode, TransferSettings, TransferTarget,
+    };
+    let list = |name: &str, number: &str| TransferSettings {
+        destinations: vec![TransferDestination {
+            name: name.into(),
+            description: format!("the {name} desk"),
+            target: TransferTarget::Number(number.to_owned()),
+            modes: vec![TransferMode::Cold, TransferMode::Warm],
+        }],
+        allow_any_number: true,
+    };
+    transfer_destinations::replace(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &list("ours-support", "+15550171"),
+    )
+    .await
+    .expect("ours");
+    transfer_destinations::replace(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &list("theirs-sales", "+15550172"),
+    )
+    .await
+    .expect("theirs");
+    let facts = siphon_pbx_core::call_context::CallFacts::default();
+    let brief_of = |organisation: &TenantId| {
+        let organisation = organisation.clone();
+        let resolver = &resolver;
+        let facts = &facts;
+        async move {
+            let sources = resolver
+                .context_sources(&organisation, None, now())
+                .await
+                .expect("the organisation's half");
+            serde_json::to_string(
+                &siphon_pbx_core::call_context::build(BotContext::Organisation, facts, sources)
+                    .expect("a context"),
+            )
+            .expect("json")
+        }
+    };
+    let ours = brief_of(&tenant).await;
+    let theirs = brief_of(&other).await;
+    // The positive controls: each organisation's own brief carries its own name.
+    assert!(ours.contains("ours-support"), "{ours}");
+    assert!(theirs.contains("theirs-sales"), "{theirs}");
+    // And never the other's, nor where any destination leads.
+    assert!(!ours.contains("theirs-sales"), "{ours}");
+    assert!(!theirs.contains("ours-support"), "{theirs}");
+    for brief in [&ours, &theirs] {
+        assert!(
+            !brief.contains("5550171") && !brief.contains("5550172"),
+            "{brief}"
+        );
+        assert!(!brief.contains("\"target\""), "{brief}");
+        // Both organisations allow any number and the operator does not forbid it.
+        assert!(brief.contains("\"any_number\":true"), "{brief}");
+    }
+    // **The operator's policy decides what a bot is told**, whatever the organisation chose: forbidden, every
+    // organisation's bot is told it may not name a number, and the named destinations stay.
+    transfer_destinations::set_policy(
+        database,
+        &operator,
+        transfer_destinations::TransferPolicy {
+            organisations_may_allow_any_number: false,
+        },
+    )
+    .await
+    .expect("forbid any number");
+    for organisation in [&tenant, &other] {
+        let brief = brief_of(organisation).await;
+        assert!(brief.contains("\"any_number\":false"), "{brief}");
+        assert!(
+            brief.contains("-support") || brief.contains("-sales"),
+            "{brief}"
+        );
+    }
     test.finish().await.expect("cleanup");
 }
 
@@ -3330,6 +3416,7 @@ async fn with_organisation_bots_locked_a_live_call_to_a_flow_naming_its_own_bot_
                     bot: Some(siphon_pbx_flow::ids::VoiceBotId::from(own.id.as_str())),
                     instructions: "Answer questions about opening hours.".to_owned(),
                     max_secs: 120,
+                    destinations: None,
                 }),
             },
             Node {

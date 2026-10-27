@@ -53,6 +53,11 @@ string_id!(
     PortId
 );
 string_id!(
+    /// One of the organisation's transfer destinations, by the name a voice bot is told and chooses. The
+    /// name is the organisation's, unique within it; where it leads is never part of a flow.
+    TransferDestinationName
+);
+string_id!(
     /// An extension in the PBX directory.
     ExtensionId
 );

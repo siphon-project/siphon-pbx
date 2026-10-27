@@ -1,0 +1,89 @@
+{
+  "forbidden": {
+    "allow_any_number": false,
+    "any_number_permitted": false,
+    "destinations": [
+      {
+        "description": "Buying something new",
+        "modes": [
+          "cold"
+        ],
+        "name": "sales",
+        "target": {
+          "number": "+15550188"
+        }
+      },
+      {
+        "description": "Problems with something already bought",
+        "modes": [
+          "cold",
+          "warm"
+        ],
+        "name": "support",
+        "target": {
+          "extension": "201"
+        }
+      },
+      {
+        "description": "Anyone at the front desk",
+        "modes": [
+          "refer"
+        ],
+        "name": "desks",
+        "target": {
+          "ring_group": [
+            "201",
+            "202"
+          ]
+        }
+      }
+    ]
+  },
+  "refused": {
+    "error": {
+      "code": "any_number_not_allowed",
+      "message": "the operator does not let organisations allow their voice bot to send a caller to any number, so this organisation cannot turn it on; its named destinations are unaffected"
+    },
+    "status": 409
+  },
+  "settings": {
+    "allow_any_number": true,
+    "any_number_permitted": true,
+    "destinations": [
+      {
+        "description": "Buying something new",
+        "modes": [
+          "cold"
+        ],
+        "name": "sales",
+        "target": {
+          "number": "+15550188"
+        }
+      },
+      {
+        "description": "Problems with something already bought",
+        "modes": [
+          "cold",
+          "warm"
+        ],
+        "name": "support",
+        "target": {
+          "extension": "201"
+        }
+      },
+      {
+        "description": "Anyone at the front desk",
+        "modes": [
+          "refer"
+        ],
+        "name": "desks",
+        "target": {
+          "ring_group": [
+            "201",
+            "202"
+          ]
+        }
+      }
+    ]
+  }
+}

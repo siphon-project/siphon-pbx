@@ -20,7 +20,7 @@ use siphon_pbx_flow::directory::{Directory as _, StaticDirectory};
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, VoiceOption,
 };
-use siphon_pbx_flow::ids::{ExtensionId, PromptId, TrunkId, VoiceBotId};
+use siphon_pbx_flow::ids::{ExtensionId, PromptId, TransferDestinationName, TrunkId, VoiceBotId};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -3982,12 +3982,14 @@ impl Calling<'_> {
                 bot,
                 instructions,
                 options,
+                destinations,
                 timeout_ms,
             } => {
                 self.start_voice_bot(
                     bot,
                     instructions,
                     options,
+                    destinations,
                     timeout_ms,
                     executor,
                     services,
@@ -4203,6 +4205,7 @@ impl Calling<'_> {
         bot: VoiceBotId,
         instructions: String,
         options: Vec<VoiceOption>,
+        destinations: Option<Vec<TransferDestinationName>>,
         timeout_ms: u64,
         executor: &mut CallExecutor,
         services: &Services,
@@ -4264,7 +4267,12 @@ impl Calling<'_> {
                     .context_sources(tenant, trunk_source, services.clock.now())
                     .await
                 {
-                    Ok(sources) => call_context::build(level, &self.call_facts, sources),
+                    // Narrowed to the block's own subset here, once, so what the bot is told is exactly the
+                    // destinations the flow names of the call's own organisation's list.
+                    Ok(mut sources) => {
+                        sources.transfer = sources.transfer.narrowed(destinations.as_deref());
+                        call_context::build(level, &self.call_facts, sources)
+                    }
                     Err(error) => {
                         tracing::error!(
                             sip_call_id = self.sip_call_id,
@@ -7222,6 +7230,24 @@ mod tests {
                         id: siphon_pbx_core::TrunkId::new(TRUNK_ID),
                         name: "Carrier".to_owned(),
                     }),
+                    // Three destinations of the organisation asked for, so a block's subset can be seen to
+                    // narrow them and a brief naming another organisation's could only come from asking
+                    // for the wrong one.
+                    transfer: siphon_pbx_core::transfer_destinations::TransferBrief {
+                        destinations: ["support", "sales", "billing"]
+                            .into_iter()
+                            .map(
+                                |name| siphon_pbx_core::transfer_destinations::BriefDestination {
+                                    name: name.into(),
+                                    description: format!("{name} of {tenant}"),
+                                    modes: vec![
+                                        siphon_pbx_core::transfer_destinations::TransferMode::Cold,
+                                    ],
+                                },
+                            )
+                            .collect(),
+                        any_number: false,
+                    },
                 })
             })
         }
@@ -12910,6 +12936,7 @@ mod tests {
                         },
                     ],
                     max_secs: 60,
+                    destinations: None,
                 }),
             },
         ];
@@ -13383,6 +13410,14 @@ mod tests {
                 "caller": { "number": "+15550142", "display_name": "Test Caller", "privacy": "none" },
                 "direction": "inbound",
                 "trunk": { "id": TRUNK_ID, "name": "Carrier" },
+                // The block narrows to nothing, so every one of the organisation's destinations, by name,
+                // description and modes and never by target.
+                "destinations": [
+                    { "name": "support", "description": format!("support of {TENANT}"), "modes": ["cold"] },
+                    { "name": "sales", "description": format!("sales of {TENANT}"), "modes": ["cold"] },
+                    { "name": "billing", "description": format!("billing of {TENANT}"), "modes": ["cold"] },
+                ],
+                "any_number": false,
             })
         );
         // The organisation asked for is the call's own, and the trunk is looked for at the call's source.
@@ -13418,10 +13453,62 @@ mod tests {
             a_carrier_call_to_a_bot_told(BotContext::Organisation, handover(Some(NUMBER))).await;
         let context = the_context(&finished);
         let fields: Vec<&String> = context.as_object().expect("an object").keys().collect();
-        assert_eq!(fields, vec!["organisation", "version"]);
+        assert_eq!(
+            fields,
+            vec!["any_number", "destinations", "organisation", "version"]
+        );
         assert_eq!(context["organisation"]["id"], TENANT);
+        assert_eq!(context["destinations"].as_array().map(Vec::len), Some(3));
         // No trunk is looked for at all, since nothing would carry it.
         assert_eq!(finished.context_asks, vec![None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_is_told_only_the_destinations_its_block_narrows_it_to() {
+        let mut flow = spoken_menu_flow();
+        for node in &mut flow.nodes {
+            if let Block::VoiceMenu(menu) = &mut node.block {
+                menu.destinations = Some(vec!["billing".into(), "support".into()]);
+            }
+        }
+        let mut handover = handover(Some(NUMBER));
+        handover.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(flow)).called_in_from_elsewhere(),
+            handover,
+            Plan {
+                bot_context: BotContext::Organisation,
+                ..bot_reporting("sales")
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let context = the_context(&finished);
+        let names: Vec<&str> = context["destinations"]
+            .as_array()
+            .expect("destinations")
+            .iter()
+            .map(|destination| destination["name"].as_str().expect("name"))
+            .collect();
+        // In the organisation's order, and only the two the block names.
+        assert_eq!(names, vec!["support", "billing"]);
+        assert!(!context.to_string().contains("sales of"), "{context}");
+        // The control is `a_bot_set_to_organisation_is_told_...`: the same call with no subset is told all three.
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_set_to_none_is_told_no_destinations_either() {
+        // The context setting governs what a bot is told, and destinations are part of it: `none` reads
+        // nothing and is told nothing. The control is `a_bot_set_to_organisation_is_told_...`.
+        let finished = a_carrier_call_to_a_bot_told(BotContext::None, handover(Some(NUMBER))).await;
+        let [brief] = finished.briefs.as_slice() else {
+            panic!("expected one bot dialled, got {:?}", finished.briefs);
+        };
+        let text = serde_json::to_string(brief).expect("serialize");
+        assert!(
+            !text.contains("destinations") && !text.contains("support of"),
+            "{text}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -13573,6 +13660,7 @@ mod tests {
                 bot: Some(VoiceBotId::from(OTHER_BOT_ID)),
                 instructions: "Take the order.".to_owned(),
                 max_secs: 120,
+                destinations: None,
             }),
         });
         for port in [port::COMPLETED, port::UNAVAILABLE] {

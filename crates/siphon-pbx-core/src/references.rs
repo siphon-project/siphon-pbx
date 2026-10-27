@@ -1,6 +1,6 @@
 //! Who uses what: deleting an extension, prompt, mailbox, schedule, toggle or queue is refused while
-//! a flow (its draft or its live version), a queue or a mailbox still names it, and the refusal says
-//! which ones.
+//! a flow (its draft or its live version), a queue, a mailbox or a transfer destination still names it, and
+//! the refusal says which ones.
 
 use serde::Serialize;
 use siphon_pbx_flow::model::{Flow, Reference};
@@ -99,6 +99,18 @@ pub async fn users_of(
             let settings: QueueSettings = parse_stored("queue", row.get(0))?;
             if settings.references().contains(&reference) {
                 users.push(format!("queue \u{201c}{}\u{201d}", settings.name));
+            }
+        }
+    }
+    // A transfer destination leading to an extension or a queue holds it, so a voice bot cannot be handed a
+    // destination whose target was deleted behind it.
+    if matches!(reference, Reference::Extension(_) | Reference::Queue(_)) {
+        for destination in crate::transfer_destinations::destinations(client, tenant).await? {
+            if crate::transfer_destinations::target_names(&destination.target, &reference) {
+                users.push(format!(
+                    "transfer destination \u{201c}{}\u{201d}",
+                    destination.name
+                ));
             }
         }
     }

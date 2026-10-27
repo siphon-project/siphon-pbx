@@ -158,8 +158,17 @@ export type Block =
   // It is always written out, never left off: that is what tells a block saying "none" from one written
   // before a flow could say. Null goes to the organisation's bot while it has exactly one, and to none
   // once it has several, which the validator refuses at publish and the executor sends out `unavailable`.
-  | { type: "voice_bot"; bot: string | null; instructions: string; max_secs: number }
-  | { type: "voice_menu"; bot: string | null; instructions: string; options: SpokenOption[]; max_secs: number }
+  // `destinations` narrows the bot to some of the organisation's transfer destinations, by name; absent is every
+  // one of them.
+  | { type: "voice_bot"; bot: string | null; instructions: string; max_secs: number; destinations?: string[] }
+  | {
+      type: "voice_menu";
+      bot: string | null;
+      instructions: string;
+      options: SpokenOption[];
+      max_secs: number;
+      destinations?: string[];
+    }
   // A pickup's target is two policies rather than an optional extension: one takes a named extension's
   // call and refuses anybody else's, the other takes whatever is ringing.
   | { type: "pick_up"; from: PickUpFrom }

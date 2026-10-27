@@ -638,6 +638,8 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::UnknownQueue
         | IssueCode::UnknownTrunk
         | IssueCode::UnknownVoiceBot
+        // A transfer destination is the organisation's own list.
+        | IssueCode::UnknownTransferDestination
         // The block names no bot and the organisation has several. Which one is a fact about the
         // organisation, so without the directory the model cannot choose.
         | IssueCode::AmbiguousVoiceBot
@@ -695,7 +697,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::BotUnderARecording
         // The caller's place in a queue's line not being read out is a fact about this release's prompt
         // library, not about the organisation's data: it is the queue's own setting either way.
-        | IssueCode::QueuePositionIsNotSpoken => false,
+        | IssueCode::QueuePositionIsNotSpoken
+        // A name written twice is the flow language: removing the second needs nothing the model lacks.
+        | IssueCode::DuplicateTransferDestination => false,
     }
 }
 

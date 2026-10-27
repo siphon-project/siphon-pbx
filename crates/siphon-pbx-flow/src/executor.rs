@@ -18,7 +18,8 @@ use serde::Serialize;
 
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ToggleId, TrunkId, VoiceBotId,
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ToggleId, TransferDestinationName,
+    TrunkId, VoiceBotId,
 };
 use crate::model::{
     Block, BlockKind, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner,
@@ -307,6 +308,11 @@ pub enum Command {
         bot: VoiceBotId,
         instructions: String,
         options: Vec<VoiceOption>,
+        /// Which of the organisation's transfer destinations the bot is told about: `None` for every one of
+        /// them, as the block says. The names travel and never a target, which the adapter reads for the
+        /// call's own organisation.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        destinations: Option<Vec<TransferDestinationName>>,
         timeout_ms: u64,
     },
     /// Stop a voice bot: the flow has left the block it was serving, so its session is closed and a
@@ -1240,6 +1246,7 @@ impl CallExecutor {
                         block.bot.as_ref(),
                         block.instructions.clone(),
                         Vec::new(),
+                        block.destinations.clone(),
                         block.max_secs,
                         now,
                         directory,
@@ -1261,6 +1268,7 @@ impl CallExecutor {
                         block.bot.as_ref(),
                         block.instructions.clone(),
                         options,
+                        block.destinations.clone(),
                         block.max_secs,
                         now,
                         directory,
@@ -2370,6 +2378,7 @@ impl CallExecutor {
         named: Option<&VoiceBotId>,
         instructions: String,
         options: Vec<VoiceOption>,
+        destinations: Option<Vec<TransferDestinationName>>,
         max_secs: u16,
         now: Timestamp,
         directory: &dyn Directory,
@@ -2446,6 +2455,7 @@ impl CallExecutor {
             bot,
             instructions,
             options,
+            destinations,
             timeout_ms,
         });
         self.answered = true;

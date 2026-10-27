@@ -1083,6 +1083,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.rings_teams(extension)
     }
 
+    fn has_transfer_destination(&self, name: &crate::ids::TransferDestinationName) -> bool {
+        self.inner.has_transfer_destination(name)
+    }
+
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         match self.queue_logins {
             Some(logins) => logins

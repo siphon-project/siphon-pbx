@@ -21,7 +21,8 @@ use siphon_pbx_flow::executor::{
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId, VoiceBotId,
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
+    TransferDestinationName, VoiceBotId,
 };
 use siphon_pbx_flow::model::{
     Announcement, Block, BlockKind, CallerId, DialOut, Divert, DivertReason, DivertTarget,
@@ -4581,6 +4582,7 @@ fn spoken_menu_of(bot: &str, options: &[&str], max_secs: u16) -> Block {
             })
             .collect(),
         max_secs,
+        destinations: None,
     })
 }
 
@@ -5263,6 +5265,7 @@ fn voice_bot_of(bot: Option<&str>, max_secs: u16) -> Block {
         bot: bot.map(VoiceBotId::from),
         instructions: "Answer questions about opening hours.".to_owned(),
         max_secs,
+        destinations: None,
     })
 }
 
@@ -5574,6 +5577,7 @@ fn every_port_of_a_block_served_by_the_operators_bot_is_reachable() {
                 description: String::new(),
             }],
             max_secs: 60,
+            destinations: None,
         }),
     );
     build.wire("in", port::NEXT, "ask");
@@ -5872,6 +5876,7 @@ fn a_spoken_menu_hands_the_bot_its_instructions_and_exactly_the_options_it_decla
                 instructions,
                 options,
                 timeout_ms,
+                ..
             } => Some((
                 bot.clone(),
                 instructions.clone(),
@@ -6155,6 +6160,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
             description: String::new(),
         }],
         max_secs: 60,
+        destinations: None,
     });
     assert!(
         issues(no_instructions)
@@ -6167,6 +6173,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
         instructions: "Ask.".to_owned(),
         options: Vec::new(),
         max_secs: 60,
+        destinations: None,
     });
     assert!(
         issues(no_options)
@@ -6179,6 +6186,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
             bot: Some(VoiceBotId::from(ASSISTANT)),
             instructions: "Answer.".to_owned(),
             max_secs,
+            destinations: None,
         });
         assert!(
             issues(out_of_range)
@@ -6192,6 +6200,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
         bot: Some(VoiceBotId::from(ASSISTANT)),
         instructions: "Answer.".to_owned(),
         max_secs: MAX_VOICE_SECS,
+        destinations: None,
     });
     assert!(issues(fine).iter().all(|issue| {
         issue.code != IssueCode::OutOfRange && issue.code != IssueCode::NoInstructions
@@ -6471,4 +6480,172 @@ fn one_voice_block_may_follow_another_because_the_takeover_is_re_pointed() {
         validation.issues
     );
     assert!(validation.is_publishable(), "{:#?}", validation.issues);
+}
+
+// ── transfer destinations ───────────────────────────────────────────────────────────────────────────
+
+/// A conversation block narrowed to some of the organisation's transfer destinations, or not narrowed.
+fn voice_bot_narrowed_to(destinations: Option<&[&str]>) -> Arc<Flow> {
+    let mut build = Build::new();
+    build.node(
+        "bot",
+        Block::VoiceBot(VoiceBot {
+            bot: Some(VoiceBotId::from(ASSISTANT)),
+            instructions: "Answer questions about opening hours.".to_owned(),
+            max_secs: 300,
+            destinations: destinations.map(|names| {
+                names
+                    .iter()
+                    .map(|name| TransferDestinationName::from(*name))
+                    .collect()
+            }),
+        }),
+    );
+    build.wire("in", port::NEXT, "bot");
+    build.finish_as_stored()
+}
+
+fn directory_with_destinations() -> StaticDirectory {
+    directory()
+        .with_transfer_destination("support")
+        .with_transfer_destination("sales")
+}
+
+/// The destinations the started bot was told to narrow to, as the command carried them.
+fn started_destinations(simulation: &Simulation) -> Option<Vec<String>> {
+    simulation
+        .commands
+        .iter()
+        .find_map(|timed| match &timed.command {
+            Command::StartVoiceBot { destinations, .. } => Some(destinations.clone()),
+            _ => None,
+        })
+        .expect("a bot was started")
+        .map(|names| names.iter().map(|name| name.as_str().to_owned()).collect())
+}
+
+#[test]
+fn a_voice_block_narrowed_to_destinations_the_organisation_lists_is_publishable() {
+    let directory = directory_with_destinations();
+    for narrowed in [
+        None,
+        Some(&["support"][..]),
+        Some(&["support", "sales"][..]),
+        Some(&[][..]),
+    ] {
+        let validation = validate(&voice_bot_narrowed_to(narrowed), &directory);
+        assert!(
+            validation.is_publishable(),
+            "{narrowed:?}: {:#?}",
+            validation.issues
+        );
+    }
+}
+
+#[test]
+fn a_voice_block_naming_a_destination_the_organisation_does_not_list_is_refused() {
+    let flow = voice_bot_narrowed_to(Some(&["support", "billing"]));
+    let validation = validate(&flow, &directory_with_destinations());
+    let refused: Vec<_> = validation
+        .with_code(IssueCode::UnknownTransferDestination)
+        .collect();
+    assert_eq!(refused.len(), 1, "{:#?}", validation.issues);
+    assert_eq!(refused[0].severity, Severity::Error);
+    assert_eq!(refused[0].node, Some(NodeId::from("bot")));
+    assert!(
+        refused[0].message.contains("billing"),
+        "{}",
+        refused[0].message
+    );
+    assert!(!validation.is_publishable());
+    // The positive control: the same block once the organisation lists the name is publishable.
+    let listed = directory_with_destinations().with_transfer_destination("billing");
+    assert!(validate(&flow, &listed).is_publishable());
+}
+
+#[test]
+fn a_spoken_menu_is_held_to_the_organisations_destinations_too() {
+    let mut build = Build::new();
+    let Block::VoiceMenu(mut menu) = spoken_menu(&["sales"], 60) else {
+        unreachable!("a spoken menu");
+    };
+    menu.destinations = Some(vec![TransferDestinationName::from("nowhere")]);
+    build.node("ask", Block::VoiceMenu(menu.clone()));
+    build.wire("in", port::NEXT, "ask");
+    let validation = validate(&build.finish_as_stored(), &directory_with_destinations());
+    assert_eq!(
+        validation
+            .with_code(IssueCode::UnknownTransferDestination)
+            .count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+    // The control: the same menu narrowed to a listed name is publishable.
+    menu.destinations = Some(vec![TransferDestinationName::from("sales")]);
+    let mut build = Build::new();
+    build.node("ask", Block::VoiceMenu(menu));
+    build.wire("in", port::NEXT, "ask");
+    assert!(validate(&build.finish_as_stored(), &directory_with_destinations()).is_publishable());
+}
+
+#[test]
+fn a_voice_block_naming_a_destination_twice_is_refused() {
+    let validation = validate(
+        &voice_bot_narrowed_to(Some(&["support", "support"])),
+        &directory_with_destinations(),
+    );
+    assert_eq!(
+        validation
+            .with_code(IssueCode::DuplicateTransferDestination)
+            .count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+    assert!(!validation.is_publishable());
+}
+
+#[test]
+fn the_started_bot_carries_the_blocks_destinations_and_every_one_without_a_subset() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    let directory = directory_with_destinations();
+    let narrowed = run_with(
+        voice_bot_narrowed_to(Some(&["sales"])),
+        &directory,
+        &scenario,
+    );
+    assert_eq!(
+        started_destinations(&narrowed),
+        Some(vec!["sales".to_owned()])
+    );
+    assert_eq!(ended_at_node(&narrowed), "end:bot:completed");
+    let none = run_with(voice_bot_narrowed_to(Some(&[])), &directory, &scenario);
+    assert_eq!(started_destinations(&none), Some(Vec::new()));
+    // The control: a block that does not narrow says so, which the adapter reads as every destination.
+    let every = run_with(voice_bot_narrowed_to(None), &directory, &scenario);
+    assert_eq!(started_destinations(&every), None);
+    assert_eq!(ended_at_node(&every), "end:bot:completed");
+}
+
+#[test]
+fn a_block_that_does_not_narrow_is_stored_without_the_field() {
+    let Block::VoiceBot(block) = voice_bot(300) else {
+        unreachable!("a voice bot");
+    };
+    let stored = serde_json::to_value(&block).expect("json");
+    assert!(stored.get("destinations").is_none(), "{stored}");
+    // Read back, a version published before the field existed is every destination.
+    let read: VoiceBot = serde_json::from_value(stored).expect("read");
+    assert_eq!(read.destinations, None);
+    // The control: a narrowed block keeps its list.
+    let narrowed = VoiceBot {
+        destinations: Some(vec![TransferDestinationName::from("support")]),
+        ..block
+    };
+    assert_eq!(
+        serde_json::to_value(&narrowed).expect("json")["destinations"],
+        serde_json::json!(["support"])
+    );
 }

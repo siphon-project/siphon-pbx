@@ -5,10 +5,10 @@
   },
   {
     "context": "organisation",
-    "sends": "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference. Nothing about the caller."
+    "sends": "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference, and the names and descriptions of its transfer destinations (never where they lead). Nothing about the caller."
   },
   {
     "context": "full",
-    "sends": "The bot is also told the organisation, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
+    "sends": "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld."
   }
 ]

@@ -1796,9 +1796,15 @@ impl FlowResolver for DatabaseResolver {
         now: Timestamp,
     ) -> ContextSourcesFuture<'a> {
         Box::pin(async move {
-            let (organisation, dialling_plan) = {
+            // The organisation's own half and its transfer destinations, both read for the call's own
+            // organisation: this is the only read a brief makes, so another organisation's list cannot reach it.
+            let (organisation, dialling_plan, transfer) = {
                 let connection = self.database.get().await?;
-                call_context::organisation(&*connection, tenant).await?
+                let (organisation, dialling_plan) =
+                    call_context::organisation(&*connection, tenant).await?;
+                let transfer =
+                    siphon_pbx_core::transfer_destinations::for_brief(&*connection, tenant).await?;
+                (organisation, dialling_plan, transfer)
             };
             let trunk = match trunk_source {
                 Some(address) => {
@@ -1818,6 +1824,7 @@ impl FlowResolver for DatabaseResolver {
                 organisation,
                 dialling_plan,
                 trunk,
+                transfer,
             })
         })
     }

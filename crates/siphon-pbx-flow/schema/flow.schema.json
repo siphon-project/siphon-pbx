@@ -322,6 +322,11 @@
           "minimum": 1,
           "maximum": 600,
           "description": "How long the conversation may run before the flow stops waiting and takes unavailable."
+        },
+        "destinations": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+          "description": "Which of the organisation's transfer destinations the bot is told about, by name. Omitted is every one of them; an empty list is none. A name the organisation does not list, or one named twice, is refused at publish."
         }
       }
     },
@@ -360,6 +365,11 @@
           "minimum": 1,
           "maximum": 600,
           "description": "How long to wait for the caller to be understood before taking unavailable."
+        },
+        "destinations": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+          "description": "Which of the organisation's transfer destinations the bot is told about, by name. Omitted is every one of them; an empty list is none. A name the organisation does not list, or one named twice, is refused at publish."
         }
       }
     },

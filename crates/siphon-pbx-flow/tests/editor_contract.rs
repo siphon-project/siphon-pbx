@@ -51,6 +51,9 @@ fn samples() -> Vec<Value> {
         // which the editor's copy of the model has to keep taking.
         json!({ "type": "voice_bot", "instructions": "Answer questions about opening hours.",
                 "max_secs": 300 }),
+        // Narrowed to some of the organisation's transfer destinations, which changes no port.
+        json!({ "type": "voice_bot", "instructions": "Answer questions about opening hours.",
+                "max_secs": 300, "destinations": ["support"] }),
         json!({ "type": "voice_menu", "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
                 "instructions": "Ask what the caller is calling about.",
                 "max_secs": 120,

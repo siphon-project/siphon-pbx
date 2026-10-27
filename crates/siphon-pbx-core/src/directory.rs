@@ -35,8 +35,8 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::{
-    TenantId, deployment_voice_bot, organisation, queues, registrations, schedules, teams, trunks,
-    voice_bots,
+    TenantId, deployment_voice_bot, organisation, queues, registrations, schedules, teams,
+    transfer_destinations, trunks, voice_bots,
 };
 
 /// Everything a flow can name, as it stands at `now`.
@@ -155,6 +155,12 @@ pub async fn load(
     // extensions unreachable rather than quietly ringing a phone nobody set up for them.
     for line in teams::list(database, tenant).await? {
         directory = directory.with_teams_line(line.extension);
+    }
+    // The names of the organisation's transfer destinations, never where they lead: a voice block narrows its
+    // bot to some of them, and the validator checks it names only what the organisation lists.
+    let connection = database.get().await?;
+    for name in transfer_destinations::names(&*connection, tenant).await? {
+        directory = directory.with_transfer_destination(name);
     }
     Ok(directory)
 }

@@ -29,6 +29,7 @@ const directory: Directory = {
   trunks: [],
   voiceBots: [],
   providedVoiceBot: [],
+  transferDestinations: [],
 };
 
 const record = (announcement: string | null): Block => ({

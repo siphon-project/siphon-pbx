@@ -8,6 +8,24 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Transfer destinations: where a voice bot may hand a caller on, per organisation.** An administrator lists
+  them on the Settings page (or `PUT /api/v1/settings/transfer-destinations`): a name the bot chooses, a
+  description it is told, a target (an extension, a number, several extensions rung together, or a queue) and
+  the modes it may be reached in (cold, warm, refer). Every target is checked against the organisation's own
+  extensions and queues, and an extension or queue a destination leads to cannot be deleted from under it.
+  - A bot set to `organisation` or `full` context is told `destinations` (name, description, modes) and
+    `any_number` in its brief, still version 1. Never a target, and always the call's own organisation's list,
+    so the one operator bot serving every organisation tells each call only its own. `none` is told neither.
+  - A voice block may narrow its bot to some of them (`destinations` on `voice_bot` and `voice_menu`); a name
+    the organisation does not list is refused at publish, and removing one a flow names is refused.
+  - `allow_any_number` is off by default. The operator can forbid it for every organisation from the console's
+    Voice bot page (`/api/v1/operator/transfer-policy`); while forbidden an organisation cannot turn it on and
+    is told it is off.
+  - The operator sets an organisation's list over `/api/v1/operator/organisations/{id}/transfer-destinations`
+    with an `organisations:write` token, recorded in the organisation's own audit log.
+  - Nothing transfers yet: this is the list a bot can describe to a caller. Acting on it comes next.
+  - Migration 0081 is expanding (`compatible_from: 79`): an older release tells a bot no destinations.
+
 - **A wildcard certificate keeps organisations' hostnames out of the certificate transparency logs.** The
   console's Security section has a Certificate card: a base you own (`pbx.example.com`), a DNS provider
   (Route 53 or Cloudflare) and its credentials. The TLS proxy then serves `*.<base>` for every name one label

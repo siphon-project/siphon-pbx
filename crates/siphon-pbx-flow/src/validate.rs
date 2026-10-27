@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
-use crate::ids::{ExtensionId, NodeId, PortId, VoiceBotId};
+use crate::ids::{ExtensionId, NodeId, PortId, TransferDestinationName, VoiceBotId};
 use crate::model::{
     Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Node, NumberRange,
     NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
@@ -121,6 +121,10 @@ pub enum IssueCode {
     BotUnderATranscript,
     QueuePositionIsNotSpoken,
     BotUnderARecording,
+    /// A voice block narrows its bot to a transfer destination the organisation does not list.
+    UnknownTransferDestination,
+    /// A voice block names the same transfer destination twice.
+    DuplicateTransferDestination,
 }
 
 /// One problem found in a flow.
@@ -795,11 +799,13 @@ fn check_block(
         Block::IvrMenu(menu) => check_menu(node, menu, directory, validation),
         Block::VoiceBot(block) => {
             check_voice_bot(node, block.bot.as_ref(), directory, validation);
+            check_transfer_destinations(node, block.destinations.as_deref(), directory, validation);
             check_instructions(node, &block.instructions, validation);
             check_voice_timeout(node, block.max_secs, validation);
         }
         Block::VoiceMenu(block) => {
             check_voice_bot(node, block.bot.as_ref(), directory, validation);
+            check_transfer_destinations(node, block.destinations.as_deref(), directory, validation);
             check_instructions(node, &block.instructions, validation);
             check_voice_timeout(node, block.max_secs, validation);
             if block.options.is_empty() {
@@ -1286,6 +1292,41 @@ fn check_voice_bot(
                  there is nothing to resolve it to: choose one"
             ),
         ),
+    }
+}
+
+/// A voice block that narrows its bot to some of the organisation's transfer destinations names only ones the
+/// organisation lists, each once. Errors, because a name that is not there narrows the bot to nothing the flow
+/// meant: the bot would simply not be told it, and a flow drawn to send callers to `support` would offer none.
+fn check_transfer_destinations(
+    node: &NodeId,
+    names: Option<&[TransferDestinationName]>,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    let Some(names) = names else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            validation.error(
+                IssueCode::DuplicateTransferDestination,
+                Some(node),
+                None,
+                format!("transfer destination {name} is named twice"),
+            );
+        } else if !directory.has_transfer_destination(name) {
+            validation.error(
+                IssueCode::UnknownTransferDestination,
+                Some(node),
+                None,
+                format!(
+                    "this organisation has no transfer destination {name}; add it in Settings, or leave it \
+                     out of this block"
+                ),
+            );
+        }
     }
 }
 

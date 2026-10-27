@@ -259,6 +259,21 @@
   },
   {
     "block": {
+      "bot": null,
+      "destinations": [
+        "support"
+      ],
+      "instructions": "Answer questions about opening hours.",
+      "max_secs": 300,
+      "type": "voice_bot"
+    },
+    "ports": [
+      "completed",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
       "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
       "instructions": "Ask what the caller is calling about.",
       "max_secs": 120,

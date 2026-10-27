@@ -1168,12 +1168,24 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   "caller": { "number": "+15550142", "national": "15550142", "display_name": "Test Caller",
               "privacy": "none" },
   "direction": "inbound",
-  "trunk": { "id": "<uuid>", "name": "Carrier" }
+  "trunk": { "id": "<uuid>", "name": "Carrier" },
+  "destinations": [ { "name": "support", "description": "Problems with something already bought",
+                      "modes": ["cold", "warm"] } ],
+  "any_number": false
 }
 ```
 
-- **`organisation`** carries only `version` and `organisation`. `external_ref` and `locale` are `null` until
-  set. The operator's bot is told the organisation of the call it is serving, never its own or another's.
+- **`organisation`** carries `version`, `organisation`, `destinations` and `any_number`. `external_ref` and
+  `locale` are `null` until set. The operator's bot is told the organisation of the call it is serving, never
+  its own or another's.
+- **`destinations` and `any_number`** are at `organisation` and `full` both, and never at `none`: the setting
+  governs what a bot is told, and where a caller may be handed on is part of that. Added within version 1 (two
+  new fields, nothing existing changed). `destinations` is the call's own organisation's transfer destinations
+  (see Transfer destinations), narrowed to the ones the voice block names, each by `name`, `description` and
+  `modes`; never a target. `any_number` is true when the organisation allows any number and the operator does
+  not forbid it. Read on the call's path only for the call's own organisation, so one organisation's names
+  never reach another's call; a test with two organisations and the one operator bot holds that, with each
+  organisation's own brief as the control.
 - **`full`** adds the rest, each field only where the call really carried it:
   - `called.uri` is the Request-URI exactly as it arrived; `called.number` its user part, in E.164 where it
     reads as one without guessing (already `+`; the organisation's international or national prefix, read
@@ -1205,6 +1217,35 @@ below), and, depending on the bot's `context` setting, a `context` object saying
   more). Each can be added within the version when there is something true to send.
 - **A context that cannot be read takes the block's unavailable port** rather than handing the bot a brief
   without one, since a bot set to be told whose call it is was built to rely on it.
+
+### Transfer destinations
+
+Where an organisation's voice bot may hand a caller on. This release sets them, validates them and tells a bot
+about them; a bot cannot yet act on one (the transfer itself is the next step).
+
+- **Per organisation**, because one operator bot serves every organisation: `GET/PUT
+  /api/v1/settings/transfer-destinations` (an administrator's; the write replaces the whole list, so it takes
+  the deleting extractor and an operator acting as the organisation uses its own route instead), and `GET/PUT
+  /api/v1/operator/organisations/{id}/transfer-destinations` at the operator address, with
+  `organisations:read` / `organisations:write` tokens, so a provisioning system can set them from its own
+  records. Every write lands in the organisation's own audit log (`transfer-destinations.replaced`, the names
+  and modes, never a target).
+- **A destination** is `{name, description, target, modes}`. `name` is 1-64 lowercase letters, digits, `-`
+  and `_`, unique within the organisation: what the model chooses. `description` is one line of up to 500
+  characters: what the model is told it is for. `target` is one of `{"extension": "201"}`, `{"number":
+  "+15550100"}` (digits, an optional `+`), `{"ring_group": ["201", "202"]}` (rung together) or `{"queue":
+  "<id>"}`, each checked against the organisation's own extensions and queues on every write. `modes` is a
+  non-empty set of `cold`, `warm` and `refer`, kept in that order. At most 50 destinations.
+- **What holds a target in place:** deleting an extension or a queue a destination leads to is refused while it
+  does, and a write that leaves out a destination a flow's voice block names (draft or live) is refused.
+- **`allow_any_number`** is the organisation's, off by default. The operator can forbid it for every
+  organisation (`GET/PUT /api/v1/operator/transfer-policy`, `organisations_may_allow_any_number`, session
+  only, audited in the deployment's log). While forbidden an organisation cannot turn it on (409
+  `any_number_not_allowed`), and one that had it on keeps it stored and is told it is off, as an
+  organisation's own bots are simply not used while the operator lets organisations use only its own.
+- **A voice block may narrow its bot** to some of the organisation's names (`destinations` on `voice_bot` and
+  `voice_menu`). Absent is every one, including any added later; an empty list is none. A name the
+  organisation does not list, or one named twice, is refused at publish.
 
 ## Data
 
@@ -1531,10 +1572,10 @@ the table does not name, and a route missing from it is closed to tokens.
 
 | Scope | Routes |
 | --- | --- |
-| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET …/{id}/access`, `GET …/{id}/dialling-plan`, `GET /operator/dialling-plans` |
-| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `dialling-plan`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `DELETE …/{id}/access`, `invite` |
+| `organisations:read` | `GET /operator/organisations`, `GET /operator/organisations/{id}`, `GET …/{id}/ims-lines`, `GET …/{id}/access`, `GET …/{id}/dialling-plan`, `GET …/{id}/transfer-destinations`, `GET /operator/dialling-plans` |
+| `organisations:write` | `POST /operator/organisations`, `PUT …/by-ref/{external_ref}`, `PUT …/{id}`, `DELETE …/{id}`, `…/{id}/disable`, `…/{id}/enable`, hostnames, `sip-domain`, `external-ref`, `dialling-plan`, `ims-domain`, `ims-pcscf`, `ims-lines/{extension}`, `DELETE …/{id}/access`, `PUT …/{id}/transfer-destinations`, `invite` |
 | `voice-bot:write` | `GET/PUT/DELETE /operator/voice-bot`, `GET /operator/voice-bot-contexts`, `GET /operator/voice-bot-media` |
-| no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the System view, the audit log, the captures |
+| no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the transfer policy, the System view, the audit log, the captures |
 
 IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP
 domain. There is no scope for numbers yet, because there is no model of an operator's numbers to scope. On an

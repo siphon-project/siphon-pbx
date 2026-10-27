@@ -2069,6 +2069,41 @@ export interface AccessRule {
   created_at: string;
 }
 
+/** How a voice bot may hand a caller to a transfer destination. */
+export type TransferMode = "cold" | "warm" | "refer";
+
+/** Where a transfer destination takes the call. The PBX's alone: never told to a bot. */
+export type TransferTarget =
+  | { extension: string }
+  | { number: string }
+  | { ring_group: string[] }
+  | { queue: string };
+
+/** One of the organisation's transfer destinations: a name the bot chooses, what it is told it is for, where it
+ *  leads and how it may be reached. */
+export interface TransferDestination {
+  name: string;
+  description: string;
+  target: TransferTarget;
+  modes: TransferMode[];
+}
+
+/** The organisation's transfer settings as written: the whole list, and whether any number is allowed. */
+export interface TransferSettings {
+  destinations: TransferDestination[];
+  allow_any_number: boolean;
+}
+
+/** As read back: also whether the operator lets organisations allow any number at all. */
+export interface TransferSettingsView extends TransferSettings {
+  any_number_permitted: boolean;
+}
+
+/** The operator's policy, for every organisation at once. */
+export interface TransferPolicy {
+  organisations_may_allow_any_number: boolean;
+}
+
 /** A rule as an administrator adds it. `network` may be one address. */
 export interface NewAccessRule {
   action: RuleAction;

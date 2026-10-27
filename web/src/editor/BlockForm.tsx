@@ -27,6 +27,7 @@ import {
   variablesIn,
 } from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
+import { describeSubset, withSubset } from "../transferDestinations";
 import { Link } from "../router";
 import { noBotNamedLabel } from "../voiceBot";
 import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
@@ -179,6 +180,55 @@ function VoiceBotPicker({
         renaming one on the Voice bots page leaves every flow that names it running unchanged.
       </span>
     </div>
+  );
+}
+
+/**
+ * Which of the organisation's transfer destinations a voice block's bot is told about. Absent is every one of
+ * them, including any added later; ticking one off is what makes the block name only some. A name the
+ * organisation no longer lists stays shown and ticked, so the picker does not contradict the validator's error.
+ */
+function DestinationSubset({
+  all,
+  value,
+  onChange,
+}: {
+  all: string[];
+  value: string[] | undefined;
+  onChange: (destinations: string[] | undefined) => void;
+}) {
+  const gone = (value ?? []).filter((name) => !all.includes(name));
+  return (
+    <Field label="Transfer destinations" hint={describeSubset(value, all)}>
+      <span className="stack-tight">
+        {all.length ? (
+          <label className="row" style={{ gap: 8 }}>
+            <input type="checkbox" checked={value === undefined} onChange={(event) => onChange(event.target.checked ? undefined : [...all])} />
+            Every one, including any added later
+          </label>
+        ) : (
+          <Missing what="transfer destinations" to="/settings" />
+        )}
+        {value === undefined
+          ? null
+          : all.map((name) => (
+              <label key={name} className="row" style={{ gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={value.includes(name)}
+                  onChange={(event) => onChange([...withSubset(value, name, event.target.checked, all), ...gone])}
+                />
+                <span className="mono">{name}</span>
+              </label>
+            ))}
+        {gone.map((name) => (
+          <label key={name} className="row" style={{ gap: 8 }}>
+            <input type="checkbox" checked onChange={() => onChange(value?.filter((candidate) => candidate !== name))} />
+            <span className="mono">{name}</span> <span className="faint">(this organisation no longer lists it)</span>
+          </label>
+        ))}
+      </span>
+    </Field>
   );
 }
 
@@ -1321,6 +1371,11 @@ function Settings({
               onChange={(value) => onChange({ ...block, max_secs: value ?? 300 })}
             />
           </Field>
+          <DestinationSubset
+            all={directory.transferDestinations.map((destination) => destination.name)}
+            value={block.destinations}
+            onChange={(destinations) => onChange({ ...block, destinations })}
+          />
           {/* Both of the limits this paragraph used to state are gone, and saying them anyway was a lie
               about the product: a greeting may precede the bot, and a prompt, a recording or a ring may
               follow it. What is left is the one thing an author still has to know — the call is answered
@@ -1369,6 +1424,11 @@ function Settings({
               onChange={(value) => onChange({ ...block, max_secs: value ?? 120 })}
             />
           </Field>
+          <DestinationSubset
+            all={directory.transferDestinations.map((destination) => destination.name)}
+            value={block.destinations}
+            onChange={(destinations) => onChange({ ...block, destinations })}
+          />
           <div className="stack-tight">
             <span className="section-title">Options</span>
             <p className="faint" style={{ fontSize: 12, margin: 0 }}>

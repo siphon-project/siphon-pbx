@@ -72,6 +72,7 @@ export function VoiceBotPage() {
             />
           </div>
         )}
+        <TransferPolicyCard />
       </div>
       {removing ? (
         <Confirm
@@ -259,6 +260,45 @@ export function NewOrganisationsSetting({
       on={checked}
       onChange={onChange}
     />
+  );
+}
+
+/** What the any-number policy does, in one sentence. */
+export const ANY_NUMBER_HINT =
+  "When this is off, no organisation's voice bot may send a caller to a number it names itself: organisations cannot turn it on, and one that had it on is treated as off. Their named transfer destinations are unaffected.";
+
+/** Whether organisations may let a voice bot, any voice bot, send a caller to any number. Saved as it is
+ *  switched, for every organisation at once. */
+function TransferPolicyCard() {
+  const [allowed, setAllowed] = useState<boolean | null>(null);
+  useEffect(() => {
+    api.operator.transferPolicy.get().then((policy) => setAllowed(policy.organisations_may_allow_any_number), toastError);
+  }, []);
+  const change = async (on: boolean) => {
+    try {
+      const saved = await api.operator.transferPolicy.set({ organisations_may_allow_any_number: on });
+      setAllowed(saved.organisations_may_allow_any_number);
+      toast(on ? "Organisations may allow any number" : "No organisation may allow any number");
+    } catch (error) {
+      toastError(error);
+    }
+  };
+  return (
+    <div className="card panel stack" style={{ maxWidth: 720, marginTop: 16 }}>
+      <div className="panel-head">
+        <h2>Transfers</h2>
+      </div>
+      {allowed === null ? (
+        <div className="loading">Loading…</div>
+      ) : (
+        <SwitchRow
+          label="Organisations may let a voice bot send a caller to any number"
+          hint={ANY_NUMBER_HINT}
+          on={allowed}
+          onChange={(on) => void change(on)}
+        />
+      )}
+    </div>
   );
 }
 

@@ -12,7 +12,8 @@
 //! issuing and revoking tokens (a token must not mint one that outlives it); entering an organisation to act
 //! as it, which is an organisation's whole configuration and its call content behind one link; the
 //! deployment's mail server, whose password a write sets; the brand; the deployment's country and network
-//! rules and address rules, which apply to every organisation at once; the System view, which lists and ends
+//! rules and address rules, and its policy on a voice bot sending a caller to any number, which apply to every
+//! organisation at once; the System view, which lists and ends
 //! every organisation's live calls; the audit log; and the captures, which are every organisation's SIP.
 //!
 //! A token is never accepted on an organisation's own hostname at all: those routes resolve who is asking
@@ -158,6 +159,17 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/teams", READ),
     route("PUT", "/operator/organisations/{id}/teams-label", WRITE),
     route("DELETE", "/operator/organisations/{id}/teams-label", WRITE),
+    // Its transfer destinations: what its voice bot may hand a caller to, set from a provisioning system.
+    route(
+        "GET",
+        "/operator/organisations/{id}/transfer-destinations",
+        READ,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/transfer-destinations",
+        WRITE,
+    ),
     route("POST", "/operator/organisations/{id}/invite", WRITE),
     // Entering an organisation to act as it.
     route("POST", "/operator/organisations/{id}/view", SESSION),
@@ -172,6 +184,9 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/voice-bot", VOICE_BOT),
     route("PUT", "/operator/voice-bot", VOICE_BOT),
     route("DELETE", "/operator/voice-bot", VOICE_BOT),
+    // Whether organisations may let their voice bot send a caller to any number, for every organisation at once.
+    route("GET", "/operator/transfer-policy", SESSION),
+    route("PUT", "/operator/transfer-policy", SESSION),
     // The brand.
     route("GET", "/operator/branding", SESSION),
     route("PUT", "/operator/branding", SESSION),
@@ -487,6 +502,7 @@ mod tests {
             ("GET", "/operator/security/certificate"),
             ("PUT", "/operator/security/certificate"),
             ("DELETE", "/operator/security/certificate"),
+            ("PUT", "/operator/transfer-policy"),
         ] {
             assert_eq!(access(method, path), Access::Session, "{method} {path}");
         }

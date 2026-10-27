@@ -734,6 +734,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 79,
         sql: include_str!("../migrations/0080_proxy_wildcard_certificate.sql"),
     },
+    // Expanding: two new tables of an organisation's transfer destinations and the operator's policy on any
+    // number, and a defaulted column on `tenants`, none of which an older release reads or writes. Such a
+    // release tells a voice bot no destinations. It carries 79 from the contracting migration 79.
+    Migration {
+        version: 81,
+        name: "transfer destinations",
+        compatible_from: 79,
+        sql: include_str!("../migrations/0081_transfer_destinations.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

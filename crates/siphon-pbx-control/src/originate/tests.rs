@@ -288,6 +288,7 @@ impl FlowResolver for FakeResolver {
                 },
                 dialling_plan: None,
                 trunk: None,
+                transfer: siphon_pbx_core::transfer_destinations::TransferBrief::default(),
             })
         })
     }

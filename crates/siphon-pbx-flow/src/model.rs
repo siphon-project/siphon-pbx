@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId,
-    VoiceBotId,
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
+    TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::numbers::NumberForm;
 
@@ -814,6 +814,11 @@ pub struct VoiceBot {
     pub instructions: String,
     /// How long the conversation may run before the flow stops waiting and takes `unavailable`.
     pub max_secs: u16,
+    /// Which of the organisation's transfer destinations the bot is told about, by name. `None`, the
+    /// default, is every one of them; an empty list is none. A name the organisation does not list is
+    /// refused at publish, and removing a destination a block names is refused while it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destinations: Option<Vec<TransferDestinationName>>,
 }
 
 /// One thing a caller may ask for, with an output port of its own.
@@ -851,6 +856,11 @@ pub struct VoiceMenu {
     pub options: Vec<SpokenOption>,
     /// How long to wait for the caller to be understood before taking `unavailable`.
     pub max_secs: u16,
+    /// Which of the organisation's transfer destinations the bot is told about, by name. `None`, the
+    /// default, is every one of them; an empty list is none. A name the organisation does not list is
+    /// refused at publish, and removing a destination a block names is refused while it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destinations: Option<Vec<TransferDestinationName>>,
 }
 
 /// Take over a call that is ringing somewhere else in the organisation.
@@ -1308,6 +1318,8 @@ pub enum Reference<'a> {
     Queue(&'a QueueId),
     Trunk(&'a TrunkId),
     VoiceBot(&'a VoiceBotId),
+    /// One of the organisation's transfer destinations, which a voice block narrows its bot to.
+    TransferDestination(&'a TransferDestinationName),
 }
 
 impl Block {
@@ -1333,17 +1345,33 @@ impl Block {
             | Self::Transcribe(_)
             | Self::Reject(_)
             | Self::HangUp => Vec::new(),
+            // A block's transfer destinations are named too, so removing one a flow narrows its bot to is
+            // refused as deleting a bot it names is.
             Self::VoiceBot(block) => block
                 .bot
                 .as_ref()
                 .map(Reference::VoiceBot)
                 .into_iter()
+                .chain(
+                    block
+                        .destinations
+                        .iter()
+                        .flatten()
+                        .map(Reference::TransferDestination),
+                )
                 .collect(),
             Self::VoiceMenu(block) => block
                 .bot
                 .as_ref()
                 .map(Reference::VoiceBot)
                 .into_iter()
+                .chain(
+                    block
+                        .destinations
+                        .iter()
+                        .flatten()
+                        .map(Reference::TransferDestination),
+                )
                 .collect(),
             Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],
             Self::Override(block) => vec![Reference::Toggle(&block.toggle)],
