@@ -4138,7 +4138,7 @@ impl Calling<'_> {
                 }
             },
             Action::AnswerTransfer { verdict, reason } => {
-                self.answer_the_bots_transfer(verdict, reason);
+                self.answer_the_bots_transfer(verdict, reason, services, tenant);
                 Step::Next
             }
             Action::PlayOnHold { prompt } => {
@@ -5376,10 +5376,17 @@ impl Calling<'_> {
                 message,
                 "a voice bot's transfer was refused; the caller stays with the bot"
             );
-            request.reply.answer(TransferAnswer::Refused {
-                code,
-                message: message.clone(),
-            });
+            self.answer_a_transfer(
+                &request.reply,
+                TransferAnswer::Refused {
+                    code,
+                    message: message.clone(),
+                },
+                &to,
+                mode,
+                services,
+                tenant,
+            );
             Some(Event::VoiceTransferRefused {
                 to: to.clone(),
                 mode: mode.to_owned(),
@@ -5591,6 +5598,8 @@ impl Calling<'_> {
         &mut self,
         verdict: siphon_pbx_flow::executor::TransferVerdict,
         reason: Option<String>,
+        services: &Services,
+        tenant: &TenantId,
     ) {
         let Some(pending) = self.voice.as_mut().and_then(|voice| voice.transfer.take()) else {
             tracing::warn!(
@@ -5611,15 +5620,88 @@ impl Calling<'_> {
         if verdict == siphon_pbx_flow::executor::TransferVerdict::Completed {
             self.transfer_permit = pending.permit;
         }
-        if !pending
-            .reply
-            .answer(TransferAnswer::Settled { verdict, reason })
-        {
+        if !self.answer_a_transfer(
+            &pending.reply,
+            TransferAnswer::Settled { verdict, reason },
+            &pending.to,
+            pending.mode,
+            services,
+            tenant,
+        ) {
             tracing::info!(
                 sip_call_id = self.sip_call_id,
                 "the voice bot was no longer waiting for its transfer's verdict"
             );
         }
+    }
+
+    /// Answer a voice bot's transfer request, and record the attempt in the audit log of the call's
+    /// organisation. **The one place a transfer the bot asked for is answered**, a refusal before anything
+    /// was placed and a verdict after it alike, so no path answers the bot without the entry: a refusal
+    /// comes here from [`Self::bot_asks_to_transfer`], every settlement (a call ending mid-transfer
+    /// included) from [`Self::answer_the_bots_transfer`].
+    ///
+    /// The entry is written on a task of its own, so an audit log that is slow or refuses the write never
+    /// holds the call up or changes what happens to it; a write that fails says so at error level and the
+    /// call goes on. `to` is the destination's name or the number the bot asked for, never where a named
+    /// destination leads.
+    ///
+    /// Whether the answer reached the bot, as [`siphon_pbx_core::voice_sessions::TransferReply::answer`].
+    fn answer_a_transfer(
+        &self,
+        reply: &siphon_pbx_core::voice_sessions::TransferReply,
+        answer: TransferAnswer,
+        to: &str,
+        mode: &str,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> bool {
+        let (verdict, reason) = match &answer {
+            TransferAnswer::Refused { message, .. } => ("refused", Some(message.clone())),
+            TransferAnswer::Settled { verdict, reason } => (verdict.as_str(), reason.clone()),
+        };
+        match self.voice.as_ref() {
+            Some(voice) => {
+                let history = Arc::clone(&services.history);
+                let tenant = tenant.clone();
+                let bot = siphon_pbx_core::VoiceBotId::new(voice.bot.as_str());
+                let sip_call_id = self.sip_call_id.to_owned();
+                let (to, mode) = (to.to_owned(), mode.to_owned());
+                tokio::spawn(async move {
+                    let transfer = siphon_pbx_core::audit::VoiceBotTransfer {
+                        bot: &bot,
+                        sip_call_id: &sip_call_id,
+                        to: &to,
+                        mode: &mode,
+                        verdict,
+                        reason: reason.as_deref(),
+                    };
+                    if let Err(error) = history.record_transfer(&tenant, &transfer).await {
+                        tracing::error!(
+                            sip_call_id,
+                            tenant = %tenant.as_str(),
+                            bot = bot.as_str(),
+                            to,
+                            mode,
+                            verdict,
+                            %error,
+                            "a voice bot's transfer could not be written to the organisation's audit log; \
+                             the call goes on, and the transfer is on the call's own trace"
+                        );
+                    }
+                });
+            }
+            // Only reached with a session: a request with none is answered before it is considered.
+            None => tracing::error!(
+                sip_call_id = self.sip_call_id,
+                to,
+                mode,
+                verdict,
+                "a voice bot's transfer was answered with no voice session to name the bot by, so the audit \
+                 log does not record it"
+            ),
+        }
+        reply.answer(answer)
     }
 
     /// What a failed control verb means for the batch: a call already gone stops it (the end arrives
@@ -8569,6 +8651,22 @@ mod tests {
         parts: Mutex<Vec<(String, i32, u64)>>,
         /// Every hop's legs appended to the calling node's record, by the hop's Call-ID.
         hop_legs: Mutex<Vec<(String, Vec<siphon_pbx_core::calls::LegRecord>)>>,
+        /// Every voice bot's transfer written to an audit log, with the organisation whose log it is.
+        transfers: Mutex<Vec<AuditedTransfer>>,
+    }
+
+    /// One audit entry of a voice bot's transfer, as [`FakeHistory`] was handed it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AuditedTransfer {
+        tenant: TenantId,
+        bot: String,
+        sip_call_id: String,
+        to: String,
+        mode: String,
+        verdict: String,
+        reason: Option<String>,
+        action: String,
+        subject: String,
     }
 
     impl FakeHistory {
@@ -8606,9 +8704,43 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
         }
+
+        /// The transfers written to an audit log. The actor spawns each write so a slow log can never
+        /// hold a call up, so the spawned tasks are let run first: each finishes in one poll here.
+        async fn transfers(&self) -> Vec<AuditedTransfer> {
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            self.transfers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl CallHistory for FakeHistory {
+        fn record_transfer<'a>(
+            &'a self,
+            tenant: &'a TenantId,
+            transfer: &'a siphon_pbx_core::audit::VoiceBotTransfer<'a>,
+        ) -> crate::history::AuditFuture<'a> {
+            self.transfers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(AuditedTransfer {
+                    tenant: tenant.clone(),
+                    bot: transfer.bot.as_str().to_owned(),
+                    sip_call_id: transfer.sip_call_id.to_owned(),
+                    to: transfer.to.to_owned(),
+                    mode: transfer.mode.to_owned(),
+                    verdict: transfer.verdict.to_owned(),
+                    reason: transfer.reason.map(str::to_owned),
+                    action: transfer.action(),
+                    subject: transfer.subject(),
+                });
+            Box::pin(async { Ok(()) })
+        }
+
         fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a> {
             self.records
                 .lock()
@@ -11062,6 +11194,8 @@ mod tests {
         pickups_asked: Vec<(ExtensionId, String)>,
         /// Whether a pickup dialled as the call was rejected found anything to take, once per reject.
         pickups_found_at_reject: Vec<bool>,
+        /// Every voice bot's transfer written to an audit log, in order.
+        audited_transfers: Vec<AuditedTransfer>,
     }
 
     async fn call(lookup: Lookup, handover: Handover) -> Finished {
@@ -11228,6 +11362,8 @@ mod tests {
         for task in standing_in {
             task.abort();
         }
+        // Before the record is built, whose fields hold locks: the writes the actor spawned run first.
+        let audited_transfers = history.transfers().await;
         Finished {
             summary,
             consult_placements: placements
@@ -11271,6 +11407,7 @@ mod tests {
             claims: history.claims(),
             recording_parts: history.recording_parts(),
             hop_legs: history.hop_legs(),
+            audited_transfers,
             pickups_asked: pickups_asked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -16658,6 +16795,45 @@ mod tests {
             .collect()
     }
 
+    /// The one audit entry the call's single transfer wrote: in the call's own organisation's log, naming
+    /// the bot that asked, the call, where to (the name, never its target), how and what came of it.
+    fn audited_once<'a>(
+        finished: &'a Finished,
+        bot: &str,
+        to: &str,
+        mode: &str,
+        verdict: &str,
+    ) -> &'a AuditedTransfer {
+        let [entry] = finished.audited_transfers.as_slice() else {
+            panic!(
+                "one audit entry for one transfer: {:#?}",
+                finished.audited_transfers
+            );
+        };
+        let record = finished.records.first().expect("the call was recorded");
+        assert_eq!(entry.tenant, record.tenant, "the call's own organisation");
+        assert_eq!(entry.tenant, TenantId::new(TENANT));
+        assert_eq!(entry.bot, bot);
+        assert_eq!(entry.sip_call_id, record.sip_call_id);
+        assert_eq!(
+            (
+                entry.to.as_str(),
+                entry.mode.as_str(),
+                entry.verdict.as_str()
+            ),
+            (to, mode, verdict)
+        );
+        assert_eq!(entry.action, format!("transfer.{verdict}"));
+        assert!(
+            entry
+                .subject
+                .starts_with(&format!("{to} ({mode}) on call {}", record.sip_call_id)),
+            "{}",
+            entry.subject
+        );
+        entry
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_bots_cold_transfer_rings_the_destination_beside_the_bot_and_puts_the_caller_through()
     {
@@ -16722,6 +16898,10 @@ mod tests {
             }
         );
         assert_eq!(finished.live_voice_sessions, 0);
+        let audited = audited_once(&finished, BOT_ID, "support", "cold", "completed");
+        assert_eq!(audited.reason, None);
+        // Named, never where it leads: the destination's extension is the organisation's own setting.
+        assert!(!audited.subject.contains("201"), "{}", audited.subject);
     }
 
     #[tokio::test(start_paused = true)]
@@ -16799,6 +16979,12 @@ mod tests {
                 "cold".to_owned(),
                 TransferVerdict::Refused
             )]
+        );
+        // And in the organisation's audit log, the bot as the actor, with the words it was refused in.
+        let audited = audited_once(&finished, BOT_ID, "billing", "cold", "refused");
+        assert_eq!(
+            audited.reason.as_deref(),
+            Some("billing is not a destination this call may be transferred to")
         );
     }
 
@@ -17149,6 +17335,11 @@ mod tests {
             }
             other => panic!("expected a verdict, got {other:?}"),
         }
+        let audited = audited_once(&finished, BOT_ID, "manager", "warm", "declined");
+        assert_eq!(
+            audited.reason.as_deref(),
+            Some("the destination will not take the call: in a meeting")
+        );
         assert_eq!(finished.consult_verbs, vec!["hangup"]);
         let verbs = warm_verbs(&finished);
         assert_eq!(

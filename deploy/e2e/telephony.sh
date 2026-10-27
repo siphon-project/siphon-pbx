@@ -762,6 +762,29 @@ call_record() {
   fail "siphon-pbx kept no record of the call $1"
 }
 
+# bot_transfers_audited <call id> <expected>: the voice bot's transfers on that call as the organisation's audit
+# log holds them, read over the API: `expected` is `[[action, "to (mode)"], ...]`, oldest first, and each entry
+# must be under the bot's own name. Polled briefly, because siphon-pbx writes the entry on a task of its own so
+# that an audit log can never hold a call up. The observed shape is printed beside the verdict.
+bot_transfers_audited() {
+  local call="$1" expected bot_name entries="" observed=""
+  expected="$(jq -c . <<<"$2")"
+  bot_name="$(api_call GET /voice-bots | jq -r --arg id "$bot_id" '.[] | select(.id == $id) | .name')"
+  [ -n "$bot_name" ] || fail "no name for the voice bot $bot_id"
+  for _ in $(seq 20); do
+    entries="$(api_call GET "/audit?limit=500" | jq -c --arg call "$call" '[.[]
+      | select(.actor_kind == "voice_bot"
+          and ((.subject | split(" on call ")[1] // "" | split(": ")[0]) == $call))] | reverse')"
+    observed="$(jq -c '[.[] | [.action, (.subject | split(" on call ")[0])]]' <<<"$entries")"
+    [ "$observed" = "$expected" ] && break
+    sleep 0.5
+  done
+  [ "$observed" = "$expected" ] ||
+    fail "the audit log holds $observed for the bot's transfers on $call, not $expected: $entries"
+  jq -e --arg name "$bot_name" 'length > 0 and all(.actor == $name)' <<<"$entries" >/dev/null ||
+    fail "the bot's transfers on $call are not under its name $bot_name: $entries"
+}
+
 # engine_log: siphon-rtp's log with the ANSI escapes stripped. The engine colours its own structured
 # fields, so a grep for `field=value` needs them gone; --no-color only takes care of compose's own.
 engine_log() {
@@ -5875,6 +5898,7 @@ jq -e --arg flow "$bot_transfer_flow" --arg desk "$bot_desk" '.flow_id == $flow 
   and (.trace | any(.step == "left" and .node == "talk" and .port == "transferred"))
   and (.legs | map(select(.extension_number == $desk)) | length == 1 and .[0].outcome == "answered")' \
   <<<"$record" >/dev/null || fail "the call a bot transferred cold was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.completed", "support (cold)"]]'
 # The audio, from the engine's own per-leg counters, by each party's own media socket. The caller sent, and
 # the relay carried the caller's audio on to the phone. The reverse direction cannot be proven here — the
 # `phone` profile offers RTP/SAVP and SIPp cannot encrypt, which is why the phone sends nothing — so the
@@ -5916,6 +5940,7 @@ jq -e '.final_code == 200 and .outcome.outcome == "hung_up" and .outcome.node ==
   and (.trace | any(.step == "transfer" and .verdict == "no_answer"))
   and (.trace | any(.step == "left" and .node == "talk" and .port == "completed"))' <<<"$record" >/dev/null ||
   fail "the call whose transfer was not answered was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (cold)"]]'
 
 # ── 3. Refusals, both on one call: a name the organisation does not list, and a number while "any number" is
 # off. Each is answered 403 with its own reason, nothing rings, and the bot keeps the caller.
@@ -5938,6 +5963,8 @@ jq -e '(.legs | length) == 0 and .outcome.node == "done"
   and ([.trace[] | select(.step == "transfer") | [.to, .verdict]]
     == [["billing", "refused"], ["+15550118", "refused"]])' <<<"$record" >/dev/null ||
   fail "a call whose bot's transfers were refused was kept as $record"
+# The audit log, which is where an organisation asks what its bot tried: a refused attempt is in it too.
+bot_transfers_audited "$call_id" '[["transfer.refused", "billing (cold)"], ["transfer.refused", "+15550118 (cold)"]]'
 
 # ── 4. A number, with "any number" on: through the organisation's own outbound flow, which picks the trunk
 # and the number shown, to a plain-RTP carrier, so the audio of the pair is provable in all four directions.
@@ -5994,6 +6021,7 @@ record="$(call_record "$call_id")"
 jq -e '.outcome == {outcome: "transferred", to: "+15550118", mode: "cold"}
   and (.trace | any(.step == "transfer" and .to == "+15550118" and .verdict == "completed"))' \
   <<<"$record" >/dev/null || fail "the call a bot transferred to a number was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.completed", "+15550118 (cold)"]]'
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 transfer_settings false >/dev/null
@@ -6018,6 +6046,7 @@ record="$(call_record "$call_id")"
 jq -e '.outcome.node == "done"
   and (.trace | any(.step == "transfer" and .mode == "refer" and .verdict == "refused"))' \
   <<<"$record" >/dev/null || fail "the call whose REFER was refused was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.refused", "support (refer)"]]'
 
 step "a voice bot's warm transfer: the caller on hold music while the bot consults the destination, joined on accept, given back on decline and on no answer"
 # **Consult, then connect.** The bot asks for `support` warm. The caller is taken off the bot and hears the
@@ -6123,6 +6152,7 @@ jq -e --arg desk "$bot_desk" '.final_code == 200
   and (.trace | any(.step == "left" and .node == "talk" and .port == "transferred"))
   and (.legs | any(.extension_number == $desk and .outcome == "answered"))' <<<"$record" >/dev/null ||
   fail "the call a bot transferred warm was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.completed", "support (warm)"]]'
 # Audio across the pair, from the engine's own per-leg counters: plain RTP on both sides, so all four ways.
 bot_warm_legs="$(engine_legs_since "$engine_lines_before")"
 for counter in "$(engine_leg_field "$bot_warm_legs" 6244 packets_in)" \
@@ -6176,6 +6206,7 @@ jq -e '.final_code == 200 and .outcome.outcome == "hung_up" and .outcome.node ==
     and .consult == {answered: true, accepted: false}))
   and (.trace | any(.step == "left" and .node == "talk" and .port == "completed"))' <<<"$record" >/dev/null ||
   fail "the call whose warm transfer was declined was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.declined", "support (warm)"]]'
 
 # ── 3. Nobody answers. The consult rings out (siphon-sip CANCELs it), the bot is told `no_answer`, and the
 # caller is given back to it and the call goes on.
@@ -6204,6 +6235,7 @@ jq -e '.outcome.node == "done"
   and (.trace | any(.step == "transfer" and .mode == "warm" and .verdict == "no_answer"
     and .consult == {answered: false, accepted: false}))' <<<"$record" >/dev/null ||
   fail "the call whose warm transfer nobody answered was kept as $record"
+bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (warm)"]]'
 # The hold prompt is unset again, so nothing after this step holds the prompt and cannot delete it.
 warm_settings "" | jq -e '.hold_prompt == null' >/dev/null || fail "the hold prompt could not be unset"
 

@@ -752,6 +752,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 79,
         sql: include_str!("../migrations/0082_transfer_hold_prompt.sql"),
     },
+    // Contracting: `audit_log.actor_kind` admits `voice_bot`, for the audit row of a voice bot's transfer.
+    // An older release reads the kind into a closed enum that turns one it does not know into
+    // `Error::Corrupt`, so one such row fails its whole audit page: the reason 0044 declined to widen it.
+    Migration {
+        version: 83,
+        name: "voice bot audit",
+        compatible_from: 83,
+        sql: include_str!("../migrations/0083_voice_bot_audit.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

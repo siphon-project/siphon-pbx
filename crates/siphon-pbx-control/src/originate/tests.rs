@@ -307,6 +307,15 @@ struct FakeHistory {
 }
 
 impl CallHistory for FakeHistory {
+    fn record_transfer<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        _transfer: &'a siphon_pbx_core::audit::VoiceBotTransfer<'a>,
+    ) -> crate::history::AuditFuture<'a> {
+        // A placed call's flow is not given a voice bot in these tests, so nothing here asks to transfer.
+        Box::pin(async { Ok(()) })
+    }
+
     fn record<'a>(&'a self, _call: &'a CallRecord) -> crate::history::RecordFuture<'a> {
         Box::pin(async {
             Err(siphon_pbx_core::Error::Invalid(

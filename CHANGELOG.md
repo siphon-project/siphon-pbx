@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Every transfer a voice bot asks for is in the organisation's audit log**, a refused one included, with the
+  bot as the actor: `actor_kind: voice_bot` and the bot's name (the organisation's own, or the operator's
+  deployment bot). One entry per attempt, `transfer.<verdict>` (`completed`, `refused`, `declined`, `busy`,
+  `no_answer`, `failed`), its subject naming the destination by name (never where it leads) or the number,
+  the mode, the call's SIP Call-ID and the reason. Writing it never holds up or fails the call.
+  - **Migration 0083 is CONTRACTING.** The release before it reads the new kind as a corrupt entry and fails
+    the whole audit page, so rolling back below 83 needs a dump restore, not an image swap.
+
 - **A voice bot can transfer the caller warm: it consults the destination before connecting them.** Asked
   for with `{"mode": "warm"}` on the same transfer route. The caller is taken off the bot and hears the
   organisation's hold prompt in a loop (a looping play, never siphon-sip's `hold` verb), while the same bot
@@ -24,7 +32,7 @@ All notable changes to siphon-pbx are documented here. The format follows
     expanding); unset, the caller waits in silence. A warm transfer to a ring of several extensions is refused
     at the write, since a consult asks one person.
   - The call's path records the consult (answered, accepted) and its leg. Briefs now say `kind` (`call` or
-    `consult`) and offer `warm` where a destination lists it. Audit rows for a bot's transfers come next.
+    `consult`) and offer `warm` where a destination lists it. Audit rows for a bot's transfers: see below.
 
 - **A voice bot can transfer the caller, cold or by REFER.** The bot asks over its own session route,
   `POST /voice/sessions/{token}/transfer {destination | number, mode, summary}`, with its own secret, and is

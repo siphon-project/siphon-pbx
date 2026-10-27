@@ -11,7 +11,7 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::{SessionOperator, ViaToken};
 use crate::sessions::SessionUser;
-use crate::{TenantId, time};
+use crate::{TenantId, VoiceBotId, time};
 
 /// Who made a change: a signed-in user of an organisation, or an operator.
 #[derive(Debug, Clone, Copy)]
@@ -20,12 +20,16 @@ pub enum Actor<'a> {
     Operator(&'a SessionOperator),
 }
 
-/// Which kind of account made a change.
+/// Which kind of account made a change, or a voice bot acting on a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorKind {
     User,
     Operator,
+    /// A voice bot, the organisation's own or the deployment's, asking for a call to be transferred. Not an
+    /// account: it changes no configuration, so it is never an [`Actor`] and has no say in what an account
+    /// may change. Written only by [`record_voice_bot_transfer`], and readable only from migration 83 on.
+    VoiceBot,
 }
 
 impl ActorKind {
@@ -33,7 +37,14 @@ impl ActorKind {
         match self {
             Self::User => "user",
             Self::Operator => "operator",
+            Self::VoiceBot => "voice_bot",
         }
+    }
+
+    fn parse(kind: &str) -> Option<Self> {
+        [Self::User, Self::Operator, Self::VoiceBot]
+            .into_iter()
+            .find(|known| known.as_str() == kind)
     }
 }
 
@@ -278,6 +289,117 @@ pub async fn record_token_action(
     Ok(())
 }
 
+/// A transfer a voice bot asked for on one of an organisation's calls, and what came of it: what the
+/// organisation's audit log records about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceBotTransfer<'a> {
+    /// The bot that asked: one of the organisation's own, or the deployment's. Its name is read when the
+    /// entry is written, so the entry keeps the name it had then.
+    pub bot: &'a VoiceBotId,
+    /// The call's SIP Call-ID, which its record in the call log carries too.
+    pub sip_call_id: &'a str,
+    /// The destination's name or the number the bot asked for. **Never where a named destination leads**:
+    /// that is the organisation's own setting, and the log says which of its destinations was used.
+    pub to: &'a str,
+    /// `cold`, `warm` or `refer`.
+    pub mode: &'a str,
+    /// What came of it: `refused` for one that was not allowed, otherwise the verdict the bot was told
+    /// (`completed`, `declined`, `busy`, `no_answer`, `failed`).
+    pub verdict: &'a str,
+    /// Why, when it did not complete.
+    pub reason: Option<&'a str>,
+}
+
+/// The longest a bot-supplied part of an entry is kept to: what it asked for, and a consult's reason, which
+/// the consulting bot wrote.
+const MOST_OF_WHAT_A_BOT_SAID: usize = 160;
+
+/// What a bot said, fit to be read in a log: control characters out, at most
+/// [`MOST_OF_WHAT_A_BOT_SAID`] characters.
+fn fit(said: &str) -> String {
+    let clean: String = said
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    if clean.chars().count() <= MOST_OF_WHAT_A_BOT_SAID {
+        clean
+    } else {
+        let mut cut: String = clean.chars().take(MOST_OF_WHAT_A_BOT_SAID).collect();
+        cut.push_str("...");
+        cut
+    }
+}
+
+impl VoiceBotTransfer<'_> {
+    /// The entry's action: `transfer.` and the verdict, so one entry says both that a transfer was asked
+    /// for and what came of it.
+    pub fn action(&self) -> String {
+        format!("transfer.{}", self.verdict)
+    }
+
+    /// The entry's subject: where to, how, on which call, and why when it did not complete.
+    pub fn subject(&self) -> String {
+        let mut subject = format!(
+            "{} ({}) on call {}",
+            fit(self.to),
+            self.mode,
+            fit(self.sip_call_id)
+        );
+        if let Some(reason) = self.reason.filter(|reason| !reason.trim().is_empty()) {
+            subject.push_str(": ");
+            subject.push_str(&fit(reason));
+        }
+        subject
+    }
+}
+
+/// Record a voice bot's transfer in `tenant`'s audit log, the bot as the actor.
+///
+/// **One entry per attempt, written once its verdict is known**, a refused one included, rather than one
+/// when it is asked for and another when it settles: an attempt is a single thing the organisation asks
+/// about ("where did the bot send that caller, and did it work?"), and a pair could be left half-written by
+/// a call that ended between the two.
+///
+/// Not in a transaction with anything: a transfer changes no row. The bot's name is read in the same
+/// statement, from the organisation's own bots or the deployment's (whose id is unique among them), so a
+/// bot of another organisation cannot lend its name; a bot deleted since is named as one.
+pub async fn record_voice_bot_transfer(
+    database: &Database,
+    tenant: &TenantId,
+    transfer: &VoiceBotTransfer<'_>,
+) -> Result<()> {
+    let connection = database.get().await?;
+    let (action, subject) = (transfer.action(), transfer.subject());
+    connection
+        .execute(
+            "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+             SELECT $1::text::uuid, $2, $3::text::uuid,
+                    coalesce(
+                        (SELECT name FROM voice_bots
+                         WHERE tenant_id = $1::text::uuid AND id = $3::text::uuid),
+                        (SELECT name FROM deployment_voice_bot WHERE id = $3::text::uuid),
+                        'a voice bot'
+                    ),
+                    $4, $5",
+            &[
+                &tenant.as_str(),
+                &ActorKind::VoiceBot.as_str(),
+                &transfer.bot.as_str(),
+                &action,
+                &subject,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
 /// The changes a scope may see, newest first; with `before`, only those written before that entry.
 pub async fn list(
     database: &Database,
@@ -305,15 +427,12 @@ pub async fn list(
         .await?;
     rows.iter()
         .map(|row| {
-            let actor_kind = match row.get::<_, &str>(4) {
-                "user" => ActorKind::User,
-                "operator" => ActorKind::Operator,
-                other => {
-                    return Err(Error::Corrupt {
-                        what: "audit entry",
-                        reason: format!("{other} is not a kind of account"),
-                    });
-                }
+            let kind = row.get::<_, &str>(4);
+            let Some(actor_kind) = ActorKind::parse(kind) else {
+                return Err(Error::Corrupt {
+                    what: "audit entry",
+                    reason: format!("{kind} is not a kind of actor"),
+                });
             };
             Ok(Entry {
                 id: row.get(0),

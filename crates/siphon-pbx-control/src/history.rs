@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use siphon_pbx_core::TenantId;
+use siphon_pbx_core::audit;
 use siphon_pbx_core::call_recordings as calls_recordings;
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture;
@@ -33,8 +34,20 @@ pub type ClaimFuture<'a> =
 pub type AppendFuture<'a> =
     Pin<Box<dyn Future<Output = Result<bool, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// An audit entry's write, once it is done.
+pub type AuditFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), siphon_pbx_core::Error>> + Send + 'a>>;
+
 /// Keeps what is known about calls.
 pub trait CallHistory: Send + Sync + 'static {
+    /// Write a voice bot's transfer, whatever came of it, into the audit log of the call's organisation
+    /// `tenant`. See `siphon_pbx_core::audit::record_voice_bot_transfer`.
+    fn record_transfer<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        transfer: &'a audit::VoiceBotTransfer<'a>,
+    ) -> AuditFuture<'a>;
+
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a>;
 
     /// Write a finished call this PBX placed because an API token asked it to, under the id the request
@@ -90,6 +103,18 @@ impl DatabaseHistory {
 }
 
 impl CallHistory for DatabaseHistory {
+    fn record_transfer<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        transfer: &'a audit::VoiceBotTransfer<'a>,
+    ) -> AuditFuture<'a> {
+        Box::pin(audit::record_voice_bot_transfer(
+            &self.database,
+            tenant,
+            transfer,
+        ))
+    }
+
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a> {
         Box::pin(calls::record(&self.database, &self.node, call))
     }

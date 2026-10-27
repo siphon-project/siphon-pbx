@@ -1722,14 +1722,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, and its transfer hold prompt. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, and a voice bot as an audit log's actor. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
         ]
     );
     drop(connection);
@@ -3785,14 +3785,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
             ]
         );
     }
@@ -30340,5 +30340,214 @@ async fn a_wildcard_that_no_longer_opens_can_still_be_removed_and_the_address_ru
     )
     .await
     .expect("the rules are written once the wildcard is gone");
+    test.finish().await.expect("cleanup");
+}
+
+// ── a voice bot's transfers in the audit log ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_voice_bots_transfer_is_in_its_organisations_audit_log_under_the_bots_name_and_nowhere_else()
+ {
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let networks = voice_bots::PrivateNetworks::none();
+    let ours = voice_bots::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        true,
+        &networks,
+        &endpoint_bot("Front desk", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("our bot");
+    let theirs = voice_bots::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        Some(&key),
+        true,
+        &networks,
+        &endpoint_bot("Their desk", "wss://bot.example.com/theirs", None),
+    )
+    .await
+    .expect("their bot");
+    let deployments = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &networks,
+        &deployment_bot(
+            "ws://127.0.0.1:9001/stream",
+            Some("the-operators-bot-secret"),
+        ),
+    )
+    .await
+    .expect("the operator's bot");
+    let before_theirs = audit::list(database, audit::AuditScope::Tenant(&other), None, 100)
+        .await
+        .expect("their log")
+        .len();
+
+    let transfer = |bot, to, mode, verdict, reason| audit::VoiceBotTransfer {
+        bot,
+        sip_call_id: "call-1@example.invalid",
+        to,
+        mode,
+        verdict,
+        reason,
+    };
+    let completed = transfer(&ours.id, "support", "cold", "completed", None);
+    audit::record_voice_bot_transfer(database, &tenant, &completed)
+        .await
+        .expect("completed");
+    let refused = transfer(
+        &deployments.id,
+        "+15550142",
+        "cold",
+        "refused",
+        Some("this organisation does not let its bot transfer a caller to a number it names"),
+    );
+    audit::record_voice_bot_transfer(database, &tenant, &refused)
+        .await
+        .expect("refused");
+    // Another organisation's bot, named on our call: it lends us nothing, not even its name.
+    let declined = transfer(
+        &theirs.id,
+        "manager",
+        "warm",
+        "declined",
+        Some("the destination will not take the call:\nin a\u{7} meeting"),
+    );
+    audit::record_voice_bot_transfer(database, &tenant, &declined)
+        .await
+        .expect("declined");
+
+    let ours_log = audit::list(database, audit::AuditScope::Tenant(&tenant), None, 3)
+        .await
+        .expect("our log");
+    let seen: Vec<(audit::ActorKind, &str, &str, &str)> = ours_log
+        .iter()
+        .map(|entry| {
+            (
+                entry.actor_kind,
+                entry.actor.as_str(),
+                entry.action.as_str(),
+                entry.subject.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                audit::ActorKind::VoiceBot,
+                "a voice bot",
+                "transfer.declined",
+                "manager (warm) on call call-1@example.invalid: the destination will not take the \
+                 call: in a  meeting",
+            ),
+            (
+                audit::ActorKind::VoiceBot,
+                "Receptionist",
+                "transfer.refused",
+                "+15550142 (cold) on call call-1@example.invalid: this organisation does not let its \
+                 bot transfer a caller to a number it names",
+            ),
+            (
+                audit::ActorKind::VoiceBot,
+                "Front desk",
+                "transfer.completed",
+                "support (cold) on call call-1@example.invalid",
+            ),
+        ]
+    );
+    assert!(
+        ours_log
+            .iter()
+            .all(|entry| entry.organisation_id.as_ref() == Some(&tenant) && entry.token.is_none())
+    );
+    // Serialised as the API emits it, the kind reads as a word of its own.
+    assert_eq!(
+        serde_json::to_value(&ours_log[2]).expect("json")["actor_kind"],
+        "voice_bot"
+    );
+    // The bot's id is the actor's: the row names the bot that asked, whatever its name is now.
+    let connection = database.get().await.expect("connection");
+    let actor: String = connection
+        .query_one(
+            "SELECT actor_id::text FROM audit_log WHERE action = 'transfer.completed'",
+            &[],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert_eq!(actor, ours.id.as_str());
+
+    // The other organisation's log is as it was, and still readable: the control that its log is the one
+    // being read, and that nothing of ours was filed under it.
+    let theirs_log = audit::list(database, audit::AuditScope::Tenant(&other), None, 100)
+        .await
+        .expect("their log");
+    assert_eq!(theirs_log.len(), before_theirs);
+    assert!(
+        before_theirs > 0,
+        "the other organisation has entries of its own"
+    );
+    assert!(
+        theirs_log
+            .iter()
+            .all(|entry| entry.actor_kind != audit::ActorKind::VoiceBot)
+    );
+    // The operator's view has all three, under our organisation.
+    let everything = audit::list(database, audit::AuditScope::Everything, None, 3)
+        .await
+        .expect("everything");
+    assert!(everything.iter().all(|entry| {
+        entry.actor_kind == audit::ActorKind::VoiceBot
+            && entry.organisation.as_deref() == Some("Example Office")
+    }));
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_audit_entry_by_a_voice_bot_is_refused_until_migration_83_widens_the_kinds() {
+    // The release before 83 has no `voice_bot` kind, and its CHECK refuses one: that is what makes 83
+    // contracting rather than a matter of reading one more word.
+    let test = TestDatabase::migrated_to(82).await.expect("test database");
+    let connection = test.database.get().await.expect("connection");
+    let refused = connection
+        .execute(
+            "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+             VALUES (NULL, 'voice_bot', gen_random_uuid(), 'a voice bot', 'transfer.completed', 'x')",
+            &[],
+        )
+        .await;
+    assert!(refused.is_err(), "82 took a voice bot's entry");
+    drop(connection);
+    test.finish().await.expect("cleanup");
+
+    // The control: the same row on the current schema.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+             VALUES (NULL, 'voice_bot', gen_random_uuid(), 'a voice bot', 'transfer.completed', 'x')",
+            &[],
+        )
+        .await
+        .expect("83 takes it");
+    drop(connection);
     test.finish().await.expect("cleanup");
 }

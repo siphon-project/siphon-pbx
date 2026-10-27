@@ -1337,10 +1337,22 @@ only while the call is at the voice block the session was opened for.
   the validator refuses a cable from it (`transferred_port_connected`) and an option named `transferred`,
   because a caller who was put through is no longer the flow's. The outcome is `transferred {to, mode}`.
 - **Recorded on the call**, every attempt including refused ones, as a `transfer {to, mode, verdict,
-  reason?, consult?}` line of its path, plus the legs a cold or warm transfer placed. **Not in the audit log
-  yet**; audit rows for a bot's transfers are the next change, and they need care: the log's actor is a user
-  or an operator (migration 0009's `CHECK`), and an older release reads any other kind as a corrupt entry and
-  fails the whole audit page on it.
+  reason?, consult?}` line of its path, plus the legs a cold or warm transfer placed.
+- **And in the organisation's audit log**, one entry per attempt with the bot as the actor: `actor_kind:
+  voice_bot`, the bot's id, and its name as it was then (the organisation's own bot, or the operator's
+  deployment bot; a bot of another organisation lends nothing, not even its name). The action is
+  `transfer.<verdict>` (`completed`, `refused`, `declined`, `busy`, `no_answer`, `failed`), so one entry says
+  both that it was asked for and what came of it, and a call that ends between "asked" and "settled" cannot
+  leave half a pair. The subject is `<to> (<mode>) on call <SIP Call-ID>[: <reason>]`, where `to` is the
+  destination's **name** or the number the bot asked for, never where a named destination leads.
+  - Written in the one place a bot's transfer request is answered (`answer_a_transfer` in the call's actor):
+    a refusal before anything was placed, and every settlement after, a caller hanging up mid-transfer
+    included. On a task of its own, so a slow or refusing audit log never holds the call up or changes it;
+    a failed write is an `error!` and the call goes on.
+  - **Migration 0083 is contracting.** It widens 0009's `actor_kind` `CHECK`, and the release before it reads
+    an unknown kind as `Error::Corrupt`, failing the whole audit page on one such entry (the reason 0044 and
+    0062 declined to add a kind). Rolling back below 83 is a dump restore. A bot is an `ActorKind`, never an
+    `audit::Actor`: it changes no configuration, so it has no say in what an account may change.
 - **A call placed through the API** (`destination.voice_bot`) is driven without a flow, and its bot's
   transfer is refused (`not_yet_supported_on_placed_calls`) rather than left unanswered.
 
