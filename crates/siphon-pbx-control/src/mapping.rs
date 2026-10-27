@@ -44,16 +44,33 @@ pub enum Action {
     Stop,
     /// Ring these extensions as B-legs of the unanswered caller for at most `timeout_ms`. The actor
     /// resolves each extension to its address-of-record before dialling.
+    ///
+    /// `beside_the_bot` is a voice bot's cold transfer: the bot stays on the caller while the phones ring,
+    /// so the answer is bridged on without a ringback and without the audio being taken back first. Every
+    /// other ring is placed with the engine holding the caller, which a bot block before it has already
+    /// asked for.
     Ring {
         targets: Vec<ExtensionId>,
         timeout_ms: u64,
+        beside_the_bot: bool,
     },
     /// Place the call out through these trunks, in order, ringing for at most `timeout_ms`.
+    /// `beside_the_bot` as for [`Action::Ring`].
     DialOut {
         trunks: Vec<TrunkId>,
         number: String,
         caller_id: CallerId,
         timeout_ms: u64,
+        beside_the_bot: bool,
+    },
+    /// Send a REFER on the caller's own leg, asking its side to call `to` itself.
+    Refer {
+        to: String,
+    },
+    /// Answer the voice bot's transfer request. Touches no leg: the bot is holding a request open for it.
+    AnswerTransfer {
+        verdict: siphon_pbx_flow::executor::TransferVerdict,
+        reason: Option<String>,
     },
     /// Forward the still-unanswered caller to `target`, carrying the headers that say the call was
     /// diverted, by whom and why. The actor builds those headers: they name the parties as URIs in the
@@ -246,6 +263,32 @@ pub fn translate(command: &Command) -> Action {
         } => Action::Ring {
             targets: targets.clone(),
             timeout_ms: *timeout_ms,
+            beside_the_bot: false,
+        },
+        Command::RingBesideTheBot {
+            targets,
+            timeout_ms,
+        } => Action::Ring {
+            targets: targets.clone(),
+            timeout_ms: *timeout_ms,
+            beside_the_bot: true,
+        },
+        Command::DialOutBesideTheBot {
+            trunks,
+            number,
+            caller_id,
+            timeout_ms,
+        } => Action::DialOut {
+            trunks: trunks.clone(),
+            number: number.clone(),
+            caller_id: caller_id.clone(),
+            timeout_ms: *timeout_ms,
+            beside_the_bot: true,
+        },
+        Command::Refer { to } => Action::Refer { to: to.clone() },
+        Command::AnswerTransfer { verdict, reason } => Action::AnswerTransfer {
+            verdict: *verdict,
+            reason: reason.clone(),
         },
         Command::StartCallRecording { max_secs } => Action::StartCallRecording {
             max_secs: *max_secs,
@@ -282,6 +325,7 @@ pub fn translate(command: &Command) -> Action {
             number: number.clone(),
             caller_id: caller_id.clone(),
             timeout_ms: *timeout_ms,
+            beside_the_bot: false,
         },
         Command::Divert {
             original_number,
@@ -414,6 +458,79 @@ mod tests {
             Action::Ring {
                 targets: vec![ExtensionId::from("201"), ExtensionId::from("202")],
                 timeout_ms: 20_000,
+                beside_the_bot: false,
+            }
+        );
+    }
+
+    /// A bot's cold transfer rings and dials out **beside the bot**, and only it does: an ordinary ring or
+    /// call out is placed with the engine holding the caller. The flag is what tells the actor to bridge the
+    /// answer on without taking the audio back first, so a transfer that lost it would ring with the caller
+    /// in silence and an ordinary ring that gained it would skip a hand-back.
+    #[test]
+    fn a_bots_transfer_rings_and_dials_out_beside_the_bot_and_nothing_else_does() {
+        let targets = vec![ExtensionId::from("201")];
+        assert!(matches!(
+            translate(&Command::RingBesideTheBot {
+                targets: targets.clone(),
+                timeout_ms: 30_000,
+            }),
+            Action::Ring { beside_the_bot: true, ref targets, timeout_ms: 30_000 }
+                if targets == &[ExtensionId::from("201")]
+        ));
+        assert!(matches!(
+            translate(&Command::Ring {
+                targets,
+                timeout_ms: 30_000,
+            }),
+            Action::Ring {
+                beside_the_bot: false,
+                ..
+            }
+        ));
+        let out = |beside: bool| {
+            let (trunks, number, caller_id, timeout_ms) = (
+                vec![TrunkId::from("main")],
+                "+15550199".to_owned(),
+                CallerId::Trunk,
+                30_000,
+            );
+            translate(&if beside {
+                Command::DialOutBesideTheBot {
+                    trunks,
+                    number,
+                    caller_id,
+                    timeout_ms,
+                }
+            } else {
+                Command::DialOut {
+                    trunks,
+                    number,
+                    caller_id,
+                    timeout_ms,
+                }
+            })
+        };
+        assert!(matches!(
+            out(true),
+            Action::DialOut {
+                beside_the_bot: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            out(false),
+            Action::DialOut {
+                beside_the_bot: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            translate(&Command::Refer {
+                to: "sip:+15550199@office.test".to_owned()
+            }),
+            Action::Refer {
+                to: "sip:+15550199@office.test".to_owned()
             }
         );
     }

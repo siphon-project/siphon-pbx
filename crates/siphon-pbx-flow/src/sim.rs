@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
 use crate::executor::{
-    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, TraceEntry,
+    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TRANSFER_RING_MS, TimerId,
+    TraceEntry, TransferLeg, TransferVerdict,
 };
 use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
 use crate::model::{Flow, PickUpFrom};
@@ -152,6 +153,11 @@ pub struct Scenario {
     /// [`crate::executor::Command::StartVoiceBot`] names it.
     #[serde(default)]
     pub bot: Option<BotAnswer>,
+    /// What the caller's own side does with a REFER a voice bot's transfer sends it. Nothing said means it
+    /// refuses at once, which is what most of them do: carrying out a REFER is something a far side
+    /// offers, not something every one does.
+    #[serde(default)]
+    pub refer: Option<ReferAnswer>,
     #[serde(default = "default_max_call_ms")]
     pub max_call_ms: u64,
 }
@@ -383,6 +389,29 @@ pub enum BotAnswer {
     },
     /// Takes the call and never reports, so the block's own deadline decides.
     Silent,
+    /// Asks for the caller to be transferred after this long, to `leg` (already authorised: what the
+    /// backend's check let through), naming the destination `to` for the record. If the transfer does not
+    /// happen, the bot carries on as `then` says, from the moment its verdict arrives; with nothing said it
+    /// says nothing more and the block's deadline decides.
+    Transfers {
+        after_ms: u64,
+        to: String,
+        leg: TransferLeg,
+        #[serde(default)]
+        then: Option<Box<BotAnswer>>,
+    },
+}
+
+/// What the caller's own side does with a REFER.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "does", rename_all = "snake_case")]
+pub enum ReferAnswer {
+    /// Carries the transfer out, and says so this long after the REFER.
+    Completes { after_ms: u64 },
+    /// Refuses the REFER outright.
+    Refuses,
+    /// Never says anything, so the transfer's own deadline decides.
+    Never,
 }
 
 struct World<'scenario> {
@@ -394,6 +423,10 @@ struct World<'scenario> {
     dial_out: u64,
     divert: u64,
     bot: u64,
+    /// The deadline of the voice block now running, for a bot that carries on after a transfer.
+    bot_timeout_ms: u64,
+    /// What the bot does if the transfer it asked for does not happen.
+    bot_after_transfer: Option<BotAnswer>,
     offer: u64,
     recording: u64,
     recording_started: Option<Timestamp>,
@@ -426,6 +459,101 @@ impl<'scenario> World<'scenario> {
     fn schedule(&mut self, at: Timestamp, pending: Pending) {
         self.sequence += 1;
         self.pending.insert((at, self.sequence), pending);
+    }
+
+    /// What the bot does from `now`, given a block deadline of `timeout_ms`: schedule its report, or
+    /// nothing at all for a bot that stays silent.
+    fn bot_does(
+        &mut self,
+        now: Timestamp,
+        answer: Option<&BotAnswer>,
+        timeout_ms: u64,
+    ) -> Result<(), SimulationError> {
+        let generation = self.bot;
+        let (after_ms, event) = match answer {
+            None => (
+                0,
+                Event::VoiceUnavailable {
+                    reason: "the voice bot could not be reached".to_owned(),
+                },
+            ),
+            Some(BotAnswer::Unavailable { reason }) => (
+                0,
+                Event::VoiceUnavailable {
+                    reason: if reason.is_empty() {
+                        "the voice bot could not be reached".to_owned()
+                    } else {
+                        reason.clone()
+                    },
+                },
+            ),
+            // A report later than the block's deadline never lands: the executor's own timer has
+            // already taken the unavailable port, and its CancelTimer bumped nothing here, so the
+            // generation check is what drops it.
+            Some(BotAnswer::Reports { after_ms, option }) if *after_ms <= timeout_ms => (
+                *after_ms,
+                Event::VoiceChose {
+                    option: option.clone(),
+                },
+            ),
+            Some(BotAnswer::Finishes { after_ms }) if *after_ms <= timeout_ms => {
+                (*after_ms, Event::VoiceFinished)
+            }
+            Some(BotAnswer::Transfers {
+                after_ms,
+                to,
+                leg,
+                then,
+            }) if *after_ms <= timeout_ms => {
+                self.bot_after_transfer = then.as_deref().cloned();
+                (
+                    *after_ms,
+                    Event::VoiceTransferRequested {
+                        to: to.clone(),
+                        leg: leg.clone(),
+                        timeout_ms: TRANSFER_RING_MS,
+                    },
+                )
+            }
+            // Silent, or a report that would land past the deadline: let the block's own timer
+            // decide, exactly as a ring that nobody answers does.
+            Some(
+                BotAnswer::Silent
+                | BotAnswer::Reports { .. }
+                | BotAnswer::Finishes { .. }
+                | BotAnswer::Transfers { .. },
+            ) => return Ok(()),
+        };
+        self.schedule(
+            offset(now, after_ms)?,
+            Pending::BotReported { generation, event },
+        );
+        Ok(())
+    }
+
+    /// What the carrier does with a call placed out, ringing for at most `timeout_ms`.
+    fn dial_out_settles(&mut self, now: Timestamp, timeout_ms: u64) -> Result<(), SimulationError> {
+        self.dial_out += 1;
+        let generation = self.dial_out;
+        let (after_ms, event) = match self.scenario.outside {
+            // Nothing said about the carrier: the far end simply never picks up, and the backend gives
+            // up at the timeout it was given.
+            None => (timeout_ms, Event::DialOutNoAnswer),
+            Some(OutsideAnswer::Answers { after_ms }) if after_ms <= timeout_ms => {
+                (after_ms, Event::DialOutAnswered)
+            }
+            Some(OutsideAnswer::Answers { .. }) | Some(OutsideAnswer::NoAnswer) => {
+                (timeout_ms, Event::DialOutNoAnswer)
+            }
+            Some(OutsideAnswer::Busy) => (0, Event::DialOutBusy),
+            Some(OutsideAnswer::Rejects { code }) => (0, Event::DialOutRejected { code }),
+            Some(OutsideAnswer::NoRoute) => (0, Event::DialOutNoRoute),
+        };
+        self.schedule(
+            offset(now, after_ms)?,
+            Pending::DialOutSettled { generation, event },
+        );
+        Ok(())
     }
 
     fn apply(
@@ -462,30 +590,7 @@ impl<'scenario> World<'scenario> {
                     targets,
                     timeout_ms,
                 } => self.ring_targets(now, targets, *timeout_ms)?,
-                Command::DialOut { timeout_ms, .. } => {
-                    self.dial_out += 1;
-                    let generation = self.dial_out;
-                    let (after_ms, event) = match self.scenario.outside {
-                        // Nothing said about the carrier: the far end simply never picks up, and the
-                        // backend gives up at the timeout it was given.
-                        None => (*timeout_ms, Event::DialOutNoAnswer),
-                        Some(OutsideAnswer::Answers { after_ms }) if after_ms <= *timeout_ms => {
-                            (after_ms, Event::DialOutAnswered)
-                        }
-                        Some(OutsideAnswer::Answers { .. }) | Some(OutsideAnswer::NoAnswer) => {
-                            (*timeout_ms, Event::DialOutNoAnswer)
-                        }
-                        Some(OutsideAnswer::Busy) => (0, Event::DialOutBusy),
-                        Some(OutsideAnswer::Rejects { code }) => {
-                            (0, Event::DialOutRejected { code })
-                        }
-                        Some(OutsideAnswer::NoRoute) => (0, Event::DialOutNoRoute),
-                    };
-                    self.schedule(
-                        offset(now, after_ms)?,
-                        Pending::DialOutSettled { generation, event },
-                    );
-                }
+                Command::DialOut { timeout_ms, .. } => self.dial_out_settles(now, *timeout_ms)?,
                 Command::Divert {
                     target, timeout_ms, ..
                 } => {
@@ -537,7 +642,7 @@ impl<'scenario> World<'scenario> {
                 }
                 Command::StartVoiceBot { timeout_ms, .. } => {
                     self.bot += 1;
-                    let generation = self.bot;
+                    self.bot_timeout_ms = *timeout_ms;
                     // Nothing said about a bot is a bot that cannot be reached: the block takes its
                     // unavailable port at once rather than waiting out its whole deadline, which is
                     // what the live adapter does when the socket will not open.
@@ -546,51 +651,45 @@ impl<'scenario> World<'scenario> {
                     // here: the executor resolves which bot before it asks for one, and a call it
                     // cannot resolve takes the unavailable port itself. So a scenario that wants that
                     // case leaves the bot out of the *directory*, not out of the scenario.
-                    let (after_ms, event) = match &self.scenario.bot {
-                        None => (
+                    let answer = self.scenario.bot.clone();
+                    self.bot_does(now, answer.as_ref(), *timeout_ms)?;
+                }
+                Command::RingBesideTheBot {
+                    targets,
+                    timeout_ms,
+                } => self.ring_targets(now, targets, *timeout_ms)?,
+                Command::DialOutBesideTheBot { timeout_ms, .. } => {
+                    self.dial_out_settles(now, *timeout_ms)?;
+                }
+                Command::Refer { .. } => {
+                    let (after_ms, event) = match self.scenario.refer {
+                        None | Some(ReferAnswer::Refuses) => (
                             0,
-                            Event::VoiceUnavailable {
-                                reason: "the voice bot could not be reached".to_owned(),
+                            Event::ReferFailed {
+                                verdict: TransferVerdict::Refused,
+                                reason: "the caller's side refused the transfer".to_owned(),
                             },
                         ),
-                        Some(BotAnswer::Unavailable { reason }) => (
-                            0,
-                            Event::VoiceUnavailable {
-                                reason: if reason.is_empty() {
-                                    "the voice bot could not be reached".to_owned()
-                                } else {
-                                    reason.clone()
-                                },
-                            },
-                        ),
-                        // A report later than the block's deadline never lands: the executor's own
-                        // timer has already taken the unavailable port, and its CancelTimer bumped
-                        // nothing here, so the generation check is what drops it.
-                        Some(BotAnswer::Reports { after_ms, option })
-                            if *after_ms <= *timeout_ms =>
-                        {
-                            (
-                                *after_ms,
-                                Event::VoiceChose {
-                                    option: option.clone(),
-                                },
-                            )
+                        Some(ReferAnswer::Completes { after_ms }) => {
+                            (after_ms, Event::ReferCompleted)
                         }
-                        Some(BotAnswer::Finishes { after_ms }) if *after_ms <= *timeout_ms => {
-                            (*after_ms, Event::VoiceFinished)
-                        }
-                        // Silent, or a report that would land past the deadline: let the block's own
-                        // timer decide, exactly as a ring that nobody answers does.
-                        Some(
-                            BotAnswer::Silent
-                            | BotAnswer::Reports { .. }
-                            | BotAnswer::Finishes { .. },
-                        ) => continue,
+                        Some(ReferAnswer::Never) => continue,
                     };
+                    let generation = self.bot;
                     self.schedule(
                         offset(now, after_ms)?,
                         Pending::BotReported { generation, event },
                     );
+                }
+                // A transfer that did not happen leaves the caller with the bot, which carries on as the
+                // scenario says it does after one.
+                Command::AnswerTransfer { verdict, .. } => {
+                    if *verdict != TransferVerdict::Completed
+                        && let Some(then) = self.bot_after_transfer.take()
+                    {
+                        let timeout_ms = self.bot_timeout_ms;
+                        self.bot_does(now, Some(&then), timeout_ms)?;
+                    }
                 }
                 // The bot is told to stop; nothing in the simulated world waits on it, and a report
                 // already scheduled is dropped by the generation bump.
@@ -1117,6 +1216,8 @@ pub fn simulate(
         dial_out: 0,
         divert: 0,
         bot: 0,
+        bot_timeout_ms: 0,
+        bot_after_transfer: None,
         offer: 0,
         recording: 0,
         recording_started: None,

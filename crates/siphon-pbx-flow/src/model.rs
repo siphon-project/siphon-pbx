@@ -41,6 +41,8 @@ pub mod port {
     pub const NO_ROUTE: &str = "no_route";
     pub const FAILED: &str = "failed";
     pub const NOTHING_RINGING: &str = "nothing_ringing";
+    /// A voice block's bot transferred the caller. Leads nowhere: the call is no longer the flow's.
+    pub const TRANSFERRED: &str = "transferred";
 }
 
 /// A call flow: one entry block and everything reachable from it.
@@ -350,12 +352,17 @@ impl Block {
     /// go and nothing left for the flow to decide — so an unconnected one tells the caller what the
     /// far end said. Requiring them to be wired is what makes an author send all four to a single
     /// refusal, which turns a carrier's "unknown number" into whatever that refusal says.
+    ///
+    /// A voice block's `transferred` is the other kind: it is never connected, because a caller its bot
+    /// transferred is with somebody else and no longer the flow's. Drawn so the path and the simulator
+    /// can show the call leaving that way, and refused a cable by the validator.
     pub fn optional_ports(&self) -> Vec<PortId> {
         match self {
             Self::DialOut(_) => [port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE]
                 .iter()
                 .map(|&name| PortId::from(name))
                 .collect(),
+            Self::VoiceBot(_) | Self::VoiceMenu(_) => vec![PortId::from(port::TRANSFERRED)],
             _ => Vec::new(),
         }
     }
@@ -394,7 +401,7 @@ impl Block {
                 .map(|option| option.port.clone())
                 .chain([PortId::from(port::NO_INPUT), PortId::from(port::INVALID)])
                 .collect(),
-            Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE]),
+            Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED]),
             // The declared options and nothing else. What makes this a menu rather than a bot is
             // that a call can only leave it by a port drawn here: the executor matches what the bot
             // reports against this list and sends anything else out of `no_match`, so an option the
@@ -406,6 +413,7 @@ impl Block {
                 .chain([
                     PortId::from(port::NO_MATCH),
                     PortId::from(port::UNAVAILABLE),
+                    PortId::from(port::TRANSFERRED),
                 ])
                 .collect(),
             Self::RingExtension(_) | Self::RingGroup(_) | Self::Divert(_) => {

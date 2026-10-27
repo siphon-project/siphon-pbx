@@ -904,6 +904,13 @@ async fn serve(
                     "the prompt store could not be swept"
                 ),
             }
+            // One set of caps per organisation on the calls this PBX places itself: the API's originated
+            // calls and a voice bot's transfer to a number both count against it.
+            let call_limits = siphon_pbx_core::originate::Limits::new(
+                config.originate_concurrent_calls,
+                config.originate_calls_per_minute,
+                siphon_pbx_core::originate::RATE_WINDOW,
+            );
             let services = Services {
                 recordings: Arc::new(siphon_pbx_control::recordings::DatabaseRecordings::new(
                     database.clone(),
@@ -973,6 +980,7 @@ async fn serve(
                 // The same reasoning, one feature along: which of the organisation's calls are ringing
                 // is not any one call's own state, and a pickup is one call reaching another.
                 ringing: Arc::new(siphon_pbx_control::ringing::RingingCalls::new()),
+                call_limits: Arc::clone(&call_limits),
             };
             let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
             let originator = siphon_pbx_control::originate::Originator::new(
@@ -981,11 +989,7 @@ async fn serve(
                     &slot,
                 ))),
                 Arc::new(siphon_pbx_control::originate::Reattachments::default()),
-                siphon_pbx_core::originate::Limits::new(
-                    config.originate_concurrent_calls,
-                    config.originate_calls_per_minute,
-                    siphon_pbx_core::originate::RATE_WINDOW,
-                ),
+                call_limits,
             );
             originate = Some(Arc::new(originator.clone()));
             Some(tokio::spawn(supervisor::supervise(

@@ -14,7 +14,8 @@ use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
 use siphon_pbx_core::calls::CallRecord;
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_sessions::{
-    BriefOption, SessionBrief, SessionOwner, SessionToken, VoiceReport, VoiceSessions,
+    BriefOption, SessionBrief, SessionOwner, SessionToken, TransferAnswer, VoiceReport,
+    VoiceSessions,
 };
 use siphon_pbx_flow::directory::{Directory as _, StaticDirectory};
 use siphon_pbx_flow::executor::{
@@ -159,6 +160,14 @@ pub enum CallInput {
     /// The bot reported what it made of the conversation. Untrusted: the executor checks it against the
     /// block's declared options before routing anything.
     VoiceReported { report: VoiceReport },
+    /// The caller's side carried out the REFER this call sent for a voice bot's transfer.
+    ReferCompleted,
+    /// The REFER this call sent for a voice bot's transfer did not transfer the caller, and this is what
+    /// to tell the bot.
+    ReferSettled {
+        verdict: siphon_pbx_flow::executor::TransferVerdict,
+        reason: String,
+    },
     /// A phone pressed transfer: siphon-sip is holding its `REFER` un-answered and waiting to be told
     /// what to do with it.
     ///
@@ -319,6 +328,9 @@ pub struct Services {
     /// across every call's actor for the same reason the queues are: "what else is ringing" is not a
     /// question one call's own state can answer. See [`crate::ringing`].
     pub ringing: Arc<crate::ringing::RingingCalls>,
+    /// The per-organisation caps on calls this PBX places itself, which a voice bot's transfer to a number
+    /// counts against as a call placed through the API does: the same limits, shared with the originator.
+    pub call_limits: Arc<siphon_pbx_core::originate::Limits>,
 }
 
 /// How a call ended.
@@ -362,6 +374,8 @@ pub enum FlowEnding {
     NoMessageLeft,
     Rejected,
     DialledOut,
+    /// A voice bot transferred the caller.
+    Transferred,
 }
 
 impl FlowEnding {
@@ -377,6 +391,7 @@ impl FlowEnding {
             Outcome::DialledOut { .. } => Self::DialledOut,
             // The far end refused it and the flow passed that on: a refusal either way.
             Outcome::Relayed { .. } => Self::Rejected,
+            Outcome::Transferred { .. } => Self::Transferred,
         }
     }
 }
@@ -395,6 +410,23 @@ pub struct CallSummary {
 struct ActiveVoice {
     token: SessionToken,
     forwarding: tokio::task::JoinHandle<()>,
+    /// The voice block's own subset of the organisation's transfer destinations, `None` for every one of
+    /// them: a transfer the bot asks for is checked against this, not against what it was told.
+    destinations: Option<Vec<TransferDestinationName>>,
+    /// The transfer the bot asked for and is waiting on, while it is under way.
+    transfer: Option<PendingTransfer>,
+}
+
+/// A bot's transfer while it is under way: the request waiting for its verdict, and what the record says
+/// about it.
+struct PendingTransfer {
+    reply: siphon_pbx_core::voice_sessions::TransferReply,
+    /// The destination's name or the number.
+    to: String,
+    mode: &'static str,
+    /// The call's place under its organisation's cap on calls out, for a transfer to a number. Held for the
+    /// rest of the call once the transfer is put through, and given back when it is not.
+    permit: Option<siphon_pbx_core::originate::Permit>,
 }
 
 /// Carry a bot's reports into the call's own mailbox, so everything that happens to a call arrives in
@@ -741,6 +773,7 @@ pub async fn run(
         source_address: handover.call.source_address,
         final_code: None,
         unsupported: Vec::new(),
+        transfer_permit: None,
     };
     calling
         .carry_out(
@@ -830,6 +863,15 @@ pub async fn run(
                              audio to it"
                         );
                         continue;
+                    }
+                    // A voice bot asks for the caller to be transferred. Checked here, against the
+                    // organisation's own settings, before the flow hears of it: what the flow is given is
+                    // only a transfer that was allowed, already resolved to where it goes.
+                    Some(CallInput::VoiceReported { report: VoiceReport::Transfer(request) }) => {
+                        match calling.bot_asks_to_transfer(request, services, &tenant).await {
+                            Some(event) => event,
+                            None => continue,
+                        }
                     }
                     // A phone asked to transfer the call. Answered here and not handed to the flow: a
                     // connected call is past its flow, and the answer leaves the call untouched either
@@ -1202,6 +1244,9 @@ struct Calling<'a> {
     source_address: Option<std::net::IpAddr>,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
+    /// This call's place under its organisation's cap on calls placed out, held from a voice bot's transfer
+    /// to a number that was put through until the call is over.
+    transfer_permit: Option<siphon_pbx_core::originate::Permit>,
 }
 
 /// What this call is doing in a queue.
@@ -1695,6 +1740,23 @@ impl Calling<'_> {
             WhenAnswered::BridgeOntoTheCallersAnchor
         } else {
             WhenAnswered::ConnectTheWaitingCaller
+        }
+    }
+
+    /// How a ring or a call out joins its answer to the caller, for one placed beside a voice bot or not.
+    ///
+    /// **Beside the bot is a bridge with no ringback.** The caller is answered — the bot answered it — and
+    /// is still talking to the bot while the destination rings, so the answer is bridged on and siphon-sip
+    /// takes the bot off the caller's leg as the bridge forms (`bridge_media_plan` detaches a takeover
+    /// before it re-offers, 1.15.x). No ringback, because the caller has the bot in its ear and a cadence
+    /// played over it would drown it out. Every other ring keeps [`Self::when_answered`], which asks to
+    /// connect a caller the flow has not anchored and is refused on one a bot is holding: the loud failure a
+    /// forgotten hand-back deserves.
+    fn when_answered_for(&self, beside_the_bot: bool) -> WhenAnswered {
+        if beside_the_bot {
+            WhenAnswered::BridgeWithoutARingback
+        } else {
+            self.when_answered()
         }
     }
 
@@ -3450,6 +3512,7 @@ impl Calling<'_> {
             Action::Ring {
                 targets,
                 timeout_ms,
+                beside_the_bot,
             } => {
                 // On a call an S-CSCF handed over, an extension with an IMS line is rung through the
                 // S-CSCF and needs no SIP domain; only a phone registered here does. So the domain is
@@ -3518,7 +3581,7 @@ impl Calling<'_> {
                 let rung: Vec<RingTarget> = rung.into_iter().map(|(target, _)| target).collect();
                 self.ringing = targets.clone();
                 self.placing_a_dial(Dialling::Ring);
-                let when_answered = self.when_answered();
+                let when_answered = self.when_answered_for(beside_the_bot);
                 let presented = domain.as_deref().and_then(|domain| {
                     PresentedCaller::at(&self.caller_number, &self.caller_name, domain)
                 });
@@ -3597,6 +3660,7 @@ impl Calling<'_> {
                 number,
                 caller_id,
                 timeout_ms,
+                beside_the_bot,
             } => {
                 // An IMS line calling out leaves through the IMS, not through the block's trunks: the
                 // S-CSCF and its BGCF own the breakout, and the flow's part is the caller-ID policy the
@@ -3608,7 +3672,7 @@ impl Calling<'_> {
                 {
                     let leg = session.outbound_leg(&number, &caller_id);
                     self.placing_a_dial(Dialling::OutThroughTrunk);
-                    let when_answered = self.when_answered();
+                    let when_answered = self.when_answered_for(beside_the_bot);
                     return match self
                         .control
                         .dial(
@@ -3706,7 +3770,7 @@ impl Calling<'_> {
                     ));
                 }
                 self.placing_a_dial(Dialling::OutThroughTrunk);
-                let when_answered = self.when_answered();
+                let when_answered = self.when_answered_for(beside_the_bot);
                 match self
                     .control
                     .dial_out(legs, self.caller_origin, timeout_ms, when_answered)
@@ -3978,6 +4042,46 @@ impl Calling<'_> {
                     }
                 }
             },
+            Action::Refer { to } => match self.control.refer(to.clone()).await {
+                Ok(()) => {
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        to,
+                        "a REFER is on its way to the caller's side for the voice bot's transfer"
+                    );
+                    Step::Next
+                }
+                // Refused before it left: the caller's side was never asked, so this is the transfer
+                // failing rather than the call. The flow takes it as the verdict and the caller stays
+                // with the bot.
+                Err(error) => {
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        to,
+                        %error,
+                        "the REFER for the voice bot's transfer could not be sent"
+                    );
+                    let (verdict, reason) = match error {
+                        VerbError::Gone => (
+                            siphon_pbx_flow::executor::TransferVerdict::Failed,
+                            "the call was gone before the REFER could be sent".to_owned(),
+                        ),
+                        other => (
+                            siphon_pbx_flow::executor::TransferVerdict::Failed,
+                            format!("the REFER could not be sent: {other}"),
+                        ),
+                    };
+                    Step::Restart(executor.handle(
+                        services.clock.now(),
+                        Event::ReferFailed { verdict, reason },
+                        directory,
+                    ))
+                }
+            },
+            Action::AnswerTransfer { verdict, reason } => {
+                self.answer_the_bots_transfer(verdict, reason);
+                Step::Next
+            }
             Action::StartVoiceBot {
                 bot,
                 instructions,
@@ -4353,6 +4457,8 @@ impl Calling<'_> {
         self.voice = Some(ActiveVoice {
             token: token.clone(),
             forwarding,
+            destinations: destinations.clone(),
+            transfer: None,
         });
         let outcome = if repointing || attaching_to_the_engines_own_leg {
             // The caller's origin goes to both shapes, because both name a media profile with it: the
@@ -4636,6 +4742,246 @@ impl Calling<'_> {
         true
     }
 
+    /// A voice bot asks for the caller to be transferred: check it against the organisation's own settings,
+    /// resolve where it goes, and give the flow the transfer to place — or refuse it, answering the bot at
+    /// once and leaving the caller with it.
+    ///
+    /// `Some` is the event the flow is to be given: the transfer to place, or the refusal for its record.
+    /// `None` when there is nothing for the flow at all, which is only a request arriving after the block
+    /// it was asked from has gone.
+    async fn bot_asks_to_transfer(
+        &mut self,
+        request: siphon_pbx_core::voice_sessions::TransferRequest,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Option<Event> {
+        use siphon_pbx_core::transfer_destinations::TransferMode;
+        use siphon_pbx_flow::executor::{TRANSFER_RING_MS, TransferLeg};
+
+        let to = request.to.as_str().to_owned();
+        let mode = request.mode.as_str();
+        let refused = |code: &'static str, message: String| {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                to,
+                mode,
+                code,
+                message,
+                "a voice bot's transfer was refused; the caller stays with the bot"
+            );
+            request.reply.answer(TransferAnswer::Refused {
+                code,
+                message: message.clone(),
+            });
+            Some(Event::VoiceTransferRefused {
+                to: to.clone(),
+                mode: mode.to_owned(),
+                reason: message,
+            })
+        };
+        let Some(voice) = self.voice.as_ref() else {
+            // The block it was asked from has been left: nothing is waiting on a bot here any more.
+            request.reply.answer(TransferAnswer::Settled {
+                verdict: siphon_pbx_flow::executor::TransferVerdict::Failed,
+                reason: Some("the call has moved on from the bot".to_owned()),
+            });
+            return None;
+        };
+        if voice.transfer.is_some() {
+            return refused(
+                "transfer_under_way",
+                "a transfer is already under way on this call".to_owned(),
+            );
+        }
+        let subset = voice.destinations.clone();
+        let (listed, any_number) = match services.resolver.transfer_settings(tenant).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "the organisation's transfer destinations could not be read for a voice bot's transfer"
+                );
+                return refused(
+                    "not_available",
+                    "the organisation's transfer destinations could not be read".to_owned(),
+                );
+            }
+        };
+        let authorised = match crate::bot_transfer::authorise(
+            &request.to,
+            request.mode,
+            &listed,
+            subset.as_deref(),
+            any_number,
+        ) {
+            Ok(authorised) => authorised,
+            Err(refusal) => return refused(refusal.code, refusal.message),
+        };
+        let (leg, timeout_ms, permit) = match (authorised, request.mode) {
+            (crate::bot_transfer::Authorised::Extensions(targets), TransferMode::Cold) => {
+                (TransferLeg::Ring { targets }, TRANSFER_RING_MS, None)
+            }
+            (crate::bot_transfer::Authorised::Extensions(targets), _) => {
+                let Some(extension) = targets.first() else {
+                    return refused(
+                        "not_referable",
+                        "the destination names no extension".to_owned(),
+                    );
+                };
+                let domain = match services.resolver.sip_domain(tenant).await {
+                    Ok(Some(domain)) => domain,
+                    Ok(None) | Err(_) => {
+                        return refused(
+                            "no_sip_domain",
+                            "the organisation has no SIP domain for the caller's side to reach an \
+                             extension at"
+                                .to_owned(),
+                        );
+                    }
+                };
+                (
+                    TransferLeg::Refer {
+                        to: crate::bot_transfer::extension_uri(extension, &domain),
+                    },
+                    0,
+                    None,
+                )
+            }
+            (crate::bot_transfer::Authorised::Number(number), mode) => {
+                // Through the organisation's own outbound flow, as a phone dialling it would be: which
+                // trunk, what is shown and whether the number is called at all are the flow's to decide,
+                // and a flow that refuses it refuses the transfer.
+                let now = services.clock.now();
+                let flow = match services.resolver.outbound_flow(tenant, now).await {
+                    Ok(Some(flow)) => flow,
+                    Ok(None) => {
+                        return refused(
+                            "no_outbound_flow",
+                            "the organisation has no published outbound flow to place the call through"
+                                .to_owned(),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            %error,
+                            "the organisation's outbound flow could not be read for a voice bot's transfer"
+                        );
+                        return refused(
+                            "not_available",
+                            "the organisation's outbound flow could not be read".to_owned(),
+                        );
+                    }
+                };
+                let routed = crate::transfer_route::route_a_transfer_out(
+                    &flow.flow,
+                    flow.directory.as_ref(),
+                    &number,
+                    &self.caller_number,
+                    now,
+                );
+                let (trunks, number_out, caller_id, ring_secs) = match routed {
+                    crate::transfer_route::Routed::OutThroughTrunks {
+                        trunks,
+                        number,
+                        caller_id,
+                        ring_secs,
+                    } => (trunks, number, caller_id, ring_secs),
+                    crate::transfer_route::Routed::NotPlaced { why } => {
+                        return refused("outbound_flow_refuses", why.to_owned());
+                    }
+                };
+                if mode == TransferMode::Refer {
+                    // The caller's side places this call itself, so none of the organisation's trunks
+                    // carries it and nothing counts against its cap; the outbound flow still decides
+                    // whether the number may be called at all.
+                    (
+                        TransferLeg::Refer {
+                            to: crate::bot_transfer::tel_uri(&number),
+                        },
+                        0,
+                        None,
+                    )
+                } else {
+                    let permit = match services
+                        .call_limits
+                        .admit(tenant, std::time::Instant::now())
+                    {
+                        Ok(permit) => permit,
+                        Err(refusal) => return refused("call_limit", refusal.to_string()),
+                    };
+                    (
+                        TransferLeg::DialOut {
+                            trunks,
+                            number: number_out,
+                            caller_id,
+                        },
+                        u64::from(ring_secs) * 1000,
+                        Some(permit),
+                    )
+                }
+            }
+        };
+        let mode = leg.mode();
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            to,
+            mode,
+            "a voice bot's transfer is allowed; placing it while the caller stays with the bot"
+        );
+        if let Some(voice) = self.voice.as_mut() {
+            voice.transfer = Some(PendingTransfer {
+                reply: request.reply,
+                to: to.clone(),
+                mode,
+                permit,
+            });
+        }
+        Some(Event::VoiceTransferRequested {
+            to,
+            leg,
+            timeout_ms,
+        })
+    }
+
+    /// Answer the bot's transfer request with the verdict the flow reached, and keep the call's place under
+    /// its cap for the rest of the call when a transfer to a number was put through.
+    fn answer_the_bots_transfer(
+        &mut self,
+        verdict: siphon_pbx_flow::executor::TransferVerdict,
+        reason: Option<String>,
+    ) {
+        let Some(pending) = self.voice.as_mut().and_then(|voice| voice.transfer.take()) else {
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                verdict = verdict.as_str(),
+                "a transfer verdict was reached with no request from the bot waiting for it"
+            );
+            return;
+        };
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            to = pending.to,
+            mode = pending.mode,
+            verdict = verdict.as_str(),
+            reason,
+            "a voice bot's transfer was settled"
+        );
+        if verdict == siphon_pbx_flow::executor::TransferVerdict::Completed {
+            self.transfer_permit = pending.permit;
+        }
+        if !pending
+            .reply
+            .answer(TransferAnswer::Settled { verdict, reason })
+        {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the voice bot was no longer waiting for its transfer's verdict"
+            );
+        }
+    }
+
     /// What a failed control verb means for the batch: a call already gone stops it (the end arrives
     /// on its own); any other refusal ends the flow as an error at this step.
     ///
@@ -4878,7 +5224,23 @@ impl Calling<'_> {
                 VoiceReport::Chose { option } => Event::VoiceChose { option },
                 VoiceReport::Finished => Event::VoiceFinished,
                 VoiceReport::Failed { reason } => Event::VoiceUnavailable { reason },
+                // Taken off the call's own path before this, always: a transfer is checked against the
+                // organisation's settings before the flow hears of it, and reaching here would be an
+                // unchecked one. Answered and refused rather than given to the flow.
+                VoiceReport::Transfer(request) => {
+                    request.reply.answer(TransferAnswer::Refused {
+                        code: "not_served",
+                        message: "the transfer could not be checked".to_owned(),
+                    });
+                    Event::CommandFailed {
+                        reason: "an unchecked transfer request reached the flow".to_owned(),
+                    }
+                }
             },
+            Some(CallInput::ReferCompleted) => Event::ReferCompleted,
+            Some(CallInput::ReferSettled { verdict, reason }) => {
+                Event::ReferFailed { verdict, reason }
+            }
             // Nothing for the flow to decide: handled where it arrives, so it never reaches here.
             Some(CallInput::VoiceBotAttached { .. }) => Event::CommandFailed {
                 reason: "unexpected voice bridge notification".to_owned(),
@@ -5366,6 +5728,10 @@ fn command_name(command: &Command) -> &'static str {
         Command::StartTimer { .. } => "start_timer",
         Command::CancelTimer { .. } => "cancel_timer",
         Command::Hangup { .. } => "hangup",
+        Command::RingBesideTheBot { .. } => "ring_beside_the_bot",
+        Command::DialOutBesideTheBot { .. } => "dial_out_beside_the_bot",
+        Command::Refer { .. } => "refer",
+        Command::AnswerTransfer { .. } => "answer_transfer",
     }
 }
 
@@ -5390,6 +5756,10 @@ fn command_arguments(command: &Command) -> String {
         Command::Ring {
             targets,
             timeout_ms,
+        }
+        | Command::RingBesideTheBot {
+            targets,
+            timeout_ms,
         } => format!(
             "extensions=[{}] timeout_ms={timeout_ms}",
             targets
@@ -5398,7 +5768,14 @@ fn command_arguments(command: &Command) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        Command::Refer { to } => format!("to={to}"),
         Command::DialOut {
+            trunks,
+            number,
+            timeout_ms,
+            ..
+        }
+        | Command::DialOutBesideTheBot {
             trunks,
             number,
             timeout_ms,
@@ -5450,6 +5827,7 @@ fn command_arguments(command: &Command) -> String {
         Command::Hangup { cause } => format!("cause={cause:?}"),
         Command::StartTimer { timer, after_ms } => format!("timer={timer:?} after_ms={after_ms}"),
         Command::CancelTimer { timer } => format!("timer={timer:?}"),
+        Command::AnswerTransfer { verdict, .. } => format!("verdict={}", verdict.as_str()),
         // Nothing to say: these carry no arguments at all.
         Command::Answer
         | Command::StopPlayback
@@ -5803,6 +6181,8 @@ mod tests {
         /// carried because it is what tells a queue's own withdrawal apart from a caller who left the
         /// line, in siphon-sip's log and in its CDR.
         CancelDial(&'static str),
+        /// A REFER sent on the caller's own leg, naming this address.
+        Refer(String),
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -5882,6 +6262,17 @@ mod tests {
         /// What the bot does once the engine has its socket, delivered as this call's inputs. Nothing
         /// said means a bot that takes the call and never reports.
         after_bot: Vec<CallInput>,
+        /// The organisation's transfer destinations and whether any number is allowed, as a bot's transfer
+        /// reads them. `None` is a database that cannot be read.
+        transfer_settings: Option<(
+            Vec<siphon_pbx_core::transfer_destinations::TransferDestination>,
+            bool,
+        )>,
+        /// What the rail answers a REFER with, and the verdict events that follow one it sent.
+        refer: Option<VerbError>,
+        after_refer: Vec<CallInput>,
+        /// The organisation's cap on calls placed out; five at once unless a test says.
+        call_limit: Option<u32>,
         /// What happens on the call once a ring has answered and the two parties are talking,
         /// delivered in order between the answer and the caller's hang-up.
         ///
@@ -5986,6 +6377,8 @@ mod tests {
         attach_bot: Result<(), VerbError>,
         detach_bot: Result<(), VerbError>,
         after_bot: Mutex<Vec<CallInput>>,
+        refer: Result<(), VerbError>,
+        after_refer: Vec<CallInput>,
         attach_tee: Result<(), VerbError>,
         detach_tee: Result<(), VerbError>,
         after_tee: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
@@ -6062,6 +6455,8 @@ mod tests {
                 attach_bot: plan.attach_bot.clone().map_or(Ok(()), Err),
                 detach_bot: plan.detach_bot.clone().map_or(Ok(()), Err),
                 after_bot: Mutex::new(plan.after_bot.clone()),
+                refer: plan.refer.clone().map_or(Ok(()), Err),
+                after_refer: plan.after_refer.clone(),
                 attach_tee: plan.attach_tee.clone().map_or(Ok(()), Err),
                 detach_tee: plan.detach_tee.clone().map_or(Ok(()), Err),
                 after_tee: Mutex::new(plan.after_tee.clone().into()),
@@ -6304,6 +6699,24 @@ mod tests {
         fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
             self.record(Verb::Answer(caller));
             self.settle(self.answer.clone())
+        }
+
+        /// The verdict follows a REFER that was sent, as the rail reports it: after the reply, as events.
+        fn refer(&self, to: String) -> VerbFuture<'_> {
+            self.record(Verb::Refer(to));
+            let result = self.refer.clone();
+            let after = if result.is_ok() {
+                self.after_refer.clone()
+            } else {
+                Vec::new()
+            };
+            let events = self.events.clone();
+            Box::pin(async move {
+                for event in after {
+                    let _ = events.send(event).await;
+                }
+                result
+            })
         }
 
         fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
@@ -7004,6 +7417,11 @@ mod tests {
         /// The source each request for a context's organisation half asked a trunk to be found at, in
         /// order: one entry per voice block that needed one.
         context_asks: Arc<Mutex<Vec<Option<std::net::IpAddr>>>>,
+        /// What a bot's transfer reads: the destinations and whether any number is allowed. `None` fails.
+        transfer_settings: Option<(
+            Vec<siphon_pbx_core::transfer_destinations::TransferDestination>,
+            bool,
+        )>,
     }
 
     impl FakeResolver {
@@ -7033,6 +7451,7 @@ mod tests {
                 bot_media: BotMedia::EngineTurns,
                 context_sources_fail: false,
                 context_asks: Arc::default(),
+                transfer_settings: Some((Vec::new(), false)),
             }
         }
 
@@ -7196,6 +7615,20 @@ mod tests {
                         context: self.bot_context,
                         media: self.bot_media,
                     }))
+            })
+        }
+
+        fn transfer_settings<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+        ) -> crate::resolve::TransferSettingsFuture<'a> {
+            let settings = self.transfer_settings.clone();
+            Box::pin(async move {
+                settings.ok_or_else(|| {
+                    siphon_pbx_core::Error::Invalid(
+                        "no database to read the destinations from".to_owned(),
+                    )
+                })
             })
         }
 
@@ -9778,6 +10211,9 @@ mod tests {
         resolver.bot_context = plan.bot_context;
         resolver.bot_media = plan.bot_media;
         resolver.context_sources_fail = plan.context_sources_fail;
+        if plan.transfer_settings.is_some() {
+            resolver.transfer_settings = plan.transfer_settings.clone();
+        }
         let context_asks = Arc::clone(&resolver.context_asks);
         let history = Arc::new(history);
         let prompts = Arc::new(FakePrompts::default());
@@ -9885,6 +10321,11 @@ mod tests {
                 as Arc<dyn crate::transcription::Transcription>,
             queues: Arc::clone(&queues),
             ringing: Arc::clone(&ringing),
+            call_limits: siphon_pbx_core::originate::Limits::new(
+                plan.call_limit.unwrap_or(5),
+                100,
+                Duration::from_secs(60),
+            ),
         };
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
         drop(sender);
@@ -15190,5 +15631,518 @@ mod tests {
         );
         assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
         assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+    }
+
+    // ── a voice bot transfers the caller ──────────────────────────────────────────────────────────
+
+    use siphon_pbx_core::transfer_destinations::{
+        TransferDestination, TransferMode, TransferTarget,
+    };
+    use siphon_pbx_core::voice_sessions::{TransferAsked, TransferReply, TransferRequest};
+    use siphon_pbx_flow::executor::TransferVerdict;
+
+    /// A conversation with a bot and nothing else: both ports end the call.
+    fn conversation_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "talk",
+                    Block::VoiceBot(VoiceBot {
+                        bot: Some(VoiceBotId::from(BOT_ID)),
+                        instructions: "Help the caller.".to_owned(),
+                        max_secs: 60,
+                        destinations: None,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "talk"),
+                edge("talk", port::COMPLETED, "bye"),
+                edge("talk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// The organisation's destinations: `support` rings 201 (cold or by REFER), `sales` is a number.
+    fn destinations(any_number: bool) -> Option<(Vec<TransferDestination>, bool)> {
+        Some((
+            vec![
+                TransferDestination {
+                    name: "support".into(),
+                    description: "Problems with an order".to_owned(),
+                    target: TransferTarget::Extension(ExtensionId::from("201")),
+                    modes: vec![TransferMode::Cold, TransferMode::Refer],
+                },
+                TransferDestination {
+                    name: "sales".into(),
+                    description: "Buying something".to_owned(),
+                    target: TransferTarget::Number("+15550199".to_owned()),
+                    modes: vec![TransferMode::Cold],
+                },
+            ],
+            any_number,
+        ))
+    }
+
+    /// The bot asks for `to` in `mode` once it has the caller, and the receiver its answer reaches.
+    fn bot_transferring(
+        to: TransferAsked,
+        mode: TransferMode,
+    ) -> (
+        Vec<CallInput>,
+        tokio::sync::oneshot::Receiver<TransferAnswer>,
+    ) {
+        let (reply, answer) = TransferReply::new();
+        (
+            vec![CallInput::VoiceReported {
+                report: VoiceReport::Transfer(TransferRequest {
+                    to,
+                    mode,
+                    summary: "wants to change an order".to_owned(),
+                    reply,
+                }),
+            }],
+            answer,
+        )
+    }
+
+    fn named(name: &str) -> TransferAsked {
+        TransferAsked::Destination(name.into())
+    }
+
+    fn settled(answer: TransferAnswer) -> TransferVerdict {
+        match answer {
+            TransferAnswer::Settled { verdict, .. } => verdict,
+            other => panic!("expected a verdict, got {other:?}"),
+        }
+    }
+
+    fn refused_with(answer: TransferAnswer) -> &'static str {
+        match answer {
+            TransferAnswer::Refused { code, .. } => code,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Every transfer the call's record keeps, as `(to, mode, verdict)`.
+    fn transfers_recorded(finished: &Finished) -> Vec<(String, String, TransferVerdict)> {
+        let record = finished.records.first().expect("the call was recorded");
+        record
+            .trace
+            .iter()
+            .filter_map(|entry| match &entry.step {
+                siphon_pbx_flow::executor::Step::Transfer {
+                    to, mode, verdict, ..
+                } => Some((to.clone(), mode.clone(), *verdict)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_cold_transfer_rings_the_destination_beside_the_bot_and_puts_the_caller_through()
+    {
+        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Cold);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                ring: Some(RingResult::Answered),
+                branches: vec![branch_ended(
+                    "leg-1",
+                    "sip:201@office.test",
+                    LegOutcome::Answered,
+                    200,
+                )],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Completed
+        );
+        // Rung at the destination's own target, never anything the bot said.
+        assert_eq!(finished.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        // Bridged onto the caller the bot answered, with no ringback over the bot and the audio never
+        // taken back from the bot first: siphon-sip takes the bot off as the bridge forms.
+        assert_eq!(
+            finished.dial_answer_handling,
+            vec![WhenAnswered::BridgeWithoutARingback]
+        );
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::DetachBot)),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "support".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Completed
+            )]
+        );
+        let record = finished.records.first().expect("recorded");
+        assert_eq!(
+            record.outcome,
+            Outcome::Transferred {
+                to: "support".to_owned(),
+                mode: "cold".to_owned()
+            }
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bots_transfer_nobody_answers_is_answered_no_answer_and_the_caller_stays_with_the_bot()
+     {
+        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Cold);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::NoAnswer
+        );
+        assert_eq!(finished.dials.len(), 1);
+        // The call was not ended by the failed transfer: it stayed with the bot until the bot's own
+        // deadline, which is what ends a conversation whose bot says nothing more.
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        let record = finished.records.first().expect("recorded");
+        assert!(
+            record.trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Left { port, reason }
+                    if port.as_str() == port::UNAVAILABLE && reason.contains("did not report")
+            )),
+            "{:#?}",
+            record.trace
+        );
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "support".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::NoAnswer
+            )]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_to_a_name_the_organisation_does_not_list_is_refused_and_nothing_rings() {
+        let (after_bot, answer) = bot_transferring(named("billing"), TransferMode::Cold);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(true),
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            "unknown_destination"
+        );
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+        // Refused attempts are on the record as well.
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "billing".to_owned(),
+                "cold".to_owned(),
+                TransferVerdict::Refused
+            )]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_number_is_refused_while_any_number_is_off_and_goes_out_through_the_outbound_flow_when_on()
+     {
+        let number = || TransferAsked::Number("+15550142".to_owned());
+        let (after_bot, answer) = bot_transferring(number(), TransferMode::Cold);
+        let off = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            "any_number_not_allowed"
+        );
+        assert!(off.dials_out.is_empty(), "{:?}", off.dials_out);
+
+        // The control: the same number with any number allowed and an outbound flow to route it.
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(dial_out_flow(CallerId::Trunk));
+        let (after_bot, answer) = bot_transferring(number(), TransferMode::Cold);
+        let on = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(true),
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::NoAnswer
+        );
+        let [legs] = on.dials_out.as_slice() else {
+            panic!("one call out: {:?}", on.dials_out);
+        };
+        assert!(legs[0].uri.contains("15550142"), "{legs:?}");
+        assert_eq!(
+            on.dial_answer_handling,
+            vec![WhenAnswered::BridgeWithoutARingback]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_number_the_outbound_flow_does_not_place_is_refused() {
+        // An outbound flow that hangs up on every call: the toll gate, which a transfer may not go round.
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(Flow {
+            name: "Nothing out".to_owned(),
+            nodes: vec![node("out", Block::Outbound), node("bye", Block::HangUp)],
+            edges: vec![edge("out", port::NEXT, "bye")],
+        });
+        let (after_bot, answer) = bot_transferring(
+            TransferAsked::Number("+15550142".to_owned()),
+            TransferMode::Cold,
+        );
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(true),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            "outbound_flow_refuses"
+        );
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_to_a_number_counts_against_the_organisations_cap_on_calls_out() {
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(dial_out_flow(CallerId::Trunk));
+        let (after_bot, answer) = bot_transferring(named("sales"), TransferMode::Cold);
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                call_limit: Some(0),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(refused_with(answer.await.expect("answered")), "call_limit");
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refer_the_callers_side_refuses_is_answered_refused_and_the_caller_stays() {
+        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Refer);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                after_refer: vec![crate::live::refer_settled(
+                    false,
+                    &siphon_control_client::proto::sip::TransferOutcomePayload {
+                        stage: siphon_control_client::proto::sip::TransferStage::Rejected,
+                        refer_to: Some("sip:201@office.test".to_owned()),
+                        code: Some(603),
+                        reason: Some("Decline".to_owned()),
+                        attempt: Some(1),
+                    },
+                )],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Refused
+        );
+        assert!(
+            finished
+                .verbs
+                .contains(&Verb::Refer("sip:201@office.test".to_owned())),
+            "{:?}",
+            finished.verbs
+        );
+        // Nothing hung up on the REFER's refusal: the bot kept the caller until its own deadline.
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        assert!(finished.dials.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refer_the_callers_side_carries_out_ends_this_leg_as_transferred() {
+        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Refer);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                after_refer: vec![CallInput::ReferCompleted],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Completed
+        );
+        assert!(
+            finished.verbs.contains(&Verb::Hangup),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+        assert_eq!(
+            transfers_recorded(&finished),
+            vec![(
+                "support".to_owned(),
+                "refer".to_owned(),
+                TransferVerdict::Completed
+            )]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_reaching_the_call_is_refused_and_rings_nothing() {
+        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Warm);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            siphon_pbx_core::transfer_destinations::WARM_NOT_YET_SUPPORTED
+        );
+        assert!(finished.dials.is_empty());
+    }
+
+    #[test]
+    fn a_refers_verdict_reads_refused_only_for_a_far_side_that_will_not_carry_it_out() {
+        use siphon_control_client::proto::sip::{TransferOutcomePayload, TransferStage};
+        let outcome = |stage, code| TransferOutcomePayload {
+            stage,
+            refer_to: None,
+            code,
+            reason: None,
+            attempt: None,
+        };
+        let verdict = |completed, stage, code| match crate::live::refer_settled(
+            completed,
+            &outcome(stage, code),
+        ) {
+            CallInput::ReferSettled { verdict, .. } => verdict,
+            CallInput::ReferCompleted => TransferVerdict::Completed,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            verdict(true, TransferStage::Transferred, Some(200)),
+            TransferVerdict::Completed
+        );
+        assert_eq!(
+            verdict(false, TransferStage::Rejected, Some(403)),
+            TransferVerdict::Refused
+        );
+        assert_eq!(
+            verdict(false, TransferStage::Unauthorized, Some(401)),
+            TransferVerdict::Refused
+        );
+        assert_eq!(
+            verdict(false, TransferStage::Refused, Some(486)),
+            TransferVerdict::Busy
+        );
+        assert_eq!(
+            verdict(false, TransferStage::Refused, Some(480)),
+            TransferVerdict::NoAnswer
+        );
+        assert_eq!(
+            verdict(false, TransferStage::Refused, Some(603)),
+            TransferVerdict::Declined
+        );
+        assert_eq!(
+            verdict(false, TransferStage::Refused, Some(404)),
+            TransferVerdict::Failed
+        );
+        assert_eq!(
+            verdict(false, TransferStage::NoOutcome, None),
+            TransferVerdict::Failed
+        );
     }
 }

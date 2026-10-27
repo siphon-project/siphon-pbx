@@ -25,7 +25,7 @@ use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
     AttachmentAnswer, BotAnswer, DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer, OverrideAnswer,
-    Phone, PickUpAnswer, Scenario, SimulationError, simulate as simulate_call,
+    Phone, PickUpAnswer, ReferAnswer, Scenario, SimulationError, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -95,6 +95,9 @@ pub struct SimulateRequest {
     /// default rather than a happy path nobody asked for.
     #[serde(default)]
     bot: Option<BotAnswer>,
+    /// What the caller's side does with a REFER a voice bot's transfer sends. Nothing said refuses it.
+    #[serde(default)]
+    refer: Option<ReferAnswer>,
 }
 
 /// Something that happened, and how long after the call arrived.
@@ -210,6 +213,7 @@ pub(crate) async fn run(
         pickups: request.pickups,
         outside: request.outside,
         bot: request.bot,
+        refer: request.refer,
         max_call_ms: DEFAULT_MAX_CALL_MS,
     };
     let flow = Arc::new(request.flow);

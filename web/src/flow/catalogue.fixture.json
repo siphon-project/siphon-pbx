@@ -273,7 +273,8 @@
       "ports": {
         "ports": [
           "completed",
-          "unavailable"
+          "unavailable",
+          "transferred"
         ],
         "rule": "fixed"
       },
@@ -288,7 +289,8 @@
         "rule": "per_entry",
         "then": [
           "no_match",
-          "unavailable"
+          "unavailable",
+          "transferred"
         ]
       },
       "type": "voice_menu"

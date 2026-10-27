@@ -199,7 +199,7 @@ def session_parameters(target: str) -> dict[str, str]:
 
 
 def call_pbx(
-    base: str, path: str, secret: str, body: dict | None
+    base: str, path: str, secret: str, body: dict | None, timeout: float = 10
 ) -> tuple[int, dict | None]:
     """One request to siphon-pbx, carrying the bot's secret as a bearer credential.
 
@@ -217,14 +217,61 @@ def call_pbx(
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as answer:
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
             raw = answer.read()
             return answer.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as error:
-        return error.code, None
+        # A refusal carries a body that says why (a transfer's `403 {reason}`), so it is read rather than
+        # dropped; a body that is not JSON is kept as nothing.
+        try:
+            raw = error.read()
+            return error.code, (json.loads(raw) if raw else None)
+        except (ValueError, OSError):
+            return error.code, None
     except OSError as error:
         print(f"the PBX could not be reached: {error}", file=sys.stderr)
         return 0, None
+
+
+def listen(connection: socket.socket, seconds: float, seen: dict) -> bool:
+    """Read what the engine sends for `seconds`, counting audio and control frames. Whether the engine
+    closed the socket meanwhile."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        connection.settimeout(max(0.1, deadline - time.monotonic()))
+        try:
+            frame = read_frame(connection)
+        except (TimeoutError, socket.timeout):
+            break
+        except OSError:
+            return True
+        if frame is None:
+            return True
+        opcode, payload = frame
+        if opcode == OPCODE_BINARY:
+            seen["audio_frames_in"] += 1
+        elif opcode == OPCODE_TEXT:
+            # Every control message the engine sends after `start`, counted by its `type`: what tells a bot
+            # left to run its own turns (no `speech_started`, no `speech_stopped`) from one the engine runs.
+            try:
+                kind = str(json.loads(payload.decode("utf-8")).get("type", ""))
+            except (ValueError, AttributeError):
+                kind = "unreadable"
+            seen["events"][kind] = seen["events"].get(kind, 0) + 1
+        elif opcode == OPCODE_PING:
+            write_frame(connection, OPCODE_PONG, payload)
+        elif opcode == OPCODE_CLOSE:
+            return True
+    return False
+
+
+def wait_for_close(connection: socket.socket, seconds: float, seen: dict) -> bool:
+    """Wait up to `seconds` for the engine to close the socket, still counting what arrives."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if listen(connection, min(1.0, max(0.1, deadline - time.monotonic())), seen):
+            return True
+    return False
 
 
 def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> dict:
@@ -294,32 +341,57 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
 
     # Listen for a moment, so the engine has really carried the caller's audio up before anything is
     # reported: a decision sent before a single frame arrived would prove nothing about the uplink.
-    deadline = time.monotonic() + arguments.listen_secs
-    while time.monotonic() < deadline:
-        connection.settimeout(max(0.1, deadline - time.monotonic()))
-        try:
-            frame = read_frame(connection)
-        except (TimeoutError, socket.timeout):
-            break
-        except OSError:
-            break
-        if frame is None:
-            break
-        opcode, payload = frame
-        if opcode == OPCODE_BINARY:
-            seen["audio_frames_in"] += 1
-        elif opcode == OPCODE_TEXT:
-            # Every control message the engine sends after `start`, counted by its `type`: what tells a bot
-            # left to run its own turns (no `speech_started`, no `speech_stopped`) from one the engine runs.
-            try:
-                kind = str(json.loads(payload.decode("utf-8")).get("type", ""))
-            except (ValueError, AttributeError):
-                kind = "unreadable"
-            seen["events"][kind] = seen["events"].get(kind, 0) + 1
-        elif opcode == OPCODE_PING:
-            write_frame(connection, OPCODE_PONG, payload)
-        elif opcode == OPCODE_CLOSE:
-            break
+    listen(connection, arguments.listen_secs, seen)
+
+    # Transfers, when asked for: each request in turn, held open until the PBX answers with its verdict,
+    # while the tone carries on — the caller is still with the bot while the destination rings. A
+    # transfer that went through hands the caller on and the engine closes this socket; one that did not
+    # leaves the caller here, which the frames still arriving after the verdict prove, and the bot then
+    # reports as it would have.
+    if arguments.transfer and token and arguments.pbx:
+        seen["transfers"] = []
+        outcome: dict = {"completed": False, "closed": False}
+
+        def transfer() -> None:
+            for asked in json.loads(arguments.transfer):
+                status, body = call_pbx(
+                    arguments.pbx,
+                    f"/voice/sessions/{token}/transfer",
+                    arguments.secret,
+                    asked,
+                    timeout=arguments.transfer_timeout_secs,
+                )
+                seen["transfers"].append({"asked": asked, "status": status, "body": body})
+                if status == 200 and (body or {}).get("outcome") == "completed":
+                    outcome["completed"] = True
+                    return
+
+        # The requests are held open while the destination rings, so they run beside the socket rather
+        # than in front of it: the engine goes on sending the caller's audio meanwhile, and a bot that
+        # stopped reading would back the socket up while the caller is still talking to it.
+        asking = threading.Thread(target=transfer, daemon=True)
+        asking.start()
+        while asking.is_alive():
+            if listen(connection, 0.5, seen):
+                outcome["closed"] = True
+                asking.join(timeout=arguments.transfer_timeout_secs)
+                break
+        completed = outcome["completed"]
+        if completed and outcome["closed"]:
+            seen["closed_by_engine"] = True
+            speaking.clear()
+            voice.join(timeout=2)
+            return seen
+        if completed:
+            # Nothing to report: the call is the destination's. Wait for the engine to take the socket
+            # down, which is the bot stream closing, and say whether it did.
+            seen["closed_by_engine"] = wait_for_close(connection, arguments.close_wait_secs, seen)
+            speaking.clear()
+            voice.join(timeout=2)
+            return seen
+        before = seen["audio_frames_in"]
+        listen(connection, 2.0, seen)
+        seen["audio_frames_in_after_transfer"] = seen["audio_frames_in"] - before
 
     # Report, then stop speaking, then close — in that order and never the other way round. A socket that
     # closes before the report lands is a bot that went away without answering, which is exactly how the
@@ -367,6 +439,14 @@ def main() -> int:
     parser.add_argument("--listen-secs", type=float, default=2.0)
     parser.add_argument("--linger-secs", type=float, default=1.0)
     parser.add_argument("--calls", type=int, default=1, help="how many calls to serve before exiting")
+    parser.add_argument(
+        "--transfer",
+        default="",
+        help="a JSON list of transfer requests to make, in order, after listening; stops at the first "
+        "that completes, and otherwise reports as told",
+    )
+    parser.add_argument("--transfer-timeout-secs", type=float, default=180.0)
+    parser.add_argument("--close-wait-secs", type=float, default=30.0)
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")
     arguments = parser.parse_args()
 

@@ -8,6 +8,22 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot can transfer the caller, cold or by REFER.** The bot asks over its own session route,
+  `POST /voice/sessions/{token}/transfer {destination | number, mode, summary}`, with its own secret, and is
+  answered once the transfer is settled: `{outcome: completed | declined | no_answer | busy | refused |
+  failed, reason?}`, held for at most 150 s. Anything but `completed` leaves the caller with the bot.
+  - Checked against the call's own organisation's destinations, the voice block's subset of them and the mode
+    each allows; a number needs "any number", and goes through the organisation's outbound flow and its cap on
+    calls this PBX places. Anything else is `403 {reason}` and nothing rings.
+  - `cold` rings the destination while the caller stays with the bot, and joins them on the answer (the bot's
+    stream closes then). `refer` sends a REFER on the caller's own leg and reads the far side's verdict.
+  - `warm` is refused (`warm_not_yet_supported`), and a brief no longer offers it until it is carried out.
+    A queue destination is refused for now (`queue_not_yet_supported`), as is a transfer from a call placed
+    through the API.
+  - Voice bot and spoken menu blocks gain a `transferred` port, which ends the flow: it cannot be wired.
+  - Every attempt is on the call's path in the call log, refused ones included; the call ends `transferred`.
+    No migration.
+
 - **Transfer destinations: where a voice bot may hand a caller on, per organisation.** An administrator lists
   them on the Settings page (or `PUT /api/v1/settings/transfer-destinations`): a name the bot chooses, a
   description it is told, a target (an extension, a number, several extensions rung together, or a queue) and
@@ -23,7 +39,6 @@ All notable changes to siphon-pbx are documented here. The format follows
     is told it is off.
   - The operator sets an organisation's list over `/api/v1/operator/organisations/{id}/transfer-destinations`
     with an `organisations:write` token, recorded in the organisation's own audit log.
-  - Nothing transfers yet: this is the list a bot can describe to a caller. Acting on it comes next.
   - Migration 0081 is expanding (`compatible_from: 79`): an older release tells a bot no destinations.
 
 - **A wildcard certificate keeps organisations' hostnames out of the certificate transparency logs.** The

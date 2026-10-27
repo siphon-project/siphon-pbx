@@ -16,8 +16,9 @@ use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, HangupCause, MEDIA_SETTLE_MS,
-    OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, Step, TRANSCRIPTION_START_MS,
-    TimerId, VOICEMAIL_BEEP_GAP_MS, VoiceOption,
+    OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS, Step,
+    TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg, TransferVerdict,
+    VOICEMAIL_BEEP_GAP_MS, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -40,7 +41,8 @@ use siphon_pbx_flow::schedule::{
 };
 use siphon_pbx_flow::sim::{AttachmentAnswer, OverrideAnswer, PickUpAnswer};
 use siphon_pbx_flow::sim::{
-    BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
+    BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer, Scenario,
+    Simulation, simulate,
 };
 use siphon_pbx_flow::validate::{
     IssueCode, MAX_RECORDING_SECS, MAX_VOICE_SECS, Severity, validate,
@@ -275,6 +277,11 @@ impl Build {
         let mut extra = Vec::new();
         for node in &self.nodes {
             for port in node.block.ports() {
+                // The one port that may never be wired: a caller a bot transferred is no longer the
+                // flow's, and the validator refuses a cable from it.
+                if port.as_str() == port::TRANSFERRED {
+                    continue;
+                }
                 let wired = self
                     .edges
                     .iter()
@@ -324,6 +331,7 @@ fn scenario(start: &str) -> Scenario {
         pickups: None,
         outside: None,
         bot: None,
+        refer: None,
         max_call_ms: 3_600_000,
     }
 }
@@ -5990,7 +5998,8 @@ fn menu_leading_to(next: Block) -> Flow {
             let wired = edges
                 .iter()
                 .any(|edge| edge.from == node.id && edge.port == port);
-            if !wired {
+            // `transferred` is never wired; see `Build::finish_without_validating`.
+            if !wired && port.as_str() != port::TRANSFERRED {
                 edges.push(Edge {
                     from: node.id.clone(),
                     port,
@@ -6647,5 +6656,528 @@ fn a_block_that_does_not_narrow_is_stored_without_the_field() {
     assert_eq!(
         serde_json::to_value(&narrowed).expect("json")["destinations"],
         serde_json::json!(["support"])
+    );
+}
+
+// ── a voice bot's transfer ──────────────────────────────────────────────────────────────────────────
+
+/// A conversation that is all there is to the flow, with a deadline of `max_secs`.
+fn bot_flow(max_secs: u16) -> Arc<Flow> {
+    let mut build = Build::new();
+    build.node("bot", voice_bot(max_secs));
+    build.wire("in", port::NEXT, "bot");
+    build.finish()
+}
+
+fn transfers(after_ms: u64, leg: TransferLeg, then: Option<BotAnswer>) -> Option<BotAnswer> {
+    Some(BotAnswer::Transfers {
+        after_ms,
+        to: "support".to_owned(),
+        leg,
+        then: then.map(Box::new),
+    })
+}
+
+fn ring_201() -> TransferLeg {
+    TransferLeg::Ring {
+        targets: vec![ExtensionId::from("201")],
+    }
+}
+
+fn out_to_a_number() -> TransferLeg {
+    TransferLeg::DialOut {
+        trunks: vec![TrunkId::from("main")],
+        number: "+15550199".to_owned(),
+        caller_id: CallerId::Trunk,
+    }
+}
+
+fn refer() -> TransferLeg {
+    TransferLeg::Refer {
+        to: "sip:+15550199@office.test".to_owned(),
+    }
+}
+
+/// Every verdict the bot was answered with, in order.
+fn verdicts(simulation: &Simulation) -> Vec<TransferVerdict> {
+    simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match &timed.command {
+            Command::AnswerTransfer { verdict, .. } => Some(*verdict),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every transfer the trace records, as `(to, mode, verdict)`.
+fn recorded_transfers(simulation: &Simulation) -> Vec<(String, String, TransferVerdict)> {
+    simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Transfer {
+                to, mode, verdict, ..
+            } => Some((to.clone(), mode.clone(), *verdict)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn issued(simulation: &Simulation, wanted: impl Fn(&Command) -> bool) -> bool {
+    simulation
+        .commands
+        .iter()
+        .any(|timed| wanted(&timed.command))
+}
+
+#[test]
+fn a_bots_cold_transfer_to_an_extension_that_answers_takes_the_transferred_port_and_leaves_the_flow()
+ {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(4_000)))],
+    );
+    scenario.bot = transfers(5_000, ring_201(), None);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Transferred {
+            to: "support".to_owned(),
+            mode: "cold".to_owned()
+        }
+    );
+    assert_eq!(
+        left_by(&simulation, port::TRANSFERRED),
+        "transferred to support"
+    );
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Completed]);
+    assert_eq!(
+        recorded_transfers(&simulation),
+        vec![(
+            "support".to_owned(),
+            "cold".to_owned(),
+            TransferVerdict::Completed
+        )]
+    );
+    // Rung beside the bot, never after taking the caller back from it: the caller is with the bot until
+    // the destination answers.
+    assert!(issued(&simulation, |command| matches!(
+        command,
+        Command::RingBesideTheBot { targets, timeout_ms }
+            if targets == &[ExtensionId::from("201")] && *timeout_ms == TRANSFER_RING_MS
+    )));
+    assert!(!issued(&simulation, |command| matches!(
+        command,
+        Command::DetachVoiceBot | Command::Ring { .. }
+    )));
+    assert!(issued(&simulation, |command| *command == Command::StopVoiceBot));
+    // The call is the destination's now, so the flow hangs nothing up.
+    assert!(!issued(&simulation, |command| matches!(
+        command,
+        Command::Hangup { .. }
+    )));
+}
+
+#[test]
+fn a_bots_transfer_nobody_answers_comes_back_no_answer_and_the_bot_carries_on() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        ring_201(),
+        Some(BotAnswer::Finishes { after_ms: 10_000 }),
+    );
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::NoAnswer]);
+    // The caller was with the bot all along and the conversation went on to its own end, the positive
+    // control that the bot was given the caller back rather than the call simply stopping.
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(5_000 + TRANSFER_RING_MS + 10_000)
+    );
+    assert!(!issued(&simulation, |command| *command == Command::DetachVoiceBot));
+}
+
+#[test]
+fn a_bots_transfer_to_a_busy_destination_comes_back_busy() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Busy, None))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        ring_201(),
+        Some(BotAnswer::Finishes { after_ms: 1_000 }),
+    );
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Busy]);
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+}
+
+#[test]
+fn a_bots_transfer_to_a_destination_nobody_can_be_reached_at_comes_back_failed() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Unavailable, None))],
+    );
+    scenario.bot = transfers(
+        5_000,
+        ring_201(),
+        Some(BotAnswer::Finishes { after_ms: 1_000 }),
+    );
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+}
+
+#[test]
+fn a_transfer_outlasting_the_bots_deadline_is_not_cut_off_by_it() {
+    // A deadline of 10 s, a transfer asked for at 5 s, and a phone that answers 8 s later: past the
+    // deadline the block started with. The deadline is called off while the transfer runs, so it lands.
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(8_000)))],
+    );
+    scenario.bot = transfers(5_000, ring_201(), None);
+    let simulation = run(bot_flow(10), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Completed]);
+    assert!(matches!(simulation.outcome, Outcome::Transferred { .. }));
+    // The control: with no transfer, the same block gives up at its deadline.
+    let mut silent = scenario.clone();
+    silent.bot = Some(BotAnswer::Silent);
+    assert_eq!(
+        ended_at_node(&run(bot_flow(10), &silent)),
+        "end:bot:unavailable"
+    );
+}
+
+#[test]
+fn a_transfer_that_fails_gives_the_bot_a_fresh_deadline_rather_than_whatever_was_left() {
+    // 20 s of deadline, a transfer at 15 s that rings out after 30 s, and then a bot that says nothing:
+    // the block gives up 20 s after the verdict, not at once.
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None))],
+    );
+    scenario.bot = transfers(15_000, ring_201(), Some(BotAnswer::Silent));
+    let simulation = run(bot_flow(20), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(15_000 + TRANSFER_RING_MS + 20_000)
+    );
+}
+
+#[test]
+fn a_bots_cold_transfer_to_a_number_goes_out_beside_the_bot() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.outside = Some(OutsideAnswer::Answers { after_ms: 3_000 });
+    scenario.bot = Some(BotAnswer::Transfers {
+        after_ms: 5_000,
+        to: "+15550199".to_owned(),
+        leg: out_to_a_number(),
+        then: None,
+    });
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Transferred {
+            to: "+15550199".to_owned(),
+            mode: "cold".to_owned()
+        }
+    );
+    assert!(issued(&simulation, |command| matches!(
+        command,
+        Command::DialOutBesideTheBot { number, trunks, .. }
+            if number == "+15550199" && trunks == &[TrunkId::from("main")]
+    )));
+    assert!(!issued(&simulation, |command| matches!(
+        command,
+        Command::DialOut { .. } | Command::DetachVoiceBot
+    )));
+}
+
+#[test]
+fn a_number_that_declines_the_transfer_comes_back_declined_and_other_refusals_failed() {
+    for (code, verdict) in [
+        (Some(603), TransferVerdict::Declined),
+        (Some(404), TransferVerdict::Failed),
+        (None, TransferVerdict::Failed),
+    ] {
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.outside = Some(OutsideAnswer::Rejects { code });
+        scenario.bot = transfers(
+            5_000,
+            out_to_a_number(),
+            Some(BotAnswer::Finishes { after_ms: 1_000 }),
+        );
+        let simulation = run(bot_flow(300), &scenario);
+        assert_eq!(verdicts(&simulation), vec![verdict], "{code:?}");
+        assert_eq!(ended_at_node(&simulation), "end:bot:completed", "{code:?}");
+    }
+}
+
+#[test]
+fn a_refer_the_callers_side_carries_out_ends_the_call_here_as_transferred() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.refer = Some(ReferAnswer::Completes { after_ms: 2_000 });
+    scenario.bot = transfers(5_000, refer(), None);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Transferred {
+            to: "support".to_owned(),
+            mode: "refer".to_owned()
+        }
+    );
+    assert_eq!(
+        left_by(&simulation, port::TRANSFERRED),
+        "transferred to support"
+    );
+    assert!(issued(&simulation, |command| matches!(
+        command,
+        Command::Refer { to } if to == "sip:+15550199@office.test"
+    )));
+    // The caller's side placed the call itself; what is left here is ended.
+    assert!(issued(&simulation, |command| *command
+        == Command::Hangup {
+            cause: HangupCause::Normal
+        }));
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Completed]);
+}
+
+#[test]
+fn a_refer_the_callers_side_refuses_comes_back_refused_and_the_caller_stays_with_the_bot() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.refer = Some(ReferAnswer::Refuses);
+    scenario.bot = transfers(
+        5_000,
+        refer(),
+        Some(BotAnswer::Finishes { after_ms: 1_000 }),
+    );
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Refused]);
+    assert_eq!(ended_at_node(&simulation), "end:bot:completed");
+    assert_eq!(
+        recorded_transfers(&simulation),
+        vec![(
+            "support".to_owned(),
+            "refer".to_owned(),
+            TransferVerdict::Refused
+        )]
+    );
+}
+
+#[test]
+fn a_refer_nobody_reports_on_is_given_up_at_its_own_deadline() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.refer = Some(ReferAnswer::Never);
+    scenario.bot = transfers(
+        5_000,
+        refer(),
+        Some(BotAnswer::Finishes { after_ms: 1_000 }),
+    );
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(5_000 + REFER_VERDICT_MS + 1_000)
+    );
+}
+
+#[test]
+fn a_caller_who_hangs_up_mid_transfer_ends_at_the_block_and_the_bot_is_answered() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None))],
+    );
+    scenario.bot = transfers(5_000, ring_201(), None);
+    scenario.caller_hangs_up_at_ms = Some(9_000);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("bot"))
+        }
+    );
+    // Not left holding its request until the route gives up on it.
+    assert_eq!(verdicts(&simulation), vec![TransferVerdict::Failed]);
+    assert!(issued(&simulation, |command| *command == Command::CancelRing));
+}
+
+#[test]
+fn a_bot_that_goes_away_while_its_transfer_rings_takes_unavailable_if_the_transfer_then_fails() {
+    // Not reachable through the simulator's one bot answer, so driven by hand.
+    let flow = bot_flow(300);
+    let start = at(WEDNESDAY_1728);
+    let call = CallInfo {
+        caller_number: "+15550142".to_owned(),
+        caller_name: String::new(),
+        dialled_number: "+15550100".to_owned(),
+    };
+    let directory = directory();
+    let (mut executor, _) = CallExecutor::start(Arc::clone(&flow), call.clone(), start, &directory);
+    let transfer = Event::VoiceTransferRequested {
+        to: "support".to_owned(),
+        leg: ring_201(),
+        timeout_ms: TRANSFER_RING_MS,
+    };
+    executor.handle(start, transfer.clone(), &directory);
+    let gone = executor.handle(
+        start,
+        Event::VoiceUnavailable {
+            reason: "the bot closed its connection".to_owned(),
+        },
+        &directory,
+    );
+    // Not yet: a phone about to answer is still put through.
+    assert!(gone.is_empty(), "{gone:?}");
+    assert!(!executor.is_finished());
+    executor.handle(start, Event::RingNoAnswer, &directory);
+    assert_eq!(
+        executor.outcome(),
+        Some(&Outcome::HungUp {
+            node: NodeId::from("end:bot:unavailable")
+        })
+    );
+    // The control: the same bot going away and the phone answering is a transfer that worked.
+    let (mut answered, _) = CallExecutor::start(flow, call, start, &directory);
+    answered.handle(start, transfer, &directory);
+    answered.handle(
+        start,
+        Event::VoiceUnavailable {
+            reason: "the bot closed its connection".to_owned(),
+        },
+        &directory,
+    );
+    answered.handle(
+        start,
+        Event::RingAnswered {
+            by: ExtensionId::from("201"),
+        },
+        &directory,
+    );
+    assert!(matches!(
+        answered.outcome(),
+        Some(Outcome::Transferred { .. })
+    ));
+}
+
+#[test]
+fn a_spoken_menus_bot_may_transfer_the_caller_too() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(1_000)))],
+    );
+    scenario.bot = transfers(2_000, ring_201(), None);
+    let simulation = run(spoken_menu_flow(&["sales", "support"]), &scenario);
+    assert!(matches!(simulation.outcome, Outcome::Transferred { .. }));
+    assert_eq!(
+        left_by(&simulation, port::TRANSFERRED),
+        "transferred to support"
+    );
+    // The control: the same menu with a bot that chooses takes the chosen port, so the transfer is not
+    // the only way out.
+    let mut chose = scenario.clone();
+    chose.bot = bot_says("sales", 2_000);
+    assert_eq!(
+        ended_at_node(&run(spoken_menu_flow(&["sales", "support"]), &chose)),
+        "end:ask:sales"
+    );
+}
+
+#[test]
+fn every_port_of_a_voice_block_is_reachable_the_transferred_one_included() {
+    let reached = |answer: Option<BotAnswer>| {
+        let mut scenario = with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(PhoneState::Available, Some(1_000)))],
+        );
+        scenario.bot = answer;
+        let simulation = run(bot_flow(30), &scenario);
+        simulation
+            .trace
+            .iter()
+            .filter_map(|entry| match &entry.step {
+                Step::Left { port, .. } if entry.node == Some(NodeId::from("bot")) => {
+                    Some(port.as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut ports: Vec<String> = [
+        reached(Some(BotAnswer::Finishes { after_ms: 1_000 })),
+        reached(Some(BotAnswer::Silent)),
+        reached(transfers(1_000, ring_201(), None)),
+    ]
+    .concat();
+    ports.sort();
+    let mut drawn: Vec<String> = voice_bot(30)
+        .ports()
+        .iter()
+        .map(|port| port.as_str().to_owned())
+        .collect();
+    drawn.sort();
+    assert_eq!(ports, drawn);
+}
+
+#[test]
+fn a_cable_from_a_voice_blocks_transferred_port_is_refused_at_publish() {
+    let mut build = Build::new();
+    build.node("bot", voice_bot(60));
+    build.node("stop", Block::HangUp);
+    build.wire("in", port::NEXT, "bot");
+    build.wire("bot", port::TRANSFERRED, "stop");
+    let flow = build.finish_as_stored();
+    let validation = validate(&flow, &directory());
+    assert_eq!(
+        validation
+            .with_code(IssueCode::TransferredPortConnected)
+            .count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+    // The control: the same flow with the port left alone publishes, so the refusal is about the cable.
+    let validation = validate(&bot_flow(60), &directory());
+    assert_eq!(
+        validation
+            .with_code(IssueCode::TransferredPortConnected)
+            .count(),
+        0
+    );
+    assert!(
+        validation
+            .issues
+            .iter()
+            .all(|issue| issue.severity == Severity::Warning),
+        "{:#?}",
+        validation.issues
+    );
+}
+
+#[test]
+fn a_spoken_menu_option_may_not_be_called_transferred() {
+    let mut build = Build::new();
+    build.node("ask", spoken_menu(&["transferred"], 60));
+    build.wire("in", port::NEXT, "ask");
+    let flow = build.finish_as_stored();
+    let validation = validate(&flow, &directory());
+    assert!(
+        validation.with_code(IssueCode::DuplicatePort).count() >= 1,
+        "{:#?}",
+        validation.issues
+    );
+    // The control: an ordinary name is fine.
+    assert_eq!(
+        validate(&spoken_menu_flow(&["sales"]), &directory())
+            .with_code(IssueCode::DuplicatePort)
+            .count(),
+        0
     );
 }

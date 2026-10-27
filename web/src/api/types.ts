@@ -1818,13 +1818,20 @@ export type Outcome =
   | { outcome: "rejected"; node: string; cause: RejectCause }
   | { outcome: "dialled_out"; number: string }
   | { outcome: "caller_hung_up"; node?: string }
-  | { outcome: "flow_error"; node?: string; message: string };
+  | { outcome: "flow_error"; node?: string; message: string }
+  /** A voice bot transferred the caller, to a destination's name or a number, `cold` or by `refer`. */
+  | { outcome: "transferred"; to: string; mode: string };
+
+/** What came of a voice bot's transfer. */
+export type TransferVerdict = "completed" | "declined" | "no_answer" | "busy" | "refused" | "failed";
 
 export type Step =
   | { step: "entered"; block: string }
   | { step: "left"; port: string; reason: string }
   | { step: "note"; text: string }
   | { step: "connected"; extension: string }
+  /** One transfer a voice bot asked for, refused or failed ones included. */
+  | { step: "transfer"; to: string; mode: string; verdict: TransferVerdict; reason?: string }
   | { step: "finished"; outcome: Outcome };
 
 export type TraceEntry = { offset_ms: number; at: string; node?: string } & Step;

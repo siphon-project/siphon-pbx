@@ -36,6 +36,8 @@ export function outcomeView(outcome: Outcome): { label: string; tone: Tone } {
       return { label: "caller hung up", tone: "warn" };
     case "flow_error":
       return { label: "flow error", tone: "crit" };
+    case "transferred":
+      return { label: "transferred", tone: "ok" };
   }
   return { label: unknownOutcome(outcome), tone: "idle" };
 }
@@ -65,6 +67,10 @@ export function outcomeSentence(outcome: Outcome, directory: Directory): string 
       return "The caller hung up before the flow finished.";
     case "flow_error":
       return `The flow could not continue: ${outcome.message}.`;
+    case "transferred":
+      return outcome.mode === "refer"
+        ? `The voice bot transferred the call to ${outcome.to}, and the caller's side placed it.`
+        : `The voice bot transferred the call to ${outcome.to}, and it was answered.`;
   }
   return `The call ended: ${unknownOutcome(outcome)}.`;
 }
@@ -88,6 +94,13 @@ export interface CallPath {
   steps: PathStep[];
   /** How the flow says the call ended, and when; null for a trace that stops short of it. */
   finished: { outcome: Outcome; offset_ms: number } | null;
+}
+
+/** One transfer a voice bot asked for, as a line of the step it was asked from. */
+export function transferNote(entry: { to: string; mode: string; verdict: string; reason?: string }): string {
+  const verdict = entry.verdict.replaceAll("_", " ");
+  const line = `${entry.mode} transfer to ${entry.to}: ${verdict}`;
+  return entry.reason ? `${line} (${entry.reason})` : line;
 }
 
 /** Milliseconds from one instant to another, never below zero: a clock can read a little behind. */
@@ -123,6 +136,9 @@ export function callPath(trace: RecordedTraceEntry[], startedAt: string): CallPa
         break;
       case "connected":
         stepFor(node, at).connected = { extension: entry.extension, offset_ms: at };
+        break;
+      case "transfer":
+        stepFor(node, at).notes.push({ text: transferNote(entry), offset_ms: at });
         break;
       case "finished":
         finished = { outcome: entry.outcome, offset_ms: at };

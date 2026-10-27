@@ -39,13 +39,16 @@
 //! before the suffix existed) names a session on whichever node it reaches, as it always did.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use siphon_pbx_flow::executor::TransferVerdict;
+use siphon_pbx_flow::ids::TransferDestinationName;
 
 use crate::call_context::CallContext;
 use crate::error::Result as CoreResult;
 use crate::instances::NodeId;
+use crate::transfer_destinations::TransferMode;
 use crate::voice_bot_media::BotMedia;
 use crate::{TenantId, VoiceBotId};
 
@@ -158,7 +161,96 @@ pub enum VoiceReport {
     Finished,
     /// The bot cannot serve the call.
     Failed { reason: String },
+    /// The bot asks for the caller to be transferred, and is waiting on the answer. Untrusted like every
+    /// report: the call's actor checks it against the organisation's own destinations before anything
+    /// rings.
+    Transfer(TransferRequest),
 }
+
+/// Where a bot asks for the caller to go: one of the organisation's destinations by name, or a number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferAsked {
+    Destination(TransferDestinationName),
+    Number(String),
+}
+
+impl TransferAsked {
+    /// The destination's name or the number, as the call's record names it.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Destination(name) => name.as_str(),
+            Self::Number(number) => number,
+        }
+    }
+}
+
+/// A bot's request to transfer the caller, and the way its answer gets back to the request that is
+/// waiting for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRequest {
+    pub to: TransferAsked,
+    pub mode: TransferMode,
+    /// What the bot says the call is about. Kept for the record of the transfer; a cold transfer and a
+    /// REFER tell the destination nothing, so nothing else reads it yet.
+    pub summary: String,
+    pub reply: TransferReply,
+}
+
+/// What a bot's transfer request is answered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferAnswer {
+    /// The transfer was not allowed, so nothing was placed and the caller is still with the bot. `code` is
+    /// the machine-readable reason, `message` the words.
+    Refused { code: &'static str, message: String },
+    /// It was placed, and this is what came of it.
+    Settled {
+        verdict: TransferVerdict,
+        reason: Option<String>,
+    },
+}
+
+/// Where a transfer's answer goes: the bot's request, held open until the transfer is settled.
+///
+/// One answer and no more: the first [`Self::answer`] takes the channel, so a second is dropped rather
+/// than reaching a request that has already been answered. Dropped unanswered — the call ended, the block
+/// it was asked from was left — the waiting request learns that from the channel closing, and is never
+/// left to time out on its own.
+#[derive(Clone, Default)]
+pub struct TransferReply(Arc<Mutex<Option<tokio::sync::oneshot::Sender<TransferAnswer>>>>);
+
+impl TransferReply {
+    /// A reply, and the receiver the waiting request reads its answer from.
+    pub fn new() -> (Self, tokio::sync::oneshot::Receiver<TransferAnswer>) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (Self(Arc::new(Mutex::new(Some(sender)))), receiver)
+    }
+
+    /// Answer the request, once. Whether this was the answer that reached it: `false` when it had already
+    /// been answered or nobody is waiting any more.
+    pub fn answer(&self, answer: TransferAnswer) -> bool {
+        let sender = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        sender.is_some_and(|sender| sender.send(answer).is_ok())
+    }
+}
+
+impl std::fmt::Debug for TransferReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TransferReply")
+    }
+}
+
+/// Two replies are the same reply when they reach the same request.
+impl PartialEq for TransferReply {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TransferReply {}
 
 /// One live session: whose call it is, which bot it was minted for, what that bot is told, and where a
 /// report goes.
@@ -614,6 +706,35 @@ mod tests {
             "the session names the bot it was opened for"
         );
         assert_ne!(sessions.owner(&token), Some(owner(&office, &assistant)));
+    }
+
+    #[tokio::test]
+    async fn a_transfer_request_is_answered_once_and_a_dropped_one_closes_the_waiting_request() {
+        let (reply, waiting) = TransferReply::new();
+        let copy = reply.clone();
+        assert_eq!(reply, copy, "a copy reaches the same request");
+        assert!(reply.answer(TransferAnswer::Settled {
+            verdict: TransferVerdict::NoAnswer,
+            reason: None,
+        }));
+        // The second answer has nowhere to go, from either copy.
+        assert!(!copy.answer(TransferAnswer::Settled {
+            verdict: TransferVerdict::Completed,
+            reason: None,
+        }));
+        assert_eq!(
+            waiting.await.expect("answered"),
+            TransferAnswer::Settled {
+                verdict: TransferVerdict::NoAnswer,
+                reason: None
+            }
+        );
+        // Dropped unanswered: the request is told the channel closed rather than waiting out its bound.
+        let (reply, waiting) = TransferReply::new();
+        drop(reply);
+        assert!(waiting.await.is_err());
+        // Two separate replies are not the same one.
+        assert_ne!(TransferReply::new().0, TransferReply::new().0);
     }
 
     #[tokio::test]

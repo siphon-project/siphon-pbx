@@ -266,6 +266,13 @@ impl FlowResolver for FakeResolver {
         Box::pin(async move { Ok(found) })
     }
 
+    fn transfer_settings<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+    ) -> crate::resolve::TransferSettingsFuture<'a> {
+        Box::pin(async { Ok((Vec::new(), false)) })
+    }
+
     fn context_sources<'a>(
         &'a self,
         tenant: &'a TenantId,
@@ -545,6 +552,9 @@ impl CallControl for FakeControl {
     }
     fn reject_refer(&self, _code: u16, _reason: &'static str) -> VerbFuture<'_> {
         self.other("reject_refer")
+    }
+    fn refer(&self, _to: String) -> VerbFuture<'_> {
+        self.other("refer")
     }
     fn accept_refer_to_aor(
         &self,

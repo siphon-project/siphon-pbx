@@ -43,11 +43,15 @@ use siphon_pbx_core::deployment_voice_bot::{
 use siphon_pbx_core::https;
 use siphon_pbx_core::instances;
 use siphon_pbx_core::session_forwarding::{FORWARDED_HEADER, NotForwarded};
+use siphon_pbx_core::transfer_destinations::TransferMode;
 use siphon_pbx_core::voice_bot_media::{self, MediaDescription};
 use siphon_pbx_core::voice_bots::{
     self, BotAuthentication, HostedRuntime, Role, VoiceBot, VoiceBotSettings,
 };
-use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, VoiceReport};
+use siphon_pbx_core::voice_sessions::{
+    SessionBrief, SessionOwner, SessionToken, TransferAnswer, TransferAsked, TransferReply,
+    TransferRequest, VoiceReport,
+};
 
 use crate::AppState;
 use crate::error::ApiResult;
@@ -328,12 +332,40 @@ const FORWARD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 /// settings. Far over any real one.
 const FORWARD_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
-/// Which of the two session routes a request was for.
+/// Which of the session routes a request was for.
 #[derive(Debug, Clone, Copy)]
 enum SessionRoute {
     Brief,
     Report,
+    Transfer,
 }
+
+/// The longest a transfer request is held open waiting for its verdict.
+///
+/// Above the longest a transfer can take on the call's side — a cold transfer rings for at most
+/// [`siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS`] and a REFER waits at most
+/// [`siphon_pbx_flow::executor::REFER_VERDICT_MS`] — so a verdict always arrives first and this bound is only
+/// ever reached by a call that has stopped answering for itself. A bot's own client must allow at least this
+/// long; the stack's proxy sets no response deadline on this route.
+pub const TRANSFER_ANSWER_DEADLINE: std::time::Duration =
+    std::time::Duration::from_millis(siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS + 30_000);
+
+// The bound has to clear both of the call's own deadlines, or a bot would be told `failed` about a transfer
+// that then went through.
+const _: () = {
+    let deadline = TRANSFER_ANSWER_DEADLINE.as_millis();
+    if deadline <= siphon_pbx_flow::executor::MAX_TRANSFER_RING_MS as u128
+        || deadline <= siphon_pbx_flow::executor::REFER_VERDICT_MS as u128
+    {
+        panic!("a transfer's answer deadline must outlast the call's own transfer deadlines");
+    }
+};
+
+/// The longest summary of the call a bot may send with a transfer, in characters.
+const MAX_TRANSFER_SUMMARY: usize = 1_000;
+
+/// The longest number a bot may name, in characters. Far over any real one.
+const MAX_TRANSFER_NUMBER: usize = 32;
 
 /// The answer from the node holding this session, when the session is not here and the token names a live
 /// node to hand the request to; `None` when the request is to be answered here, as it always was.
@@ -391,10 +423,13 @@ async fn answered_elsewhere(
     let url = match route {
         SessionRoute::Brief => format!("http://{target}/voice/sessions/{token}"),
         SessionRoute::Report => format!("http://{target}/voice/sessions/{token}/report"),
+        SessionRoute::Transfer => format!("http://{target}/voice/sessions/{token}/transfer"),
     };
     let request = match route {
         SessionRoute::Brief => https::Request::get(&url),
-        SessionRoute::Report => https::Request::post(&url, "application/json", body.to_vec()),
+        SessionRoute::Report | SessionRoute::Transfer => {
+            https::Request::post(&url, "application/json", body.to_vec())
+        }
     }
     .and_then(|request| request.secret_header("authorization", &format!("Bearer {presented}")))
     .and_then(|request| request.header(FORWARDED_HEADER, forwarding.node().as_str()))
@@ -407,7 +442,11 @@ async fn answered_elsewhere(
         }
     };
     let limits = https::Limits {
-        deadline: FORWARD_DEADLINE,
+        // A transfer is held open on the owning node until it is settled, so its forward waits as long.
+        deadline: match route {
+            SessionRoute::Transfer => TRANSFER_ANSWER_DEADLINE + FORWARD_DEADLINE,
+            SessionRoute::Brief | SessionRoute::Report => FORWARD_DEADLINE,
+        },
         max_response_bytes: FORWARD_MAX_RESPONSE_BYTES,
     };
     match https::send(request, limits).await {
@@ -424,6 +463,25 @@ async fn answered_elsewhere(
         ),
         Ok(answer) if answer.status == 204 && matches!(route, SessionRoute::Report) => {
             Some(StatusCode::NO_CONTENT.into_response())
+        }
+        // A transfer's verdict, its refusal and a request it could not read all carry the owning node's own
+        // answer, which says nothing about whether a session exists that the bot has not already proved.
+        Ok(answer)
+            if matches!(route, SessionRoute::Transfer)
+                && matches!(answer.status, 200 | 400 | 403) =>
+        {
+            Some(
+                (
+                    StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK),
+                    no_store(),
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    answer.body,
+                )
+                    .into_response(),
+            )
         }
         Ok(answer) => {
             tracing::debug!(
@@ -659,6 +717,178 @@ pub async fn report(
                 "a voice bot's report was not delivered"
             );
             nothing()
+        }
+    }
+}
+
+/// What a bot asks for when it wants the caller transferred.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferBody {
+    /// One of the organisation's destinations, by the name the brief gave it.
+    #[serde(default)]
+    destination: Option<String>,
+    /// A number, when the brief says any number may be named.
+    #[serde(default)]
+    number: Option<String>,
+    mode: TransferMode,
+    /// What the bot says the call is about, for the record.
+    #[serde(default)]
+    summary: String,
+}
+
+/// What a transfer request is answered with when it was placed: its verdict.
+#[derive(Debug, Serialize)]
+struct TransferVerdictBody {
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// What a transfer request is answered with when it was not allowed, or could not be read.
+#[derive(Debug, Serialize)]
+struct TransferRefusalBody {
+    reason: &'static str,
+    message: String,
+}
+
+fn transfer_refused(
+    status: StatusCode,
+    reason: &'static str,
+    message: impl Into<String>,
+) -> Response {
+    (
+        status,
+        no_store(),
+        Json(TransferRefusalBody {
+            reason,
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn transfer_settled(outcome: &'static str, reason: Option<String>) -> Response {
+    (
+        StatusCode::OK,
+        no_store(),
+        Json(TransferVerdictBody { outcome, reason }),
+    )
+        .into_response()
+}
+
+/// Transfer the caller where the bot asks, and answer once the transfer is settled.
+///
+/// **A long request, on purpose.** The bot is answered only with the final verdict — `completed`,
+/// `declined`, `no_answer`, `busy`, `refused` or `failed` — so it is held open while the destination rings,
+/// for at most [`TRANSFER_ANSWER_DEADLINE`]. Until the verdict the caller is still with the bot, and after
+/// any verdict but `completed` it still is, so the bot can say what happened and carry on.
+///
+/// Authenticated as a report is: the session token names the call, that session's bot's own secret proves
+/// who is asking, and anything that fails either is the same `404` a report gets. Once that has passed the
+/// answers say what was wrong: `400` for a request this cannot read, `403 {reason}` for a transfer the
+/// organisation does not allow — an unlisted name, a mode the destination does not offer, a number while
+/// "any number" is off, a number the organisation's outbound flow will not place — with nothing placed and
+/// the caller left with the bot.
+///
+/// `warm` is refused (`warm_not_yet_supported`) and is not offered in any brief until this release carries
+/// a warm transfer out.
+pub async fn transfer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Response {
+    let token = SessionToken::new(token);
+    if let Some(answer) =
+        answered_elsewhere(&state, &headers, &token, SessionRoute::Transfer, &body).await
+    {
+        return answer;
+    }
+    let Some(owner) = authorised(&state, &headers, &token).await.map(|a| a.owner) else {
+        return nothing();
+    };
+    let asked = match serde_json::from_slice::<TransferBody>(&body) {
+        Ok(asked) => asked,
+        Err(error) => {
+            return transfer_refused(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("the transfer request could not be read: {error}"),
+            );
+        }
+    };
+    let to = match (asked.destination, asked.number) {
+        (Some(destination), None) => TransferAsked::Destination(
+            siphon_pbx_flow::ids::TransferDestinationName::new(destination.trim()),
+        ),
+        (None, Some(number)) if number.chars().count() <= MAX_TRANSFER_NUMBER => {
+            TransferAsked::Number(number.trim().to_owned())
+        }
+        (None, Some(_)) => {
+            return transfer_refused(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "that is longer than any number",
+            );
+        }
+        _ => {
+            return transfer_refused(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "name exactly one of destination and number",
+            );
+        }
+    };
+    if !asked.mode.is_served() {
+        return transfer_refused(
+            StatusCode::FORBIDDEN,
+            siphon_pbx_core::transfer_destinations::WARM_NOT_YET_SUPPORTED,
+            "a warm transfer cannot be carried out by this release; ask for cold or refer",
+        );
+    }
+    let (reply, verdict) = TransferReply::new();
+    let request = TransferRequest {
+        to,
+        mode: asked.mode,
+        summary: asked.summary.chars().take(MAX_TRANSFER_SUMMARY).collect(),
+        reply,
+    };
+    if let Err(error) = state
+        .voice_sessions
+        .report(&token, &owner, VoiceReport::Transfer(request))
+    {
+        tracing::debug!(
+            organisation = %owner.tenant,
+            bot = %owner.bot,
+            %error,
+            "a voice bot's transfer request was not delivered"
+        );
+        return nothing();
+    }
+    match tokio::time::timeout(TRANSFER_ANSWER_DEADLINE, verdict).await {
+        Ok(Ok(TransferAnswer::Refused { code, message })) => {
+            transfer_refused(StatusCode::FORBIDDEN, code, message)
+        }
+        Ok(Ok(TransferAnswer::Settled { verdict, reason })) => {
+            transfer_settled(verdict.as_str(), reason)
+        }
+        // The call ended, or left the bot's block, before the transfer was settled: nothing was put
+        // through that the bot is still owed news of.
+        Ok(Err(_)) => transfer_settled(
+            "failed",
+            Some("the call ended or moved on before the transfer was settled".to_owned()),
+        ),
+        Err(_) => {
+            tracing::error!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                "a voice bot's transfer had no verdict within its deadline; telling the bot it failed"
+            );
+            transfer_settled(
+                "failed",
+                Some("the transfer had no verdict in time".to_owned()),
+            )
         }
     }
 }

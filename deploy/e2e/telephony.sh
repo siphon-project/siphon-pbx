@@ -116,6 +116,13 @@
 #     operator's bot                   `organisations_may_add_bots` off, a second bot is refused 409, and
 #                                      the call the organisation's own bot would have taken reaches the
 #                                      operator's stub instead
+#   a voice bot transfers the        cold to an extension: the phone is rung beside the bot, bridged on
+#     caller                           answer, the bot's socket closed, the call `transferred`; nobody
+#                                      answering is `no_answer` with the caller still at the bot; an
+#                                      unlisted name, a number with "any number" off and warm are each 403
+#                                      with their reason; a number with it on goes out through the outbound
+#                                      flow's trunk and number to a carrier, audio all four ways; a REFER
+#                                      the caller's side declines is `refused` and the caller stays
 #   a brief read without the         404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
@@ -5670,6 +5677,303 @@ jq -e --arg flow "$transfer_out_line" --arg from "$transfer_from" \
 # after this step is placing calls out through a flow it did not set.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+step "a voice bot transfers the caller: cold to an extension, refused where it is not allowed, to a number through the outbound flow, and by REFER"
+# **The bot names; the organisation decides.** The stub bot asks over its own session route
+# (`POST /voice/sessions/{token}/transfer`) and is held until the call settles the transfer. Everything it is
+# answered with is read from the stub's own summary of what came back, and everything the call did is read
+# from the wire and the call's record, never from what siphon-pbx logged it meant to do.
+#
+# One extension is derived for the destination, as the transfer steps above derive theirs: the suite's
+# numbering moves and the earlier phones hold bindings other steps reuse.
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+cp "$here/phone_rings_on_uas.xml" "$work/scenarios/phone_rings_on_uas.xml"
+# The ordinary voice-bot caller, given long enough for a ring that rings out: 30 s of ringing beside the bot
+# before the bot carries on and the flow hangs up.
+sed 's/timeout="40000"/timeout="90000"/' "$here/invite_voice_bot_uac.xml" \
+  >"$work/scenarios/invite_voice_bot_long_uac.xml"
+configure_stub_bots
+bot_desk="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$bot_desk" ] || fail "no numeric extension to derive the bot's transfer destination from"
+api_call POST /extensions "$(jq -cn --arg number "$bot_desk" \
+  '{number: $number, name: "Support desk", voicemail: false}')" >/dev/null
+bot_desk_password="$(api_call POST "/extensions/$bot_desk/credential" | jq -r .password)"
+register_phone office.test "$bot_desk" "$bot_desk_password" 30s 5140 || {
+  tail -n 40 "$work/sipp-register-$bot_desk-5140.log" >&2
+  fail "the bot's transfer destination did not register"
+}
+registered=""
+for _ in $(seq 40); do
+  registered="$(api_call GET /extensions/registrations |
+    jq -r --arg desk "$bot_desk" '[.[] | select(.number == $desk and (.contacts | length) >= 1)] | length')"
+  [ "$registered" = 1 ] && break
+  sleep 0.5
+done
+[ "$registered" = 1 ] || fail "the bot's transfer destination did not reach siphon-pbx as registered"
+# `support` lists warm as well: a brief never offers it, and the route refuses it, until warm is carried out.
+transfer_settings() { # <allow any number>
+  api_call PUT /settings/transfer-destinations "$(jq -cn --arg desk "$bot_desk" --argjson any "$1" '{
+    destinations: [{name: "support", description: "Problems with something already bought",
+      target: {extension: $desk}, modes: ["cold", "warm", "refer"]}],
+    allow_any_number: $any}')"
+}
+transfer_settings false | jq -e '.allow_any_number == false and (.destinations | length) == 1' >/dev/null ||
+  fail "the organisation's transfer destinations were not set"
+bot_transfer_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Bot that transfers",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550140"]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to support if they ask.", max_secs: 60}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+
+# start_transfer_bot <transfers json>: the stub, asking for each transfer in turn and finishing if none
+# completed.
+start_transfer_bot() {
+  bot_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+    --finish --listen-secs 2 --linger-secs 1 --calls 1 --transfer "$1")"
+  local listening=""
+  for _ in $(seq 40); do
+    if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || fail "the stub bot did not start listening"
+}
+# transfer_bot_saw <call id>: the stub's own summary of the call it served. Bounded, for the reason
+# `serve_one_bot_call` gives.
+transfer_bot_saw() {
+  timeout 60 docker wait "$bot_container" >/dev/null 2>&1 || true
+  docker logs "$bot_container" >"$work/bot-$1.log" 2>&1 || true
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+  sed -n 's/^served: //p' "$work/bot-$1.log" | tail -n 1
+}
+# transfer_bot_call <scenario> <caller port> <media port> <call id>
+transfer_bot_call() {
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$1" -i "$stack_address" -p "$2" -mi "$stack_address" -mp "$3" \
+    -s +15550140 -cid_str "$4" \
+    -m 1 -timeout 120s -timeout_error "$stack_address:5060" >"$work/sipp-$4.log" 2>&1
+}
+# engine_leg_field <log lines> <media port> <counter>: that party's own leg, last reported, read by its own
+# media socket as the pickup step reads it (several engine sessions exist for one of these calls: the bot's,
+# and the pair the bridge makes).
+engine_leg_field() {
+  printf '%s\n' "$1" | grep "remote=${stack_address//./\\.}:$2\\b" |
+    grep -o "$3=[0-9]\+" | cut -d= -f2 | tail -n 1
+}
+# engine_legs_since <line>: the engine's per-leg summaries written after that line, once a two-leg call has
+# reported.
+engine_legs_since() {
+  local legs=""
+  for _ in $(seq 30); do
+    legs="$(engine_log | tail -n +"$(($1 + 1))" | grep -E 'leg="(near|far)"' || true)"
+    if printf '%s\n' "$legs" | grep -q 'leg="far"'; then
+      break
+    fi
+    sleep 1
+  done
+  printf '%s' "$legs"
+}
+
+# ── 1. Cold, to the extension, which answers. The bot keeps the caller while the phone rings, the phone is
+# bridged onto the caller when it answers, and the bot's stream is closed by the engine.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+start_transfer_bot '[{"destination": "support", "mode": "cold", "summary": "wants to change an order"}]'
+call_id="e2e-bot-cold-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+transfer_bot_call invite_transferred_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's cold transfer to an extension did not move the caller onto the phone"
+}
+phone_passed "$phone_container" "the extension a voice bot transferred a caller to"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '(.transfers | length) == 1 and .transfers[0].status == 200
+  and .transfers[0].body == {outcome: "completed"}' <<<"$seen" >/dev/null ||
+  fail "the bot was not told its cold transfer completed: $seen"
+# The bot stream closed: the engine took the socket down as the bridge formed, and the bot heard the caller
+# before that.
+jq -e '.closed_by_engine == true and .audio_frames_in > 25 and .report == null' <<<"$seen" >/dev/null ||
+  fail "the bot's stream did not close when the caller was put through: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$bot_transfer_flow" --arg desk "$bot_desk" '.flow_id == $flow and .final_code == 200
+  and .outcome == {outcome: "transferred", to: "support", mode: "cold"}
+  and (.trace | any(.step == "transfer" and .node == "talk" and .to == "support" and .mode == "cold"
+    and .verdict == "completed"))
+  and (.trace | any(.step == "left" and .node == "talk" and .port == "transferred"))
+  and (.legs | map(select(.extension_number == $desk)) | length == 1 and .[0].outcome == "answered")' \
+  <<<"$record" >/dev/null || fail "the call a bot transferred cold was kept as $record"
+# The audio, from the engine's own per-leg counters, by each party's own media socket. The caller sent, and
+# the relay carried the caller's audio on to the phone. The reverse direction cannot be proven here — the
+# `phone` profile offers RTP/SAVP and SIPp cannot encrypt, which is why the phone sends nothing — so the
+# number transfer below, between two plain-RTP parties, is where all four directions are asserted.
+bot_cold_legs="$(engine_legs_since "$engine_lines_before")"
+bot_cold_caller_in="$(engine_leg_field "$bot_cold_legs" 6244 packets_in)"
+bot_cold_phone_out="$(engine_leg_field "$bot_cold_legs" 6240 packets_out)"
+[ -n "$bot_cold_caller_in" ] && [ "$bot_cold_caller_in" -gt 0 ] ||
+  fail "no audio from the caller reached the relay after the bot's transfer: $bot_cold_legs"
+[ -n "$bot_cold_phone_out" ] && [ "$bot_cold_phone_out" -gt 0 ] ||
+  fail "the relay carried none of the caller's audio to the phone the bot transferred it to: $bot_cold_legs"
+printf '   (cold to %s: the caller sent %s, the phone was sent %s)\n' \
+  "$bot_desk" "$bot_cold_caller_in" "$bot_cold_phone_out"
+
+# ── 2. Cold, to the same extension, which rings and nobody answers. The bot is told `no_answer`, and the
+# caller was with it all along: the bot's own report after the verdict reaches the call and takes the
+# block's completed port, which a call no longer at the bot could not do.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+start_transfer_bot '[{"destination": "support", "mode": "cold"}]'
+call_id="e2e-bot-no-answer-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's transfer nobody answered did not leave the caller with the bot"
+}
+phone_passed "$phone_container" "the extension that rang for a voice bot's transfer and was not answered"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '.transfers[0].status == 200 and .transfers[0].body.outcome == "no_answer"
+  and .report_status == 204 and .report == {outcome: "finished"}' <<<"$seen" >/dev/null ||
+  fail "the bot was not told no_answer, or could not carry on with the caller: $seen"
+record="$(call_record "$call_id")"
+jq -e '.final_code == 200 and .outcome.outcome == "hung_up" and .outcome.node == "done"
+  and (.trace | any(.step == "transfer" and .verdict == "no_answer"))
+  and (.trace | any(.step == "left" and .node == "talk" and .port == "completed"))' <<<"$record" >/dev/null ||
+  fail "the call whose transfer was not answered was kept as $record"
+
+# ── 3. Refusals, all on one call: a name the organisation does not list, a number while "any number" is off,
+# and warm. Each is answered 403 with its own reason, nothing rings, and the bot keeps the caller.
+start_transfer_bot '[{"destination": "billing", "mode": "cold"},
+  {"number": "+15550118", "mode": "cold"},
+  {"destination": "support", "mode": "warm"}]'
+call_id="e2e-bot-refused-$run@example.invalid"
+transfer_bot_call invite_voice_bot_long_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  fail "a call whose bot's transfers were refused did not stay with the bot"
+}
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '[.transfers[] | [.status, .body.reason]]
+  == [[403, "unknown_destination"], [403, "any_number_not_allowed"], [403, "warm_not_yet_supported"]]
+  and .report_status == 204' <<<"$seen" >/dev/null ||
+  fail "the bot's refused transfers were not each answered 403 with their reason: $seen"
+record="$(call_record "$call_id")"
+# The two refusals the call checked are on its record; warm is refused at the route and never reaches it.
+jq -e '(.legs | length) == 0 and .outcome.node == "done"
+  and ([.trace[] | select(.step == "transfer") | [.to, .verdict]]
+    == [["billing", "refused"], ["+15550118", "refused"]])' <<<"$record" >/dev/null ||
+  fail "a call whose bot's transfers were refused was kept as $record"
+
+# ── 4. A number, with "any number" on: through the organisation's own outbound flow, which picks the trunk
+# and the number shown, to a plain-RTP carrier, so the audio of the pair is provable in all four directions.
+transfer_settings true | jq -e '.allow_any_number == true' >/dev/null ||
+  fail "the organisation could not allow any number"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$transfer_out_flow" '{flow_id: $flow}')" >/dev/null
+cp "$here/carrier_answers_bridged_uas.xml" "$work/carrier/carrier_answers_bridged_uas.xml"
+rm -f "$work"/carrier/carrier_answers_bridged_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6248 -m 10 -timeout 120s -trace_msg)"
+start_transfer_bot '[{"number": "+15550118", "mode": "cold"}]'
+call_id="e2e-bot-number-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+transfer_bot_call invite_transferred_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$carrier_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  fail "a voice bot's transfer to a number did not move the caller onto the carrier"
+}
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '.transfers[0].status == 200 and .transfers[0].body.outcome == "completed"
+  and .closed_by_engine == true' <<<"$seen" >/dev/null ||
+  fail "the bot's transfer to a number did not complete: $seen"
+bot_number_invite=""
+for _ in $(seq 20); do
+  bot_number_invite="$(cat "$work"/carrier/carrier_answers_bridged_uas_*_messages.log 2>/dev/null | tr -d '\r' |
+    awk '/^INVITE sip:/ { keep = 1 } keep { print } keep && /^$/ { exit }')"
+  [ -n "$bot_number_invite" ] && break
+  sleep 0.5
+done
+grep -qE "^INVITE sip:\+15550118@${stack_address//./\\.}(:5090)? SIP/2\.0\$" <<<"$bot_number_invite" ||
+  fail "the bot's transfer to a number did not reach the carrier as a call to it: $bot_number_invite"
+# The number shown is the outbound flow's own choice (+15550119); neither the bot nor the caller named it.
+grep -qE '^From: .*<sip:\+15550119@' <<<"$bot_number_invite" ||
+  fail "the bot's transfer to a number did not present the number its outbound flow chose: $bot_number_invite"
+bot_number_legs="$(engine_legs_since "$engine_lines_before")"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+bot_number_caller_in="$(engine_leg_field "$bot_number_legs" 6244 packets_in)"
+bot_number_caller_out="$(engine_leg_field "$bot_number_legs" 6244 packets_out)"
+bot_number_carrier_in="$(engine_leg_field "$bot_number_legs" 6248 packets_in)"
+bot_number_carrier_out="$(engine_leg_field "$bot_number_legs" 6248 packets_out)"
+for counter in "$bot_number_caller_in" "$bot_number_caller_out" "$bot_number_carrier_in" \
+  "$bot_number_carrier_out"; do
+  [ -n "$counter" ] && [ "$counter" -gt 0 ] ||
+    fail "the pair a bot's transfer to a number made did not carry audio both ways: $bot_number_legs"
+done
+printf '   (to a number: the caller sent %s and was sent %s; the carrier sent %s and was sent %s)\n' \
+  "$bot_number_caller_in" "$bot_number_caller_out" "$bot_number_carrier_in" "$bot_number_carrier_out"
+record="$(call_record "$call_id")"
+jq -e '.outcome == {outcome: "transferred", to: "+15550118", mode: "cold"}
+  and (.trace | any(.step == "transfer" and .to == "+15550118" and .verdict == "completed"))' \
+  <<<"$record" >/dev/null || fail "the call a bot transferred to a number was kept as $record"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+transfer_settings false >/dev/null
+
+# ── 5. By REFER, to a caller's side that refuses it. The REFER goes out on the caller's own dialog naming
+# the extension at the organisation's domain, the caller's side answers 603, the bot is told `refused`, and
+# the caller stays with it.
+sed -e "s#REFER_TARGET#sip:$bot_desk@office\\\\.test#" "$here/invite_bot_refused_refer_uac.xml" \
+  >"$work/scenarios/invite_bot_refused_refer_uac.xml"
+start_transfer_bot '[{"destination": "support", "mode": "refer"}]'
+call_id="e2e-bot-refer-$run@example.invalid"
+transfer_bot_call invite_bot_refused_refer_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  fail "a voice bot's REFER that the caller's side refused did not leave the caller with the bot"
+}
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '.transfers[0].status == 200 and .transfers[0].body.outcome == "refused"
+  and .report_status == 204' <<<"$seen" >/dev/null ||
+  fail "the bot was not told its REFER was refused, or could not carry on: $seen"
+record="$(call_record "$call_id")"
+jq -e '.outcome.node == "done"
+  and (.trace | any(.step == "transfer" and .mode == "refer" and .verdict == "refused"))' \
+  <<<"$record" >/dev/null || fail "the call whose REFER was refused was kept as $record"
+
 step "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"
 # **An organisation's own backend asks the PBX to place a call**, with an API token that may, and the PBX
 # places it itself: the bot it is handed to holds no control-plane access of its own. What is proven on the

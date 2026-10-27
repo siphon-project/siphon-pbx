@@ -57,11 +57,13 @@ pub enum CallOutcome {
     /// under another key, stale, replayed, or naming a node that is not a live member — dropped without
     /// an answer. The counter an operator reads to see whether someone is forging hops.
     ClusterHopRefused,
+    /// A voice bot transferred the caller, cold or by REFER.
+    Transferred,
 }
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
@@ -82,6 +84,7 @@ impl CallOutcome {
         Self::ContinuedSession,
         Self::ClusterHop,
         Self::ClusterHopRefused,
+        Self::Transferred,
     ];
 
     /// The metrics label value.
@@ -107,6 +110,7 @@ impl CallOutcome {
             Self::ContinuedSession => "continued_session",
             Self::ClusterHop => "cluster_hop",
             Self::ClusterHopRefused => "cluster_hop_refused",
+            Self::Transferred => "transferred",
         }
     }
 

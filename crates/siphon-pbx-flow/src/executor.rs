@@ -125,6 +125,86 @@ pub enum Tone {
     Beep,
 }
 
+/// How long a cold transfer rings an extension, or a ring of extensions, before it gives up and the
+/// caller is back with the bot. A destination names no ring time of its own, so this is the one place
+/// it is decided; a number takes the ring time its organisation's outbound flow gives it instead.
+pub const TRANSFER_RING_MS: u64 = 30_000;
+
+/// The longest a cold transfer may ring, whatever its outbound flow asks for. The bot is holding a
+/// request open for the verdict, and the route that holds it is bounded above this.
+pub const MAX_TRANSFER_RING_MS: u64 = 120_000;
+
+/// How long a REFER may go without a verdict before the transfer is given up and the caller is back
+/// with the bot. RFC 3515 puts the outcome on the REFER's implicit subscription, which a far side may
+/// simply never report on; nothing else ends the wait.
+pub const REFER_VERDICT_MS: u64 = 60_000;
+
+/// Where a voice bot's transfer goes, already authorised and resolved by the backend.
+///
+/// **The executor never decides whether a transfer is allowed.** That needs the organisation's
+/// destinations, its any-number setting and its outbound flow, all storage the executor has none of;
+/// the backend checks the bot's request against them and hands over only what passed, in the form a
+/// command can carry. What the executor owns is the rest: placing it beside the bot, the deadline, the
+/// verdict and what the call does after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "leg", rename_all = "snake_case")]
+pub enum TransferLeg {
+    /// Ring these extensions together, while the caller stays with the bot (a cold transfer to an
+    /// extension or to a ring of extensions).
+    Ring { targets: Vec<ExtensionId> },
+    /// Place the call out through these trunks, as the organisation's outbound flow decided, while the
+    /// caller stays with the bot (a cold transfer to a number).
+    DialOut {
+        trunks: Vec<TrunkId>,
+        number: String,
+        caller_id: CallerId,
+    },
+    /// Ask the caller's own side to place the call itself, with a SIP REFER naming `to`.
+    Refer { to: String },
+}
+
+impl TransferLeg {
+    /// The mode the transfer is in, as the bot asked for it and as the record keeps it.
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::Ring { .. } | Self::DialOut { .. } => "cold",
+            Self::Refer { .. } => "refer",
+        }
+    }
+}
+
+/// What became of a voice bot's transfer, as the bot is answered with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferVerdict {
+    /// The caller is with the destination now, and no longer with the bot.
+    Completed,
+    /// The destination refused the call.
+    Declined,
+    /// The destination rang out.
+    NoAnswer,
+    /// The destination was busy.
+    Busy,
+    /// The caller's side would not carry out a REFER, or the transfer was not allowed at all.
+    Refused,
+    /// The transfer could not be carried out for any other reason.
+    Failed,
+}
+
+impl TransferVerdict {
+    /// The word on the wire and in the record.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Declined => "declined",
+            Self::NoAnswer => "no_answer",
+            Self::Busy => "busy",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// The final response a dial-out port stands for, when the flow leaves it unconnected and the far
 /// end's own answer is what the caller is told. A rejection carries the carrier's code instead.
 const BUSY_HERE: u16 = 486;
@@ -334,6 +414,36 @@ pub enum Command {
     /// moment it needs it, and never on the way out of a voice block. See
     /// [`crate::model::BlockKind::needs_the_engines_audio`].
     DetachVoiceBot,
+    /// Ring these extensions for a voice bot's cold transfer, **leaving the bot on the caller while they
+    /// ring**, and join the caller to whichever answers. The same outcome events a [`Command::Ring`]
+    /// gets follow.
+    ///
+    /// Its own command rather than a flag on `Ring`, because the two join an answer to the caller in
+    /// two different ways and the backend must not guess which: an ordinary ring after a bot has had
+    /// [`Command::DetachVoiceBot`] first, and one issued on a call the bot still holds is a hand-back
+    /// that was forgotten. Only this command says that the bot staying on is the point.
+    RingBesideTheBot {
+        targets: Vec<ExtensionId>,
+        timeout_ms: u64,
+    },
+    /// Place the call out for a voice bot's cold transfer to a number, leaving the bot on the caller
+    /// while it rings. The same outcome events a [`Command::DialOut`] gets follow.
+    DialOutBesideTheBot {
+        trunks: Vec<TrunkId>,
+        number: String,
+        caller_id: CallerId,
+        timeout_ms: u64,
+    },
+    /// Send a REFER on the caller's own leg, asking its side to call `to` itself.
+    /// [`Event::ReferCompleted`] or [`Event::ReferFailed`] follows.
+    Refer { to: String },
+    /// Answer the voice bot's transfer request with its verdict. Nothing reaches the call: it is the
+    /// bot that is waiting on this, holding a request open.
+    AnswerTransfer {
+        verdict: TransferVerdict,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Put the caller in a queue; [`Event::QueueConnected`] or [`Event::QueueFailover`] follows.
     JoinQueue { queue: QueueId },
     /// Take the caller out of the queue they are waiting in.
@@ -514,6 +624,28 @@ pub enum Event {
     VoiceUnavailable {
         reason: String,
     },
+    /// The voice bot asked for the caller to be transferred, and the backend found it allowed: `leg` is
+    /// where it goes, `to` the destination's name or the number, for the record. Ringing, if the leg
+    /// rings, lasts at most `timeout_ms`, bounded by [`MAX_TRANSFER_RING_MS`].
+    VoiceTransferRequested {
+        to: String,
+        leg: TransferLeg,
+        timeout_ms: u64,
+    },
+    /// The voice bot asked for a transfer the backend did not allow, so nothing was placed and the caller
+    /// stays with the bot. Only for the record: the call goes on exactly as it was.
+    VoiceTransferRefused {
+        to: String,
+        mode: String,
+        reason: String,
+    },
+    /// The caller's side carried out the REFER: the caller is with the destination.
+    ReferCompleted,
+    /// The REFER did not transfer the caller, and this is what to tell the bot.
+    ReferFailed {
+        verdict: TransferVerdict,
+        reason: String,
+    },
     /// A queue agent answered; the call is now connected to them.
     QueueConnected {
         by: ExtensionId,
@@ -570,6 +702,9 @@ pub enum Outcome {
         node: Option<NodeId>,
         message: String,
     },
+    /// A voice bot transferred the caller: to `to`, a destination's name or a number, in `mode`
+    /// (`cold` or `refer`). The call left the flow there.
+    Transferred { to: String, mode: String },
 }
 
 /// One line of a call's path through the flow.
@@ -594,6 +729,16 @@ pub enum Step {
     Note { text: String },
     /// The call was connected to an extension.
     Connected { extension: ExtensionId },
+    /// A voice bot's transfer was settled: where to (a destination's name or a number), how, and what
+    /// came of it. One line per attempt, a refused or failed one included, so the call's history says
+    /// every transfer the bot asked for and not only the one that worked.
+    Transfer {
+        to: String,
+        mode: String,
+        verdict: TransferVerdict,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// The call ended.
     Finished { outcome: Outcome },
 }
@@ -697,10 +842,58 @@ struct RingState {
 #[derive(Debug)]
 struct VoiceState {
     node: NodeId,
-    timer: TimerId,
+    /// The deadline the bot has to report by. `None` while a transfer it asked for is under way: the
+    /// bot is waiting on the transfer, not the other way round, and a deadline that fired mid-ring
+    /// would take the caller off a phone that was about to answer.
+    timer: Option<TimerId>,
     /// Kept for the message a timeout writes into the trace, so the number an operator reads is the
     /// one the block was set to rather than a constant.
     timeout_ms: u64,
+    /// The transfer the bot asked for, while it is under way.
+    transfer: Option<TransferInFlight>,
+}
+
+/// A voice bot's transfer, from the moment it is placed until its verdict.
+#[derive(Debug)]
+struct TransferInFlight {
+    /// The destination's name or the number, as the record names it.
+    to: String,
+    kind: TransferKind,
+    /// The REFER's own deadline. A cold transfer has none of its own: the backend owns the ring
+    /// timeout and reports it as a no-answer, exactly as for a ring.
+    timer: Option<TimerId>,
+    /// Why the bot went away while the transfer was under way, if it did. The transfer is let finish
+    /// — a phone about to answer should still be put through — but a transfer that then fails has no
+    /// bot to give the caller back to, so the block takes its unavailable port with this.
+    bot_gone: Option<String>,
+}
+
+/// Which family of outcome a transfer under way is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    Ring,
+    DialOut,
+    Refer,
+}
+
+impl TransferKind {
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Ring | Self::DialOut => "cold",
+            Self::Refer => "refer",
+        }
+    }
+}
+
+/// How a transfer under way ended, as far as the executor is concerned.
+enum TransferSettled {
+    /// The caller is with the destination; `by` is the extension that answered a ring, when it was one.
+    Completed { by: Option<ExtensionId> },
+    /// It did not happen, and the bot is told this.
+    NotCompleted {
+        verdict: TransferVerdict,
+        reason: String,
+    },
 }
 
 /// What a voice block wants of its bot, read off the block as the report arrives.
@@ -2465,9 +2658,289 @@ impl CallExecutor {
         let timer = self.start_timer(timeout_ms, out);
         self.phase = Phase::Voice(VoiceState {
             node,
-            timer,
+            timer: Some(timer),
             timeout_ms,
+            transfer: None,
         });
+    }
+
+    /// Place the transfer a bot asked for, leaving the bot on the caller while it is under way.
+    ///
+    /// The deadline the bot had to report by is called off rather than left running: the bot asked for
+    /// something and is waiting on its verdict, so the flow waiting on the bot at the same time would
+    /// be two parties each waiting on the other. A transfer that does not happen gives the bot a fresh
+    /// deadline of the block's whole length, which is what lets it go on talking to the caller.
+    fn start_transfer(
+        &mut self,
+        mut state: VoiceState,
+        to: String,
+        leg: TransferLeg,
+        timeout_ms: u64,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        if let Some(timer) = state.timer.take() {
+            out.push(Command::CancelTimer { timer });
+        }
+        let timeout_ms = timeout_ms.clamp(1_000, MAX_TRANSFER_RING_MS);
+        let mode = leg.mode();
+        let (kind, timer) = match leg {
+            TransferLeg::Ring { targets } => {
+                out.push(Command::RingBesideTheBot {
+                    targets,
+                    timeout_ms,
+                });
+                (TransferKind::Ring, None)
+            }
+            TransferLeg::DialOut {
+                trunks,
+                number,
+                caller_id,
+            } => {
+                out.push(Command::DialOutBesideTheBot {
+                    trunks,
+                    number,
+                    caller_id,
+                    timeout_ms,
+                });
+                (TransferKind::DialOut, None)
+            }
+            TransferLeg::Refer { to } => {
+                out.push(Command::Refer { to });
+                (
+                    TransferKind::Refer,
+                    Some(self.start_timer(REFER_VERDICT_MS, out)),
+                )
+            }
+        };
+        self.record(
+            now,
+            Some(&state.node),
+            Step::Note {
+                text: format!("the bot asked for a {mode} transfer to {}", said(&to)),
+            },
+        );
+        state.transfer = Some(TransferInFlight {
+            to,
+            kind,
+            timer,
+            bot_gone: None,
+        });
+        self.phase = Phase::Voice(state);
+    }
+
+    /// What an event means for a transfer under way: its verdict, or nothing yet.
+    fn transfer_event(
+        &mut self,
+        mut state: VoiceState,
+        mut transfer: TransferInFlight,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let not = |verdict: TransferVerdict, reason: &str| TransferSettled::NotCompleted {
+            verdict,
+            reason: reason.to_owned(),
+        };
+        let settled = match (transfer.kind, event) {
+            (TransferKind::Ring, Event::RingAnswered { by }) => {
+                TransferSettled::Completed { by: Some(by) }
+            }
+            (TransferKind::Ring, Event::RingBusy) => {
+                not(TransferVerdict::Busy, "the destination is busy")
+            }
+            (TransferKind::Ring, Event::RingNoAnswer) => not(
+                TransferVerdict::NoAnswer,
+                "nobody answered at the destination",
+            ),
+            (TransferKind::Ring, Event::RingUnavailable) => not(
+                TransferVerdict::Failed,
+                "no phone at the destination could be reached, or every one declined",
+            ),
+            (TransferKind::DialOut, Event::DialOutAnswered) => {
+                TransferSettled::Completed { by: None }
+            }
+            (TransferKind::DialOut, Event::DialOutBusy) => {
+                not(TransferVerdict::Busy, "the number is busy")
+            }
+            (TransferKind::DialOut, Event::DialOutNoAnswer) => {
+                not(TransferVerdict::NoAnswer, "nobody answered the number")
+            }
+            (
+                TransferKind::DialOut,
+                Event::DialOutRejected {
+                    code: Some(DECLINE),
+                },
+            ) => not(TransferVerdict::Declined, "the far end declined the call"),
+            (TransferKind::DialOut, Event::DialOutRejected { code }) => {
+                TransferSettled::NotCompleted {
+                    verdict: TransferVerdict::Failed,
+                    reason: match code {
+                        Some(code) => format!("the far end refused the call ({code})"),
+                        None => "the far end refused the call".to_owned(),
+                    },
+                }
+            }
+            (TransferKind::DialOut, Event::DialOutNoRoute) => {
+                not(TransferVerdict::Failed, "no trunk would take the call")
+            }
+            (TransferKind::Refer, Event::ReferCompleted) => TransferSettled::Completed { by: None },
+            (TransferKind::Refer, Event::ReferFailed { verdict, reason }) => {
+                TransferSettled::NotCompleted { verdict, reason }
+            }
+            (TransferKind::Refer, Event::TimerFired { timer }) if Some(timer) == transfer.timer => {
+                transfer.timer = None;
+                TransferSettled::NotCompleted {
+                    verdict: TransferVerdict::Failed,
+                    reason: format!(
+                        "the caller's side gave no verdict on the transfer within {} s",
+                        REFER_VERDICT_MS / 1000
+                    ),
+                }
+            }
+            // The bot went away while the destination rings. The transfer is let finish: a phone
+            // about to answer is still put through, and only a transfer that then fails has to say
+            // that there is no bot to give the caller back to.
+            (_, Event::VoiceUnavailable { reason }) => {
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Note {
+                        text: format!(
+                            "the bot went away while the transfer was under way: {reason}"
+                        ),
+                    },
+                );
+                transfer.bot_gone = Some(reason);
+                state.transfer = Some(transfer);
+                self.phase = Phase::Voice(state);
+                return;
+            }
+            // A bot that reports while it waits on its own transfer: the transfer is what decides
+            // where the call goes, and the report is noted rather than acted on. Acting on it would
+            // move the call while a phone it is being offered to rings on.
+            (_, Event::VoiceChose { .. } | Event::VoiceFinished) => {
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Note {
+                        text: "the bot reported while its transfer was under way; the transfer \
+                               decides"
+                            .to_owned(),
+                    },
+                );
+                state.transfer = Some(transfer);
+                self.phase = Phase::Voice(state);
+                return;
+            }
+            (_, Event::VoiceTransferRequested { to, .. }) => {
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Note {
+                        text: format!(
+                            "the bot asked to transfer to {} while a transfer was already under way",
+                            said(&to)
+                        ),
+                    },
+                );
+                state.transfer = Some(transfer);
+                self.phase = Phase::Voice(state);
+                return;
+            }
+            _ => {
+                state.transfer = Some(transfer);
+                self.phase = Phase::Voice(state);
+                return;
+            }
+        };
+        if let Some(timer) = transfer.timer.take() {
+            out.push(Command::CancelTimer { timer });
+        }
+        let mode = transfer.kind.mode();
+        match settled {
+            TransferSettled::Completed { by } => {
+                out.push(Command::AnswerTransfer {
+                    verdict: TransferVerdict::Completed,
+                    reason: None,
+                });
+                // The session closes: the caller is with the destination, and a late report from the
+                // bot must name nothing.
+                out.push(Command::StopVoiceBot);
+                self.bot_holds_the_audio = false;
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Transfer {
+                        to: transfer.to.clone(),
+                        mode: mode.to_owned(),
+                        verdict: TransferVerdict::Completed,
+                        reason: None,
+                    },
+                );
+                // Left by `transferred`, which leads nowhere: the call is no longer the flow's. The
+                // validator refuses a cable from it, so there is nothing here to follow.
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Left {
+                        port: PortId::from(port::TRANSFERRED),
+                        reason: format!("transferred to {}", said(&transfer.to)),
+                    },
+                );
+                let outcome = Outcome::Transferred {
+                    to: transfer.to,
+                    mode: mode.to_owned(),
+                };
+                match transfer.kind {
+                    // The caller is talking to the destination through this PBX, as a ring that was
+                    // answered is: the flow parks, and the call's end closes it.
+                    TransferKind::Ring | TransferKind::DialOut => {
+                        if let Some(extension) = by {
+                            self.record(now, None, Step::Connected { extension });
+                        }
+                        self.outcome = Some(outcome);
+                        self.phase = Phase::Connected;
+                    }
+                    // The caller's side placed the call itself, so there is nothing left of it here
+                    // but a leg to an empty bot: it is ended rather than left for the far side to.
+                    TransferKind::Refer => {
+                        out.push(Command::Hangup {
+                            cause: HangupCause::Normal,
+                        });
+                        self.finish(outcome, now);
+                    }
+                }
+            }
+            TransferSettled::NotCompleted { verdict, reason } => {
+                out.push(Command::AnswerTransfer {
+                    verdict,
+                    reason: Some(reason.clone()),
+                });
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Transfer {
+                        to: transfer.to,
+                        mode: mode.to_owned(),
+                        verdict,
+                        reason: Some(reason),
+                    },
+                );
+                match transfer.bot_gone {
+                    // Nothing to give the caller back to: the block's port for a bot it lost.
+                    Some(gone) => {
+                        out.push(Command::StopVoiceBot);
+                        self.exit(&state.node, port::UNAVAILABLE, gone, now, directory, out);
+                    }
+                    None => {
+                        state.timer = Some(self.start_timer(state.timeout_ms, out));
+                        self.phase = Phase::Voice(state);
+                    }
+                }
+            }
+        }
     }
 
     /// What the block a bot is serving wants of it, read off the flow as its report arrives rather
@@ -2500,12 +2973,41 @@ impl CallExecutor {
     /// feature unusable while protecting nothing. Anything beyond that is a different word.
     fn voice_event(
         &mut self,
-        state: VoiceState,
+        mut state: VoiceState,
         event: Event,
         now: Timestamp,
         directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
+        if let Event::VoiceTransferRefused { to, mode, reason } = event {
+            self.record(
+                now,
+                Some(&state.node),
+                Step::Transfer {
+                    to,
+                    mode,
+                    verdict: TransferVerdict::Refused,
+                    reason: Some(reason),
+                },
+            );
+            self.phase = Phase::Voice(state);
+            return;
+        }
+        if let Some(transfer) = state.transfer.take() {
+            self.transfer_event(state, transfer, event, now, directory, out);
+            return;
+        }
+        let event = match event {
+            Event::VoiceTransferRequested {
+                to,
+                leg,
+                timeout_ms,
+            } => {
+                self.start_transfer(state, to, leg, timeout_ms, now, out);
+                return;
+            }
+            event => event,
+        };
         let Some(kind) = self.voice_kind(&state.node) else {
             self.fail(
                 Some(state.node.clone()),
@@ -2569,7 +3071,7 @@ impl CallExecutor {
                 ),
             },
             Event::VoiceUnavailable { reason } => (port::UNAVAILABLE.to_owned(), reason),
-            Event::TimerFired { timer } if timer == state.timer => (
+            Event::TimerFired { timer } if Some(timer) == state.timer => (
                 port::UNAVAILABLE.to_owned(),
                 format!(
                     "the bot did not report within {} s",
@@ -2587,7 +3089,9 @@ impl CallExecutor {
         // asks for it if it needs it, which is what lets a bot hand the caller to another bot without the
         // engine throwing the bridge's wire shape away. See `Command::DetachVoiceBot`.
         out.push(Command::StopVoiceBot);
-        out.push(Command::CancelTimer { timer: state.timer });
+        if let Some(timer) = state.timer {
+            out.push(Command::CancelTimer { timer });
+        }
         self.exit(&state.node, &port, reason, now, directory, out);
     }
 
@@ -2822,6 +3326,9 @@ impl CallExecutor {
             // separate process and a caller who hung up mid-sentence is worth its knowing at once
             // rather than on a read that fails.
             Phase::Voice(state) => {
+                if let Some(transfer) = &state.transfer {
+                    Self::abandon_transfer(transfer, "the caller hung up", out);
+                }
                 out.push(Command::StopVoiceBot);
                 Outcome::CallerHungUp {
                     node: Some(state.node),
@@ -2934,6 +3441,9 @@ impl CallExecutor {
             // The call is about to end as a flow error, so the leg is not wanted back: the hang-up that
             // follows is a BYE, which is legal whatever holds the media.
             Phase::Voice(state) => {
+                if let Some(transfer) = &state.transfer {
+                    Self::abandon_transfer(transfer, &reason, out);
+                }
                 out.push(Command::StopVoiceBot);
                 state.node
             }
@@ -2958,7 +3468,8 @@ impl CallExecutor {
             | Outcome::VoicemailLeft { .. }
             | Outcome::NoMessageLeft { .. }
             | Outcome::DialledOut { .. }
-            | Outcome::Relayed { .. } => None,
+            | Outcome::Relayed { .. }
+            | Outcome::Transferred { .. } => None,
         };
         self.record(
             now,
@@ -3006,6 +3517,18 @@ impl CallExecutor {
         }
     }
 
+    /// What an ending does to a transfer still under way: the ring it placed is called off, and the bot
+    /// is answered rather than left holding its request until it times out.
+    fn abandon_transfer(transfer: &TransferInFlight, reason: &str, out: &mut Vec<Command>) {
+        if matches!(transfer.kind, TransferKind::Ring | TransferKind::DialOut) {
+            out.push(Command::CancelRing);
+        }
+        out.push(Command::AnswerTransfer {
+            verdict: TransferVerdict::Failed,
+            reason: Some(reason.to_owned()),
+        });
+    }
+
     /// The timer a waiting block has running, which an ending has to call off. One definition, so a
     /// new kind of wait cannot end a call leaving its timer armed.
     fn pending_timer(phase: &Phase) -> Option<TimerId> {
@@ -3020,7 +3543,9 @@ impl CallExecutor {
             | Phase::PickingUpACall { timer, .. }
             | Phase::SettingAnOverride { timer, .. }
             | Phase::StartingTheRecording { timer, .. } => Some(*timer),
-            Phase::Voice(state) => Some(state.timer),
+            Phase::Voice(state) => state
+                .timer
+                .or_else(|| state.transfer.as_ref().and_then(|transfer| transfer.timer)),
             Phase::Announcement { .. }
             // The notice is a playback and is ended by its own PlaybackFinished, not by a timer.
             | Phase::AnnouncingTheRecording { .. }

@@ -699,7 +699,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // library, not about the organisation's data: it is the queue's own setting either way.
         | IssueCode::QueuePositionIsNotSpoken
         // A name written twice is the flow language: removing the second needs nothing the model lacks.
-        | IssueCode::DuplicateTransferDestination => false,
+        | IssueCode::DuplicateTransferDestination
+        // Removing a cable is the flow language too.
+        | IssueCode::TransferredPortConnected => false,
     }
 }
 

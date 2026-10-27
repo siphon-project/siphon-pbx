@@ -1220,8 +1220,8 @@ below), and, depending on the bot's `context` setting, a `context` object saying
 
 ### Transfer destinations
 
-Where an organisation's voice bot may hand a caller on. This release sets them, validates them and tells a bot
-about them; a bot cannot yet act on one (the transfer itself is the next step).
+Where an organisation's voice bot may hand a caller on, and how the bot does it (see "A voice bot transfers the
+caller" below).
 
 - **Per organisation**, because one operator bot serves every organisation: `GET/PUT
   /api/v1/settings/transfer-destinations` (an administrator's; the write replaces the whole list, so it takes
@@ -1246,6 +1246,54 @@ about them; a bot cannot yet act on one (the transfer itself is the next step).
 - **A voice block may narrow its bot** to some of the organisation's names (`destinations` on `voice_bot` and
   `voice_menu`). Absent is every one, including any added later; an empty list is none. A name the
   organisation does not list, or one named twice, is refused at publish.
+- **A brief offers only the modes this release carries out.** `warm` may be listed on a destination and is
+  kept, but a bot is told only `cold` and `refer` until a warm transfer exists, and a destination with no
+  other mode is left out of the brief altogether. A brief is a promise: one offering `warm` would have every
+  bot ask for something refused on every call.
+
+### A voice bot transfers the caller
+
+`POST /voice/sessions/{token}/transfer {destination | number, mode, summary}`, authenticated exactly as a
+report is (the session token, that session's bot's own secret; any miss is the same bare `404`), and valid
+only while the call is at the voice block the session was opened for.
+
+- **Answered once the transfer is settled**, as a long request: `200 {outcome, reason?}` with `outcome` one of
+  `completed`, `declined`, `no_answer`, `busy`, `refused`, `failed`. Held for at most 150 s, which clears the
+  call's own bounds (a cold transfer rings at most 120 s, a REFER waits at most 60 s for a verdict), so the
+  verdict always arrives first; a bot's client has to allow that long. Every outcome but `completed` leaves
+  the caller with the bot, which can say so and carry on.
+- **`403 {reason, message}` when it is not allowed**, with nothing placed: `unknown_destination` (not listed,
+  or outside the block's subset, worded the same), `mode_not_allowed`, `any_number_not_allowed`,
+  `not_a_number`, `outbound_flow_refuses` / `no_outbound_flow` (a number the organisation's outbound flow will
+  not place), `call_limit` (the organisation's cap on calls this PBX places, shared with
+  `POST /api/v1/calls`), `queue_not_yet_supported` (a queue is a block in a flow, and a destination draws no
+  failover for it), `not_referable` (a REFER names one address; a ring of several has none),
+  `transfer_under_way` and `warm_not_yet_supported`. `400 {reason: "bad_request"}` for a body naming both or
+  neither of `destination` and `number`.
+- **The check is the call actor's** (`siphon_pbx_control::bot_transfer::authorise`, pure), against the call's
+  own organisation's destinations read when the bot asks, never against what the bot was told. A number goes
+  through `transfer_route::route_a_transfer_out`, the organisation's own outbound flow, as a phone's transfer
+  out does, so the trunk, the number shown and whether the number is called at all are the flow's.
+- **`cold`** rings the destination **beside the bot** (`RingBesideTheBot` / `DialOutBesideTheBot`): a
+  bridging dial with no ringback, so the caller goes on talking to the bot while it rings. siphon-sip takes
+  the bot off the caller's leg as the bridge forms (its bridge plan detaches a takeover before it re-offers),
+  so the bot's stream closes on the answer and on nothing else. The bot's deadline is called off while the
+  transfer runs and restarts in full if it does not happen.
+- **`refer`** sends a REFER on the caller's own dialog (siphon-sip's `refer` verb), naming the extension at
+  the organisation's SIP domain or the number as a `tel:` URI. Its verdict is the `TransferCompleted` /
+  `TransferFailed` that follows (RFC 3515's NOTIFY, read by siphon-sip): the far side refusing the REFER
+  itself is `refused`; a failure it reports after trying is read by its status. A completed REFER hangs this
+  leg up, since the caller's side has placed the call itself.
+- **The call leaves the block by `transferred`**, a port of `voice_bot` and `voice_menu` that leads nowhere:
+  the validator refuses a cable from it (`transferred_port_connected`) and an option named `transferred`,
+  because a caller who was put through is no longer the flow's. The outcome is `transferred {to, mode}`.
+- **Recorded on the call**, every attempt including refused ones, as a `transfer {to, mode, verdict,
+  reason?}` line of its path, plus the legs a cold transfer placed. **Not in the audit log**, and that is
+  deliberate rather than missing: the log's actor is a user or an operator (migration 0009's `CHECK`), an
+  older release reads any other kind as a corrupt entry and fails the whole audit page on it, and a transfer
+  is a call event whose record is the call's own, as a feature code's is. No migration.
+- **A call placed through the API** (`destination.voice_bot`) is driven without a flow, and its bot's
+  transfer is refused (`not_yet_supported_on_placed_calls`) rather than left unanswered.
 
 ## Data
 

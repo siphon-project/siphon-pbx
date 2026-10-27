@@ -319,6 +319,7 @@ fn outcome_of(ending: Ending) -> CallOutcome {
         Ending::Flow(FlowEnding::NoMessageLeft) => CallOutcome::NoMessageLeft,
         Ending::Flow(FlowEnding::Rejected) => CallOutcome::Rejected,
         Ending::Flow(FlowEnding::DialledOut) => CallOutcome::DialledOut,
+        Ending::Flow(FlowEnding::Transferred) => CallOutcome::Transferred,
     }
 }
 

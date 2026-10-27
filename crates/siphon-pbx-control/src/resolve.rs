@@ -531,6 +531,23 @@ pub type TrunkRouteFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<TrunkRoute>, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// An organisation's published outbound flow, once it has been looked up.
+/// What a call of an organisation may be transferred to by its voice bot: the organisation's destinations
+/// with their targets, and whether any number is allowed.
+pub type TransferSettingsFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    (
+                        Vec<siphon_pbx_core::transfer_destinations::TransferDestination>,
+                        bool,
+                    ),
+                    siphon_pbx_core::Error,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 pub type OutboundFlowFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<OutboundFlow>, siphon_pbx_core::Error>> + Send + 'a>>;
 
@@ -737,6 +754,12 @@ pub trait FlowResolver: Send + Sync + 'static {
         trunk_source: Option<std::net::IpAddr>,
         now: Timestamp,
     ) -> ContextSourcesFuture<'a>;
+    /// What a voice bot on a call of `tenant` may transfer the caller to: the organisation's own
+    /// destinations, targets and all, and whether any number is allowed (off where the operator forbids it).
+    ///
+    /// Asked only when a bot asks for a transfer, and for the call's own organisation, which the
+    /// resolution settled: one organisation's list is never read for another's call.
+    fn transfer_settings<'a>(&'a self, tenant: &'a TenantId) -> TransferSettingsFuture<'a>;
 }
 
 /// Resolves against the database.
@@ -1826,6 +1849,12 @@ impl FlowResolver for DatabaseResolver {
                 trunk,
                 transfer,
             })
+        })
+    }
+
+    fn transfer_settings<'a>(&'a self, tenant: &'a TenantId) -> TransferSettingsFuture<'a> {
+        Box::pin(async move {
+            siphon_pbx_core::transfer_destinations::for_a_transfer(&self.database, tenant).await
         })
     }
 

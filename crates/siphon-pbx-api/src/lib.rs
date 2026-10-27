@@ -231,6 +231,10 @@ fn voice_router() -> Router<AppState> {
             "/voice/sessions/{token}/report",
             post(routes::voice::report),
         )
+        .route(
+            "/voice/sessions/{token}/transfer",
+            post(routes::voice::transfer),
+        )
         .layer(DefaultBodyLimit::max(routes::voice::MAX_REPORT_BYTES))
 }
 

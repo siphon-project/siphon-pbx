@@ -973,6 +973,16 @@ impl Run<'_> {
                         let _ = self.wait_for_the_end(&mut placed, &channel, &target, leg_started, number).await;
                         break Ending { outcome: Outcome::FlowError { node: None, message: format!("the voice bot could not serve the call: {reason}") }, final_code: answered.then_some(200) };
                     }
+                    // A call placed through the API is driven here rather than by a flow, and nothing here
+                    // places a transfer yet. Refused at once, so the bot keeps the call and is not left
+                    // holding a request; the call itself is untouched.
+                    Some(VoiceReport::Transfer(request)) => {
+                        self.note(format!("the voice bot asked to transfer the call to {}, which a call placed through the API cannot do yet", request.to.as_str()));
+                        request.reply.answer(siphon_pbx_core::voice_sessions::TransferAnswer::Refused {
+                            code: "not_yet_supported_on_placed_calls",
+                            message: "a call placed through the API cannot be transferred yet".to_owned(),
+                        });
+                    }
                     // The session is closed only by this driver, so this does not happen. If it does, the bot
                     // can no longer report and the call's own end, or the conversation's limit, ends it.
                     None => reports_open = false,

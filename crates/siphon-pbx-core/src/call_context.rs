@@ -466,7 +466,7 @@ mod tests {
                     description: "Problems with something already bought".to_owned(),
                     modes: vec![
                         crate::transfer_destinations::TransferMode::Cold,
-                        crate::transfer_destinations::TransferMode::Warm,
+                        crate::transfer_destinations::TransferMode::Refer,
                     ],
                 }],
                 any_number: false,
@@ -543,7 +543,7 @@ mod tests {
                 "destinations": [{
                     "name": "support",
                     "description": "Problems with something already bought",
-                    "modes": ["cold", "warm"],
+                    "modes": ["cold", "refer"],
                 }],
                 "any_number": false,
             })

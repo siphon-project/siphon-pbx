@@ -290,6 +290,9 @@ function Outcome({ simulation }: { simulation: Simulation }) {
     case "flow_error":
       text = outcome.message;
       break;
+    case "transferred":
+      text = `Transferred to ${outcome.to} (${outcome.mode}) at ${offset(simulation.duration_ms)}`;
+      break;
   }
   return <span className={`pill ${outcomeView(outcome).tone}`}>{text}</span>;
 }

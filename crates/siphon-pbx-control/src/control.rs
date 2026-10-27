@@ -388,6 +388,18 @@ pub trait CallControl: Send + Sync + 'static {
     /// is gone. That is not an error to act on: the phone has its answer either way, and the one thing
     /// a late second answer must not do is put a second final response on a transaction that is over.
     fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_>;
+    /// Send a REFER on the caller's own leg, asking the caller's side to place the call to `to` itself:
+    /// a voice bot's transfer in `refer` mode.
+    ///
+    /// **The reply is only that the REFER was sent.** RFC 3515 §2.4.4 puts the outcome on the REFER's
+    /// implicit subscription, as a `message/sipfrag` NOTIFY, so it arrives later as an event:
+    /// [`crate::actor::CallInput::ReferSettled`], from siphon-sip's `TransferCompleted` or
+    /// `TransferFailed`, of which exactly one follows each REFER. A `2xx` to the REFER itself is the far
+    /// side taking it on for processing and nothing more, which is why siphon-sip reports it as progress
+    /// rather than as a completion (`TransferStage::Accepted`, 1.15.x) and why nothing here reads it.
+    ///
+    /// `not_found` for a call that is gone, `bad_request` for a `to` that is not a SIP URI.
+    fn refer(&self, to: String) -> VerbFuture<'_>;
     /// Carry out the transfer a phone asked for: ring every phone registered at `aor` and hand the
     /// call's **other** party to whichever answers.
     ///

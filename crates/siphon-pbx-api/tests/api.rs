@@ -12528,11 +12528,196 @@ fn a_full_context(
             description: "Problems with something already bought".to_owned(),
             modes: vec![
                 siphon_pbx_core::transfer_destinations::TransferMode::Cold,
-                siphon_pbx_core::transfer_destinations::TransferMode::Warm,
+                siphon_pbx_core::transfer_destinations::TransferMode::Refer,
             ],
         }],
         any_number: false,
     }
+}
+
+/// The transfer route: authenticated as a report is, held open until the call settles the transfer, and
+/// answered with the call's verdict, its refusal, or why the request could not be read.
+#[tokio::test]
+async fn a_bots_transfer_request_is_held_until_its_verdict_and_refused_with_its_reason() {
+    use siphon_pbx_core::voice_sessions::{TransferAnswer, TransferAsked, VoiceReport};
+    use siphon_pbx_flow::executor::TransferVerdict;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-assistants-own-secret",
+            }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    let mut reports = open_a_session(&office, "00000000000000b1", &office_id, &bot_id);
+    // The call's side, standing in for the call's actor: a transfer to `support` is answered with a
+    // verdict, anything else is refused the way the actor refuses one the organisation does not list.
+    let call = tokio::spawn(async move {
+        let mut asked = Vec::new();
+        while let Some(report) = reports.recv().await {
+            let VoiceReport::Transfer(request) = report else {
+                continue;
+            };
+            asked.push((request.to.clone(), request.mode, request.summary.clone()));
+            let answer = match &request.to {
+                TransferAsked::Destination(name) if name.as_str() == "support" => {
+                    TransferAnswer::Settled {
+                        verdict: TransferVerdict::NoAnswer,
+                        reason: Some("nobody answered at the destination".to_owned()),
+                    }
+                }
+                _ => TransferAnswer::Refused {
+                    code: "unknown_destination",
+                    message: "not a destination this call may be transferred to".to_owned(),
+                },
+            };
+            request.reply.answer(answer);
+        }
+        asked
+    });
+    let path = "/voice/sessions/00000000000000b1/transfer";
+    let secret = "the-assistants-own-secret";
+
+    let settled = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"destination": "support", "mode": "cold", "summary": "an order"})),
+            None,
+        )
+        .await;
+    assert_eq!(settled.status, StatusCode::OK, "{}", settled.body);
+    assert_eq!(settled.body["outcome"], "no_answer");
+    assert_eq!(settled.body["reason"], "nobody answered at the destination");
+    assert_eq!(settled.cache_control.as_deref(), Some("no-store"));
+
+    let refused = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"destination": "billing", "mode": "cold"})),
+            None,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["reason"], "unknown_destination");
+
+    // Warm is refused here, before the call is asked anything.
+    let warm = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"destination": "support", "mode": "warm"})),
+            None,
+        )
+        .await;
+    assert_eq!(warm.status, StatusCode::FORBIDDEN, "{}", warm.body);
+    assert_eq!(warm.body["reason"], "warm_not_yet_supported");
+
+    // A request naming both, or neither, is not one this can read.
+    for body in [
+        json!({"destination": "support", "number": "+15550142", "mode": "cold"}),
+        json!({"mode": "cold"}),
+        json!({"destination": "support", "mode": "sideways"}),
+    ] {
+        let unread = office
+            .session_request(path, secret, Some(body.clone()), None)
+            .await;
+        assert_eq!(
+            unread.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            unread.body
+        );
+        assert_eq!(unread.body["reason"], "bad_request");
+    }
+
+    // A wrong secret is the same 404 any other miss is, and reaches nothing.
+    let wrong = office
+        .session_request(
+            path,
+            "not-the-secret",
+            Some(json!({"destination": "support", "mode": "cold"})),
+            None,
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+
+    // Only the two well-formed, authenticated, served requests reached the call: the warm one, the
+    // unreadable ones and the wrong secret did not.
+    office
+        .state
+        .voice_sessions
+        .close(&siphon_pbx_core::voice_sessions::SessionToken::new(
+            "00000000000000b1",
+        ));
+    let asked = call.await.expect("the call's side");
+    assert_eq!(
+        asked
+            .iter()
+            .map(|(to, _, _)| to.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["support".to_owned(), "billing".to_owned()]
+    );
+    assert_eq!(asked[0].2, "an order");
+    // After the session is gone, a transfer names nothing.
+    let gone = office
+        .session_request(
+            path,
+            secret,
+            Some(json!({"destination": "support", "mode": "cold"})),
+            None,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+/// A transfer the call stops answering for — it ended, or left the bot — is answered `failed` rather than
+/// left open until the route's own deadline.
+#[tokio::test]
+async fn a_transfer_whose_call_goes_away_is_answered_failed_at_once() {
+    use siphon_pbx_core::voice_sessions::VoiceReport;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream",
+                "secret": "the-assistants-own-secret",
+            }),
+        )
+        .await;
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    let mut reports = open_a_session(&office, "00000000000000b2", &office_id, &bot_id);
+    let call = tokio::spawn(async move {
+        // The request is taken and dropped unanswered, as a call that ended mid-transfer drops it.
+        if let Some(VoiceReport::Transfer(request)) = reports.recv().await {
+            drop(request);
+        }
+    });
+    let started = std::time::Instant::now();
+    let answered = office
+        .session_request(
+            "/voice/sessions/00000000000000b2/transfer",
+            "the-assistants-own-secret",
+            Some(json!({"destination": "support", "mode": "cold"})),
+            None,
+        )
+        .await;
+    call.await.expect("the call's side");
+    assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+    assert_eq!(answered.body["outcome"], "failed");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
 /// A brief carrying a `full` context, as a bot reads it over the route, pinned to

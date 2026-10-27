@@ -1,6 +1,8 @@
 //! The one place that talks to the control-plane client: a handed-over call's verbs and events.
 
-use siphon_control_client::proto::sip::{BridgeRole, SipEvent};
+use siphon_control_client::proto::sip::{
+    BridgeRole, SipEvent, TransferOutcomePayload, TransferStage,
+};
 use siphon_control_client::sip::{PlayRepeat, TransferDial, TransferTarget};
 use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
@@ -17,6 +19,7 @@ use crate::control::{
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
 use siphon_pbx_core::trunks;
+use siphon_pbx_flow::executor::TransferVerdict;
 use tracing::warn;
 
 /// A handed-over call on the control plane.
@@ -329,6 +332,10 @@ impl CallControl for LiveCall {
                 .await
                 .map_err(verb_error)
         })
+    }
+
+    fn refer(&self, to: String) -> VerbFuture<'_> {
+        Box::pin(async move { self.call.refer(&to).await.map_err(verb_error) })
     }
 
     fn accept_refer_to_aor(
@@ -662,6 +669,57 @@ const NO_REGISTERED_CONTACT: &str = "no registered contact";
 /// A bot that reports its decision and then closes its socket arrives here too, a moment after the
 /// report — by which time the flow has left the block, and this is ignored. That ordering is the bot's
 /// to keep: report first, then close.
+/// What siphon-sip's verdict on a REFER means for the bot that asked for it.
+///
+/// `completed` is siphon-sip's `TransferCompleted` (a terminating NOTIFY carrying a `2xx`); every other
+/// stage is a `TransferFailed`. The REFER answered with a final refusal of its own, or challenged with no
+/// credentials to answer it, is the far side declining to carry a transfer out at all, which is what
+/// `refused` tells the bot; a terminating NOTIFY with a failure in it is the far side having tried the
+/// destination and failed, read by its status like a dial's.
+pub(crate) fn refer_settled(completed: bool, outcome: &TransferOutcomePayload) -> CallInput {
+    if completed {
+        return CallInput::ReferCompleted;
+    }
+    let said = match (outcome.code, outcome.reason.as_deref()) {
+        (Some(code), Some(reason)) if !reason.is_empty() => format!(" ({code} {reason})"),
+        (Some(code), _) => format!(" ({code})"),
+        _ => String::new(),
+    };
+    let (verdict, reason) = match outcome.stage {
+        TransferStage::Rejected | TransferStage::Unauthorized => (
+            TransferVerdict::Refused,
+            format!("the caller's side refused the transfer{said}"),
+        ),
+        TransferStage::Refused => match outcome.code {
+            Some(486 | 600) => (
+                TransferVerdict::Busy,
+                format!("the destination is busy{said}"),
+            ),
+            Some(408 | 480 | 487) => (
+                TransferVerdict::NoAnswer,
+                format!("nobody answered at the destination{said}"),
+            ),
+            Some(603) => (
+                TransferVerdict::Declined,
+                format!("the destination declined the call{said}"),
+            ),
+            _ => (
+                TransferVerdict::Failed,
+                format!("the caller's side could not reach the destination{said}"),
+            ),
+        },
+        TransferStage::CallEnded => (
+            TransferVerdict::Failed,
+            "the call ended before the transfer was reported on".to_owned(),
+        ),
+        _ => (
+            TransferVerdict::Failed,
+            format!("the caller's side gave no usable verdict on the transfer{said}"),
+        ),
+    };
+    CallInput::ReferSettled { verdict, reason }
+}
+
 fn bridge_ended(reason: &str) -> Option<CallInput> {
     match reason {
         "detached" | "call_ended" => None,
@@ -845,6 +903,22 @@ pub(crate) fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
         // engine degrades `direction: both` to caller-only on a call with one party, and then forces
         // mono — so whether this tee can tell the two speakers apart at all is in `channels` here and
         // nowhere else. A typed variant, not `Other`: the same mistake the bridge events record.
+        // The verdict on a REFER this call sent for a voice bot's transfer: exactly one of these two
+        // follows each REFER (`TransferProgress` before it is read as nothing: progress decides nothing).
+        SipEvent::TransferCompleted | SipEvent::TransferFailed => {
+            Some(match event.transfer_outcome() {
+                Some(outcome) => refer_settled(event.kind == SipEvent::TransferCompleted, &outcome),
+                // Unreadable, and still the end of a transfer something is waiting on: reported as one
+                // that failed rather than dropped, so the bot is answered and the caller kept.
+                None => CallInput::ReferSettled {
+                    verdict: TransferVerdict::Failed,
+                    reason:
+                        "the caller's side reported on the transfer in a form this release cannot \
+                             read"
+                            .to_owned(),
+                },
+            })
+        }
         SipEvent::WsTeeStarted => event.ws_tee_started().map(|tee| CallInput::TeeAttached {
             stream_id: tee.stream_id,
             direction: tee.direction,

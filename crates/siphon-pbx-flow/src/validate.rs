@@ -125,6 +125,10 @@ pub enum IssueCode {
     UnknownTransferDestination,
     /// A voice block names the same transfer destination twice.
     DuplicateTransferDestination,
+    /// A cable leaves a voice block's `transferred` port. A transferred caller is with somebody else and
+    /// no longer the flow's, so nothing may follow it: a hang-up drawn there would end the call the bot
+    /// had just put through.
+    TransferredPortConnected,
 }
 
 /// One problem found in a flow.
@@ -257,6 +261,18 @@ fn check_edges(flow: &Flow, nodes: &BTreeMap<&NodeId, &Block>, validation: &mut 
                 ),
             );
             continue;
+        }
+        if edge.port.as_str() == crate::model::port::TRANSFERRED
+            && matches!(block, Block::VoiceBot(_) | Block::VoiceMenu(_))
+        {
+            validation.error(
+                IssueCode::TransferredPortConnected,
+                Some(&edge.from),
+                Some(&edge.port),
+                "a caller the bot transferred is with somebody else and no longer the flow's, so \
+                 nothing may follow transferred"
+                    .to_owned(),
+            );
         }
         if !connected.insert((&edge.from, &edge.port)) {
             validation.error(
@@ -824,6 +840,7 @@ fn check_block(
             let reserved = [
                 crate::model::port::NO_MATCH,
                 crate::model::port::UNAVAILABLE,
+                crate::model::port::TRANSFERRED,
             ];
             let mut ports = BTreeSet::new();
             for option in &block.options {

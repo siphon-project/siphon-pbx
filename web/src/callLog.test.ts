@@ -109,9 +109,35 @@ describe("the call log", () => {
   });
 
   it("keeps an outcome it does not know readable instead of failing", () => {
-    const later = { outcome: "transferred" } as unknown as CallRecord["outcome"];
-    expect(outcomeView(later)).toEqual({ label: "transferred", tone: "idle" });
-    expect(outcomeSentence(later, directory)).toBe("The call ended: transferred.");
+    const later = { outcome: "parked_elsewhere" } as unknown as CallRecord["outcome"];
+    expect(outcomeView(later)).toEqual({ label: "parked elsewhere", tone: "idle" });
+    expect(outcomeSentence(later, directory)).toBe("The call ended: parked elsewhere.");
+  });
+
+  it("says a voice bot transferred the call, and where to", () => {
+    const cold = { outcome: "transferred", to: "support", mode: "cold" } as const;
+    expect(outcomeView(cold)).toEqual({ label: "transferred", tone: "ok" });
+    expect(outcomeSentence(cold, directory)).toBe("The voice bot transferred the call to support, and it was answered.");
+    expect(outcomeSentence({ ...cold, mode: "refer" }, directory)).toBe(
+      "The voice bot transferred the call to support, and the caller's side placed it.",
+    );
+  });
+
+  it("keeps every transfer a bot asked for on the step it was asked from, refused ones included", () => {
+    const at = "2026-10-27T09:00:00Z";
+    const path = callPath(
+      [
+        { at, node: "talk", step: "entered", block: "voice_bot" },
+        { at, node: "talk", step: "transfer", to: "billing", mode: "cold", verdict: "refused", reason: "not listed" },
+        { at, node: "talk", step: "transfer", to: "support", mode: "cold", verdict: "no_answer" },
+      ],
+      at,
+    );
+    expect(path.steps).toHaveLength(1);
+    expect(path.steps[0]?.notes.map((note) => note.text)).toEqual([
+      "cold transfer to billing: refused (not listed)",
+      "cold transfer to support: no answer",
+    ]);
   });
 
   it("says how a call ended with the names the directory has", () => {

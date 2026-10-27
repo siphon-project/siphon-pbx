@@ -48,6 +48,9 @@ pub const MAX_DESCRIPTION_CHARS: usize = 500;
 /// The most extensions one ring may name.
 pub const MAX_RING_MEMBERS: usize = 32;
 
+/// The reason a warm transfer is refused with until this release carries one out.
+pub const WARM_NOT_YET_SUPPORTED: &str = "warm_not_yet_supported";
+
 /// How a bot may hand a caller to a destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +66,17 @@ pub enum TransferMode {
 impl TransferMode {
     /// Every mode, in the order a list of them is kept and told in.
     pub const ALL: [Self; 3] = [Self::Cold, Self::Warm, Self::Refer];
+
+    /// Whether a bot can be served a transfer in this mode by this release. A bot is told only the modes it
+    /// can use: a brief is a promise, and one that offers `warm` before anything carries a warm transfer out
+    /// has the bot ask for something that is then refused on every call. An administrator may still list
+    /// `warm` on a destination, so the list is ready when it is served; until then it is kept and not told.
+    pub fn is_served(self) -> bool {
+        match self {
+            Self::Cold | Self::Refer => true,
+            Self::Warm => false,
+        }
+    }
 
     /// The name stored and sent.
     pub fn as_str(self) -> &'static str {
@@ -642,17 +656,57 @@ pub async fn for_brief(client: &impl GenericClient, tenant: &TenantId) -> Result
     let permitted = policy_of(client, false)
         .await?
         .organisations_may_allow_any_number;
-    Ok(TransferBrief {
+    Ok(brief_of(listed, chosen && permitted))
+}
+
+/// The brief for `listed`: each destination with only the modes this release serves
+/// ([`TransferMode::is_served`]), and a destination none of whose modes it serves left out altogether, so a
+/// bot is never offered a destination it cannot reach.
+fn brief_of(listed: Vec<TransferDestination>, any_number: bool) -> TransferBrief {
+    TransferBrief {
         destinations: listed
             .into_iter()
-            .map(|destination| BriefDestination {
-                name: destination.name,
-                description: destination.description,
-                modes: destination.modes,
+            .filter_map(|destination| {
+                let modes: Vec<TransferMode> = destination
+                    .modes
+                    .into_iter()
+                    .filter(|mode| mode.is_served())
+                    .collect();
+                (!modes.is_empty()).then_some(BriefDestination {
+                    name: destination.name,
+                    description: destination.description,
+                    modes,
+                })
             })
             .collect(),
-        any_number: chosen && permitted,
-    })
+        any_number,
+    }
+}
+
+/// What a call of `tenant` may be transferred to: the organisation's destinations, targets and all, and
+/// whether it may go to any number (off while the operator forbids it). Read once per transfer a bot asks
+/// for, for the call's own organisation and no other.
+pub async fn for_a_transfer(
+    database: &Database,
+    tenant: &TenantId,
+) -> Result<(Vec<TransferDestination>, bool)> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let connection = database.get().await?;
+    let listed = destinations(&*connection, tenant).await?;
+    let chosen: bool = connection
+        .query_opt(
+            "SELECT allow_any_number FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    let permitted = policy_of(&*connection, false)
+        .await?
+        .organisations_may_allow_any_number;
+    Ok((listed, chosen && permitted))
 }
 
 /// The names of the organisation's destinations, for the directory a flow is validated against.
@@ -692,6 +746,24 @@ mod tests {
             destinations,
             allow_any_number: false,
         }
+    }
+
+    #[test]
+    fn a_brief_offers_only_the_modes_this_release_serves_and_no_destination_it_cannot_reach() {
+        let mut warm_and_cold = destination("support", TransferTarget::Extension("201".into()));
+        warm_and_cold.modes = vec![TransferMode::Cold, TransferMode::Warm, TransferMode::Refer];
+        let mut warm_only = destination("sales", TransferTarget::Extension("202".into()));
+        warm_only.modes = vec![TransferMode::Warm];
+        let brief = brief_of(vec![warm_and_cold, warm_only], false);
+        // The control: a destination with a served mode is told, with exactly those.
+        assert_eq!(brief.destinations.len(), 1, "{brief:?}");
+        assert_eq!(brief.destinations[0].name.as_str(), "support");
+        assert_eq!(
+            brief.destinations[0].modes,
+            vec![TransferMode::Cold, TransferMode::Refer]
+        );
+        let json = serde_json::to_string(&brief).expect("json");
+        assert!(!json.contains("warm"), "{json}");
     }
 
     #[test]
