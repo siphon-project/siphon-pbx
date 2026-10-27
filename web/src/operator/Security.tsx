@@ -50,10 +50,18 @@ export function SecurityPage() {
   return (
     <>
       <Topbar title="Security" />
-      <div className="page stack" style={{ maxWidth: 760 }}>
-        <GeoCard />
-        <AddressesCard />
-        <CertificateCard />
+      {/* The page is the scroll container, so it spans the window and its scrollbar sits at the edge; a
+          width cap on it put the scrollbar in the middle of the screen. */}
+      <div className="page">
+        <div className="columns">
+          <div className="stack">
+            <AddressesCard />
+          </div>
+          <div className="stack">
+            <GeoCard />
+            <CertificateCard />
+          </div>
+        </div>
       </div>
     </>
   );

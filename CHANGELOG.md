@@ -907,6 +907,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   digits (`starts with 995`, `equals 0555…`) stops matching those callers:** switch the case to
   `caller.delivered` to keep the raw comparison, or write it in E.164. The editor now warns about such a case
   (`caller_number_without_plus`); published versions are not changed.
+- **The operator console's Security page uses the window's width.** Addresses sits beside countries and
+  networks and the certificate, and the page scrolls at the window's edge instead of in the middle of the
+  screen.
 - **The operator console's organisation page uses both columns.** SIP domain, dialling plan, IMS, Teams and
   access rules sit in the wide column beside hostnames and the administrator; the narrow column keeps acting
   as the organisation, its name and time zone, the external reference and service. Every card used to be
