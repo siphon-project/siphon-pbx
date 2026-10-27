@@ -35,10 +35,13 @@
     <action>
       <ereg regexp="m=audio [0-9]+ RTP/SAVP ([0-9]+)" search_in="body"
             check_it="true" assign_to="offer,payload_type" />
-      <log message="offered the call's media, first payload type [$payload_type]" />
+      <!-- Every variable an ereg assigns is used, the whole match included: this SIPp refuses to load a
+           scenario with a variable referenced once ("Variable $x is referenced 1 times!", exit 255), so the
+           phone never listens and the ring times out with nothing to show why. -->
+      <log message="offered the call's media, [$offer], first payload type [$payload_type]" />
       <ereg regexp="a=crypto:([0-9]+) AES_CM_128_HMAC_SHA1_80" search_in="body"
             check_it="true" assign_to="crypto,crypto_tag" />
-      <log message="offered SRTP, AES_CM_128_HMAC_SHA1_80 under tag [$crypto_tag]" />
+      <log message="offered SRTP, [$crypto], under tag [$crypto_tag]" />
       <!-- The caller is shown, but not the host its own side wrote in From (a carrier's address, on a
            call in from a trunk). A desk phone that is shown it cannot call back from its call log, and
            siphon-sip presented it on this path alone until 1.13.1. The control for this inverted check
