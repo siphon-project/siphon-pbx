@@ -1181,7 +1181,9 @@ below), and, depending on the bot's `context` setting, a `context` object saying
     is a carrier's E.164 number with the `+` left off), otherwise as delivered. Absent when the Request-URI
     has no user part.
   - `caller.number` and `caller.display_name` are the From header's user part and display name, each absent
-    when empty.
+    when empty. `caller.number` is read into E.164 exactly as `called.number` is, by the same function, so a
+    carrier that leaves the `+` off both delivers neither as bare digits; an extension caller stays as
+    delivered. The stored call record keeps the number as it was delivered.
   - `called.national` and `caller.national` are that `number` the way a caller in the organisation's own
     country says it: the national prefix of its dialling plan, then the national number (the national number
     alone where the plan has no national prefix). So a bot can read a domestic caller their own number back in

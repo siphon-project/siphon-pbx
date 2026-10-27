@@ -600,6 +600,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A voice bot's brief reads the caller's number the way it reads the number called.** A carrier that
+  delivers the caller as international digits without the `+` had it sent to the bot raw, with no national
+  form, so a bot read the caller's number out as country code and digits. `caller.number` is now E.164 where it
+  reads as one, with `caller.national` beside it at home; an extension caller is still sent as delivered, a
+  withheld caller is still sent only as withheld, and the stored call record is unchanged.
 - **siphon-rtp 0.15.3: a voice bot on a line with no echo no longer hears itself.** The engine's echo
   canceller, on a leg that returns no echo (a carrier line bridged to a bot), used to lock on a noise
   peak and add a filtered copy of the bot's own audio to what the bot hears, so a bot with its own

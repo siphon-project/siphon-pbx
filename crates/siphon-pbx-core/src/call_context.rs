@@ -170,8 +170,9 @@ pub struct CalledContext {
 /// Who placed the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CallerContext {
-    /// The user part of the From URI. Absent when the caller withheld their identity, and when there is
-    /// none.
+    /// The user part of the From URI, in E.164 where it reads as one without guessing (the same reading as
+    /// [`CalledContext::number`]), otherwise as delivered. Absent when the caller withheld their identity, and
+    /// when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number: Option<String>,
     /// `number` as a caller in the organisation's own country says it, so a bot can read a domestic caller
@@ -277,10 +278,6 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
             if plan.is_none() {
                 warn_of_a_missing_plan(&MISSING_PLANS, &sources.organisation);
             }
-            let national = |number: Option<&str>| {
-                plan.zip(number)
-                    .and_then(|(plan, number)| numbers::national_form(plan, number))
-            };
             let caller = if facts.caller_withheld {
                 CallerContext {
                     number: None,
@@ -289,23 +286,22 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                     privacy: CallerPrivacy::Id,
                 }
             } else {
-                let number = non_empty(&facts.caller_number);
+                let (number, national) = brief_number(plan, Some(facts.caller_number.as_str()));
                 CallerContext {
-                    national: national(number.as_deref()),
                     number,
+                    national,
                     display_name: non_empty(&facts.caller_name),
                     privacy: CallerPrivacy::None,
                 }
             };
-            let called_number = facts.called_number.as_deref().map(|delivered| {
-                numbers::delivered_e164(plan, delivered).unwrap_or_else(|| delivered.to_owned())
-            });
+            let (called_number, called_national) =
+                brief_number(plan, facts.called_number.as_deref());
             Some(CallContext {
                 version: CONTEXT_VERSION,
                 organisation: sources.organisation,
                 called: Some(CalledContext {
-                    national: national(called_number.as_deref()),
                     number: called_number,
+                    national: called_national,
                     uri: facts.request_uri.clone(),
                 }),
                 caller: Some(caller),
@@ -351,6 +347,23 @@ fn warn_of_a_missing_plan(warned: &MissingPlans, organisation: &OrganisationCont
              organisation's settings or at the operator console. Said once until restart"
         );
     }
+}
+
+/// A number the call delivered, as a brief carries it: in E.164 where it reads as one without guessing
+/// (see [`numbers::delivered_e164`]), otherwise as delivered, beside its national form where the organisation's
+/// dialling plan places it at home. The called and the calling number both go through here, so a carrier that
+/// leaves the `+` off both cannot have one read out in E.164 and the other as bare digits. Nothing for an empty
+/// or absent number.
+fn brief_number(
+    plan: Option<&NumberPlan>,
+    delivered: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(delivered) = delivered.filter(|delivered| !delivered.is_empty()) else {
+        return (None, None);
+    };
+    let number = numbers::delivered_e164(plan, delivered).unwrap_or_else(|| delivered.to_owned());
+    let national = plan.and_then(|plan| numbers::national_form(plan, &number));
+    (Some(number), national)
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -877,5 +890,84 @@ mod tests {
         ))
         .expect("serialize");
         assert_eq!(context["caller"]["national"], "5550142");
+    }
+
+    fn caller(delivered: &str) -> serde_json::Value {
+        let call = CallFacts {
+            caller_number: delivered.to_owned(),
+            ..facts()
+        };
+        json(BotContext::Full, &call)["caller"].clone()
+    }
+
+    #[test]
+    fn a_carrier_caller_without_its_plus_is_sent_in_e164_with_its_national_form() {
+        assert_eq!(caller("995550142")["number"], "+995550142");
+        assert_eq!(caller("995550142")["national"], "05550142");
+        // The positive control: the same caller delivered with its `+` reads the same.
+        assert_eq!(caller("995550142"), caller("+995550142"));
+        // And the called number delivered the same way is read the same way, so the two cannot disagree.
+        let both_bare = CallFacts {
+            called_number: Some("995550100".to_owned()),
+            caller_number: "995550142".to_owned(),
+            ..facts()
+        };
+        let context = json(BotContext::Full, &both_bare);
+        assert_eq!(context["called"]["number"], "+995550100");
+        assert_eq!(context["called"]["national"], "05550100");
+        assert_eq!(context["caller"]["number"], "+995550142");
+        assert_eq!(context["caller"]["national"], "05550142");
+    }
+
+    #[test]
+    fn a_caller_with_a_plus_is_sent_as_it_came_with_its_national_form() {
+        assert_eq!(
+            caller("+995550142"),
+            serde_json::json!({
+                "number": "+995550142",
+                "national": "05550142",
+                "display_name": "Test Caller",
+                "privacy": "none",
+            })
+        );
+        // The control: a caller abroad keeps its E.164 number and has no national form.
+        assert_eq!(caller("+15550142")["number"], "+15550142");
+        assert!(caller("+15550142").get("national").is_none());
+    }
+
+    #[test]
+    fn a_caller_with_the_national_prefix_is_read_into_e164_through_the_plan() {
+        assert_eq!(caller("05550142")["number"], "+995550142");
+        assert_eq!(caller("05550142")["national"], "05550142");
+        // The control: with the international prefix instead, the same caller reads the same.
+        assert_eq!(caller("05550142"), caller("00995550142"));
+    }
+
+    #[test]
+    fn an_extension_caller_is_sent_as_delivered_with_no_national_form() {
+        assert_eq!(caller("201")["number"], "201");
+        assert!(caller("201").get("national").is_none(), "{}", caller("201"));
+        // The positive control: an outside caller on the same call is read and placed at home.
+        assert_eq!(caller("995550142")["national"], "05550142");
+    }
+
+    #[test]
+    fn a_withheld_carrier_caller_is_still_sent_only_as_withheld() {
+        let withheld = CallFacts {
+            caller_number: "995550142".to_owned(),
+            caller_withheld: true,
+            ..facts()
+        };
+        let context = json(BotContext::Full, &withheld);
+        assert_eq!(context["caller"], serde_json::json!({ "privacy": "id" }));
+        assert!(!context.to_string().contains("5550142"), "{context}");
+        // The positive control: the same caller, not withheld, is read into E.164 and told in both forms.
+        let open = CallFacts {
+            caller_withheld: false,
+            ..withheld
+        };
+        let context = json(BotContext::Full, &open);
+        assert_eq!(context["caller"]["number"], "+995550142");
+        assert_eq!(context["caller"]["national"], "05550142");
     }
 }
