@@ -1165,12 +1165,9 @@ fn ring_arguments(
             targets
                 .iter()
                 .map(|target| match (target, presented) {
-                    (RingTarget::Aor(aor), Some(caller)) => serde_json::json!({
-                        "aor": aor,
-                        "from": caller.uri,
-                        "from_display": caller.display,
-                    }),
-                    (RingTarget::Aor(aor), None) => serde_json::json!({ "aor": aor }),
+                    (RingTarget::Aor(aor), presented) => {
+                        phone_target(aor, presented, when_answered)
+                    }
                     // An IMS line is shown the caller the S-CSCF asserted, which the leg carries; the
                     // organisation's SIP domain means nothing inside the IMS, so `presented` is not applied.
                     (RingTarget::Ims(leg), _) => ims_target(leg),
@@ -1206,6 +1203,34 @@ fn ring_arguments(
     }
     apply_when_answered(&mut arguments, when_answered);
     arguments
+}
+
+/// One phone registered here as a `dial` target, by its address-of-record.
+///
+/// **On a bridging dial (a ring after a prompt or menu, a queue's offer) the phone is offered early.**
+/// siphon-sip's default for such a dial is a delayed offer, which sets the phone's media up twice: the
+/// phone offers in its 2xx, the engine answers it alone on the ACK in the phone's first codec, and the
+/// bridge then re-INVITEs it onto the pair's media with a new port, codec and SRTP key. Measured on a desk
+/// phone that first codec was G722 while the caller had PCMA only: the phone sent G722 on until the
+/// re-INVITE landed, those packets were relayed to the caller's carrier, which had never agreed to it, and
+/// the caller heard nothing for the rest of the call. An early offer is allocated from the caller's media
+/// under the phone's profile, so the phone answers what the bridge will carry once and is never
+/// re-INVITEd. A connecting dial's legs already carry the caller's offer, and siphon-sip refuses the
+/// argument on one (`requires_bridge`).
+fn phone_target(
+    aor: &str,
+    presented: Option<&PresentedCaller>,
+    when_answered: WhenAnswered,
+) -> serde_json::Value {
+    let mut target = serde_json::json!({ "aor": aor });
+    if let Some(caller) = presented {
+        target["from"] = serde_json::json!(caller.uri);
+        target["from_display"] = serde_json::json!(caller.display);
+    }
+    if when_answered != WhenAnswered::ConnectTheWaitingCaller {
+        target["offer"] = serde_json::json!("early");
+    }
+    target
 }
 
 /// The media profile a ring is dialled with.
@@ -2336,8 +2361,8 @@ mod tests {
         assert_eq!(
             arguments["targets"],
             serde_json::json!([
-                {"aor": "sip:201@office.test", "from": "sip:+15550142@office.test", "from_display": "Test Caller"},
-                {"aor": "sip:202@office.test", "from": "sip:+15550142@office.test", "from_display": "Test Caller"},
+                {"aor": "sip:201@office.test", "from": "sip:+15550142@office.test", "from_display": "Test Caller", "offer": "early"},
+                {"aor": "sip:202@office.test", "from": "sip:+15550142@office.test", "from_display": "Test Caller", "offer": "early"},
             ])
         );
         // Not on the dial: siphon-sip keeps a dial-level `from` on the call for the legs that follow.
@@ -3444,12 +3469,13 @@ mod tests {
         }
     }
 
-    /// **A bridging dial offers Teams early, and only Teams**: a ring after a prompt and a queue's offer
+    /// **A bridging dial offers Teams and desk phones early**: a ring after a prompt and a queue's offer
     /// both send `offer: "early"` on every Teams target, because Direct Routing takes no INVITE without
-    /// SDP, while the desk phone beside it keeps the delayed default and the dial itself names none. The
+    /// SDP, and on every phone, because a delayed offer sets a phone's media up twice and its first codec
+    /// reached a carrier that never agreed to it ([`phone_target`]). The dial itself names none. The
     /// control is the same ring for a caller still waiting, a connecting dial, which offers nothing.
     #[test]
-    fn a_bridging_dial_offers_every_teams_target_early_and_leaves_the_phones_alone() {
+    fn a_bridging_dial_offers_every_teams_target_and_every_phone_early() {
         for when in [
             WhenAnswered::BridgeOntoTheCallersAnchor,
             WhenAnswered::BridgeWithoutARingback,
@@ -3481,8 +3507,31 @@ mod tests {
                 false,
             );
             assert!(mixed.get("offer").is_none(), "{mixed}");
-            assert!(mixed["targets"][0].get("offer").is_none(), "{mixed}");
+            assert_eq!(mixed["targets"][0]["offer"], "early", "{mixed}");
             assert_eq!(mixed["targets"][1]["offer"], "early", "{mixed}");
+            let presented = PresentedCaller {
+                uri: "sip:+15550100@office.test".to_owned(),
+                display: "+15550100".to_owned(),
+            };
+            let phone = ring_arguments(
+                &[aor("sip:202@office.test")],
+                20_000,
+                &[],
+                Some(&presented),
+                when,
+                CallerOrigin::Elsewhere,
+                false,
+            );
+            assert_eq!(
+                phone["targets"][0],
+                serde_json::json!({
+                    "aor": "sip:202@office.test",
+                    "from": "sip:+15550100@office.test",
+                    "from_display": "+15550100",
+                    "offer": "early",
+                }),
+                "{phone}"
+            );
         }
         let connecting = ring_arguments(
             &[aor("sip:202@office.test"), teams_user("+15550101")],

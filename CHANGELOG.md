@@ -660,6 +660,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A phone rung after a prompt or menu is offered the call's media up front.** A ring after the flow has
+  answered the caller (and a queue's offer to an agent) sent the phone an INVITE without SDP, so the phone was
+  first answered alone in its own preferred codec and then re-INVITEd onto the caller's. A desk phone preferring
+  G722 kept sending it until the re-INVITE landed, those packets reached a carrier that had agreed to PCMA only,
+  and the caller heard nothing from the phone for the rest of the call. The phone's INVITE now carries an offer
+  built from the caller's media (`offer: "early"`, as Teams legs already had), so it is set up once and never
+  re-INVITEd.
 - **A voice bot's brief reads the caller's number the way it reads the number called.** A carrier that
   delivers the caller as international digits without the `+` had it sent to the bot raw, with no national
   form, so a bot read the caller's number out as country code and digits. `caller.number` is now E.164 where it

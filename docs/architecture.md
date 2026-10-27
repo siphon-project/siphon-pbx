@@ -520,8 +520,10 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
 - **Early offer.** A ring after a prompt, a queue's offer and a divert after one are bridging dials, whose
   legs go out with no SDP by default; Direct Routing takes no INVITE without one, so every Teams target of
   such a dial carries `offer: "early"` and the engine offers the caller's media under the Teams profile. A
-  connecting dial's legs already carry the caller's offer, and the desk phones of a mixed ring keep the
-  default. A caller whose media relays to another party since an earlier bridge cannot be offered early
+  connecting dial's legs already carry the caller's offer. Desk phones on a bridging dial are offered early
+  too, under the phone profile: a delayed offer set a phone up twice (answered alone in its own first codec,
+  then re-INVITEd onto the caller's), and a G722-first phone's packets from before that re-INVITE reached a
+  PCMA-only carrier, which then played the caller nothing. A caller whose media relays to another party since an earlier bridge cannot be offered early
   (`caller_relaying`); the ring fails, takes its unavailable port, and says why in an error.
 - **A queue offers a Teams-bound agent the caller in Teams**, through the same target selection and media
   profile as a ring, and counts such an agent as reachable although no phone of theirs is registered here

@@ -5,7 +5,7 @@
   The other phone of a ring group: it alerts and never picks up, so it is still ringing when its colleague
   is bridged to the caller and is stopped because of that.
 
-    recv INVITE (offerless) -> 180 -> recv CANCEL -> 200 (to the CANCEL) -> 487 -> recv ACK
+    recv INVITE (carrying the engine's offer) -> 180 -> recv CANCEL -> 200 (to the CANCEL) -> 487 -> recv ACK
 
   Why it earns its own file rather than reusing the answering phone: a bridging dial keeps an answer only
   once its phone is bridged, so the phones that are still ringing ring *on* through the bridge and are
@@ -20,8 +20,10 @@
 
   <recv request="INVITE" timeout="60000">
     <action>
-      <ereg regexp="m=audio" search_in="msg" check_it_inverse="true" assign_to="offerless" />
-      <log message="rung as a call of its own, offerless: [$offerless]" />
+      <!-- A bridging dial offers each phone early: the INVITE carries an offer the engine built from the
+           caller's media (see phone_answers_bridged_uas.xml). -->
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="offered" />
+      <log message="rung as a call of its own, offered the call's media: [$offered]" />
     </action>
   </recv>
 

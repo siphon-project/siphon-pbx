@@ -6872,10 +6872,11 @@ step "call pickup: a call ringing at one desk is taken at another, the phone tha
 # desk ringing on, which is the worst outcome of the three: somebody picks up a call that is already
 # somewhere else.
 #
-# **That scenario and NOT the bridging dial's `phone_rings_on_uas.xml`**, which asserts an *offerless*
-# INVITE: this ring has nothing before it, so the caller is still waiting and the phone is offered the
-# caller's own media. Reusing the bridging one here failed on that check before the phone had sent
-# anything, and the step then read as "the phone never alerted" while it had alerted perfectly. One run.
+# **That scenario and NOT the bridging dial's `phone_rings_on_uas.xml`**: this ring has nothing before it,
+# so the caller is still waiting and the phone is offered the caller's own media by a connecting dial. The
+# bridging one was written against that dial's ladder; when it still asserted an *offerless* INVITE,
+# reusing it here failed on that check before the phone had sent anything, and the step then read as "the
+# phone never alerted" while it had alerted perfectly. One run.
 #
 # **Both parties are SIPp on plain RTP, which is what makes the audio provable.** A pickup to one of the
 # organisation's real phones could not be measured this far — the phone profile offers RTP/SAVP and SIPp
