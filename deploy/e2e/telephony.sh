@@ -1497,6 +1497,47 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "15550100"' \
   <<<"$record" >/dev/null || fail "the +-less DID was kept as $record"
 
+step "a caller delivered without its leading + matches a Match case written in E.164, and another caller does not"
+# caller.number is the caller's number read into E.164 against the organisation's plan, so a carrier that
+# leaves the + off its From still reaches the case written +15550142. Each port ends at its own hang-up, so
+# the node the record names is the port the Match block took. The control is a different number delivered
+# the same way, which must take no_match: a case that matched everything would pass the first call too.
+caller_match_flow="$(publish_flow '{
+  "name": "Known caller line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550125"]}},
+    {"id": "who", "position": {"x": 200, "y": 0}, "block": {"type": "match_variable", "name": "caller.number",
+      "cases": [{"port": "known", "matcher": {"kind": "equals", "value": "+15550142"}}]}},
+    {"id": "known-caller", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}},
+    {"id": "stranger", "position": {"x": 400, "y": 200}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "who"},
+    {"from": "who", "port": "known", "to": "known-caller"},
+    {"from": "who", "port": "no_match", "to": "stranger"}
+  ]
+}')"
+for caller in 15550142 15550143; do
+  sed -e "s/EXPECTED_STATUS/480/" -e "s/sip:+15550142@/sip:$caller@/" "$here/invite_final_uac.xml" \
+    >"$work/scenarios/invite_from_$caller.xml"
+  grep -q "sip:$caller@" "$work/scenarios/invite_from_$caller.xml" ||
+    fail "the scenario for a caller delivered as $caller does not carry that caller"
+  call_id="e2e-caller-$caller-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/invite_from_$caller.xml" -i "$stack_address" -p 5070 -s 15550125 -cid_str "$call_id" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    fail "the call from $caller did not end in 480"
+  fi
+  record="$(call_record "$call_id")"
+  expected_node="$([ "$caller" = 15550142 ] && echo known-caller || echo stranger)"
+  # The record keeps the caller exactly as delivered: the E.164 reading is the flow's, not the record's.
+  jq -e --arg flow "$caller_match_flow" --arg node "$expected_node" --arg caller "$caller" \
+    '.flow_id == $flow and .outcome.node == $node and .caller_number == $caller' <<<"$record" >/dev/null ||
+    fail "the call from $caller should have ended at $expected_node, and was kept as $record"
+done
+
 step "a voicemail recording with no audio in it: a caller who left nothing, and one whose message went missing"
 # The two ends of the same empty WAV. A media engine that writes no audio for a caller whose packets are
 # arriving produces exactly this file, and so does a caller who hangs up on the beep; nothing on the

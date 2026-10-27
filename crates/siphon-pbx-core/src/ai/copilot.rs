@@ -701,7 +701,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // A name written twice is the flow language: removing the second needs nothing the model lacks.
         | IssueCode::DuplicateTransferDestination
         // Removing a cable is the flow language too.
-        | IssueCode::TransferredPortConnected => false,
+        | IssueCode::TransferredPortConnected
+        // Writing a number with its + is the flow language too.
+        | IssueCode::CallerNumberWithoutPlus => false,
     }
 }
 

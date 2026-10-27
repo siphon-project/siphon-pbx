@@ -969,6 +969,18 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
 - **Variables and data sources.** A flow can set variables from static values, an HTTP lookup or
   built-in lookups (extension state, contact directory). Flows never run raw SQL; an administrator
   defines named data sources instead.
+- **The caller's number, three ways.** Every call starts with `caller.number`, `caller.delivered` and
+  `caller.national`. `caller.delivered` is the From header's user part exactly as delivered, which is also
+  what the call record keeps. `caller.number` is that number read into E.164 by `numbers::delivered_forms`,
+  the reading a voice bot's brief uses too: already `+`; the plan's international or national prefix; or a
+  run of digits longer than an extension and not starting with `0`. Where none of those applies (an
+  extension, a short code, a national number with no plan) it is the number as delivered. `caller.national`
+  is the E.164 number in the organisation's own national form, absent for a caller abroad. A withheld
+  caller's number is left as delivered in every form. The executor does the reading at the start of the
+  call, from the plan the directory carries, so the flow crate stays sans-IO and the simulator, an inbound
+  call, a transfer out and a call placed through the API all read a caller the same way. A Match case on
+  `caller.number` written as bare digits that cannot be an extension is a validator warning, not an error,
+  because a version published before the reading existed must still run.
 - **One model for everything that routes a call.** An extension's availability states (available,
   away, do not disturb, each with its forwarding rules) and every feature code are flows too. The UI
   presents the simple ones as forms that generate the flow, so there is a single engine and no second,

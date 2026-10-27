@@ -2481,6 +2481,7 @@ fn start_call(flow: Arc<Flow>) -> (CallExecutor, Vec<Command>) {
         flow,
         CallInfo {
             caller_number: "+15550142".to_owned(),
+            caller_withheld: false,
             caller_name: "Test Caller".to_owned(),
             dialled_number: "+15550100".to_owned(),
         },
@@ -7016,6 +7017,7 @@ fn a_bot_that_goes_away_while_its_transfer_rings_takes_unavailable_if_the_transf
     let start = at(WEDNESDAY_1728);
     let call = CallInfo {
         caller_number: "+15550142".to_owned(),
+        caller_withheld: false,
         caller_name: String::new(),
         dialled_number: "+15550100".to_owned(),
     };
@@ -7180,4 +7182,214 @@ fn a_spoken_menu_option_may_not_be_called_transferred() {
             .count(),
         0
     );
+}
+
+// ── the caller's number ─────────────────────────────────────────────────────────────────────────────
+
+/// An inbound flow whose one Match block compares `name` with `matcher`: `hit` when it matches,
+/// `no_match` otherwise.
+fn matching_caller(name: &str, matcher: Matcher) -> Arc<Flow> {
+    Build::new()
+        .node(
+            "who",
+            Block::MatchVariable(MatchVariable {
+                name: name.to_owned(),
+                cases: vec![MatchCase {
+                    port: PortId::from("hit"),
+                    matcher,
+                }],
+            }),
+        )
+        .wire("in", port::NEXT, "who")
+        .finish()
+}
+
+/// A call from `caller`, delivered exactly as written, to an organisation dialling by the test plan.
+fn delivered_from(caller: &str) -> Scenario {
+    Scenario {
+        caller_number: caller.to_owned(),
+        ..scenario(WEDNESDAY_1728)
+    }
+}
+
+fn equals(value: &str) -> Matcher {
+    Matcher::Equals {
+        value: value.to_owned(),
+    }
+}
+
+const HIT: &str = "end:who:hit";
+const MISSED: &str = "end:who:no_match";
+
+#[test]
+fn a_carrier_caller_without_the_plus_matches_a_case_written_in_e164() {
+    let flow = matching_caller(variable::CALLER_NUMBER, equals("+995550142"));
+    let directory = directory().with_number_plan(continental_plan());
+    for delivered in ["995550142", "+995550142", "00995550142", "05550142"] {
+        let simulation = run_with(Arc::clone(&flow), &directory, &delivered_from(delivered));
+        assert_eq!(ended_at_node(&simulation), HIT, "delivered as {delivered}");
+    }
+    // The control: another number written the same way does not match, so the case is about the number.
+    let simulation = run_with(flow, &directory, &delivered_from("995550143"));
+    assert_eq!(ended_at_node(&simulation), MISSED);
+}
+
+#[test]
+fn caller_delivered_keeps_the_number_exactly_as_the_call_delivered_it() {
+    let directory = directory().with_number_plan(continental_plan());
+    let raw = matching_caller(variable::CALLER_DELIVERED, equals("995550142"));
+    let simulation = run_with(Arc::clone(&raw), &directory, &delivered_from("995550142"));
+    assert_eq!(ended_at_node(&simulation), HIT);
+    // The same caller delivered with its + is a different delivered number, so the raw case misses it,
+    // while caller.number reads both the same.
+    let simulation = run_with(raw, &directory, &delivered_from("+995550142"));
+    assert_eq!(ended_at_node(&simulation), MISSED);
+    // And caller.number no longer carries the raw form, which is the change a flow written against
+    // it has to know about.
+    let simulation = run_with(
+        matching_caller(variable::CALLER_NUMBER, equals("995550142")),
+        &directory,
+        &delivered_from("995550142"),
+    );
+    assert_eq!(ended_at_node(&simulation), MISSED);
+}
+
+#[test]
+fn caller_national_holds_the_national_form_of_a_caller_at_home() {
+    let flow = matching_caller(variable::CALLER_NATIONAL, equals("05550142"));
+    let directory = directory().with_number_plan(continental_plan());
+    for delivered in ["995550142", "+995550142", "05550142"] {
+        let simulation = run_with(Arc::clone(&flow), &directory, &delivered_from(delivered));
+        assert_eq!(ended_at_node(&simulation), HIT, "delivered as {delivered}");
+    }
+    // A caller in another country has no national form here, so the variable is empty.
+    let abroad = matching_caller(variable::CALLER_NATIONAL, equals(""));
+    let simulation = run_with(Arc::clone(&abroad), &directory, &delivered_from("15550142"));
+    assert_eq!(ended_at_node(&simulation), HIT);
+    // The control for that: a caller at home does not leave it empty.
+    let simulation = run_with(abroad, &directory, &delivered_from("995550142"));
+    assert_eq!(ended_at_node(&simulation), MISSED);
+}
+
+#[test]
+fn an_extension_caller_keeps_its_number_as_delivered() {
+    let directory = directory().with_number_plan(continental_plan());
+    let simulation = run_with(
+        matching_caller(variable::CALLER_NUMBER, equals("201")),
+        &directory,
+        &delivered_from("201"),
+    );
+    assert_eq!(ended_at_node(&simulation), HIT);
+    // No national form for an extension. The control is the national test above, where it is set.
+    let simulation = run_with(
+        matching_caller(variable::CALLER_NATIONAL, equals("")),
+        &directory,
+        &delivered_from("201"),
+    );
+    assert_eq!(ended_at_node(&simulation), HIT);
+}
+
+#[test]
+fn without_a_plan_a_national_caller_stays_as_delivered_and_has_no_national_form() {
+    // The default directory has no plan, so nothing says which country a 0-prefixed number is in.
+    let simulation = run(
+        matching_caller(variable::CALLER_NUMBER, equals("05550142")),
+        &delivered_from("05550142"),
+    );
+    assert_eq!(ended_at_node(&simulation), HIT);
+    let simulation = run(
+        matching_caller(variable::CALLER_NATIONAL, equals("")),
+        &delivered_from("05550142"),
+    );
+    assert_eq!(ended_at_node(&simulation), HIT);
+    // The control: the same caller with a plan is read into E.164.
+    let simulation = run_with(
+        matching_caller(variable::CALLER_NUMBER, equals("+995550142")),
+        &directory().with_number_plan(continental_plan()),
+        &delivered_from("05550142"),
+    );
+    assert_eq!(ended_at_node(&simulation), HIT);
+}
+
+/// The executor's own answer, since a scenario has no withheld caller: a withheld caller's number is left
+/// exactly as it was delivered, in every form.
+#[test]
+fn a_withheld_callers_number_is_not_read_into_other_forms() {
+    let directory = directory().with_number_plan(continental_plan());
+    let start = |flow: Arc<Flow>, withheld: bool| {
+        let (executor, _) = CallExecutor::start(
+            flow,
+            CallInfo {
+                caller_number: "995550142".to_owned(),
+                caller_withheld: withheld,
+                caller_name: String::new(),
+                dialled_number: "+15550100".to_owned(),
+            },
+            at(WEDNESDAY_1728),
+            &directory,
+        );
+        match executor.outcome() {
+            Some(Outcome::HungUp { node }) => node.to_string(),
+            other => panic!("expected a hang-up, got {other:?}"),
+        }
+    };
+    let e164 = matching_caller(variable::CALLER_NUMBER, equals("+995550142"));
+    let raw = matching_caller(variable::CALLER_NUMBER, equals("995550142"));
+    let national = matching_caller(variable::CALLER_NATIONAL, equals(""));
+    assert_eq!(start(Arc::clone(&raw), true), HIT);
+    assert_eq!(start(Arc::clone(&e164), true), MISSED);
+    assert_eq!(start(Arc::clone(&national), true), HIT);
+    // The control: the same number, not withheld, is read into E.164 and has a national form.
+    assert_eq!(start(e164, false), HIT);
+    assert_eq!(start(raw, false), MISSED);
+    assert_eq!(start(national, false), MISSED);
+}
+
+#[test]
+fn a_caller_number_case_written_without_its_plus_is_warned_of_and_one_with_it_is_not() {
+    let directory = directory();
+    let warned = |name: &str, matcher: Matcher| {
+        let flow = matching_caller(name, matcher);
+        validate(&flow, &directory)
+            .issues
+            .iter()
+            .filter(|issue| issue.code == IssueCode::CallerNumberWithoutPlus)
+            .inspect(|issue| assert_eq!(issue.severity, Severity::Warning))
+            .count()
+    };
+    for matcher in [
+        equals("995550142"),
+        equals("05550142"),
+        Matcher::StartsWith {
+            prefix: "995".to_owned(),
+        },
+        Matcher::OneOf {
+            values: vec!["+995550142".to_owned(), "995550143".to_owned()],
+        },
+    ] {
+        assert_eq!(
+            warned(variable::CALLER_NUMBER, matcher.clone()),
+            1,
+            "{matcher:?}"
+        );
+    }
+    // The controls: the same values written in E.164, an extension, a short prefix that may be one, and
+    // the raw value on caller.delivered, where it is what the variable holds.
+    for matcher in [
+        equals("+995550142"),
+        equals("201"),
+        Matcher::StartsWith {
+            prefix: "20".to_owned(),
+        },
+        Matcher::StartsWith {
+            prefix: "+995".to_owned(),
+        },
+    ] {
+        assert_eq!(
+            warned(variable::CALLER_NUMBER, matcher.clone()),
+            0,
+            "{matcher:?}"
+        );
+    }
+    assert_eq!(warned(variable::CALLER_DELIVERED, equals("995550142")), 0);
 }

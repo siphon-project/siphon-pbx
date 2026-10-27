@@ -718,6 +718,7 @@ pub async fn run(
 
     let info = CallInfo {
         caller_number: handover.call.caller_number.clone(),
+        caller_withheld: handover.call.caller_withheld,
         caller_name: handover.call.caller_name.clone(),
         dialled_number: number.clone(),
     };

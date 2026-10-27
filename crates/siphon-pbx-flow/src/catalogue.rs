@@ -297,10 +297,18 @@ pub struct CallVariable {
 
 /// The call's own variables, in the order the editor lists them. The flow contract test fails when
 /// [`variable`] declares one this does not list.
-pub const CALL_VARIABLES: [CallVariable; 5] = [
+pub const CALL_VARIABLES: [CallVariable; 7] = [
     CallVariable {
         name: variable::CALLER_NUMBER,
-        description: "The caller's number.",
+        description: "The caller's number in E.164 (+ and the country code) where it reads as one, otherwise as delivered.",
+    },
+    CallVariable {
+        name: variable::CALLER_DELIVERED,
+        description: "The caller's number exactly as the call delivered it.",
+    },
+    CallVariable {
+        name: variable::CALLER_NATIONAL,
+        description: "The caller's number in national form, for a caller in the organisation's own country.",
     },
     CallVariable {
         name: variable::CALLER_NAME,

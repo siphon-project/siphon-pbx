@@ -1240,7 +1240,10 @@ pub fn simulate(
     world.schedule(give_up_at, Pending::CallerHangsUp);
 
     let call = CallInfo {
+        // What the person simulating types is read as a carrier or phone would deliver it, so a scenario
+        // reaches the same `caller.number` a live call with that From would.
         caller_number: scenario.caller_number.clone(),
+        caller_withheld: false,
         caller_name: scenario.caller_name.clone(),
         dialled_number: scenario.dialled_number.clone(),
     };

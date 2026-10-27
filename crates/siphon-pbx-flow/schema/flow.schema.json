@@ -20,7 +20,7 @@
     "VariableName": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.-]{1,64}$",
-      "description": "A call variable: letters, digits, _, . and -. caller.number, caller.name and dialled.number are built in and read-only."
+      "description": "A call variable: letters, digits, _, . and -. Names starting caller. or dialled. (caller.number, caller.delivered, caller.national, caller.name, dialled.number and the rest) are built in and read-only."
     },
     "Node": {
       "type": "object",

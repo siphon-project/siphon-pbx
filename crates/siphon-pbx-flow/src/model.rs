@@ -687,8 +687,18 @@ impl ToggleSetting {
 
 /// Built-in, read-only call variables every call starts with.
 pub mod variable {
-    /// The caller's number, as received.
+    /// The caller's number in E.164 (`+`, the country code, the national number) where the number the call
+    /// delivered reads as one without guessing, so a case written `+99…` matches a carrier that left the
+    /// `+` off. Otherwise (an extension, a short code, a national number with no dialling plan to place
+    /// it) the number as delivered. A withheld caller's is always as delivered.
     pub const CALLER_NUMBER: &str = "caller.number";
+    /// The caller's number exactly as the call delivered it (the From header's user part), before any
+    /// reading. This is what the call's record keeps.
+    pub const CALLER_DELIVERED: &str = "caller.delivered";
+    /// The caller's number as someone in the organisation's own country says it (the national prefix,
+    /// then the national number), for a caller in that country. Absent for a caller abroad, an
+    /// extension, a withheld caller, and without a dialling plan.
+    pub const CALLER_NATIONAL: &str = "caller.national";
     /// The caller's display name, empty when none was sent.
     pub const CALLER_NAME: &str = "caller.name";
     /// The number the caller dialled.

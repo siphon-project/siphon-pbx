@@ -890,6 +890,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **A flow's `caller.number` is the caller's number in E.164.** It is read into `+<country code>…` against the
+  organisation's dialling plan by the same function a voice bot's brief uses, so a Match case written
+  `+99…` matches a carrier that leaves the `+` off. An extension caller, a number nothing places in a country
+  (a national number with no plan) and a withheld caller keep the number as delivered. Two variables join it:
+  `caller.delivered`, the number exactly as the call delivered it, and `caller.national`, its national form
+  for a caller in the organisation's own country. The simulator reads the caller it is given the same way.
+  The call record keeps the delivered number. **A published flow that compares `caller.number` with the raw
+  digits (`starts with 995`, `equals 0555…`) stops matching those callers:** switch the case to
+  `caller.delivered` to keep the raw comparison, or write it in E.164. The editor now warns about such a case
+  (`caller_number_without_plus`); published versions are not changed.
+
 - **The TLS proxy runs caddy-siphon 0.3.0** (Caddy 2.11.4), which adds the PostgreSQL certificate storage,
   the route53 and cloudflare DNS providers and a rate limiter. Nothing in the default configuration uses
   them, and the default render is unchanged.

@@ -304,7 +304,8 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                     privacy: CallerPrivacy::Id,
                 }
             } else {
-                let (number, national) = brief_number(plan, Some(facts.caller_number.as_str()));
+                let (number, national) =
+                    numbers::delivered_forms(plan, Some(facts.caller_number.as_str()));
                 CallerContext {
                     number,
                     national,
@@ -313,7 +314,7 @@ pub fn build(level: BotContext, facts: &CallFacts, sources: ContextSources) -> O
                 }
             };
             let (called_number, called_national) =
-                brief_number(plan, facts.called_number.as_deref());
+                numbers::delivered_forms(plan, facts.called_number.as_deref());
             Some(CallContext {
                 version: CONTEXT_VERSION,
                 organisation: sources.organisation,
@@ -367,23 +368,6 @@ fn warn_of_a_missing_plan(warned: &MissingPlans, organisation: &OrganisationCont
              organisation's settings or at the operator console. Said once until restart"
         );
     }
-}
-
-/// A number the call delivered, as a brief carries it: in E.164 where it reads as one without guessing
-/// (see [`numbers::delivered_e164`]), otherwise as delivered, beside its national form where the organisation's
-/// dialling plan places it at home. The called and the calling number both go through here, so a carrier that
-/// leaves the `+` off both cannot have one read out in E.164 and the other as bare digits. Nothing for an empty
-/// or absent number.
-fn brief_number(
-    plan: Option<&NumberPlan>,
-    delivered: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    let Some(delivered) = delivered.filter(|delivered| !delivered.is_empty()) else {
-        return (None, None);
-    };
-    let number = numbers::delivered_e164(plan, delivered).unwrap_or_else(|| delivered.to_owned());
-    let national = plan.and_then(|plan| numbers::national_form(plan, &number));
-    (Some(number), national)
 }
 
 fn non_empty(text: &str) -> Option<String> {

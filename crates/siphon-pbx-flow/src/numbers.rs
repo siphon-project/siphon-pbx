@@ -401,6 +401,25 @@ pub fn delivered_e164(plan: Option<&NumberPlan>, delivered: &str) -> Option<Stri
     None
 }
 
+/// A number the call delivered, in the forms a call is read in: E.164 where it reads as one without guessing
+/// (see [`delivered_e164`]), otherwise as delivered, beside its national form where the plan places it at home.
+///
+/// The one reading of a delivered number, shared by everything that puts one in front of a person or a flow:
+/// a flow's `caller.number` and `caller.national`, and a voice bot's brief for both the calling and the called
+/// number. So a carrier that leaves the `+` off cannot have a number read one way in a flow and another way to
+/// a bot. Nothing for an empty or absent number.
+pub fn delivered_forms(
+    plan: Option<&NumberPlan>,
+    delivered: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(delivered) = delivered.filter(|delivered| !delivered.is_empty()) else {
+        return (None, None);
+    };
+    let number = delivered_e164(plan, delivered).unwrap_or_else(|| delivered.to_owned());
+    let national = plan.and_then(|plan| national_form(plan, &number));
+    (Some(number), national)
+}
+
 /// The dialled digits as an international number without its `+`, when a prefix says which country
 /// they belong to. Nothing is returned for digits that carry no such claim.
 fn international_form(plan: &NumberPlan, digits: &str) -> Option<String> {

@@ -11,8 +11,8 @@ use serde::Serialize;
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{ExtensionId, NodeId, PortId, TransferDestinationName, VoiceBotId};
 use crate::model::{
-    Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Node, NumberRange,
-    NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
+    Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Matcher, Node,
+    NumberRange, NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 
@@ -129,6 +129,11 @@ pub enum IssueCode {
     /// no longer the flow's, so nothing may follow it: a hang-up drawn there would end the call the bot
     /// had just put through.
     TransferredPortConnected,
+    /// A case compares `caller.number` with digits written without a `+` that cannot be an extension
+    /// number. `caller.number` holds E.164 wherever the delivered number reads as one, so the case no
+    /// longer matches a caller whose carrier left the `+` off. A warning, not an error: a flow published
+    /// before `caller.number` was read into E.164 still runs.
+    CallerNumberWithoutPlus,
 }
 
 /// One problem found in a flow.
@@ -1399,6 +1404,20 @@ fn check_match(node: &NodeId, block: &MatchVariable, validation: &mut Validation
     check_variable_name(node, &block.name, validation);
     let mut seen = BTreeSet::new();
     for case in &block.cases {
+        if block.name == variable::CALLER_NUMBER
+            && let Some(value) = written_without_its_plus(&case.matcher)
+        {
+            validation.warning(
+                IssueCode::CallerNumberWithoutPlus,
+                Some(node),
+                format!(
+                    "caller.number holds the caller's number in E.164 (+ and the country code) wherever it \
+                     reads as one, so {value} matches no such caller; write it with its + and country code, \
+                     match caller.national for the national form, or caller.delivered for the number exactly \
+                     as the carrier sent it"
+                ),
+            );
+        }
         if case.port.as_str() == crate::model::port::NO_MATCH || !seen.insert(&case.port) {
             validation.error(
                 IssueCode::DuplicatePort,
@@ -1406,6 +1425,34 @@ fn check_match(node: &NodeId, block: &MatchVariable, validation: &mut Validation
                 Some(&case.port),
                 format!("two outputs are both called {}", case.port),
             );
+        }
+    }
+}
+
+/// The first value `matcher` compares `caller.number` with that is digits written without a `+` and cannot
+/// be an extension: one beginning with `0` (a national or international prefix, which `caller.number` no
+/// longer carries once a plan reads it), or one longer than the longest extension. A prefix is held to
+/// three digits rather than seven, since a country code and the start of a number are that short; a
+/// shorter one is as likely to be the start of an extension range.
+fn written_without_its_plus(matcher: &Matcher) -> Option<&str> {
+    let looks_international = |value: &str, shortest: usize| {
+        !value.is_empty()
+            && value.bytes().all(|byte| byte.is_ascii_digit())
+            && (value.starts_with('0') || value.len() >= shortest)
+    };
+    // An extension is at most six digits, so seven is the shortest whole number that cannot be one.
+    const LONGER_THAN_AN_EXTENSION: usize = 7;
+    const A_COUNTRY_AND_MORE: usize = 3;
+    match matcher {
+        Matcher::Equals { value } => {
+            looks_international(value, LONGER_THAN_AN_EXTENSION).then_some(value.as_str())
+        }
+        Matcher::OneOf { values } => values
+            .iter()
+            .find(|value| looks_international(value, LONGER_THAN_AN_EXTENSION))
+            .map(String::as_str),
+        Matcher::StartsWith { prefix } => {
+            looks_international(prefix, A_COUNTRY_AND_MORE).then_some(prefix.as_str())
         }
     }
 }

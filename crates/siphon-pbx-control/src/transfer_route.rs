@@ -76,6 +76,8 @@ pub fn route_a_transfer_out(
 ) -> Routed {
     let call = CallInfo {
         caller_number: caller_number.to_owned(),
+        // Nothing here says the surviving party withheld their number; the flow reads it as delivered.
+        caller_withheld: false,
         caller_name: String::new(),
         dialled_number: number.to_owned(),
     };
@@ -302,6 +304,56 @@ mod tests {
         });
         assert!(matches!(
             route_a_transfer_out(&flow, &directory(), "+15550199", "+15550142", at()),
+            Routed::NotPlaced { .. }
+        ));
+    }
+
+    /// An outbound flow that lets only one caller out, named in E.164. The caller this side was handed is
+    /// the number as delivered, without its `+`; the flow still recognises it, because the executor reads
+    /// the caller's number against the organisation's plan before the flow sees it.
+    #[test]
+    fn an_outbound_flow_matching_a_caller_in_e164_recognises_one_delivered_without_its_plus() {
+        use siphon_pbx_flow::model::{MatchCase, MatchVariable, Matcher, variable};
+        let flow = Arc::new(Flow {
+            name: "Only one caller goes out".to_owned(),
+            nodes: vec![
+                node("start", Block::Outbound),
+                node(
+                    "who",
+                    Block::MatchVariable(MatchVariable {
+                        name: variable::CALLER_NUMBER.to_owned(),
+                        cases: vec![MatchCase {
+                            port: PortId::from("allowed"),
+                            matcher: Matcher::Equals {
+                                value: "+995550142".to_owned(),
+                            },
+                        }],
+                    }),
+                ),
+                node("carrier", dial_out(CallerId::Trunk)),
+                node("stop", Block::HangUp),
+            ],
+            edges: vec![
+                edge("start", "who"),
+                Edge {
+                    from: NodeId::from("who"),
+                    port: PortId::from("allowed"),
+                    to: NodeId::from("carrier"),
+                },
+                Edge {
+                    from: NodeId::from("who"),
+                    port: PortId::from(port::NO_MATCH),
+                    to: NodeId::from("stop"),
+                },
+            ],
+        });
+        assert!(matches!(
+            route_a_transfer_out(&flow, &directory(), "+15550199", "995550142", at()),
+            Routed::OutThroughTrunks { .. }
+        ));
+        // The control: another caller, delivered the same way, is not let out.
+        assert!(matches!(
+            route_a_transfer_out(&flow, &directory(), "+15550199", "995550143", at()),
             Routed::NotPlaced { .. }
         ));
     }

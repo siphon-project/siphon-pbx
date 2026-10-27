@@ -107,7 +107,12 @@ const MAX_EARLY_KEYS: usize = 4;
 /// Who is calling, and what they dialled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CallInfo {
+    /// The caller's number as the call delivered it. The executor reads it against the organisation's
+    /// dialling plan for `caller.number` and `caller.national`, and keeps it as `caller.delivered`.
     pub caller_number: String,
+    /// Whether the caller asked for their identity to be withheld. A withheld caller's number is left as
+    /// delivered: it is not read into other forms.
+    pub caller_withheld: bool,
     pub caller_name: String,
     pub dialled_number: String,
 }
@@ -993,6 +998,38 @@ pub struct CallExecutor {
     outcome: Option<Outcome>,
 }
 
+/// The variables a call starts with.
+///
+/// The caller's number is read here, against the plan the directory carries, so the simulator and a live
+/// call read it the same way: one function, and the plan is the flow's input rather than something looked
+/// up. The reading is [`numbers::delivered_forms`], the one a voice bot's brief uses too.
+fn call_variables(call: &CallInfo, plan: Option<&numbers::NumberPlan>) -> BTreeMap<String, String> {
+    let (number, national) = if call.caller_withheld {
+        (None, None)
+    } else {
+        numbers::delivered_forms(plan, Some(call.caller_number.as_str()))
+    };
+    let mut variables = BTreeMap::from([
+        (
+            variable::CALLER_NUMBER.to_owned(),
+            number.unwrap_or_else(|| call.caller_number.clone()),
+        ),
+        (
+            variable::CALLER_DELIVERED.to_owned(),
+            call.caller_number.clone(),
+        ),
+        (variable::CALLER_NAME.to_owned(), call.caller_name.clone()),
+        (
+            variable::DIALLED_NUMBER.to_owned(),
+            call.dialled_number.clone(),
+        ),
+    ]);
+    if let Some(national) = national {
+        variables.insert(variable::CALLER_NATIONAL.to_owned(), national);
+    }
+    variables
+}
+
 impl CallExecutor {
     /// Start a call at the flow's entry. Returns the executor and its first commands.
     pub fn start(
@@ -1001,17 +1038,7 @@ impl CallExecutor {
         now: Timestamp,
         directory: &dyn Directory,
     ) -> (Self, Vec<Command>) {
-        let variables = BTreeMap::from([
-            (
-                variable::CALLER_NUMBER.to_owned(),
-                call.caller_number.clone(),
-            ),
-            (variable::CALLER_NAME.to_owned(), call.caller_name.clone()),
-            (
-                variable::DIALLED_NUMBER.to_owned(),
-                call.dialled_number.clone(),
-            ),
-        ]);
+        let variables = call_variables(&call, directory.number_plan());
         let entry = flow.entries().next().map(|node| node.id.clone());
         let mut executor = Self {
             flow,

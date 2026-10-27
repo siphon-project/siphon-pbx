@@ -65,7 +65,15 @@ export interface CallVariable {
 }
 
 export const CALL_VARIABLES: CallVariable[] = [
-  { name: "caller.number", description: "The caller's number." },
+  {
+    name: "caller.number",
+    description: "The caller's number in E.164 (+ and the country code) where it reads as one, otherwise as delivered.",
+  },
+  { name: "caller.delivered", description: "The caller's number exactly as the call delivered it." },
+  {
+    name: "caller.national",
+    description: "The caller's number in national form, for a caller in the organisation's own country.",
+  },
   { name: "caller.name", description: "The caller's display name, if they sent one." },
   { name: "dialled.number", description: "The number the caller dialled." },
   { name: "dialled.destination", description: "Where the dialled number goes, once a Destination block has read it." },

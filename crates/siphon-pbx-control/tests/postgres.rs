@@ -3498,6 +3498,7 @@ async fn with_organisation_bots_locked_a_live_call_to_a_flow_naming_its_own_bot_
             flow,
             CallInfo {
                 caller_number: "+15550142".to_owned(),
+                caller_withheld: false,
                 caller_name: String::new(),
                 dialled_number: "+15550101".to_owned(),
             },
