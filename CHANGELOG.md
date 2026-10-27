@@ -907,7 +907,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   digits (`starts with 995`, `equals 0555…`) stops matching those callers:** switch the case to
   `caller.delivered` to keep the raw comparison, or write it in E.164. The editor now warns about such a case
   (`caller_number_without_plus`); published versions are not changed.
-
+- **The operator console's organisation page uses both columns.** SIP domain, dialling plan, IMS, Teams and
+  access rules sit in the wide column beside hostnames and the administrator; the narrow column keeps acting
+  as the organisation, its name and time zone, the external reference and service. Every card used to be
+  stacked in the narrow column.
 - **The TLS proxy runs caddy-siphon 0.3.0** (Caddy 2.11.4), which adds the PostgreSQL certificate storage,
   the route53 and cloudflare DNS providers and a rate limiter. Nothing in the default configuration uses
   them, and the default render is unchanged.

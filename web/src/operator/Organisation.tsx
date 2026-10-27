@@ -363,6 +363,40 @@ export function OrganisationPage({ id }: { id: string }) {
                 </>
               )}
             </div>
+
+            <div className="card panel stack">
+              <div className="panel-head">
+                <h2>SIP domain</h2>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                The domain the organisation's phones register in. Each phone's password is made for it, so changing it
+                means a new password for every phone.
+              </p>
+              <Field label="Domain" hint={invalidDomain ? "A name such as office.example.com, without a port or a path." : undefined}>
+                <input
+                  className={invalidDomain ? "input mono invalid" : "input mono"}
+                  placeholder="office.example.com"
+                  value={sipDomain}
+                  onChange={(event) => setSipDomain(event.target.value)}
+                  spellCheck={false}
+                />
+              </Field>
+              <div className="panel-foot">
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={!domainChanged || busy === "sip"}
+                  onClick={() => (record.sip_domain ? setChangingDomain(true) : void saveDomain())}
+                >
+                  {busy === "sip" ? "Saving…" : !domainChanged ? "Saved" : domainValue ? "Save domain" : "Remove domain"}
+                </button>
+              </div>
+            </div>
+
+            <DiallingPlanCard id={id} record={record} onRecord={show} />
+            <ImsCard id={id} record={record} onRecord={show} />
+            <TeamsCard id={id} record={record} onRecord={show} />
+            <AccessCard id={id} />
           </div>
 
           <div className="stack">
@@ -447,35 +481,6 @@ export function OrganisationPage({ id }: { id: string }) {
 
             <div className="card panel stack">
               <div className="panel-head">
-                <h2>SIP domain</h2>
-              </div>
-              <p className="muted" style={{ margin: 0 }}>
-                The domain the organisation's phones register in. Each phone's password is made for it, so changing it
-                means a new password for every phone.
-              </p>
-              <Field label="Domain" hint={invalidDomain ? "A name such as office.example.com, without a port or a path." : undefined}>
-                <input
-                  className={invalidDomain ? "input mono invalid" : "input mono"}
-                  placeholder="office.example.com"
-                  value={sipDomain}
-                  onChange={(event) => setSipDomain(event.target.value)}
-                  spellCheck={false}
-                />
-              </Field>
-              <div className="panel-foot">
-                <button
-                  className="btn"
-                  type="button"
-                  disabled={!domainChanged || busy === "sip"}
-                  onClick={() => (record.sip_domain ? setChangingDomain(true) : void saveDomain())}
-                >
-                  {busy === "sip" ? "Saving…" : !domainChanged ? "Saved" : domainValue ? "Save domain" : "Remove domain"}
-                </button>
-              </div>
-            </div>
-
-            <div className="card panel stack">
-              <div className="panel-head">
                 <h2>External reference</h2>
               </div>
               <p className="muted" style={{ margin: 0 }}>
@@ -508,8 +513,6 @@ export function OrganisationPage({ id }: { id: string }) {
               )}
             </div>
 
-            <DiallingPlanCard id={id} record={record} onRecord={show} />
-            <ImsCard id={id} record={record} onRecord={show} />
 
             <div className="card panel stack">
               <div className="panel-head">
@@ -552,8 +555,6 @@ export function OrganisationPage({ id }: { id: string }) {
                 ) : null}
               </div>
             </div>
-            <TeamsCard id={id} record={record} onRecord={show} />
-            <AccessCard id={id} />
           </div>
         </div>
       </div>
