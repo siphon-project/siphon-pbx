@@ -171,7 +171,7 @@ describe("a stored trunk as a form", () => {
       name: "Registrar",
       direction: "outbound",
       host: "registrar.example.com",
-      port: "",
+      port: "5061",
       transport: "tls",
       authentication: "digest",
       carrierIdentifiesUsBy: "account",
@@ -214,10 +214,13 @@ describe("a stored trunk as a form", () => {
     expect(trunkSettings(trunkForm(storedRegistrar)).media).toBe("plain");
   });
 
-  it("leaves a port blank only when it is its transport's default, so it follows the transport", () => {
-    expect(trunkForm({ ...storedRegistrar, transport: "udp", port: 5060 }).port).toBe("");
+  it("shows a stored port whenever there is one and leaves it blank only for none, so editing never switches a trunk to SRV", () => {
+    expect(trunkForm({ ...storedRegistrar, transport: "udp", port: 5060 }).port).toBe("5060");
     expect(trunkForm({ ...storedRegistrar, transport: "udp", port: 5061 }).port).toBe("5061");
-    expect(trunkForm({ ...storedRegistrar, transport: "tls", port: 5060 }).port).toBe("5060");
+    expect(trunkForm({ ...storedRegistrar, transport: "tls", port: 5061 }).port).toBe("5061");
+    expect(trunkForm({ ...storedRegistrar, port: null }).port).toBe("");
+    expect(trunkSettings(trunkForm({ ...storedRegistrar, port: null })).port).toBeNull();
+    expect(trunkSettings(trunkForm({ ...storedRegistrar, port: 5060 })).port).toBe(5060);
   });
 
   it("is sent back unchanged, keeping the stored password", () => {
@@ -225,7 +228,7 @@ describe("a stored trunk as a form", () => {
       name: "Registrar",
       direction: "outbound",
       host: "registrar.example.com",
-      port: null,
+      port: 5061,
       transport: "tls",
       authentication: "digest",
       carrier_identifies_us_by: "account",
@@ -245,6 +248,8 @@ describe("a stored trunk as a form", () => {
   it("shows where the trunk is reached, an IPv6 host in brackets", () => {
     expect(trunkAddress(storedRegistrar)).toBe("registrar.example.com:5061");
     expect(trunkAddress({ ...storedRegistrar, host: "[2001:db8::10]", port: 5080 })).toBe("[2001:db8::10]:5080");
+    expect(trunkAddress({ ...storedRegistrar, port: null })).toBe("registrar.example.com");
+    expect(trunkAddress({ ...storedRegistrar, host: "[2001:db8::10]", port: null })).toBe("[2001:db8::10]");
   });
 
   it("says how often a registration is renewed in the largest whole unit", () => {

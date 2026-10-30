@@ -52,9 +52,6 @@ export function trunkOwners(trunks: Trunk[]): Map<string, string | null> {
 /** What a node id may be: what the server takes for one (`instances::NodeId`). */
 const NODE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
-/** The port a trunk is reached on unless given one, and over TLS. */
-export const DEFAULT_PORT = 5060;
-export const DEFAULT_TLS_PORT = 5061;
 /** How often a registration may be renewed, in seconds. */
 export const MIN_REGISTRATION_INTERVAL_SECS = 60;
 export const MAX_REGISTRATION_INTERVAL_SECS = 86_400;
@@ -165,10 +162,6 @@ const HOST_WITH_PORT = /^([^\s:[\]]+|\[[^\]]*\]):\d+$/;
  *  one is the server's to say. */
 const NETWORK_SHAPE = /^[0-9a-f.:]+(\/\d{1,3})?$/i;
 
-export function defaultPort(transport: TrunkTransport): number {
-  return transport === "tls" ? DEFAULT_TLS_PORT : DEFAULT_PORT;
-}
-
 export function blankTrunkForm(): TrunkForm {
   return {
     name: "",
@@ -191,14 +184,15 @@ export function blankTrunkForm(): TrunkForm {
   };
 }
 
-/** A stored trunk's form, to change it: no password, since the stored one is never shown, and a port
- *  that is its transport's default left blank, so it follows the transport if that changes. */
+/** A stored trunk's form, to change it: no password, since the stored one is never shown. The port is
+ *  shown whenever there is one and blank only when there is none, because a blank port means "found by
+ *  DNS (SRV)": blanking a stored port, default or not, would switch the trunk to SRV when it is saved. */
 export function trunkForm(trunk: Trunk): TrunkForm {
   return {
     name: trunk.name,
     direction: trunk.direction,
     host: trunk.host,
-    port: trunk.port === defaultPort(trunk.transport) ? "" : String(trunk.port),
+    port: trunk.port === null ? "" : String(trunk.port),
     transport: trunk.transport,
     authentication: trunk.authentication,
     carrierIdentifiesUsBy: trunk.carrier_identifies_us_by,
@@ -215,9 +209,10 @@ export function trunkForm(trunk: Trunk): TrunkForm {
   };
 }
 
-/** Where a trunk is reached: `sip.example.com:5060`, `[2001:db8::10]:5080`. */
+/** Where a trunk is reached: `sip.example.com:5060`, `[2001:db8::10]:5080`, or the host alone when it
+ *  has no port and is found by DNS. */
 export function trunkAddress(trunk: Trunk): string {
-  return `${trunk.host}:${trunk.port}`;
+  return trunk.port === null ? trunk.host : `${trunk.host}:${trunk.port}`;
 }
 
 /** How often a registration is renewed, as a table says it: `every 1 h`, `every 10 min`, `every 90 s`. */

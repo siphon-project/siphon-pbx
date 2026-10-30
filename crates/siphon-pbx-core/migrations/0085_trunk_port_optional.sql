@@ -1,0 +1,11 @@
+-- A trunk's port may be absent. A SIP URI with no port is found by DNS, SRV first and the transport's
+-- default port after (RFC 3263 section 4.2); a URI with a port skips SRV, so a carrier that publishes only
+-- SRV records could not be reached while every trunk was stored, and dialled, with one. Existing trunks keep
+-- the port they have: moving a working carrier to SRV behind its back could change which host it reaches.
+-- The range CHECK on the port stays; a CHECK passes NULL.
+--
+-- **Contracting.** The release before this reads `trunks.port` as a bare `i32`, which fails on NULL, in the
+-- trunk list, in the registrations siphon-pbx owns and in the routes it serves to siphon-sip. Once one trunk
+-- is saved without a port, an older release cannot read it. `compatible_from` is therefore 85, and rolling
+-- back below it is a dump restore, not an image swap.
+ALTER TABLE trunks ALTER COLUMN port DROP NOT NULL;

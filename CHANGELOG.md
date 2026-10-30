@@ -700,6 +700,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A trunk with no port is found by DNS SRV.** A trunk's port is now optional. Left blank, the trunk's
+  URIs carry no port (`sip:host;transport=udp`), so siphon-sip resolves SRV records first and falls back to
+  the transport's default port (RFC 3263 section 4.2); an explicit port turns SRV off, as before. A carrier
+  that publishes only SRV records can now be dialled. The API stores an absent port as absent instead of
+  filling in 5060/5061, and the trunk form shows a stored port whenever there is one, so editing a trunk
+  never switches it to SRV. Existing trunks keep their port. Migration 85 is contracting: the previous
+  release cannot read a trunk without a port, so rolling back below it needs a database restore.
 - **A phone rung after a prompt or menu is offered the call's media up front.** A ring after the flow has
   answered the caller (and a queue's offer to an agent) sent the phone an INVITE without SDP, so the phone was
   first answered alone in its own preferred codec and then re-INVITEd onto the caller's. A desk phone preferring

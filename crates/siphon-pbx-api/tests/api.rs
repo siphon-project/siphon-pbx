@@ -5867,7 +5867,11 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
     assert_eq!(carrier.body["name"], "Carrier");
     assert_eq!(carrier.body["direction"], "both");
     assert_eq!(carrier.body["host"], "sip.example.com");
-    assert_eq!(carrier.body["port"], 5060);
+    assert_eq!(
+        carrier.body["port"],
+        Value::Null,
+        "a port not given stays absent, so DNS SRV applies"
+    );
     assert_eq!(carrier.body["transport"], "udp");
     assert_eq!(carrier.body["authentication"], "ip");
     assert_eq!(
@@ -5902,7 +5906,11 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
         "{}",
         registrar.body
     );
-    assert_eq!(registrar.body["port"], 5061, "TLS on its own default port");
+    assert_eq!(
+        registrar.body["port"],
+        Value::Null,
+        "a port not given stays absent, TLS or not"
+    );
     assert_eq!(registrar.body["username"], "office@pbx.example.com");
     assert_eq!(registrar.body["registers"], true);
     assert_eq!(registrar.body["registration_interval_secs"], 3600);
@@ -8966,6 +8974,85 @@ async fn a_teams_sbc_serves_microsofts_proxies_as_a_probed_group_beside_the_trun
         StatusCode::UNAUTHORIZED
     );
     test.finish().await.expect("cleanup");
+}
+
+/// A trunk with no port is served to siphon-sip with no port in its URIs, so SRV applies; the same
+/// trunk with a port keeps it. Each half is the other's positive control.
+#[tokio::test]
+async fn a_trunk_with_no_port_is_served_to_siphon_sip_without_one_and_a_trunk_with_a_port_keeps_it()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let mut ids = Vec::new();
+    for (name, host, port) in [
+        ("Portless", "carrier.test", None),
+        ("Ported", "ported.test", Some(5080)),
+    ] {
+        let mut body = json!({
+            "name": name,
+            "direction": "both",
+            "host": host,
+            "transport": "udp",
+            "authentication": "digest",
+            "username": "office-pbx",
+            "password": "the carrier's shared secret",
+            "realm": host,
+            "registers": true
+        });
+        if let Some(port) = port {
+            body["port"] = json!(port);
+        }
+        let trunk = office.json("POST", "/api/v1/trunks", body).await;
+        assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+        ids.push(trunk.body["id"].as_str().expect("id").to_owned());
+    }
+    let mut server = office.with_registration_token("t0ken");
+    server.beat_for_trunks().await;
+
+    let gateways = server
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(gateways.status, StatusCode::OK, "{}", gateways.body);
+    let uri_of = |body: &Value, key: &str, id: &str| {
+        body[key]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|entry| entry.get("group").map(|group| group == id).unwrap_or(false))
+            .and_then(|entry| entry.get("uri").or_else(|| entry.get("registrar")))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        uri_of(&gateways.body, "gateways", &ids[0]).as_deref(),
+        Some("sip:carrier.test")
+    );
+    assert_eq!(
+        uri_of(&gateways.body, "gateways", &ids[1]).as_deref(),
+        Some("sip:ported.test:5080")
+    );
+
+    let registrants = server
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    assert_eq!(registrants.status, StatusCode::OK, "{}", registrants.body);
+    let registrar_of = |aor: &str| {
+        registrants.body["registrants"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|entry| entry["aor"] == aor)
+            .and_then(|entry| entry["registrar"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        registrar_of("sip:office-pbx@carrier.test").as_deref(),
+        Some("sip:carrier.test")
+    );
+    assert_eq!(
+        registrar_of("sip:office-pbx@ported.test").as_deref(),
+        Some("sip:ported.test:5080")
+    );
 }
 
 /// The trunk siphon-sip registers to reaches it over the internal route, with its password in the

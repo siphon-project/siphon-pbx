@@ -645,6 +645,11 @@ The compose project name, and image tag, an end-to-end script uses, so runs can 
 Forces the /24 of `127.0.0.0/8` a host-namespace `telephony.sh` run takes, instead of picking a free one.
 - Default: unset (picked). Read by: `deploy/e2e/telephony.sh`.
 
+### `SIPHON_PBX_E2E_DNS_ADDRESS`
+The address of the end-to-end suite's own DNS server, which `telephony.sh` reads from Docker and exports
+so the stack resolves through it. Set by the script, never by hand.
+- Default: a placeholder that only lets the compose layer load. Read by: `deploy/e2e/docker-compose.srv-dns.yml`.
+
 ### `SIPHON_PBX_E2E_SIPHON_SIP_IMAGE`
 A siphon-sip image for `ims.sh` to run instead of the pinned one.
 - Default: unset (the pinned image). Read by: `deploy/e2e/ims.sh`.

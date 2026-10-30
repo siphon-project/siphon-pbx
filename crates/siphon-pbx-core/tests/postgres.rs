@@ -1723,14 +1723,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, and a voice bot's own audio settings. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, and a trunk's optional port. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
         ]
     );
     drop(connection);
@@ -3786,14 +3786,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
             ]
         );
     }
@@ -13078,6 +13078,71 @@ async fn a_trunk_host_that_is_a_name_is_resolved_to_its_addresses_and_one_that_i
     );
 }
 
+/// A port not given is stored as NULL and read back as absent, over every transport; a port given is
+/// stored and read back as it was, 5060 included. Each is the other's positive control.
+#[tokio::test]
+async fn a_trunk_with_no_port_reads_back_without_one_and_a_trunk_with_a_port_keeps_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    let portless = trunks::create(database, by, &tenant, None, &ip_trunk("Portless", &[]))
+        .await
+        .expect("a trunk with no port");
+    assert_eq!(portless.port, None);
+    let stored: Option<i32> = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT port FROM trunks WHERE id = $1::text::uuid",
+            &[&portless.id.as_str()],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert_eq!(stored, None, "stored as NULL, not as a default");
+
+    let ported = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            port: Some(5060),
+            ..ip_trunk("Ported", &[])
+        },
+    )
+    .await
+    .expect("a trunk with a port");
+    assert_eq!(ported.port, Some(5060));
+    let listed = trunks::list(database, &tenant).await.expect("list");
+    let ports: Vec<(String, Option<u16>)> = listed
+        .into_iter()
+        .map(|trunk| (trunk.name, trunk.port))
+        .collect();
+    assert!(ports.contains(&("Portless".to_owned(), None)), "{ports:?}");
+    assert!(
+        ports.contains(&("Ported".to_owned(), Some(5060))),
+        "{ports:?}"
+    );
+
+    let cleared = trunks::update(
+        database,
+        by,
+        &tenant,
+        None,
+        &ported.id,
+        &ip_trunk("Ported", &[]),
+    )
+    .await
+    .expect("update");
+    assert_eq!(cleared.port, None, "an update can take the port off");
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     let (test, tenant, _) = set_up().await;
@@ -13104,7 +13169,10 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     assert_eq!(created.name, "Carrier");
     assert_eq!(created.direction, Direction::Both);
     assert_eq!(created.host.as_str(), "sip.example.com");
-    assert_eq!(created.port, 5060);
+    assert_eq!(
+        created.port, None,
+        "a port not given reads back absent, so DNS SRV applies"
+    );
     assert_eq!(created.transport, Transport::Udp);
     assert_eq!(created.authentication, Authentication::Ip);
     assert_eq!(
@@ -13152,7 +13220,7 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     .await
     .expect("second trunk");
     assert_eq!(second.host.as_str(), "[2001:db8::10]");
-    assert_eq!(second.port, 5080);
+    assert_eq!(second.port, Some(5080));
     assert_eq!(second.direction, Direction::Inbound);
     assert_ne!(second.contact_user, created.contact_user);
     let names: Vec<String> = trunks::list(database, &tenant)
@@ -13482,7 +13550,10 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
     .await
     .expect("trunk");
     assert!(trunk.has_password);
-    assert_eq!(trunk.port, 5061, "TLS on its own default port");
+    assert_eq!(
+        trunk.port, None,
+        "a port not given stays absent over TLS too"
+    );
     assert_eq!(trunk.username.as_deref(), Some("office@pbx.example.com"));
     assert_eq!(trunk.realm.as_deref(), Some("registrar.example.com"));
     assert!(trunk.registers);

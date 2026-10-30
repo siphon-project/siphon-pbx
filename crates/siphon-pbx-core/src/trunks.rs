@@ -424,7 +424,7 @@ pub struct Trunk {
     pub name: String,
     pub direction: Direction,
     pub host: Hostname,
-    pub port: u16,
+    pub port: Option<u16>,
     pub transport: Transport,
     pub authentication: Authentication,
     /// What the carrier recognises a call out from this trunk by.
@@ -466,7 +466,8 @@ pub struct TrunkSettings {
     pub direction: Direction,
     /// A DNS name or an IP address.
     pub host: String,
-    /// [`DEFAULT_PORT`], or [`DEFAULT_TLS_PORT`] over TLS, if not given.
+    /// If not given, found by DNS: SRV first, then the transport's default port ([`DEFAULT_PORT`], or
+    /// [`DEFAULT_TLS_PORT`] over TLS). A port given turns SRV off (RFC 3263 section 4.2).
     #[serde(default)]
     pub port: Option<u16>,
     pub transport: Transport,
@@ -525,17 +526,23 @@ fn checked_host(text: &str) -> Result<Hostname> {
     })
 }
 
-/// The port, or the transport's default when none is given.
-fn checked_port(port: Option<u16>, transport: Transport) -> Result<u16> {
+/// The port as given. None stays none: a SIP URI with no port is found by DNS, SRV first and the
+/// transport's default port after (RFC 3263 section 4.2), and an explicit port turns SRV off.
+fn checked_port(port: Option<u16>) -> Result<Option<u16>> {
     match port {
-        None => Ok(match transport {
-            Transport::Udp | Transport::Tcp => DEFAULT_PORT,
-            Transport::Tls => DEFAULT_TLS_PORT,
-        }),
         Some(0) => Err(Error::Invalid(
             "a trunk's port is between 1 and 65535".to_owned(),
         )),
-        Some(port) => Ok(port),
+        other => Ok(other),
+    }
+}
+
+/// The host part of a SIP URI for a trunk: the host alone when the trunk has no port, so the far end
+/// is found by DNS SRV, else `host:port`. An IPv6 host is already bracketed as stored.
+pub fn sip_authority(host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
     }
 }
 
@@ -672,7 +679,7 @@ struct Checked<'a> {
     name: String,
     direction: Direction,
     host: Hostname,
-    port: i32,
+    port: Option<i32>,
     transport: Transport,
     authentication: Authentication,
     carrier_identifies_us_by: Identification,
@@ -695,7 +702,7 @@ struct Checked<'a> {
 fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
     let name = clean_name("trunk", &settings.name)?;
     let host = checked_host(&settings.host)?;
-    let port = checked_port(settings.port, settings.transport)?;
+    let port = checked_port(settings.port)?;
     let registration_interval_secs =
         checked_registration_interval(settings.registration_interval_secs)?;
     let username = checked_username(settings.username.as_deref())?;
@@ -749,7 +756,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         name,
         direction: settings.direction,
         host,
-        port: i32::from(port),
+        port: port.map(i32::from),
         transport: settings.transport,
         authentication: settings.authentication,
         carrier_identifies_us_by: settings.carrier_identifies_us_by,
@@ -840,7 +847,10 @@ fn from_row(row: &Row) -> Result<Trunk> {
         name: row.get(1),
         direction: Direction::from_stored(row.get(2))?,
         host: Hostname::from_stored(row.get(3)),
-        port: u16::try_from(row.get::<_, i32>(4))
+        port: row
+            .get::<_, Option<i32>>(4)
+            .map(u16::try_from)
+            .transpose()
             .map_err(|_| corrupt("the port is out of range".to_owned()))?,
         transport: Transport::from_stored(row.get(5))?,
         authentication: Authentication::from_stored(row.get(6))?,
@@ -998,7 +1008,7 @@ pub struct RegisteringTrunk {
     pub tenant: TenantId,
     pub name: String,
     pub host: String,
-    pub port: u16,
+    pub port: Option<u16>,
     pub transport: Transport,
     pub username: String,
     pub password: String,
@@ -1093,7 +1103,10 @@ fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
         tenant: TenantId::new(row.get::<_, String>(1)),
         name: row.get(2),
         host: row.get(3),
-        port: u16::try_from(row.get::<_, i32>(4))
+        port: row
+            .get::<_, Option<i32>>(4)
+            .map(u16::try_from)
+            .transpose()
             .map_err(|_| corrupt("the port is out of range".to_owned()))?,
         transport: Transport::from_stored(row.get(5))?,
         username: row.get(6),
@@ -1408,7 +1421,7 @@ pub struct OutboundTrunk {
     pub tenant: TenantId,
     pub name: String,
     pub host: String,
-    pub port: u16,
+    pub port: Option<u16>,
     pub transport: Transport,
     /// `None` for a trunk that authenticates by source address, which answers no challenge.
     pub username: Option<String>,
@@ -1458,7 +1471,10 @@ fn opened_outbound(row: &Row, key: &MasterKey) -> Result<OutboundTrunk> {
     Ok(OutboundTrunk {
         tenant: TenantId::new(row.get::<_, String>(1)),
         name: row.get(2),
-        port: u16::try_from(row.get::<_, i32>(4))
+        port: row
+            .get::<_, Option<i32>>(4)
+            .map(u16::try_from)
+            .transpose()
             .map_err(|_| corrupt("the port is out of range".to_owned()))?,
         transport: Transport::from_stored(row.get(5))?,
         username,
@@ -1676,7 +1692,7 @@ mod tests {
             tenant: TenantId::new("66666666-7777-8888-9999-000000000000".to_owned()),
             name: "Carrier".to_owned(),
             host: "carrier.example".to_owned(),
-            port: 5060,
+            port: Some(5060),
             transport: Transport::Udp,
             username: "office-pbx".to_owned(),
             password: "correct horse battery staple".to_owned(),
@@ -1839,16 +1855,28 @@ mod tests {
     }
 
     #[test]
-    fn a_port_defaults_to_the_transports_and_zero_is_refused() {
-        assert_eq!(checked_port(None, Transport::Udp).expect("port"), 5060);
-        assert_eq!(checked_port(None, Transport::Tcp).expect("port"), 5060);
-        assert_eq!(checked_port(None, Transport::Tls).expect("port"), 5061);
-        assert_eq!(checked_port(Some(1), Transport::Udp).expect("port"), 1);
+    fn an_absent_port_stays_absent_so_dns_srv_applies_and_zero_is_refused() {
+        assert_eq!(checked_port(None).expect("port"), None);
+        assert_eq!(checked_port(Some(1)).expect("port"), Some(1));
+        assert_eq!(checked_port(Some(5060)).expect("port"), Some(5060));
+        assert_eq!(checked_port(Some(65535)).expect("port"), Some(65535));
+        assert!(checked_port(Some(0)).is_err());
+    }
+
+    #[test]
+    fn an_authority_carries_a_port_only_when_there_is_one() {
+        assert_eq!(sip_authority("carrier.test", None), "carrier.test");
         assert_eq!(
-            checked_port(Some(65535), Transport::Tls).expect("port"),
-            65535
+            sip_authority("carrier.test", Some(5080)),
+            "carrier.test:5080"
         );
-        assert!(checked_port(Some(0), Transport::Udp).is_err());
+        assert_eq!(sip_authority("192.0.2.10", None), "192.0.2.10");
+        assert_eq!(sip_authority("192.0.2.10", Some(5060)), "192.0.2.10:5060");
+        assert_eq!(sip_authority("[2001:db8::10]", None), "[2001:db8::10]");
+        assert_eq!(
+            sip_authority("[2001:db8::10]", Some(5061)),
+            "[2001:db8::10]:5061"
+        );
     }
 
     #[test]
@@ -2160,7 +2188,7 @@ mod tests {
             checked.password.is_none(),
             "whether one is needed is the caller's to say"
         );
-        assert_eq!(checked.port, 5060);
+        assert_eq!(checked.port, None);
         assert_eq!(checked.registration_interval_secs, 3600);
     }
 

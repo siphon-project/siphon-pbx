@@ -1,0 +1,11 @@
+; An SRV-only carrier: the name carries no A or AAAA record, so only a resolver that asks for SRV first
+; finds it (RFC 3263 section 4.2). A client given a port never asks, and cannot find it.
+; The target is the loopback address inside the stack's network namespace, where the step's SIPp carrier
+; listens on the port the record names.
+$ORIGIN carrier.test.
+$TTL 60
+@                       IN SOA  ns1.carrier.test. hostmaster.carrier.test. 1 60 60 60 60
+@                       IN NS   ns1.carrier.test.
+ns1                     IN A    192.0.2.53
+_sip._udp               IN SRV  10 50 5095 sbc1.carrier.test.
+sbc1                    IN A    127.0.0.1

@@ -2048,10 +2048,34 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
         assert_eq!(route.carrier_identifies_us_by, expected);
         assert_eq!(route.identity.as_deref(), Some("office-pbx"));
         assert_eq!(
-            route.next_hop,
-            "sip:registrar.example.com:5060;transport=udp"
+            route.next_hop, "sip:registrar.example.com;transport=udp",
+            "a trunk with no port is dialled without one, so SRV applies"
         );
     }
+
+    // The positive control: the same trunk with a port written down keeps it in the next hop.
+    trunks::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &TrunkSettings {
+            port: Some(5080),
+            ..settings(Identification::TrunkAccount)
+        },
+    )
+    .await
+    .expect("update");
+    let route = resolver
+        .trunk_route(&tenant, trunk.id.as_str(), jiff::Timestamp::now())
+        .await
+        .expect("look the trunk up")
+        .expect("a trunk that exists");
+    assert_eq!(
+        route.next_hop,
+        "sip:registrar.example.com:5080;transport=udp"
+    );
 
     test.finish().await.expect("cleanup");
 }
@@ -4360,8 +4384,8 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
         .expect("route")
         .expect("a trunk that exists");
     assert_eq!(
-        route_b.next_hop,
-        "sip:carrier.example.com:5060;transport=udp"
+        route_b.next_hop, "sip:carrier.example.com;transport=udp",
+        "the trunk has no port, so neither has the next hop"
     );
     let LeavesFrom::Owner(owner) = route_b.leaves_from else {
         panic!("B sends the leg to the owner: {:?}", route_b.leaves_from);
@@ -4394,7 +4418,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     } = *placing;
     assert_eq!(placed_for, tenant);
     assert_eq!(route.leaves_from, LeavesFrom::Here);
-    assert_eq!(route.next_hop, "sip:carrier.example.com:5060;transport=udp");
+    assert_eq!(route.next_hop, "sip:carrier.example.com;transport=udp");
     assert_eq!(route.identity.as_deref(), Some("office-pbx"));
     assert_eq!(
         call,

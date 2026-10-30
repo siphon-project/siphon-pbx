@@ -439,6 +439,12 @@ if media_flags_supported; then
     >"$work/engine-debug.yml"
   layers+=(-f "$work/engine-debug.yml")
 fi
+# The authoritative DNS the SRV-only carrier step resolves through, in the published-port shape only: the
+# host-namespace shape resolves through the machine and cannot be pointed at a server of the run's own. This
+# is a layer of this directory and never of deploy/, so no deployment can run it.
+if [ "$host_network" != 1 ]; then
+  layers+=(-f "$here/docker-compose.srv-dns.yml")
+fi
 # And the runtime's own host-namespace override after both, in its own layer: the host layer cannot carry
 # it, since a service it names it also defines, and without the voice layer that service has no image.
 if [ "$host_network" = 1 ]; then
@@ -921,6 +927,16 @@ compose pull --ignore-buildable || fail "could not pull the stack's images"
 # not every time. The brand step below runs `up` again and asserts what it restarts, so it needs a stack
 # whose containers agree with their image.
 compose build || fail "could not build the stack's images"
+if [ "$host_network" != 1 ]; then
+  # The DNS server first, because the stack is pointed at its address and Docker only names that once it
+  # runs (docker-compose.srv-dns.yml). The variable stays exported for every later compose command, so each
+  # of them sees the same configuration and none recreates the container that holds the namespace.
+  compose up --detach --no-build srv-dns || fail "the authoritative DNS server did not start"
+  srv_dns_address="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+    "$(compose ps --quiet srv-dns)")"
+  [ -n "$srv_dns_address" ] || fail "the authoritative DNS server has no address on the stack's network"
+  export SIPHON_PBX_E2E_DNS_ADDRESS="$srv_dns_address"
+fi
 compose up --detach --no-build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
 if [ "$host_network" = 1 ]; then
@@ -3863,6 +3879,142 @@ media_call srtp RTP/SAVP +15550182
 # Put back whatever outbound flow the suite had, so this step imposes no ordering on the rest.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$media_previous_flow" '{flow_id: $flow}')" >/dev/null
+
+step "a trunk with no port is found by DNS SRV: a carrier that publishes only SRV records is dialled, and the same trunk given a port is not found"
+# **A carrier whose name has no A or AAAA record**, served by the run's own authoritative DNS
+# (docker-compose.srv-dns.yml; the zone is srv-dns/carrier.test.zone). `_sip._udp.carrier.test` names
+# `sbc1.carrier.test` on port 5095, and `sbc1` is the loopback address inside the stack's namespace, where the
+# SIPp carrier below listens. RFC 3263 section 4.2: a URI with no port is looked up as SRV and then A/AAAA, a
+# URI with a port as A/AAAA alone. So the trunk with no port reaches the carrier, and the identical trunk with
+# its port written down cannot, and it is the same stack, the same flow shape and the same caller in both.
+#
+# Published-port shape only: the host-namespace shape resolves through the machine, and cannot be pointed at
+# a server of the run's own.
+if [ "$host_network" = 1 ]; then
+  printf '   (SKIPPED in the host-namespace shape: the stack resolves through the machine, so it cannot be pointed at the run'"'"'s own DNS server)\n'
+else
+  api_call PUT /organisation/dialling-plan \
+    '{"plan":{"country_code":"1","national_prefix":"1","international_prefix":"011"}}' >/dev/null
+  cp "$here/invite_out_final_uac.xml" "$work/scenarios/invite_out_final_uac.xml"
+  cp "$here/invite_out_nat_uac.xml" "$work/scenarios/invite_out_nat_uac.xml"
+
+  # <trunk port as JSON: a number or null> <name>: a trunk to carrier.test and an outbound flow through it,
+  # made the suite's outbound flow. Prints the trunk id and the flow id, one to a line.
+  srv_trunk_and_flow() {
+    local srv_port="$1" srv_name="$2" srv_trunk_made srv_flow_made
+    srv_trunk_made="$(api_call POST /trunks "$(jq -cn --argjson port "$srv_port" --arg name "$srv_name" '{
+      name: $name,
+      direction: "outbound",
+      host: "carrier.test",
+      transport: "udp",
+      authentication: "ip"
+    } + (if $port == null then {} else {port: $port} end)')" | jq -r .id)"
+    [ -n "$srv_trunk_made" ] && [ "$srv_trunk_made" != null ] || fail "the $srv_name trunk was not created"
+    srv_flow_made="$(publish_flow "$(jq -cn --arg trunk "$srv_trunk_made" --arg name "$srv_name" '{
+      name: ("Calls out through " + $name),
+      nodes: [
+        {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+        {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+          number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+      ],
+      edges: [{from: "start", port: "next", to: "carrier"}]
+    }')")"
+    api_call PUT /organisation/outbound-flow \
+      "$(jq -cn --arg flow "$srv_flow_made" '{flow_id: $flow}')" >/dev/null
+    printf '%s\n%s\n' "$srv_trunk_made" "$srv_flow_made"
+  }
+
+  # The trunk with no port. It must be stored without one, or the call below proves nothing about the
+  # difference between the two.
+  srv_made="$(srv_trunk_and_flow null "SRV carrier")"
+  srv_trunk="$(sed -n 1p <<<"$srv_made")"
+  srv_flow="$(sed -n 2p <<<"$srv_made")"
+  api_call GET "/trunks/$srv_trunk" | jq -e '.host == "carrier.test" and .port == null' >/dev/null ||
+    fail "the trunk made without a port was stored with one: $(api_call GET "/trunks/$srv_trunk")"
+
+  mkdir -p "$work/srv-carrier"
+  rm -f "$work"/srv-carrier/carrier_uas_*_messages.log
+  # The scenario sits in the directory SIPp writes its message log to, which the read-only scenarios
+  # mount is not.
+  cp "$here/carrier_uas.xml" "$work/srv-carrier/carrier_uas.xml"
+  cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+  # `-m 10`, as the other carrier here: siphon-sip may probe a gateway with an OPTIONS on this port and
+  # SIPp aborts that call instance rather than answering it, which must not use up the one call it is for.
+  srv_carrier="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/srv-carrier:/carrier" --workdir /carrier \
+    "$sipp_image" -sf /carrier/carrier_uas.xml \
+    -i "$stack_address" -p 5095 -mi "$stack_address" -mp 6095 -m 10 -timeout 120s -trace_msg)"
+  srv_dns_queries_before="$(compose logs --no-color srv-dns | grep -c '_sip._udp.carrier.test' || true)"
+  call_id="e2e-srv-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_out_nat_uac.xml \
+    -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6086 \
+    -s +15550193 -cid_str "$call_id" -key caller_extension "$media_extension" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 30 "$work/sipp-$call_id.log" >&2
+    docker logs "$srv_carrier" >&2 || true
+    compose logs --no-color srv-dns | tail -n 20 >&2 || true
+    compose logs --no-color siphon-sip | tail -n 30 >&2 || true
+    fail "the call out through a trunk with no port did not complete: the carrier is reachable only through its SRV record"
+  fi
+  docker logs "$srv_carrier" >"$work/sipp-srv-carrier.log" 2>&1 || true
+  docker rm --force "$srv_carrier" >/dev/null 2>&1 || true
+  srv_received="$(cat "$work"/srv-carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+  # The carrier received the INVITE, at the port the SRV record names and not one anybody wrote down.
+  grep -qE '^INVITE sip:\+15550193@' <<<"$srv_received" ||
+    fail "the SIPp carrier at the SRV target never received the call out: $srv_received"
+  grep -q '^SIP/2.0 200 OK' <<<"$srv_received" ||
+    fail "the SIPp carrier never answered the call out: $srv_received"
+  # And the server that answered was the run's own: siphon-sip asked it for the SRV record, which is what
+  # makes this the SRV path rather than a lucky A record.
+  srv_dns_queries_after="$(compose logs --no-color srv-dns | grep -c '_sip._udp.carrier.test' || true)"
+  [ "$srv_dns_queries_after" -gt "$srv_dns_queries_before" ] ||
+    fail "the authoritative DNS server was never asked for _sip._udp.carrier.test ($srv_dns_queries_before before, $srv_dns_queries_after after): the stack is not resolving through it"
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$srv_flow" '.flow_id == $flow and .dialled_number == "+15550193" and .final_code == 200
+    and (.trace | length) > 0 and (.legs | any(.outcome == "answered" and .code == 200))' \
+    <<<"$record" >/dev/null || fail "the call out through the trunk with no port was kept as $record"
+  printf '   (the carrier at the SRV target took the call, after the stack asked for its SRV record)\n'
+
+  # The positive control, on the same stack: the identical trunk with its port written down. An explicit port
+  # turns SRV off, `carrier.test` has no address record, so siphon-sip cannot find the carrier and answers the
+  # caller with a 503 of its own. This is what shows the SRV path carried the call above.
+  api_call PUT /organisation/outbound-flow \
+    "$(jq -cn --arg flow "$media_previous_flow" '{flow_id: $flow}')" >/dev/null
+  api_call DELETE "/trunks/$srv_trunk" >/dev/null || fail "the trunk with no port could not be removed"
+  srv_made="$(srv_trunk_and_flow 5060 "SRV carrier with a port")"
+  srv_ported_trunk="$(sed -n 1p <<<"$srv_made")"
+  api_call GET "/trunks/$srv_ported_trunk" | jq -e '.port == 5060' >/dev/null ||
+    fail "the trunk made with port 5060 was stored without it"
+  srv_unresolved_before="$(logged siphon-sip "cannot resolve a destination for")"
+  call_id="e2e-srv-with-port-$run@example.invalid"
+  sed "s/EXPECTED_STATUS/503/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_503_uac.xml"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_out_503_uac.xml \
+    -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6086 \
+    -s +15550193 -cid_str "$call_id" -key caller_extension "$media_extension" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 30 "$work/sipp-$call_id.log" >&2
+    compose logs --no-color siphon-sip | tail -n 30 >&2 || true
+    fail "the call out through the same trunk with a port did not end in siphon-sip's own 503"
+  fi
+  srv_unresolved_after="$(logged siphon-sip "cannot resolve a destination for")"
+  [ "$srv_unresolved_after" -gt "$srv_unresolved_before" ] ||
+    fail "siphon-sip did not log that it could not resolve the carrier for the trunk with a port ($srv_unresolved_before before, $srv_unresolved_after after)"
+  compose logs --no-color siphon-sip | grep -F "cannot resolve a destination for" | grep -qF "carrier.test:5060" ||
+    fail "the resolution failure siphon-sip logged does not name carrier.test:5060"
+  printf '   (the same trunk with port 5060: siphon-sip could not resolve it and answered 503)\n'
+
+  # Put back what the suite had. Deleting a trunk asks the sweep for a resolution at once, and this host never
+  # resolved, so wait for it to finish before the next step relies on the sweep having settled.
+  api_call PUT /organisation/outbound-flow \
+    "$(jq -cn --arg flow "$media_previous_flow" '{flow_id: $flow}')" >/dev/null
+  srv_resolutions="$(logged siphon-pbx "resolved the addresses of the trunks named by DNS")"
+  api_call DELETE "/trunks/$srv_ported_trunk" >/dev/null || fail "the trunk with a port could not be removed"
+  wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((srv_resolutions + 1))
+fi
 
 step "a transcribed conversation: the copy of the call's audio is re-issued after the bridge, and both parties are in the transcript"
 # **The thing that has never worked, and the one shape that proves it.** A tee on the caller's anchored leg

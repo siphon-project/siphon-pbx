@@ -787,7 +787,7 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
         .into_iter()
         .map(|trunk| GatewayRow {
             group: trunk.id.to_string(),
-            uri: format!("sip:{}:{}", trunk.host, trunk.port),
+            uri: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
             transport: trunk.transport.as_str().to_owned(),
             priority: None,
             probe: None,
@@ -938,7 +938,7 @@ pub async fn registrants(
         .into_iter()
         .map(|trunk| RegistrantRow {
             aor: trunks::registration_aor(&trunk.username, &trunk.host),
-            registrar: format!("sip:{}:{}", trunk.host, trunk.port),
+            registrar: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
             username: trunk.username,
             password: trunk.password,
             realm: trunk.realm,

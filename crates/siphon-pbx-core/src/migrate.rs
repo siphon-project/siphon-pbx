@@ -770,6 +770,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 83,
         sql: include_str!("../migrations/0084_voice_bot_audio.sql"),
     },
+    // Contracting: `trunks.port` may be NULL, and the release before this reads it as a bare `i32`, which
+    // fails on NULL. `compatible_from` is therefore 85.
+    Migration {
+        version: 85,
+        name: "trunk port optional",
+        compatible_from: 85,
+        sql: include_str!("../migrations/0085_trunk_port_optional.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

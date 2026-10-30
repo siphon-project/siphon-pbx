@@ -65,6 +65,25 @@ One package is used in CI only: `@modelcontextprotocol/client`, the official MCP
 lockfile and installed with `npm ci --ignore-scripts`, so no install script of it or of what it pulls
 in runs. It is never shipped, so it is not in the bill of materials.
 
+## Images the end-to-end suite runs
+
+Beyond the images the stack ships, `deploy/e2e` starts one more, in the end-to-end suite alone: it is in
+`deploy/e2e/docker-compose.srv-dns.yml` and in no file under `deploy/`, so no deployment can run it.
+
+- **`coredns/coredns`**, the authoritative DNS server for the SRV-only carrier step (a name that has
+  SRV records and no address record, which a stack cannot be shown to resolve without a real DNS server
+  answering for it). Pinned by the digest of the multi-architecture index, `sha256:0a9d8c8d...a26` (full
+  value in the compose file), at release 1.15.0.
+  - **Publisher.** The CoreDNS project, a graduated project of the CNCF, from its own `coredns/coredns`
+    repository on Docker Hub.
+  - **Size and contents.** About 80 MB unpacked for linux/amd64: one statically linked binary, no shell
+    and no package manager, run as a non-root user (65532).
+  - **Network.** It fetches nothing when it runs. Its Corefile (`deploy/e2e/srv-dns/Corefile`) serves one
+    static zone from a file beside it and forwards every other query to the resolver the container was
+    given, so the rest of the run resolves as it did without it.
+  - **Not covered.** No signature or provenance check of the image beyond the digest pin, and no scan of
+    its layers. It is a test fixture on a test network that holds no secret and sees no real traffic.
+
 ## Fonts and other bundled assets
 
 The UI bundles its typefaces (Inter and JetBrains Mono, both SIL Open Font License 1.1) rather than

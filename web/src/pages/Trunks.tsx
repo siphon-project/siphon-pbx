@@ -22,7 +22,6 @@ import {
   TRANSPORTS,
   type TrunkForm,
   blankTrunkForm,
-  defaultPort,
   registrationByTrunk,
   renewedEvery,
   trunkOwners,
@@ -489,13 +488,13 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
                 ))}
               </select>
             </Field>
-            <Field label="Port" hint={`${defaultPort(form.transport)} if left empty.`}>
+            <Field label="Port" hint="Blank: found by DNS (SRV), then 5060/5061.">
               <input
                 className="input mono"
                 inputMode="numeric"
                 value={form.port}
                 onChange={(event) => update({ port: event.target.value })}
-                placeholder={String(defaultPort(form.transport))}
+                placeholder="SRV"
               />
             </Field>
           </div>

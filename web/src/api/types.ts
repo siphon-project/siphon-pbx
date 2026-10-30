@@ -871,7 +871,8 @@ export interface Trunk {
   name: string;
   direction: TrunkDirection;
   host: string;
-  port: number;
+  /** Null: found by DNS (SRV, then the transport's default port). */
+  port: number | null;
   transport: TrunkTransport;
   authentication: TrunkAuthentication;
   carrier_identifies_us_by: TrunkCarrierIdentification;

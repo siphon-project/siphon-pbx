@@ -1,0 +1,14 @@
+# The authoritative DNS the SRV-only carrier step points the stack at (docker-compose.srv-dns.yml).
+#
+# carrier.test is served from the static zone beside this file. Everything else is forwarded to the
+# resolver this container was given, so the rest of the run resolves as it did before this server existed.
+carrier.test:53 {
+    file /etc/coredns/carrier.test.zone
+    errors
+    log
+}
+
+.:53 {
+    forward . /etc/resolv.conf
+    errors
+}

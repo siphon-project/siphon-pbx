@@ -1,0 +1,21 @@
+# End-to-end only, never part of a deployment: an authoritative DNS server for the SRV-only carrier step in
+# telephony.sh, and the stack pointed at it. Not loaded in the host-namespace shape, where the stack resolves
+# through the machine and cannot be pointed anywhere else.
+#
+# Docker refuses `dns:` on a container that joins another's network namespace, so the setting goes on
+# telephony-net, the container that owns it: the others share that container's resolv.conf. `dns:` wants
+# an address, not a name, so telephony.sh starts srv-dns first, reads the address Docker gave it and exports
+# it as SIPHON_PBX_E2E_DNS_ADDRESS before the rest comes up. The placeholder default only lets this file load
+# before that variable exists (it is never what telephony-net is started with).
+#
+# Everything the zone does not serve is forwarded, so the other steps resolve as they did without it.
+services:
+  srv-dns:
+    image: coredns/coredns@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+    command: ["-conf", "/etc/coredns/Corefile"]
+    volumes:
+      - ./e2e/srv-dns:/etc/coredns:ro
+    restart: "no"
+  telephony-net:
+    dns:
+      - ${SIPHON_PBX_E2E_DNS_ADDRESS:-192.0.2.53}

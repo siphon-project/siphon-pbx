@@ -845,12 +845,7 @@ impl DatabaseResolver {
     ) -> Result<Option<TrunkRoute>, siphon_pbx_core::Error> {
         match trunks::get(&self.database, tenant, trunk).await {
             Ok(trunk) => Ok(Some(TrunkRoute {
-                next_hop: format!(
-                    "sip:{}:{};transport={}",
-                    trunk.host,
-                    trunk.port,
-                    trunk.transport.as_str()
-                ),
+                next_hop: trunk_next_hop(trunk.host.as_str(), trunk.port, trunk.transport),
                 identity: trunk.username,
                 carrier_identifies_us_by: trunk.carrier_identifies_us_by,
                 carrier_media: trunk.media.toward_the_carrier(trunk.transport),
@@ -1919,6 +1914,16 @@ impl FlowResolver for DatabaseResolver {
 /// Whether `number`, as dialled, is one of `plan`'s emergency numbers. Compared on digits: a leading `+`
 /// is ignored, so `+112` counts as `112` does, because the claim lookup matches a `+` spelling to a
 /// bare claim and the safer reading is the one that sends the call out.
+/// The next hop for a call out over a trunk. A trunk with no port gets none in the URI, so siphon-sip
+/// finds it by DNS SRV (RFC 3263 section 4.2); one with a port is dialled there, A/AAAA only.
+fn trunk_next_hop(host: &str, port: Option<u16>, transport: trunks::Transport) -> String {
+    format!(
+        "sip:{};transport={}",
+        trunks::sip_authority(host, port),
+        transport.as_str()
+    )
+}
+
 fn dials_an_emergency_number(plan: &siphon_pbx_flow::numbers::NumberPlan, number: &str) -> bool {
     let digits = number.strip_prefix('+').unwrap_or(number);
     plan.emergency_numbers
@@ -2127,6 +2132,26 @@ fn dialled_e164(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trunk_with_no_port_is_dialled_without_one_so_srv_applies() {
+        assert_eq!(
+            trunk_next_hop("carrier.test", None, trunks::Transport::Udp),
+            "sip:carrier.test;transport=udp"
+        );
+        assert_eq!(
+            trunk_next_hop("[2001:db8::10]", None, trunks::Transport::Tls),
+            "sip:[2001:db8::10];transport=tls"
+        );
+    }
+
+    #[test]
+    fn a_trunk_with_a_port_is_dialled_on_it() {
+        assert_eq!(
+            trunk_next_hop("carrier.test", Some(5080), trunks::Transport::Udp),
+            "sip:carrier.test:5080;transport=udp"
+        );
+    }
 
     mod cluster {
         use super::*;
