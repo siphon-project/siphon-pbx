@@ -700,6 +700,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A carrier published only through SRV is recognised by its targets' addresses.** The sweep that learns
+  which addresses a trunk named by DNS is at now asks for the SRV records of a trunk with no port (by its
+  transport: `_sip._udp`, `_sip._tcp`, `_sips._tcp`), looks up every target, and counts all of those
+  addresses as the trunk's. Before, such a host was unresolved, so its traffic was recognised as nobody's and
+  the stranger-drop was off for the whole box. A trunk with a port is resolved by its host's address records
+  alone, as before. Adds the `hickory-resolver` crate (SRV queries only); see `docs/supply-chain.md`.
 - **A trunk with no port is found by DNS SRV.** A trunk's port is now optional. Left blank, the trunk's
   URIs carry no port (`sip:host;transport=udp`), so siphon-sip resolves SRV records first and falls back to
   the transport's default port (RFC 3263 section 4.2); an explicit port turns SRV off, as before. A carrier

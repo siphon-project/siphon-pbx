@@ -19,6 +19,9 @@
 #     is configured at a DNS name      memory when the call arrives — nothing is looked up on a call's
 #     with no source network           path. Deleting that trunk drops the identical INVITE again, so the
 #                                      404 turned on the trunk and not on the weather
+#   the same number once a carrier   404 for a call from the address its SRV record names, and the
+#     with no port is published      identical INVITE from an address in no record is still dropped, so the
+#     through SRV only               host counted as resolved. Deleting the trunk drops the first again
 #   the same number once a trunk     404, its SIP captured for the operator and for no organisation. The
 #     is configured at its source      only thing that changed is that the source is now a configured
 #                                      peer, so the pair of these two steps is what proves the rule:
@@ -1115,6 +1118,68 @@ done
 [ "$dropped_after" = "$((dropped_before + 1))" ] ||
   fail "the call was not dropped again once the trunk named by DNS was gone: the drop counter went from \
 $dropped_before to $dropped_after"
+
+step "a carrier published only through SRV, with no port: calls from its SRV target get the 404, a source in no record is still dropped"
+# The same shape as the step above, with a host that has no address record. `carrier.test` is served by the
+# run's own DNS (docker-compose.srv-dns.yml, srv-dns/carrier.test.zone): `_sip._udp.carrier.test` names
+# `sbc1.carrier.test`, and `sbc1` is 127.0.0.1, the address the calls below come from. The trunk is given no
+# port, so the sweep asks for SRV and takes the target's address as the trunk's. Before it did, this host
+# counted as unresolved: its own traffic was nobody's, and the drop was off for the whole box.
+#
+# The control that makes the 404 mean something sits in the same run, after the sweep has settled: a source
+# in no record (127.0.0.2) is dropped in silence. That only holds if the host counted as resolved, so it
+# also proves the SRV-only host did not switch the drop off. Published-port shape only: the host-namespace
+# shape resolves through the machine and cannot be pointed at the run's own DNS server.
+if [ "$host_network" = 1 ]; then
+  printf '   (SKIPPED in the host-namespace shape: the stack resolves through the machine, so it cannot be pointed at the run'"'"'s own DNS server)\n'
+else
+  resolutions="$(logged siphon-pbx 'resolved the addresses of the trunks named by DNS')"
+  unresolved_warnings="$(logged siphon-pbx 'a trunk host named by DNS could not be resolved')"
+  srv_peer_trunk="$(api_call POST /trunks "$(jq -cn '{
+    name: "Carrier by SRV",
+    direction: "inbound",
+    host: "carrier.test",
+    transport: "udp",
+    authentication: "digest",
+    username: "office-pbx-srv",
+    password: "carrier secret for the office",
+    registers: false,
+    source_networks: []
+  }')" | jq -r .id)"
+  [ -n "$srv_peer_trunk" ] && [ "$srv_peer_trunk" != null ] || fail "the trunk published through SRV was not created"
+  api_call GET "/trunks/$srv_peer_trunk" | jq -e '.host == "carrier.test" and .port == null' >/dev/null ||
+    fail "the trunk made without a port was stored with one: $(api_call GET "/trunks/$srv_peer_trunk")"
+  wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 1))
+  call_id="e2e-404-srv-peer-$run@example.invalid"
+  place_call +15550199 404 "$call_id"
+  captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 404"))'
+  # The control: a source no record names is dropped, which needs the sweep to have resolved every host.
+  [ "$(logged siphon-pbx 'a trunk host named by DNS could not be resolved')" = "$unresolved_warnings" ] ||
+    fail "the sweep left the host published through SRV unresolved"
+  dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+  call_id="e2e-dropped-srv-stranger-$run@example.invalid"
+  place_dropped_call +15550199 "$call_id" "$stranger_address"
+  for _ in $(seq 20); do
+    dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+    [ "$dropped_after" != "$dropped_before" ] && break
+    sleep 0.5
+  done
+  [ "$dropped_after" = "$((dropped_before + 1))" ] ||
+    fail "a source in none of the SRV records was not dropped: the drop counter went from $dropped_before to $dropped_after"
+  # And with the trunk gone the SRV target is nobody's again, so what the 404 turned on was the trunk.
+  api_call DELETE "/trunks/$srv_peer_trunk" >/dev/null
+  wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 2))
+  dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+  call_id="e2e-dropped-srv-gone-$run@example.invalid"
+  place_dropped_call +15550199 "$call_id"
+  for _ in $(seq 20); do
+    dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+    [ "$dropped_after" != "$dropped_before" ] && break
+    sleep 0.5
+  done
+  [ "$dropped_after" = "$((dropped_before + 1))" ] ||
+    fail "the SRV target was not dropped again once the trunk was gone: the drop counter went from $dropped_before to $dropped_after"
+fi
 
 step "a flow that hangs up: 480, kept with its path, its SIP captured"
 call_id="e2e-480-$run@example.invalid"

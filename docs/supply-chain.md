@@ -65,6 +65,28 @@ One package is used in CI only: `@modelcontextprotocol/client`, the official MCP
 lockfile and installed with `npm ci --ignore-scripts`, so no install script of it or of what it pulls
 in runs. It is never shipped, so it is not in the bill of materials.
 
+## The DNS resolver
+
+`hickory-resolver` 0.26.3 asks for the SRV records of a carrier that publishes no address record, which
+`tokio::net::lookup_host` cannot (`crates/siphon-pbx-core/src/trunk_hosts.rs`). It is the same crate at the
+same version siphon-sip ships. Features `tokio` and `system-config` only: plain UDP and TCP to the
+resolvers in the machine's own configuration, with none of DNSSEC, DNS over TLS or HTTPS, or QUIC.
+
+- **Publisher.** The Hickory DNS project (`hickory-dns/hickory-dns`), MIT OR Apache-2.0. Its resolver,
+  `hickory-proto` and `hickory-net` are released together at one version.
+- **Unsafe and build scripts.** None in `hickory-resolver`, `hickory-proto` or `hickory-net` on Linux
+  (searched in the 0.26.3 sources; the Android and Apple system-configuration files are the only ones that
+  mention it, and they are not compiled here). No `build.rs` in any of the three.
+- **New to the tree on Linux: 16 crates.** `hickory-resolver`, `hickory-proto`, `hickory-net`; `moka` with
+  `crossbeam-channel`, `crossbeam-epoch`, `crossbeam-utils`, `tagptr`, `equivalent`, `uuid`, `portable-atomic`
+  and `critical-section`; and `resolv-conf`, `ipnet`, `prefix-trie` and `either`. The lockfile gains 33
+  entries in all; the rest (the Windows, macOS and Android system-configuration crates) are target-gated and
+  not compiled for the Linux image.
+- **Network.** It talks only to the nameservers in `/etc/resolv.conf`, once per trunk host per sweep, and
+  never on a call's path.
+- **Not covered.** No independent audit of the crate beyond reading it, and the publisher's owner list
+  was not checked against the registry from this checkout.
+
 ## Images the end-to-end suite runs
 
 Beyond the images the stack ships, `deploy/e2e` starts one more, in the end-to-end suite alone: it is in

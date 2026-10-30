@@ -13008,7 +13008,7 @@ async fn a_trunk_host_that_is_a_name_is_resolved_to_its_addresses_and_one_that_i
     let hosts = trunk_hosts::TrunkHosts::default();
     let now = jiff::Timestamp::now();
     hosts.install(
-        trunk_hosts::resolve(database, now)
+        trunk_hosts::resolve(database, &trunk_hosts::SystemDns::new(), now)
             .await
             .expect("the first sweep"),
     );
@@ -13051,7 +13051,7 @@ async fn a_trunk_host_that_is_a_name_is_resolved_to_its_addresses_and_one_that_i
     .await
     .expect("the trunk at a name that does not resolve");
     hosts.install(
-        trunk_hosts::resolve(database, now)
+        trunk_hosts::resolve(database, &trunk_hosts::SystemDns::new(), now)
             .await
             .expect("the second sweep"),
     );

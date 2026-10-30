@@ -77,7 +77,7 @@ macro_rules! word_setting {
                 }
             }
 
-            fn from_stored(word: &str) -> Result<Self> {
+            pub(crate) fn from_stored(word: &str) -> Result<Self> {
                 match word {
                     $($word => Ok(Self::$variant),)+
                     other => Err(Error::Corrupt {

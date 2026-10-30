@@ -29,23 +29,37 @@
 //! response, while wrongly silencing a carrier costs inbound calling, because a carrier that gets silence
 //! retries and then marks us down.
 //!
-//! **A records and AAAA records, not SRV.** A host can legitimately have several addresses and all of
-//! them count. What this does not cover is a carrier whose inbound SIP leaves an address its A record
-//! does not name (a name that is an SRV alias, or a pool that sends from somewhere it does not publish);
-//! that carrier still needs its source networks declared, and failing open is what it gets until they
-//! are.
+//! **What a host is resolved to follows how siphon-sip dials it (RFC 3263).** A trunk with a port is
+//! reached at the A and AAAA records of its host, and those are all this looks up for it. A trunk with no
+//! port is found by SRV first, by its transport (`_sip._udp`, `_sip._tcp`, `_sips._tcp`): every target a
+//! record names has its A and AAAA records looked up, and the host's own go in with them. Every address
+//! found counts as that trunk's, because a carrier published through SRV sends from its targets and not from
+//! the name an operator typed. A host is *unresolved* only when SRV and the address records both come back
+//! empty or failed, so an SRV-only carrier no longer switches the stranger-drop off for the whole box.
+//! The SRV query goes through one resolver built once from the machine's own configuration; the address
+//! lookups stay with the system (`/etc/hosts` and all), as they were. A machine whose resolver
+//! configuration cannot be read logs an error and asks no SRV question: a portless host is then looked up
+//! by its address records alone, and fails open when it has none.
+//!
+//! What this still does not cover is a carrier whose inbound SIP leaves an address no record names (a pool
+//! that sends from somewhere it does not publish); that carrier needs its source networks declared, and
+//! failing open is what it gets until they are.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use hickory_resolver::TokioResolver;
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::Notify;
 
 use crate::db::Database;
 use crate::error::Result;
+use crate::trunks::Transport;
 use crate::{TenantId, TrunkId, trunks};
 
 /// How often every DNS-named trunk host is resolved again.
@@ -221,40 +235,127 @@ impl TrunkHosts {
     }
 }
 
+/// What a sweep asks DNS. A seam: the system answers it in service, and a test supplies the answers.
+pub trait Dns {
+    /// The targets the SRV records of `name` (a full query name such as `_sip._udp.carrier.test`) name.
+    fn srv_targets(&self, name: &str) -> impl Future<Output = std::io::Result<Vec<String>>> + Send;
+
+    /// Every address a name is at, A and AAAA alike.
+    fn addresses(&self, host: &str) -> impl Future<Output = std::io::Result<Vec<IpAddr>>> + Send;
+}
+
+/// DNS as the machine has it: SRV through one resolver read from the system configuration, addresses
+/// through the system's own lookup.
+pub struct SystemDns {
+    /// `None` when the machine's resolver configuration could not be read, which leaves SRV unasked.
+    srv: Option<TokioResolver>,
+}
+
+impl SystemDns {
+    /// Build the resolver once; every sweep reuses it.
+    pub fn new() -> Self {
+        let srv = match TokioResolver::builder_tokio().and_then(|builder| builder.build()) {
+            Ok(resolver) => Some(resolver),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "the system resolver configuration could not be read, so SRV records are not looked up and a trunk with no port is resolved by its address records alone"
+                );
+                None
+            }
+        };
+        Self { srv }
+    }
+}
+
+impl Default for SystemDns {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Dns for SystemDns {
+    async fn srv_targets(&self, name: &str) -> std::io::Result<Vec<String>> {
+        let Some(resolver) = &self.srv else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no resolver could be built from the system configuration",
+            ));
+        };
+        // A full name, so the machine's search domains are not tried after it.
+        let lookup = resolver
+            .srv_lookup(format!("{name}."))
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(lookup
+            .answers()
+            .iter()
+            .filter_map(|record| match &record.data {
+                hickory_resolver::proto::rr::RData::SRV(srv) => Some(srv.target.to_utf8()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn addresses(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+        let found = tokio::net::lookup_host((host, LOOKUP_PORT)).await?;
+        Ok(found.map(|socket| socket.ip()).collect())
+    }
+}
+
+/// One trunk, as far as a sweep cares.
+#[derive(Debug, Clone)]
+struct NamedHost {
+    tenant: TenantId,
+    trunk: TrunkId,
+    host: String,
+    port: Option<u16>,
+    transport: Transport,
+}
+
 /// Resolve every trunk host that is a name and say what came back.
 ///
 /// Sequentially, with a timeout each: there are a handful of trunks on a system, and a sweep that took
 /// every timeout would still finish inside [`RESOLVE_EVERY`]. Nothing here is on a call's path.
-pub async fn resolve(database: &Database, now: Timestamp) -> Result<Resolved> {
+pub async fn resolve(database: &Database, dns: &impl Dns, now: Timestamp) -> Result<Resolved> {
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT tenant_id::text, id::text, host FROM trunks ORDER BY tenant_id, name",
+            "SELECT tenant_id::text, id::text, host, port, transport FROM trunks ORDER BY tenant_id, name",
             &[],
         )
         .await?;
+    let mut hosts = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let port: Option<i32> = row.get(3);
+        hosts.push(NamedHost {
+            tenant: TenantId::new(row.get::<_, &str>(0)),
+            trunk: TrunkId::new(row.get::<_, &str>(1)),
+            host: row.get::<_, &str>(2).to_owned(),
+            port: port.and_then(|port| u16::try_from(port).ok()),
+            transport: Transport::from_stored(row.get(4))?,
+        });
+    }
+    Ok(sweep(dns, &hosts, now).await)
+}
+
+/// Look up each host that is a name.
+async fn sweep(dns: &impl Dns, hosts: &[NamedHost], now: Timestamp) -> Resolved {
     let mut addresses: BTreeMap<IpAddr, (TenantId, TrunkId)> = BTreeMap::new();
     let mut unresolved: Vec<String> = Vec::new();
     let mut named = 0_usize;
-    for row in &rows {
-        let host: &str = row.get(2);
-        // A host that is already an address is matched from the database itself, so looking it up would
-        // ask a resolver a question we can answer.
+    for named_host in hosts {
+        let host = named_host.host.as_str();
         if trunks::host_address(host).is_some() {
             continue;
         }
         named += 1;
-        let tenant = TenantId::new(row.get::<_, &str>(0));
-        let trunk = TrunkId::new(row.get::<_, &str>(1));
-        match lookup(host).await {
-            Ok(found) if found.is_empty() => unresolved.push(host.to_owned()),
+        match lookup(dns, named_host).await {
             Ok(found) => {
                 for address in found {
-                    // The first trunk listed keeps an address two of them share: the answer is only ever
-                    // read as "a configured peer", so which of the two it names decides nothing.
                     addresses
                         .entry(address)
-                        .or_insert_with(|| (tenant.clone(), trunk.clone()));
+                        .or_insert_with(|| (named_host.tenant.clone(), named_host.trunk.clone()));
                 }
             }
             Err(error) => {
@@ -271,25 +372,70 @@ pub async fn resolve(database: &Database, now: Timestamp) -> Result<Resolved> {
             "a trunk host named by DNS could not be resolved, so no call can be told to come from a source with no relationship to any organisation; until it resolves, a call nothing can route is refused rather than dropped"
         );
     }
-    Ok(Resolved {
+    Resolved {
         at: now,
         addresses,
         unresolved: unresolved.len(),
-    })
+    }
 }
 
-/// Every address a name is at, A and AAAA alike. Empty is impossible from a resolver that answered, and
-/// is treated as a failure to resolve rather than as "this name is at no address".
-async fn lookup(host: &str) -> std::io::Result<Vec<IpAddr>> {
-    let found = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host, LOOKUP_PORT)))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("no answer in {LOOKUP_TIMEOUT:?}"),
-            )
-        })??;
-    Ok(found.map(|socket| socket.ip()).collect())
+/// The SRV query name for a host reached over a transport (RFC 3263 section 4.1): `sips` over TLS.
+fn srv_name(transport: Transport, host: &str) -> String {
+    let service = match transport {
+        Transport::Udp => "_sip._udp",
+        Transport::Tcp => "_sip._tcp",
+        Transport::Tls => "_sips._tcp",
+    };
+    format!("{service}.{}", host.trim_end_matches('.'))
+}
+
+/// Every address a trunk's host is at: its own A and AAAA records, and with no port written down also the
+/// addresses of every SRV target. Empty is treated as a failure to resolve rather than as "this name is at
+/// no address", and the whole lookup, targets included, has [`LOOKUP_TIMEOUT`].
+async fn lookup(dns: &impl Dns, named_host: &NamedHost) -> std::io::Result<Vec<IpAddr>> {
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer in {LOOKUP_TIMEOUT:?}"),
+        )
+    };
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, async {
+        let mut found: BTreeSet<IpAddr> = BTreeSet::new();
+        let mut last_error = None;
+        if named_host.port.is_none() {
+            let query = srv_name(named_host.transport, &named_host.host);
+            match dns.srv_targets(&query).await {
+                Ok(targets) => {
+                    for target in targets {
+                        let target = target.trim_end_matches('.');
+                        match dns.addresses(target).await {
+                            Ok(addresses) => found.extend(addresses),
+                            Err(error) => last_error = Some(error),
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(query, %error, "a trunk host has no SRV records");
+                    last_error = Some(error);
+                }
+            }
+        }
+        match dns.addresses(&named_host.host).await {
+            Ok(addresses) => found.extend(addresses),
+            Err(error) => last_error = Some(error),
+        }
+        (found, last_error)
+    })
+    .await
+    .map_err(|_| timed_out())?;
+    match found {
+        (found, _) if !found.is_empty() => Ok(found.into_iter().collect()),
+        (_, Some(error)) => Err(error),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the name has no addresses",
+        )),
+    }
 }
 
 /// Keep the addresses current: resolve at once, then every [`RESOLVE_EVERY`] or as soon as a trunk
@@ -298,8 +444,9 @@ async fn lookup(host: &str) -> std::io::Result<Vec<IpAddr>> {
 /// A sweep that fails leaves the last answer in place rather than clearing it: clearing would fail open
 /// on the first hiccup, while leaving it ages into [`Unsettled::Stale`] on its own if the failures go on.
 pub async fn keep_resolved(database: Database, hosts: Arc<TrunkHosts>) {
+    let dns = SystemDns::new();
     loop {
-        match resolve(&database, Timestamp::now()).await {
+        match resolve(&database, &dns, Timestamp::now()).await {
             Ok(resolved) => {
                 let addresses = resolved.addresses.len();
                 let unresolved = resolved.unresolved;
@@ -495,7 +642,278 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_resolves_to_nothing_is_a_failure_to_resolve_rather_than_no_addresses() {
-        // `.invalid` never resolves (RFC 2606), so this is the unresolvable-host path without a network.
-        assert!(lookup("a-trunk-nobody-configured.invalid").await.is_err());
+        let host = NamedHost {
+            tenant: carrier().0,
+            trunk: carrier().1,
+            host: "a-trunk-nobody-configured.invalid".to_owned(),
+            port: Some(5060),
+            transport: Transport::Udp,
+        };
+        assert!(lookup(&SystemDns::new(), &host).await.is_err());
+    }
+
+    /// DNS with the answers a test wrote down, remembering what it was asked.
+    #[derive(Default)]
+    struct FakeDns {
+        srv: BTreeMap<String, Vec<String>>,
+        addresses: BTreeMap<String, Vec<IpAddr>>,
+        asked_srv: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeDns {
+        fn with_srv(mut self, name: &str, targets: &[&str]) -> Self {
+            self.srv.insert(
+                name.to_owned(),
+                targets.iter().map(|target| format!("{target}.")).collect(),
+            );
+            self
+        }
+
+        fn with_addresses(mut self, host: &str, addresses: &[&str]) -> Self {
+            self.addresses.insert(
+                host.to_owned(),
+                addresses.iter().map(|a| address(a)).collect(),
+            );
+            self
+        }
+
+        fn asked_srv(&self) -> Vec<String> {
+            self.asked_srv.lock().expect("lock").clone()
+        }
+    }
+
+    impl Dns for FakeDns {
+        async fn srv_targets(&self, name: &str) -> std::io::Result<Vec<String>> {
+            self.asked_srv.lock().expect("lock").push(name.to_owned());
+            self.srv
+                .get(name)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+
+        async fn addresses(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            self.addresses
+                .get(host)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+
+    fn trunk_at(host: &str, port: Option<u16>, transport: Transport) -> NamedHost {
+        let (tenant, trunk) = carrier();
+        NamedHost {
+            tenant,
+            trunk,
+            host: host.to_owned(),
+            port,
+            transport,
+        }
+    }
+
+    /// An SRV-only carrier: the name has no address record, two targets do.
+    fn srv_only_carrier() -> FakeDns {
+        FakeDns::default()
+            .with_srv(
+                "_sip._udp.carrier.test",
+                &["sbc1.carrier.test", "sbc2.carrier.test"],
+            )
+            .with_addresses("sbc1.carrier.test", &["192.0.2.61"])
+            .with_addresses("sbc2.carrier.test", &["198.51.100.62"])
+    }
+
+    #[tokio::test]
+    async fn a_trunk_with_no_port_is_recognised_by_the_addresses_of_its_srv_targets() {
+        let dns = srv_only_carrier();
+        let resolved = sweep(
+            &dns,
+            &[trunk_at("carrier.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        let hosts = TrunkHosts::default();
+        hosts.install(resolved);
+        let (tenant, trunk) = carrier();
+        for target in ["192.0.2.61", "198.51.100.62"] {
+            assert_eq!(
+                hosts.peer_at(address(target), at(1)),
+                HostPeer::Trunk {
+                    tenant: tenant.clone(),
+                    trunk: trunk.clone()
+                },
+                "{target}"
+            );
+        }
+        // Positive control for the two above: the sweep is complete, so a stranger is ruled out. The host
+        // counts as resolved, which is what keeps the drop on for the box.
+        assert_eq!(
+            hosts.peer_at(address("203.0.113.9"), at(1)),
+            HostPeer::NoTrunk
+        );
+        assert_eq!(dns.asked_srv(), ["_sip._udp.carrier.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_trunk_with_a_port_does_not_pick_up_the_srv_targets_of_the_same_records() {
+        let dns = srv_only_carrier();
+        let resolved = sweep(
+            &dns,
+            &[trunk_at("carrier.test", Some(5060), Transport::Udp)],
+            at(0),
+        )
+        .await;
+        // The name has no address record, so with SRV off it is unresolved ...
+        assert_eq!(resolved.unresolved, 1);
+        assert!(resolved.addresses.is_empty());
+        // ... and no SRV question was asked at all.
+        assert!(dns.asked_srv().is_empty());
+        // Positive control: the same records, no port, are found.
+        let control = sweep(
+            &dns,
+            &[trunk_at("carrier.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(control.unresolved, 0);
+        assert_eq!(control.addresses.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_trunk_with_a_port_is_recognised_by_its_hosts_own_addresses_alone() {
+        let dns = srv_only_carrier().with_addresses("carrier.test", &["192.0.2.50"]);
+        let resolved = sweep(
+            &dns,
+            &[trunk_at("carrier.test", Some(5060), Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(resolved.unresolved, 0);
+        assert_eq!(
+            resolved.addresses.keys().copied().collect::<Vec<_>>(),
+            [address("192.0.2.50")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trunk_with_no_port_counts_its_hosts_own_addresses_beside_its_targets() {
+        let dns = srv_only_carrier().with_addresses("carrier.test", &["192.0.2.50"]);
+        let resolved = sweep(
+            &dns,
+            &[trunk_at("carrier.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(resolved.unresolved, 0);
+        assert_eq!(resolved.addresses.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_host_with_neither_srv_records_nor_addresses_is_unresolved() {
+        let dns = FakeDns::default();
+        let resolved = sweep(
+            &dns,
+            &[trunk_at("nothing.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(resolved.unresolved, 1);
+        assert!(resolved.addresses.is_empty());
+        // Positive control: the same host with an address is resolved.
+        let dns = FakeDns::default().with_addresses("nothing.test", &["192.0.2.50"]);
+        let resolved = sweep(
+            &dns,
+            &[trunk_at("nothing.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(resolved.unresolved, 0);
+    }
+
+    #[tokio::test]
+    async fn srv_targets_that_have_no_addresses_leave_the_host_unresolved() {
+        let dns = FakeDns::default().with_srv("_sip._udp.carrier.test", &["sbc1.carrier.test"]);
+        let resolved = sweep(
+            &dns,
+            &[trunk_at("carrier.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(resolved.unresolved, 1);
+    }
+
+    #[test]
+    fn the_transport_selects_the_srv_name() {
+        assert_eq!(
+            srv_name(Transport::Udp, "carrier.test"),
+            "_sip._udp.carrier.test"
+        );
+        assert_eq!(
+            srv_name(Transport::Tcp, "carrier.test"),
+            "_sip._tcp.carrier.test"
+        );
+        assert_eq!(
+            srv_name(Transport::Tls, "carrier.test."),
+            "_sips._tcp.carrier.test"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_records_of_the_trunks_transport_are_used() {
+        // Records exist for udp alone.
+        let dns = srv_only_carrier();
+        let tcp = sweep(
+            &dns,
+            &[trunk_at("carrier.test", None, Transport::Tcp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(tcp.unresolved, 1);
+        assert_eq!(dns.asked_srv(), ["_sip._tcp.carrier.test"]);
+        let tls = sweep(
+            &dns,
+            &[trunk_at("carrier.test", None, Transport::Tls)],
+            at(0),
+        )
+        .await;
+        assert_eq!(tls.unresolved, 1);
+        // Positive control: udp finds them.
+        let udp = sweep(
+            &dns,
+            &[trunk_at("carrier.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(udp.unresolved, 0);
+        assert_eq!(udp.addresses.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_is_already_an_address_is_never_looked_up() {
+        let dns = FakeDns::default();
+        let resolved = sweep(&dns, &[trunk_at("192.0.2.7", None, Transport::Udp)], at(0)).await;
+        assert_eq!(resolved.unresolved, 0);
+        assert!(resolved.addresses.is_empty());
+        assert!(dns.asked_srv().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resolver_that_cannot_be_built_still_resolves_a_portless_host_by_its_addresses() {
+        /// SRV unavailable, as `SystemDns` is when the system configuration cannot be read.
+        struct NoSrv;
+        impl Dns for NoSrv {
+            async fn srv_targets(&self, _: &str) -> std::io::Result<Vec<String>> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+            async fn addresses(&self, _: &str) -> std::io::Result<Vec<IpAddr>> {
+                Ok(vec![address("192.0.2.50")])
+            }
+        }
+        let resolved = sweep(
+            &NoSrv,
+            &[trunk_at("carrier.test", None, Transport::Udp)],
+            at(0),
+        )
+        .await;
+        assert_eq!(resolved.unresolved, 0);
+        assert_eq!(resolved.addresses.len(), 1);
     }
 }

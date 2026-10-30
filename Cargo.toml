@@ -46,8 +46,14 @@ members = [
 # which is the agreed answer to the reader indexing into the file unchecked.
 # axum's `matched-path` feature depends on nothing: it records which route a request matched, which is how
 # an operator token's scope is looked up by the router's own decision rather than by a second path matcher.
+# hickory-resolver is approved for the SRV records of a carrier that publishes no address record
+# (`trunk_hosts`): `tokio::net::lookup_host` asks only for A and AAAA. Same crate and version as
+# siphon-sip ships. Only `tokio` and `system-config`: the resolver is read from the machine's own
+# configuration, plain UDP and TCP, with none of DNSSEC, DoT, DoH or QUIC. No `unsafe` and no `build.rs`
+# in it, hickory-proto or hickory-net. Used for the SRV query alone; A and AAAA stay with the system.
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "tracing"] }
 http-body-util = "0.1.5"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
 hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
