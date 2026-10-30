@@ -4,7 +4,7 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { ExchangeSummary, Trunk, TrunkRegistration } from "../api/types";
+import type { ExchangeSummary, Reading, Trunk, TrunkHealth, TrunkRegistration } from "../api/types";
 import { SipTrace } from "../components/Capture";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
@@ -22,6 +22,8 @@ import {
   TRANSPORTS,
   type TrunkForm,
   blankTrunkForm,
+  healthByTrunk,
+  healthPill,
   registrationByTrunk,
   renewedEvery,
   trunkOwners,
@@ -37,6 +39,7 @@ import { useViewing, whyReadOnly } from "../view";
 export function Trunks() {
   const [trunks, setTrunks] = useState<Trunk[] | null>(null);
   const [reports, setReports] = useState<TrunkRegistration[]>([]);
+  const [healthReading, setHealthReading] = useState<Reading<TrunkHealth[]> | null>(null);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Trunk | null>(null);
   const [removing, setRemoving] = useState<Trunk | null>(null);
@@ -50,11 +53,17 @@ export function Trunks() {
   // Outbound-registration state is live and changes on its own, so poll it (a failed poll is ignored
   // rather than toasted every time).
   useEffect(() => {
-    const poll = () =>
+    const poll = () => {
       api.trunks.registrations().then(
         (list) => setReports(list),
         () => {},
       );
+      // siphon-sip's OPTIONS probe result, on the same beat. A poll that fails keeps the last answer.
+      api.trunks.health().then(
+        (reading) => setHealthReading(reading),
+        () => {},
+      );
+    };
     poll();
     const timer = window.setInterval(poll, 30_000);
     return () => window.clearInterval(timer);
@@ -62,6 +71,7 @@ export function Trunks() {
 
   // The owner's report wins, so which node registers each trunk is read off the trunks themselves.
   const registrations = registrationByTrunk(reports, trunkOwners(trunks ?? []));
+  const health = healthReading ? healthByTrunk(healthReading) : new Map<string, TrunkHealth>();
 
   const remove = async (trunk: Trunk) => {
     try {
@@ -136,7 +146,12 @@ export function Trunks() {
                       )}
                     </td>
                     <td>
-                      <TrunkRegistrationCell trunk={trunk} registration={registrations.get(trunk.id)} />
+                      <TrunkStatusCell
+                        trunk={trunk}
+                        registration={registrations.get(trunk.id)}
+                        health={health.get(trunk.id)}
+                        polled={healthReading !== null}
+                      />
                     </td>
                     <td className="mono muted" title={trunk.source_networks.join("\n") || undefined}>
                       {trunk.source_networks[0] ?? <span className="faint">none</span>}
@@ -367,6 +382,29 @@ function TrunkTrace({ id }: { id: string }) {
 
   return (
     <SipTrace exchanges={exchanges} pcapUrl={api.captures.pcapUrl} empty="Nothing in the last week named this trunk." />
+  );
+}
+
+/** The registration pill for a registering trunk and, beside it, the carrier's health for one that places
+ *  calls. A trunk with neither shows a dash. */
+function TrunkStatusCell({
+  trunk,
+  registration,
+  health,
+  polled,
+}: {
+  trunk: Trunk;
+  registration: TrunkRegistration | undefined;
+  health: TrunkHealth | undefined;
+  polled: boolean;
+}) {
+  const pill = healthPill(trunk.direction, health, polled);
+  if (!pill) return <TrunkRegistrationCell trunk={trunk} registration={registration} />;
+  return (
+    <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+      {trunk.registers ? <TrunkRegistrationCell trunk={trunk} registration={registration} /> : null}
+      <span className={`pill ${pill.tone}`}>{pill.label}</span>
+    </span>
   );
 }
 

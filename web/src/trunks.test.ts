@@ -1,10 +1,12 @@
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Trunk, TrunkRegistration } from "./api/types";
+import type { Reading, Trunk, TrunkHealth, TrunkRegistration } from "./api/types";
 import { clearDirectory, emptyDirectory, refresh, useDirectory } from "./directory";
 import {
   blankTrunkForm,
+  healthByTrunk,
+  healthPill,
   registrationByTrunk,
   removeTrunk,
   renewedEvery,
@@ -531,5 +533,59 @@ describe("one registration state per trunk, from every node's report", () => {
     expect(shown.get("t1")?.node).toBe("node-b");
     expect(shown.get("t2")?.state).toBe("registered");
     expect(shown.size).toBe(2);
+  });
+});
+
+describe("trunk health", () => {
+  const health = (overrides: Partial<TrunkHealth>): TrunkHealth => ({
+    trunk_id: "t1",
+    state: "healthy",
+    up: 1,
+    total: 1,
+    checks_missed: 0,
+    failure_threshold: 3,
+    ...overrides,
+  });
+  const read = (value: TrunkHealth[]): Reading<TrunkHealth[]> => ({ configured: true, unavailable: null, value });
+
+  it("shows a healthy trunk as up", () => {
+    expect(healthPill("both", health({}))).toEqual({ label: "up", tone: "ok" });
+  });
+
+  it("shows a down trunk with how many probes it has missed of the threshold", () => {
+    expect(healthPill("outbound", health({ state: "down", up: 0, checks_missed: 2, failure_threshold: 3 }))).toEqual({
+      label: "down, 2/3 missed",
+      tone: "crit",
+    });
+    // The numbers come from the data, not a constant.
+    expect(healthPill("outbound", health({ state: "down", up: 0, checks_missed: 5, failure_threshold: 5 }))?.label).toBe(
+      "down, 5/5 missed",
+    );
+  });
+
+  it("says a host that does not resolve, and is silent for a trunk that is not served", () => {
+    expect(healthPill("outbound", health({ state: "no_address", up: 0, total: 0 }))).toEqual({
+      label: "host does not resolve",
+      tone: "warn",
+    });
+    expect(healthPill("inbound", health({ state: "not_served" }))).toBeNull();
+  });
+
+  it("shows unknown for an outbound trunk when siphon-sip could not be read, and nothing for an inbound one", () => {
+    const unavailable: Reading<TrunkHealth[]> = { configured: true, unavailable: "no answer", value: null };
+    const notConfigured: Reading<TrunkHealth[]> = { configured: false, unavailable: null, value: null };
+    for (const reading of [unavailable, notConfigured]) {
+      expect(healthPill("both", healthByTrunk(reading).get("t1"))).toEqual({ label: "unknown", tone: "idle" });
+      expect(healthPill("inbound", healthByTrunk(reading).get("t1"))).toBeNull();
+    }
+    // Positive control: a readable list maps each trunk to its own entry.
+    expect(healthByTrunk(read([health({ trunk_id: "a" }), health({ trunk_id: "b", state: "down" })])).get("b")?.state).toBe(
+      "down",
+    );
+  });
+
+  it("shows nothing before the first poll, and unknown for an outbound trunk the list leaves out", () => {
+    expect(healthPill("both", undefined, false)).toBeNull();
+    expect(healthPill("both", undefined, true)).toEqual({ label: "unknown", tone: "idle" });
   });
 });

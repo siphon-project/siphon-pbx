@@ -73,6 +73,15 @@ pays for it) counts the rows of every live node (`instances::live_nodes`) and no
 stops beating stops counting at once, and what it wrote is swept once the registry forgets it. Calls and
 their legs record the node that wrote them too.
 
+**Trunk health comes from siphon-sip's OPTIONS probes.** `GET /api/v1/trunks/health` (an organisation
+member, `no-store`) reads siphon-sip's `GET /admin/gateways` and answers one entry per trunk of the acting
+organisation: `{trunk_id, state, up, total, checks_missed, failure_threshold}`, wrapped as a reading
+(`configured`, `unavailable` with its reason, `value`) so an admin API that is not configured or does not
+answer is said, never shown as a state. `state` is `healthy` (a destination answers), `down` (destinations
+built, none answers), `no_address` (served as a carrier but siphon-sip has no destination for it, which is
+a host that does not resolve) or `not_served` (inbound only, never probed). Only groups named by the
+organisation's own trunk ids are read. It is this node's view: every node probes on its own.
+
 The same script answers SUBSCRIBE, for the same reason and with the same split. A subscription is a SIP
 dialog, which siphon-sip holds (`proxy.subscribe_state`), while who may watch what and what a
 notification says belong to siphon-pbx, where the organisations and the mailboxes are. So the script

@@ -4,11 +4,13 @@
 
 import { api } from "./api/client";
 import type {
+  Reading,
   Trunk,
   TrunkAuthentication,
   TrunkCarrierIdentification,
   TrunkDirection,
   TrunkDiversionHeaders,
+  TrunkHealth,
   TrunkMedia,
   TrunkRegistration,
   TrunkSettings,
@@ -42,6 +44,37 @@ export function registrationByTrunk(
     }
   }
   return shown;
+}
+
+/** The trunks' health by trunk id. A reading that was not configured or did not answer has no entries, which
+ *  [`healthPill`] shows as unknown rather than as a state. */
+export function healthByTrunk(reading: Reading<TrunkHealth[]>): Map<string, TrunkHealth> {
+  return new Map((reading.value ?? []).map((entry) => [entry.trunk_id, entry]));
+}
+
+/** The pill for a trunk's health, or null when there is nothing to say. An inbound-only trunk is never
+ *  probed, so it has none; an outbound-capable one whose health could not be read is unknown, never up.
+ *  `polled` is false until the first answer, so the cell does not say unknown for a poll still in flight. */
+export function healthPill(
+  direction: TrunkDirection,
+  health: TrunkHealth | undefined,
+  polled = true,
+): { label: string; tone: "ok" | "warn" | "crit" | "idle" } | null {
+  if (direction === "inbound") return null;
+  if (!health) return polled ? { label: "unknown", tone: "idle" } : null;
+  switch (health.state) {
+    case "healthy":
+      return { label: "up", tone: "ok" };
+    case "down":
+      return {
+        label: `down, ${health.checks_missed ?? 0}/${health.failure_threshold ?? 0} missed`,
+        tone: "crit",
+      };
+    case "no_address":
+      return { label: "host does not resolve", tone: "warn" };
+    case "not_served":
+      return null;
+  }
 }
 
 /** Which node registers each trunk, by trunk id, for [`registrationByTrunk`]. */

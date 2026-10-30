@@ -183,11 +183,13 @@ pub enum AdminRoute {
     RefreshGateways,
     /// Drop cached credential lookups, so the next digest is checked against the `sip_credentials` view.
     InvalidateCredentials,
+    /// The gateway groups siphon-sip probes with OPTIONS, and whether each destination answered.
+    Gateways,
 }
 
 impl AdminRoute {
     /// Every route, which is what a test walks to check nothing drain-shaped is among them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Health,
         Self::Ready,
         Self::MetricsJson,
@@ -201,6 +203,7 @@ impl AdminRoute {
         Self::RefreshRegistrants,
         Self::RefreshGateways,
         Self::InvalidateCredentials,
+        Self::Gateways,
     ];
 
     /// The HTTP method, as siphon-sip's router registers it. Anything else on the same path is a 405.
@@ -212,7 +215,8 @@ impl AdminRoute {
             | Self::Logs
             | Self::Registrations
             | Self::Bans
-            | Self::Calls => "GET",
+            | Self::Calls
+            | Self::Gateways => "GET",
             Self::DropRegistration | Self::Unban => "DELETE",
             Self::HangUpCall
             | Self::RefreshRegistrants
@@ -238,6 +242,7 @@ impl AdminRoute {
             Self::RefreshRegistrants => "/admin/registrants/refresh",
             Self::RefreshGateways => "/admin/gateways/refresh",
             Self::InvalidateCredentials => "/admin/auth/cache/invalidate",
+            Self::Gateways => "/admin/gateways",
         }
     }
 
@@ -257,7 +262,8 @@ impl AdminRoute {
             | Self::Logs
             | Self::Registrations
             | Self::Bans
-            | Self::Calls => false,
+            | Self::Calls
+            | Self::Gateways => false,
         }
     }
 }
@@ -286,6 +292,7 @@ enum AdminRequest {
     RefreshRegistrants,
     RefreshGateways,
     InvalidateCredentials(CachedCredentials),
+    Gateways,
 }
 
 impl AdminRequest {
@@ -304,6 +311,7 @@ impl AdminRequest {
             Self::RefreshRegistrants => AdminRoute::RefreshRegistrants,
             Self::RefreshGateways => AdminRoute::RefreshGateways,
             Self::InvalidateCredentials(_) => AdminRoute::InvalidateCredentials,
+            Self::Gateways => AdminRoute::Gateways,
         }
     }
 
@@ -353,6 +361,7 @@ impl AdminRequest {
             Self::RefreshGateways => "/admin/gateways/refresh".to_owned(),
             // What to drop is in the body.
             Self::InvalidateCredentials(_) => "/admin/auth/cache/invalidate".to_owned(),
+            Self::Gateways => "/admin/gateways".to_owned(),
         }
     }
 }
@@ -652,6 +661,51 @@ pub struct RefreshReport {
     pub rejected: usize,
 }
 
+/// One gateway group as siphon-sip's OPTIONS prober sees it: a trunk's carrier, named by the trunk's id.
+///
+/// Only what a health pill needs is read; siphon-sip also reports the algorithm, the inbound limit and each
+/// destination's address, weight and priority, which are left to be ignored. A group siphon-sip could not
+/// build a destination for (a host that does not resolve) is not reported as down: it is reported with
+/// `total: 0`, or not at all.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct GatewayGroup {
+    /// The group name: a trunk's id, or the Teams group.
+    pub name: String,
+    /// How many destinations are currently healthy.
+    #[serde(default)]
+    pub up: u32,
+    /// How many destinations siphon-sip built for the group.
+    #[serde(default)]
+    pub total: u32,
+    /// How many consecutive OPTIONS go unanswered before a destination is marked down.
+    #[serde(default)]
+    pub failure_threshold: u32,
+    #[serde(default)]
+    pub destinations: Vec<GatewayDestination>,
+}
+
+impl GatewayGroup {
+    /// The most OPTIONS in a row any destination has missed.
+    pub fn checks_missed(&self) -> u32 {
+        self.destinations
+            .iter()
+            .map(|destination| destination.checks_missed)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// One destination of a [`GatewayGroup`].
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct GatewayDestination {
+    pub uri: String,
+    #[serde(default)]
+    pub healthy: bool,
+    /// Consecutive OPTIONS that went unanswered.
+    #[serde(default)]
+    pub checks_missed: u32,
+}
+
 /// A client for one siphon-sip's admin API.
 #[derive(Debug, Clone)]
 pub struct SipAdmin {
@@ -712,6 +766,13 @@ impl SipAdmin {
     /// Every registered binding.
     pub async fn registrations(&self) -> Result<Vec<Binding>, SipAdminError> {
         self.json(AdminRequest::Registrations).await
+    }
+
+    /// Every gateway group siphon-sip probes, sorted by name, with its health.
+    ///
+    /// This node's own view: every node's siphon-sip probes on its own.
+    pub async fn gateways(&self) -> Result<Vec<GatewayGroup>, SipAdminError> {
+        self.json(AdminRequest::Gateways).await
     }
 
     /// Remove every contact of `aor`. Hand it the string the registration list printed.
@@ -1317,14 +1378,84 @@ mod tests {
             AdminRoute::RefreshRegistrants => 10,
             AdminRoute::RefreshGateways => 11,
             AdminRoute::InvalidateCredentials => 12,
+            AdminRoute::Gateways => 13,
         }
+    }
+
+    /// What `GET /admin/gateways` really answered on siphon-sip 1.15.3 (anonymised: RFC 5737 and `.test`).
+    const CAPTURED_GATEWAYS: &str = include_str!("../../tests/fixtures/siphon_sip_gateways.json");
+
+    #[test]
+    fn the_gateway_list_siphon_sip_really_sent_reads_back_whole() {
+        let groups: Vec<GatewayGroup> =
+            serde_json::from_str(CAPTURED_GATEWAYS).expect("the capture");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "0b8f4d9e-2c1a-4f3b-9e6d-7a5c3b1e2f40");
+        assert_eq!((groups[0].up, groups[0].total), (1, 1));
+        assert_eq!(groups[0].failure_threshold, 3);
+        assert_eq!(groups[0].destinations.len(), 1);
+        assert_eq!(groups[0].destinations[0].uri, "sip:sip.carrier-a.test:5060");
+        assert!(groups[0].destinations[0].healthy);
+        assert_eq!(groups[0].checks_missed(), 0);
+        assert_eq!(groups[1].destinations[0].uri, "sip:192.0.2.10:5060");
+    }
+
+    #[test]
+    fn a_group_with_no_destinations_and_a_down_group_read_as_what_they_are() {
+        // DERIVED, not captured: the captured shape with `total` and `up` zeroed and the destination list
+        // emptied (a host siphon-sip could not resolve), and with the first destination unhealthy after
+        // two missed OPTIONS (a carrier that stopped answering).
+        let mut value: serde_json::Value = serde_json::from_str(CAPTURED_GATEWAYS).expect("json");
+        value[0]["up"] = 0.into();
+        value[0]["destinations"][0]["healthy"] = false.into();
+        value[0]["destinations"][0]["checks_missed"] = 2.into();
+        value[1]["up"] = 0.into();
+        value[1]["total"] = 0.into();
+        value[1]["destinations"] = serde_json::json!([]);
+        let groups: Vec<GatewayGroup> = serde_json::from_value(value).expect("the derived shape");
+        assert_eq!((groups[0].up, groups[0].total), (0, 1));
+        assert_eq!(groups[0].checks_missed(), 2);
+        assert!(!groups[0].destinations[0].healthy);
+        assert_eq!((groups[1].up, groups[1].total), (0, 0));
+        assert_eq!(groups[1].checks_missed(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_gateway_list_is_asked_for_with_a_get_and_the_token() {
+        let (base_url, heads) = serving(vec![(200, CAPTURED_GATEWAYS)]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        let groups = admin.gateways().await.expect("the list");
+        assert_eq!(groups.len(), 2);
+        let heads = heads.lock().expect("the recorded heads").clone();
+        assert!(
+            heads[0].starts_with("GET /admin/gateways HTTP/1.1\r\n"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer s3cret\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_list_that_is_not_a_list_is_malformed_not_empty() {
+        // Positive control is the test above: the same call reads a real list. An object is refused
+        // rather than read as "no groups", which would be a plausible zero.
+        let (base_url, _heads) = serving(vec![(200, r#"{"gateways":[]}"#)]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        assert!(matches!(
+            admin.gateways().await,
+            Err(SipAdminError::Malformed { .. })
+        ));
     }
 
     #[test]
     fn all_holds_every_route_exactly_once() {
         let mut numbers: Vec<u8> = AdminRoute::ALL.iter().copied().map(number).collect();
         numbers.sort_unstable();
-        assert_eq!(numbers, (0..=12).collect::<Vec<u8>>());
+        assert_eq!(numbers, (0..=13).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1431,6 +1562,7 @@ mod tests {
             (AdminRoute::RefreshRegistrants, "POST"),
             (AdminRoute::RefreshGateways, "POST"),
             (AdminRoute::InvalidateCredentials, "POST"),
+            (AdminRoute::Gateways, "GET"),
         ] {
             assert_eq!(route.method(), method, "{route:?}");
         }

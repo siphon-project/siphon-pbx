@@ -64,7 +64,7 @@ pub struct Reading<T> {
 
 impl<T> Reading<T> {
     /// Nothing is configured for this component.
-    fn not_configured() -> Self {
+    pub(crate) fn not_configured() -> Self {
         Self {
             configured: false,
             unavailable: None,
@@ -73,7 +73,7 @@ impl<T> Reading<T> {
     }
 
     /// It is configured and could not be read.
-    fn unavailable(reason: impl std::fmt::Display) -> Self {
+    pub(crate) fn unavailable(reason: impl std::fmt::Display) -> Self {
         Self {
             configured: true,
             unavailable: Some(reason.to_string()),
@@ -82,7 +82,7 @@ impl<T> Reading<T> {
     }
 
     /// It was read.
-    fn read(value: T) -> Self {
+    pub(crate) fn read(value: T) -> Self {
         Self {
             configured: true,
             unavailable: None,
@@ -91,7 +91,7 @@ impl<T> Reading<T> {
     }
 
     /// A `Result` from one of the clients, as a reading of a configured component.
-    fn from<E: std::fmt::Display>(result: Result<T, E>) -> Self {
+    pub(crate) fn from<E: std::fmt::Display>(result: Result<T, E>) -> Self {
         match result {
             Ok(value) => Self::read(value),
             Err(error) => Self::unavailable(error),

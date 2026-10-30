@@ -178,6 +178,23 @@ impl App {
         }
     }
 
+    /// This browser, at a server whose siphon-sip admin API is at `base_url`.
+    fn reading_siphon_sip_at(&self, base_url: &str) -> Self {
+        let state = AppState {
+            sip_admin: Some(Arc::new(
+                siphon_pbx_core::system::sip_admin::SipAdmin::new(base_url, "s3cret")
+                    .expect("an admin client"),
+            )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
     /// This browser, at a server that runs voice bots of its own, reached at `endpoint` with `token`.
     fn running_voice_bots(&self, endpoint: &str, token: &str) -> Self {
         let state = AppState {
@@ -25590,5 +25607,180 @@ async fn a_provisioning_token_sets_an_organisations_destinations_recorded_in_the
         )
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    test.finish().await.expect("cleanup");
+}
+
+/// A stand-in for siphon-sip's admin API that answers every request with `status` and `body`, on a real
+/// socket. Returns its base URL.
+fn fake_admin(status: u16, body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let base_url = format!("http://{}", listener.local_addr().expect("its address"));
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    base_url
+}
+
+fn gateway_group(name: &str, up: u32, total: u32, missed: u32) -> Value {
+    json!({
+        "name": name,
+        "algorithm": "weighted",
+        "up": up,
+        "total": total,
+        "failure_threshold": 3,
+        "inbound_limit": null,
+        "destinations": (0..total).map(|_| json!({
+            "uri": "sip:192.0.2.10:5060",
+            "address": "192.0.2.10:5060",
+            "transport": "UDP",
+            "healthy": up > 0,
+            "checks_missed": missed,
+            "weight": 1,
+            "priority": 1,
+            "attrs": {}
+        })).collect::<Vec<_>>()
+    })
+}
+
+#[tokio::test]
+async fn trunk_health_reports_each_state_and_only_the_organisations_own_groups() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    let mut ids = std::collections::HashMap::new();
+    for (name, direction, network) in [
+        ("Healthy", "outbound", "198.51.100.0/26"),
+        ("Down", "both", "198.51.100.64/26"),
+        ("Unresolved", "outbound", "198.51.100.128/26"),
+        ("Missing", "both", "198.51.100.192/26"),
+        ("Inbound", "inbound", "203.0.113.0/26"),
+    ] {
+        let mut settings = address_trunk(name, &[network]);
+        settings["direction"] = json!(direction);
+        let created = office.json("POST", "/api/v1/trunks", settings).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        ids.insert(name, created.body["id"].as_str().expect("id").to_owned());
+    }
+    let theirs = other
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Theirs", &["203.0.113.64/26"]),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::CREATED, "{}", theirs.body);
+    let theirs = theirs.body["id"].as_str().expect("id").to_owned();
+
+    // One admin answer holding the office's groups, another organisation's, the Teams group, and a group
+    // for the inbound-only trunk that siphon-sip would never really report.
+    let admin = fake_admin(
+        200,
+        json!([
+            gateway_group(&ids["Down"], 0, 2, 2),
+            gateway_group(&ids["Healthy"], 1, 1, 0),
+            gateway_group(&ids["Unresolved"], 0, 0, 0),
+            gateway_group(&theirs, 1, 1, 0),
+            gateway_group(&ids["Inbound"], 1, 1, 0),
+            gateway_group(siphon_pbx_core::config::TEAMS_GATEWAY_GROUP, 1, 3, 0),
+        ])
+        .to_string(),
+    );
+    let mut reading_office = office.reading_siphon_sip_at(&admin);
+    let health = reading_office.get("/api/v1/trunks/health").await;
+    assert_eq!(health.status, StatusCode::OK, "{}", health.body);
+    assert_eq!(health.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(health.body["configured"], json!(true));
+    let entries = health.body["value"].as_array().expect("a list");
+    let of = |name: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["trunk_id"] == json!(ids[name]))
+            .unwrap_or_else(|| panic!("no entry for {name}: {entries:?}"))
+    };
+    assert_eq!(of("Healthy")["state"], "healthy");
+    assert_eq!(of("Healthy")["up"], 1);
+    assert_eq!(of("Down")["state"], "down");
+    assert_eq!(of("Down")["checks_missed"], 2);
+    assert_eq!(of("Down")["failure_threshold"], 3);
+    assert_eq!(of("Unresolved")["state"], "no_address");
+    assert_eq!(of("Missing")["state"], "no_address");
+    assert_eq!(of("Missing")["total"], Value::Null);
+    assert_eq!(of("Inbound")["state"], "not_served");
+    // Exactly the five trunks of this organisation: neither the other organisation's trunk nor the Teams
+    // group is in the answer, while the office's own are (the positive control above).
+    assert_eq!(entries.len(), 5, "{entries:?}");
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["trunk_id"] == json!(theirs)),
+        "another organisation's trunk is listed"
+    );
+
+    // And the other organisation, against the same admin answer, sees its own and none of the office's.
+    let mut reading_other = other.reading_siphon_sip_at(&admin);
+    let health = reading_other.get("/api/v1/trunks/health").await;
+    let entries = health.body["value"].as_array().expect("a list");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["trunk_id"], json!(theirs));
+    assert_eq!(entries[0]["state"], "healthy");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn trunk_health_says_so_when_siphon_sip_cannot_be_asked() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Carrier", &["198.51.100.0/24"]),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // No admin API configured: said as itself, with no value.
+    let none = office.get("/api/v1/trunks/health").await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(none.body["configured"], json!(false));
+    assert_eq!(none.body["value"], Value::Null);
+
+    // Configured and refusing: unavailable with a reason, still a 200 reading and no value.
+    let mut refusing =
+        office.reading_siphon_sip_at(&fake_admin(500, r#"{"error":"boom"}"#.to_owned()));
+    let broken = refusing.get("/api/v1/trunks/health").await;
+    assert_eq!(broken.status, StatusCode::OK, "{}", broken.body);
+    assert_eq!(broken.body["configured"], json!(true));
+    assert!(
+        broken.body["unavailable"].as_str().is_some(),
+        "{}",
+        broken.body
+    );
+    assert_eq!(broken.body["value"], Value::Null);
+
+    // The positive control: the same trunk, asked of an admin API that answers, has a value.
+    let mut answering = office.reading_siphon_sip_at(&fake_admin(200, "[]".to_owned()));
+    let read = answering.get("/api/v1/trunks/health").await;
+    assert_eq!(read.body["unavailable"], Value::Null, "{}", read.body);
+    assert_eq!(read.body["value"].as_array().map(Vec::len), Some(1));
     test.finish().await.expect("cleanup");
 }

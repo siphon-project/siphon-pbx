@@ -722,6 +722,7 @@ pub fn router(state: AppState) -> Router {
             get(routes::trunks::list).post(routes::trunks::create),
         )
         .route("/trunks/registrations", get(routes::trunks::registrations))
+        .route("/trunks/health", get(routes::trunks::health))
         .route(
             "/trunks/{id}",
             get(routes::trunks::get)

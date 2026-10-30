@@ -119,6 +119,7 @@ import type {
   TranscriberSettings,
   TranscriberSettingsRead,
   Trunk,
+  TrunkHealth,
   TrunkRegistration,
   TrunkSettings,
   UserInvitation,
@@ -616,6 +617,8 @@ export const api = {
     remove: (id: string) => remove(`/trunks/${segment(id)}`),
     /** Each registering trunk's outbound-registration state, by trunk id. */
     registrations: () => get<TrunkRegistration[]>("/trunks/registrations"),
+    /** Each trunk's health from siphon-sip's OPTIONS probes, as this node sees it. */
+    health: () => get<Reading<TrunkHealth[]>>("/trunks/health"),
   },
 
   prompts: {

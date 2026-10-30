@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier that answers siphon-sip's health probe: an OPTIONS in, a 200 out.
+
+  siphon-sip probes every gateway group with OPTIONS on the destination's own port, and marks a destination
+  down after `failure_threshold` probes in a row go unanswered. This answers each one, so the group reads
+  healthy for as long as it runs and starts missing probes the moment it is removed. Run with a large `-m`:
+  every probe is a new call to SIPp, and the default of one would stop answering after the first.
+-->
+<scenario name="Carrier answers a gateway health probe">
+
+  <recv request="OPTIONS" timeout="3600000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=carrier[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Allow: INVITE, ACK, CANCEL, BYE, OPTIONS
+User-Agent: siphon-pbx-e2e-carrier
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

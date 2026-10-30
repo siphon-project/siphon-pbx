@@ -16,11 +16,14 @@ use axum::extract::{Path, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
+use serde::Serialize;
 use siphon_pbx_core::TrunkId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::registrations::{self, TrunkRegistration};
-use siphon_pbx_core::trunks::{self, Authentication, TrunkSettings};
+use siphon_pbx_core::system::sip_admin::GatewayGroup;
+use siphon_pbx_core::trunks::{self, Authentication, Direction, TrunkSettings};
 
+use super::operator_system::Reading;
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::session::{Acting, ApiJson, Destroying};
@@ -55,6 +58,105 @@ pub async fn registrations(
     let states: Vec<TrunkRegistration> =
         registrations::list_trunks(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json(states)))
+}
+
+/// What this node's siphon-sip makes of a trunk's carrier, from its OPTIONS probes.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrunkHealthState {
+    /// At least one of the trunk's destinations answers its probes.
+    Healthy,
+    /// siphon-sip built the trunk's destinations and none of them answers.
+    Down,
+    /// siphon-sip has no destination for the trunk although it serves the trunk as a carrier, which is
+    /// what a host that does not resolve looks like: a row it cannot build is not reported at all.
+    NoAddress,
+    /// The trunk is inbound only, so siphon-sip never places a call through it and never probes it.
+    NotServed,
+}
+
+/// One trunk's health. The counts are `null` when siphon-sip reported no group for the trunk, which is
+/// not the same as a group that reports zero.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TrunkHealth {
+    pub trunk_id: TrunkId,
+    pub state: TrunkHealthState,
+    /// Destinations currently answering.
+    pub up: Option<u32>,
+    /// Destinations siphon-sip built.
+    pub total: Option<u32>,
+    /// The most OPTIONS in a row a destination has missed.
+    pub checks_missed: Option<u32>,
+    /// How many misses mark a destination down.
+    pub failure_threshold: Option<u32>,
+}
+
+/// One trunk's health from the gateway group siphon-sip reports for it, if it reports one.
+///
+/// **An outbound-capable trunk with no group is `NoAddress`, not unknown.** Every outbound and both-way
+/// trunk is served to siphon-sip as a gateway ([`crate::internal`]'s carrier list), so siphon-sip either
+/// builds the group or rejects the row; the one rejection that leaves the trunk perfectly configured is a
+/// host that does not resolve, and siphon-sip reports a rejected row nowhere. The same reading is wrong for
+/// the moment between saving a trunk and siphon-sip's next read of the carrier list, which is why a save
+/// asks it to refresh at once. An inbound-only trunk is never served, so for it absence is the normal case.
+fn health_of(trunk_id: TrunkId, direction: Direction, group: Option<&GatewayGroup>) -> TrunkHealth {
+    let (state, up, total, checks_missed, failure_threshold) = match (direction, group) {
+        (Direction::Inbound, _) => (TrunkHealthState::NotServed, None, None, None, None),
+        (_, None) => (TrunkHealthState::NoAddress, None, None, None, None),
+        (_, Some(group)) => {
+            let state = if group.total == 0 {
+                TrunkHealthState::NoAddress
+            } else if group.up > 0 {
+                TrunkHealthState::Healthy
+            } else {
+                TrunkHealthState::Down
+            };
+            (
+                state,
+                Some(group.up),
+                Some(group.total),
+                Some(group.checks_missed()),
+                Some(group.failure_threshold),
+            )
+        }
+    };
+    TrunkHealth {
+        trunk_id,
+        state,
+        up,
+        total,
+        checks_missed,
+        failure_threshold,
+    }
+}
+
+/// The health of the organisation's trunks, as siphon-sip's OPTIONS probes see their carriers.
+///
+/// **This node's view:** every node's siphon-sip probes on its own, so another node may see a carrier
+/// differently. Only groups named by one of THIS organisation's trunk ids are read, so another
+/// organisation's group and the Teams group in the same admin answer never reach the caller. When the admin
+/// API is not configured or does not answer, the reading says so with its reason rather than a state.
+pub async fn health(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+    let trunks = trunks::list(&state.database, acting.organisation()).await?;
+    let reading: Reading<Vec<TrunkHealth>> = match &state.sip_admin {
+        None => Reading::not_configured(),
+        Some(admin) => match admin.gateways().await {
+            Ok(groups) => Reading::read(
+                trunks
+                    .into_iter()
+                    .map(|trunk| {
+                        let group = groups.iter().find(|group| group.name == trunk.id.as_str());
+                        health_of(trunk.id, trunk.direction, group)
+                    })
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "siphon-sip's gateway health could not be read");
+                Reading::unavailable(error)
+            }
+        },
+    };
+    Ok((no_store(), Json(reading)))
 }
 
 /// Create a trunk. A digest trunk's password is sealed under the master key, so without one the trunk
@@ -146,4 +248,74 @@ pub async fn delete(
     // what this node serves.
     state.trunk_ownership.beat_soon();
     Ok((StatusCode::NO_CONTENT, no_store()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siphon_pbx_core::system::sip_admin::GatewayDestination;
+
+    fn group(up: u32, total: u32, missed: u32) -> GatewayGroup {
+        GatewayGroup {
+            name: "t".to_owned(),
+            up,
+            total,
+            failure_threshold: 3,
+            destinations: (0..total)
+                .map(|_| GatewayDestination {
+                    uri: "sip:carrier.test:5060".to_owned(),
+                    healthy: up > 0,
+                    checks_missed: missed,
+                })
+                .collect(),
+        }
+    }
+
+    fn state_of(direction: Direction, group: Option<&GatewayGroup>) -> TrunkHealthState {
+        health_of(TrunkId::new("t".to_owned()), direction, group).state
+    }
+
+    #[test]
+    fn a_group_with_a_destination_answering_is_healthy() {
+        assert_eq!(
+            state_of(Direction::Both, Some(&group(1, 2, 0))),
+            TrunkHealthState::Healthy
+        );
+    }
+
+    #[test]
+    fn a_group_with_destinations_and_none_answering_is_down_with_its_misses() {
+        let down = health_of(
+            TrunkId::new("t".to_owned()),
+            Direction::Outbound,
+            Some(&group(0, 1, 2)),
+        );
+        assert_eq!(down.state, TrunkHealthState::Down);
+        assert_eq!(down.checks_missed, Some(2));
+        assert_eq!(down.failure_threshold, Some(3));
+    }
+
+    #[test]
+    fn a_group_with_no_destinations_and_a_missing_group_both_mean_no_address() {
+        assert_eq!(
+            state_of(Direction::Both, Some(&group(0, 0, 0))),
+            TrunkHealthState::NoAddress
+        );
+        assert_eq!(
+            state_of(Direction::Outbound, None),
+            TrunkHealthState::NoAddress
+        );
+    }
+
+    #[test]
+    fn an_inbound_only_trunk_is_not_served_whatever_siphon_sip_reports() {
+        assert_eq!(
+            state_of(Direction::Inbound, None),
+            TrunkHealthState::NotServed
+        );
+        assert_eq!(
+            state_of(Direction::Inbound, Some(&group(1, 1, 0))),
+            TrunkHealthState::NotServed
+        );
+    }
 }

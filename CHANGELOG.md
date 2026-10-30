@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The Trunks page shows each trunk's health.** The Status column used to show only outbound registration, so
+  a trunk that does not register showed a dash. It now adds siphon-sip's own OPTIONS probe result for every
+  trunk that places calls: "up", "down, n/3 missed", "host does not resolve" (siphon-sip has no address for it),
+  or "unknown" when siphon-sip's admin API cannot be read. `GET /api/v1/trunks/health` answers it as a reading
+  for the acting organisation's trunks only, from this node's siphon-sip.
+
 - **A voice bot's audio, setting by setting, under Advanced.** Each bot keeps its `media` preset and can now
   change the media engine's settings on top of it: echo cancellation and its window, tail and residual
   suppressor, noise suppression, the speech detector (on, engine, minimum speech, threshold, hangover),

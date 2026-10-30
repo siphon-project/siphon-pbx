@@ -917,6 +917,19 @@ export interface TrunkRegistration {
   updated_at: string;
 }
 
+export type TrunkHealthState = "healthy" | "down" | "no_address" | "not_served";
+
+/** One trunk's health as this node's siphon-sip sees it from its OPTIONS probes. The counts are null when
+ *  siphon-sip reported no group for the trunk, which is not the same as a group reporting zero. */
+export interface TrunkHealth {
+  trunk_id: string;
+  state: TrunkHealthState;
+  up: number | null;
+  total: number | null;
+  checks_missed: number | null;
+  failure_threshold: number | null;
+}
+
 /** What an API token may do. */
 export type ApiTokenScope = "flows:read" | "calls:originate" | "recordings:read";
 

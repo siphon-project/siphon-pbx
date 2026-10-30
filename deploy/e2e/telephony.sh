@@ -550,6 +550,9 @@ finish() {
   if [ -n "${early_carrier:-}" ]; then
     docker rm --force "$early_carrier" >/dev/null 2>&1 || true
   fi
+  if [ -n "${probed_carrier:-}" ]; then
+    docker rm --force "$probed_carrier" >/dev/null 2>&1 || true
+  fi
   if [ -n "${hosted_carrier:-}" ]; then
     docker rm --force "$hosted_carrier" >/dev/null 2>&1 || true
   fi
@@ -8467,5 +8470,64 @@ recreated="$(token_call PUT "$provision_path" "$provision_body")"
 [ "$(tail -n 1 <<<"$recreated")" = 201 ] || fail "provisioning the deleted organisation's reference did not create a new one: $recreated"
 head -n -1 <<<"$recreated" | jq -e --arg id "$provisioned_id" '.id != $id and .disabled_at == null' >/dev/null ||
   fail "provisioning the deleted organisation's reference answered the deleted organisation: $recreated"
+
+step "a trunk's health is what siphon-sip's OPTIONS probes see: healthy while its carrier answers, down once it stops"
+# One trunk, both halves. The carrier answers every probe, so the health endpoint reads the trunk healthy;
+# the same carrier is then removed and the same trunk must go down, after siphon-sip has missed
+# `failure_threshold` probes in a row. Without the second half a trunk that always read healthy would pass.
+# Digest rather than by address, with no source network, so this trunk claims no network another step's does.
+cp "$here/gateway_options_uas.xml" "$work/scenarios/gateway_options_uas.xml"
+probed_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/gateway_options_uas.xml \
+  -i "$stack_address" -p 5181 -m 100000)"
+probed_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stack_address" '{
+  name: "Carrier that answers probes",
+  direction: "outbound",
+  host: $host,
+  port: 5181,
+  transport: "udp",
+  authentication: "digest",
+  username: "office-pbx",
+  password: "carrier secret for the office",
+  realm: "carrier.example",
+  registers: false,
+  source_networks: []
+}')" | jq -r .id)"
+[ -n "$probed_trunk" ] && [ "$probed_trunk" != null ] || fail "the probed trunk was not created"
+trunk_health() { # <trunk id>: its state in this node's health reading, or nothing
+  api_call GET /trunks/health |
+    jq -r --arg id "$1" '.value // [] | map(select(.trunk_id == $id)) | .[0].state // empty'
+}
+# siphon-sip probes every 30 seconds by default, so the first answer can take that long.
+health=""
+for _ in $(seq 100); do
+  health="$(trunk_health "$probed_trunk")"
+  [ "$health" = healthy ] && break
+  sleep 2
+done
+[ "$health" = healthy ] || {
+  api_call GET /trunks/health >&2
+  docker logs "$probed_carrier" 2>&1 | tail -n 20 >&2
+  fail "the trunk whose carrier answers every probe never read healthy (last: ${health:-nothing})"
+}
+# The negative half, on the same trunk: no one is answering now.
+docker rm --force "$probed_carrier" >/dev/null 2>&1 || true
+probed_carrier=""
+health=""
+for _ in $(seq 150); do
+  health="$(trunk_health "$probed_trunk")"
+  [ "$health" = down ] && break
+  sleep 2
+done
+[ "$health" = down ] || {
+  api_call GET /trunks/health >&2
+  fail "the trunk whose carrier stopped answering never read down (last: ${health:-nothing})"
+}
+api_call GET /trunks/health |
+  jq -e --arg id "$probed_trunk" '.value | map(select(.trunk_id == $id)) | .[0]
+    | .up == 0 and .total == 1 and .checks_missed >= .failure_threshold and .failure_threshold > 0' >/dev/null ||
+  fail "the down trunk does not report its missed probes against the threshold"
+api_call DELETE "/trunks/$probed_trunk" >/dev/null
 
 step "passed"
