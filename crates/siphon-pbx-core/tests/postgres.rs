@@ -995,6 +995,7 @@ async fn a_sweep_runs_once_across_two_nodes_and_still_runs_on_one() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "two-node-part",
+            format: call_recordings::Format::Wav,
             audio: &wav(1_000),
         },
     )
@@ -16696,6 +16697,106 @@ async fn a_finished_call(
     .expect("record the call")
 }
 
+/// A part the media engine wrote as stereo Ogg Opus is stored as one: its length is the last granule
+/// position less the pre-skip, its channels come out of `OpusHead`, and it is read back byte for byte as
+/// `ogg_opus`. The file is one `ffmpeg` wrote, so none of it was produced by the reader that measures it.
+#[tokio::test]
+async fn an_ogg_opus_part_is_stored_with_the_length_and_channels_the_file_has() {
+    const STEREO: &[u8] = include_bytes!("fixtures/ogg_opus/stereo_48k.opus");
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let call_id = a_finished_call(database, &tenant, "b2b-ogg@invalid").await;
+
+    let measured = call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "ogg-part",
+            format: call_recordings::Format::OggOpus,
+            audio: STEREO,
+        },
+    )
+    .await
+    .expect("store the ogg part");
+    assert_eq!(
+        measured, 1_500,
+        "72000 samples at 48 kHz, as ffmpeg decoded it"
+    );
+
+    let viewer = Viewer::Everything(tenant.clone());
+    let parts = call_recordings::parts(database, &viewer, &call_id)
+        .await
+        .expect("read the parts");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].duration_ms, 1_500);
+    assert_eq!(parts[0].format, call_recordings::Format::OggOpus);
+    assert_eq!(parts[0].channels, 2);
+    let played = call_recordings::audio(database, &viewer, &call_id, 1)
+        .await
+        .expect("the part's audio");
+    assert_eq!(played.bytes, STEREO, "served byte for byte");
+    assert_eq!(played.format, call_recordings::Format::OggOpus);
+    let listed = call_recordings::list(
+        database,
+        &viewer,
+        &call_recordings::Filter::default(),
+        None,
+        10,
+    )
+    .await
+    .expect("list");
+    assert_eq!(
+        listed.recordings[0].format,
+        call_recordings::Format::OggOpus
+    );
+    assert_eq!(listed.recordings[0].channels, 2);
+
+    // A file that is not what it is stored as is refused, not stored as something it is not. THE CONTROL
+    // is the store above, which took the same bytes as what they are.
+    let wrong = call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 2,
+            started_at: jiff::Timestamp::now(),
+            key: "ogg-as-wav",
+            format: call_recordings::Format::Wav,
+            audio: STEREO,
+        },
+    )
+    .await;
+    assert!(wrong.is_err(), "an Ogg file is not a WAV");
+    let truncated = call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 3,
+            started_at: jiff::Timestamp::now(),
+            key: "ogg-unfinished",
+            format: call_recordings::Format::OggOpus,
+            audio: &STEREO[..STEREO.len() - 100],
+        },
+    )
+    .await;
+    assert!(
+        truncated.is_err(),
+        "a stream with no last page is not stored"
+    );
+    assert_eq!(
+        call_recordings::parts(database, &viewer, &call_id)
+            .await
+            .expect("read again")
+            .len(),
+        1,
+        "neither refusal left a row"
+    );
+}
+
 /// A recorded call's audio is kept in the parts the media engine wrote it as, measured from its samples,
 /// read back in order, and served and deleted as one recording.
 ///
@@ -16719,6 +16820,7 @@ async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_sa
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "part-one",
+            format: call_recordings::Format::Wav,
             audio: &first,
         },
     )
@@ -16733,6 +16835,7 @@ async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_sa
             position: 2,
             started_at: jiff::Timestamp::now(),
             key: "part-two",
+            format: call_recordings::Format::Wav,
             audio: &second,
         },
     )
@@ -16777,6 +16880,7 @@ async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_sa
             position: 3,
             started_at: jiff::Timestamp::now(),
             key: "part-one",
+            format: call_recordings::Format::Wav,
             audio: &first,
         },
     )
@@ -16832,6 +16936,7 @@ async fn a_part_with_no_audio_behind_its_header_is_refused() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "nothing",
+            format: call_recordings::Format::Wav,
             audio: &empty,
         },
     )
@@ -16858,6 +16963,7 @@ async fn a_part_with_no_audio_behind_its_header_is_refused() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "a-sliver",
+            format: call_recordings::Format::Wav,
             audio: &sliver,
         },
     )
@@ -16878,6 +16984,7 @@ async fn a_part_with_no_audio_behind_its_header_is_refused() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "nothing",
+            format: call_recordings::Format::Wav,
             audio: &audible,
         },
     )
@@ -16907,6 +17014,7 @@ async fn the_sweep_deletes_recordings_past_the_window_and_keeps_the_rest() {
                 position: 1,
                 started_at: jiff::Timestamp::now(),
                 key,
+                format: call_recordings::Format::Wav,
                 audio: &wav(1_000),
             },
         )
@@ -17054,6 +17162,7 @@ async fn a_recorded_call(
             position: 1,
             started_at: started,
             key: &format!("key-{sip_call_id}"),
+            format: call_recordings::Format::Wav,
             audio: &wav(milliseconds),
         },
     )
@@ -17607,6 +17716,7 @@ async fn a_recordings_channel_count_is_read_from_its_file() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "stereo",
+            format: call_recordings::Format::Wav,
             audio: &pcm_wav(500, 8000, 2),
         },
     )
@@ -17639,6 +17749,7 @@ async fn deleting_a_call_deletes_the_audio_of_it() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "cascaded",
+            format: call_recordings::Format::Wav,
             audio: &wav(800),
         },
     )
@@ -17676,6 +17787,7 @@ async fn a_part_cannot_be_attached_to_another_organisations_call() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "not-theirs",
+            format: call_recordings::Format::Wav,
             audio: &wav(600),
         },
     )
@@ -17699,6 +17811,7 @@ async fn a_part_cannot_be_attached_to_another_organisations_call() {
             position: 1,
             started_at: jiff::Timestamp::now(),
             key: "not-theirs",
+            format: call_recordings::Format::Wav,
             audio: &wav(600),
         },
     )

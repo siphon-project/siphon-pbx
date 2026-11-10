@@ -5010,12 +5010,9 @@ fn recording_answers_the_call_so_a_ring_after_it_bridges() {
     );
 }
 
-/// A recording already running still refuses the bot, while the other order works — the same rule a
-/// transcript's tee has, and for the same reason the media engine gives:
-/// `ws-takeover-anchor-busy: a recording, WebSocket tee, ... runs on the engine's pipeline for this
-/// call, and handing the leg to a bot would stop it`.
+/// A recording after a bot is served: the flow takes the audio back on the way into the Record step.
 #[test]
-fn a_recording_already_running_refuses_the_bot_while_the_other_order_works() {
+fn a_recording_after_a_bot_is_served_once_the_audio_is_asked_back() {
     // Bot first, then record: allowed, because the flow takes the audio back on the way in.
     let mut build = Build::new();
     build
@@ -5055,8 +5052,13 @@ fn a_recording_already_running_refuses_the_bot_while_the_other_order_works() {
         handed_back < recorded,
         "the recording is asked for after the bot has let go: {commands:#?}"
     );
+}
 
-    // Record first, then the bot, on the port where the recording IS running. Refused.
+/// Record first, then the bot, on the port where the recording IS running. siphon-rtp 0.15.4 records a
+/// call a bot has taken over (caller left, bot right) and carries the one recording across the takeover,
+/// so the flow publishes and the recording is asked for before the bot is.
+#[test]
+fn a_recording_already_running_no_longer_refuses_the_bot() {
     let mut build = Build::new();
     build
         .node("tape", record_call(None))
@@ -5073,61 +5075,46 @@ fn a_recording_already_running_refuses_the_bot_while_the_other_order_works() {
         "record then bot",
     );
     let validation = validate(&flow, &with_trunk());
-    let refusals: Vec<&str> = validation
-        .with_code(IssueCode::BotUnderARecording)
-        .map(|issue| issue.message.as_str())
-        .collect();
-    assert_eq!(
-        refusals.len(),
-        1,
-        "a bot under a running recording is refused once: {:#?}",
+    assert!(
+        validation.is_publishable(),
+        "a bot under a recording is served: {:#?}",
         validation.issues
     );
-    assert!(refusals[0].contains("a recording of it"), "{}", refusals[0]);
-    assert!(!validation.is_publishable());
-    // And it is refused for the recording, not mistaken for a transcript.
-    assert_eq!(
-        validation.with_code(IssueCode::BotUnderATranscript).count(),
-        0,
-        "{:#?}",
+    assert!(
+        validation.issues.is_empty(),
+        "and it draws no warning either: {:#?}",
         validation.issues
+    );
+    // It records the whole conversation: the recording is started before the bot is attached, and the
+    // bot is not asked to let go of the leg for it.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 2_000 });
+    let run = run_with(Arc::new(flow), &with_trunk(), &scenario);
+    let commands: Vec<&Command> = run.commands.iter().map(|timed| &timed.command).collect();
+    let recorded = commands
+        .iter()
+        .position(|command| matches!(command, Command::StartCallRecording { .. }))
+        .expect("the recording is started");
+    let attached = commands
+        .iter()
+        .position(|command| matches!(command, Command::StartVoiceBot { .. }))
+        .expect("the bot is attached");
+    assert!(
+        recorded < attached,
+        "the recording is under way when the bot takes the leg: {commands:#?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| **command == Command::DetachVoiceBot),
+        "the bot is never asked to let go of the leg for the recording: {commands:#?}"
     );
 }
 
-/// THE POSITIVE CONTROL, and the reason the rule reads the port rather than the block: a bot on the
-/// Record step's `failed` port is allowed, because nothing is recording that call.
+/// THE POSITIVE CONTROL for the refusal that remains: a transcript before a bot is still refused, so
+/// dropping the recording half did not empty the rule.
 #[test]
-fn a_bot_on_the_record_steps_failed_port_is_allowed_because_nothing_is_recording() {
-    let mut build = Build::new();
-    build
-        .node("tape", record_call(None))
-        .node("bot", voice_bot(120))
-        .wire("in", port::NEXT, "tape")
-        .wire("tape", port::FAILED, "bot");
-    let flow = end_every_port(
-        &build,
-        &[
-            ("tape", port::NEXT),
-            ("bot", port::COMPLETED),
-            ("bot", port::UNAVAILABLE),
-        ],
-        "record, and a bot if it could not start",
-    );
-    let validation = validate(&flow, &with_trunk());
-    assert_eq!(
-        validation.with_code(IssueCode::BotUnderARecording).count(),
-        0,
-        "nothing is recording this call: {:#?}",
-        validation.issues
-    );
-    assert!(validation.is_publishable(), "{:#?}", validation.issues);
-}
-
-/// A bot reachable with BOTH a recording and a transcript running names both, one issue per cause, so
-/// an author who removes one still sees the other. One generalised walk serves both, which is what
-/// this proves — and it also proves the two do not shadow each other.
-#[test]
-fn a_bot_under_both_a_recording_and_a_transcript_is_refused_for_each_of_them() {
+fn a_transcript_before_a_bot_is_still_refused_with_a_recording_beside_it() {
     let mut build = Build::new();
     build
         .node("tape", record_call(None))
@@ -5148,17 +5135,12 @@ fn a_bot_under_both_a_recording_and_a_transcript_is_refused_for_each_of_them() {
     );
     let validation = validate(&flow, &with_trunk());
     assert_eq!(
-        validation.with_code(IssueCode::BotUnderARecording).count(),
-        1,
-        "{:#?}",
-        validation.issues
-    );
-    assert_eq!(
         validation.with_code(IssueCode::BotUnderATranscript).count(),
         1,
         "{:#?}",
         validation.issues
     );
+    assert!(!validation.is_publishable());
 }
 
 /// A recording and a transcript on one call are allowed, which was checked against siphon-rtp 0.12.1

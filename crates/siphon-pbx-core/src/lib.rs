@@ -54,6 +54,7 @@ pub mod mailboxes;
 pub mod message_waiting;
 pub mod migrate;
 pub mod new_organisation_flow;
+pub mod ogg_opus;
 pub mod operator_tokens;
 pub mod operators;
 pub mod organisation;

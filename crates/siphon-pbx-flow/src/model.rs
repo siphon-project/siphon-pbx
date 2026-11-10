@@ -290,11 +290,9 @@ impl BlockKind {
             | Self::DialOut
             | Self::Divert
             | Self::Transcribe
-            // A recording reads the engine's own post-decode fan-out, exactly as a tee does, so a
-            // leg a bot has taken over has nothing for it to read. Beyond that the engine refuses
-            // outright to hand a leg to a bot while a recording runs on it
-            // (`ws-takeover-anchor-busy`, siphon-rtp's `engine/takeover/anchor.rs`), which is what
-            // the validator's `BotUnderARecording` refuses at publish rather than on a live call.
+            // A recording started *after* a bot asks for the engine's own pipeline back first. One
+            // started before the bot needs nothing of the sort: siphon-rtp 0.15.4 carries it across
+            // the takeover, so a Record step may precede a voice block.
             | Self::RecordCall => true,
             Self::VoiceBot
             | Self::VoiceMenu

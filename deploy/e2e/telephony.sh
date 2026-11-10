@@ -795,6 +795,40 @@ call_record() {
   fail "siphon-pbx kept no record of the call $1"
 }
 
+# assert_recorded_part <ogg file> <stored duration ms> <channels> <every|some>: a recorded call's part, as
+# stored, decoded by ffmpeg, which shares no code with siphon-rtp's Ogg Opus writer or with the reader that
+# measured it for the store. What it has to hold up: the channel count is the one the part claims, the length
+# the decoder counts is the length the PBX stored (a reader that read the last page wrong would be off by
+# more than the tolerance), and the audio is there. `every` wants every channel to carry sound, which is
+# what tells a stereo part holding both sides of a conversation from one side written twice or one side and
+# silence; `some` wants sound somewhere, for a stretch where one side is a phone SIPp cannot make speak.
+assert_recorded_part() {
+  local part="$1" stored="$2" channels="$3" which="$4" decoded="$part.decoded.wav"
+  command -v ffmpeg >/dev/null 2>&1 ||
+    fail "ffmpeg is not installed, and it is what decodes a recorded call's Ogg Opus without trusting the code that wrote and read it"
+  ffmpeg -v error -nostdin -y -i "$part" -f wav -acodec pcm_s16le "$decoded" ||
+    fail "ffmpeg could not decode the recorded part $part"
+  python3 -I - "$decoded" "$stored" "$channels" "$which" <<'PY' || fail "the recorded part $part is not what it claims to be"
+import array, sys, wave
+path, stored, channels, which = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+with wave.open(path, 'rb') as part:
+    assert part.getnchannels() == channels, f"{part.getnchannels()} channels decoded, {channels} stored"
+    assert part.getsampwidth() == 2, part.getsampwidth()
+    decoded_ms = part.getnframes() * 1000 // part.getframerate()
+    assert abs(decoded_ms - stored) <= 20, f"ffmpeg decoded {decoded_ms} ms, the store holds {stored} ms"
+    assert decoded_ms > 500, f"only {decoded_ms} ms of audio"
+    samples = array.array('h')
+    samples.frombytes(part.readframes(part.getnframes()))
+    if sys.byteorder == 'big':
+        samples.byteswap()
+peaks = [max((abs(sample) for sample in samples[channel::channels]), default=0) for channel in range(channels)]
+# Opus codes silence as near-silence, not as zeros, so "silent" is a peak far below any speech or tone.
+heard = [peak > 500 for peak in peaks]
+assert (all(heard) if which == 'every' else any(heard)), f"channel peaks {peaks}"
+print(f"   (decoded {decoded_ms} ms, {channels} channels, peaks {peaks})")
+PY
+}
+
 # bot_transfers_audited <call id> <expected>: the voice bot's transfers on that call as the organisation's audit
 # log holds them, read over the API: `expected` is `[[action, "to (mode)"], ...]`, oldest first, and each entry
 # must be under the bot's own name. Polled briefly, because siphon-pbx writes the entry on a task of its own so
@@ -6538,6 +6572,200 @@ bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (warm)"]]'
 # The hold prompt is unset again, so nothing after this step holds the prompt and cannot delete it.
 warm_settings "" | jq -e '.hold_prompt == null' >/dev/null || fail "the hold prompt could not be unset"
 
+step "a recorded call a voice bot takes over: one stereo Ogg Opus part holding both sides, and a transfer to a phone adds a second"
+# **A Record step may now come before a voice block.** siphon-rtp 0.15.4 records a call a bot has taken over
+# (the caller decoded on the left, the bot as rendered on the right) and carries ONE recording across the
+# takeover, a re-point and the hand-back, so `Inbound, Record, Voice bot, Hang up` publishes and records the
+# whole conversation. Before it the validator refused the flow, and the engine would have refused the
+# takeover while a recording ran.
+#
+# What is proven, from the stored bytes and not from what siphon-pbx logged: ONE part (not one for the
+# caller's greeting and another for the bot), stored as Ogg Opus with two channels, whose length ffmpeg
+# counts as the PBX stored it, and with sound on BOTH channels. The caller streams a pcap and the stub bot a
+# tone for the whole call, so a channel that is silent is a side the engine failed to record. That is the
+# assertion that distinguishes this from a recording of the caller alone, which is what a recording was
+# before.
+cp "$here/invite_greeting_then_bot_uac.xml" "$work/scenarios/invite_greeting_then_bot_uac.xml"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+configure_stub_bots
+recorded_bot_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Recorded assistant",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550150"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "talk", position: {x: 400, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to support if they ask.", max_secs: 60}},
+    {id: "done", position: {x: 600, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 600, y: 100}, block: {type: "hang_up"}},
+    {id: "no-tape", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "talk"},
+    {from: "tape", port: "failed", to: "no-tape"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+# The bot's own caller, the same flow on a second number, for the variant that transfers.
+recorded_bot_transfer_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Recorded assistant that transfers",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550151"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "talk", position: {x: 400, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller, and hand them on to support if they ask.", max_secs: 60}},
+    {id: "done", position: {x: 600, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 600, y: 100}, block: {type: "hang_up"}},
+    {id: "no-tape", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "talk"},
+    {from: "tape", port: "failed", to: "no-tape"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+
+# ── 1. The bot talks to the caller and finishes. One part, both sides.
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+call_id="e2e-recorded-bot-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_greeting_then_bot_uac.xml \
+  -i "$stack_address" -p 5150 -mi "$stack_address" -mp 6260 \
+  -s +15550150 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  fail "the recorded call to a voice bot was not set up"
+fi
+timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker logs "$bot_container" >"$work/bot-$call_id.log" 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+seen="$(sed -n 's/^served: //p' "$work/bot-$call_id.log" | tail -n 1)"
+jq -e '.audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null ||
+  fail "the bot behind the Record step did not serve the call: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$recorded_bot_flow" '.flow_id == $flow and .final_code == 200
+  and (.trace | any(.node == "tape" and .step == "left" and .port == "next"))
+  and (.trace | any(.node == "talk" and .step == "left" and .port == "completed"))' <<<"$record" >/dev/null ||
+  fail "the recorded call to a voice bot was kept as $record"
+recorded_call="$(jq -r .id <<<"$record")"
+parts="$(api_call GET "/calls/$recorded_call/recording")"
+# ONE part: the takeover did not close the recording and open another.
+[ "$(jq length <<<"$parts")" = 1 ] ||
+  fail "a call a voice bot took over must be kept as one part, not $(jq length <<<"$parts"): $parts"
+jq -e '.[0].position == 1 and .[0].format == "ogg_opus" and .[0].channels == 2 and .[0].duration_ms > 1000' \
+  <<<"$parts" >/dev/null || fail "the part is not stereo Ogg Opus of some length: $parts"
+api_call GET "/calls/$recorded_call/recording/1" >"$work/recorded-bot-part-1.opus"
+assert_recorded_part "$work/recorded-bot-part-1.opus" "$(jq -r '.[0].duration_ms' <<<"$parts")" 2 every
+# Served as what it is.
+recorded_type="$(curl --silent --show-error --output /dev/null --write-out '%{content_type}' \
+  --cookie "$office_cookies" --resolve "office.test:$port:$stack_address" \
+  "http://office.test:$port/api/v1/calls/$recorded_call/recording/1" || true)"
+case "$recorded_type" in
+  audio/ogg*) ;;
+  *) fail "a stereo Ogg Opus part was served as '$recorded_type', not audio/ogg" ;;
+esac
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
+  fail "the recorded call to a voice bot left engine files on the volume"
+api_call DELETE "/calls/$recorded_call/recording" >/dev/null
+
+# ── 2. The bot puts the caller through to a phone. Bridging a party onto the call replaces the engine's
+# media session, which is what ends a part, so the transfer adds a second one: the conversation with the bot,
+# then the one with the phone. The first part is the same stereo bot conversation as above.
+# The destination and its registration are the cold-transfer step's, still in place; the settings are put
+# back as the warm step left them, with no hold prompt.
+[ -n "${bot_desk:-}" ] || fail "the bot's transfer destination from the steps above is gone"
+warm_settings "" | jq -e '(.destinations | length) == 1 and .hold_prompt == null' >/dev/null ||
+  fail "the organisation's transfer destination was not set"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 2 --linger-secs 1 --calls 1 \
+  --transfer '[{"destination": "support", "mode": "cold", "summary": "wants to change an order"}]')"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+call_id="e2e-recorded-bot-transfer-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml \
+  -i "$stack_address" -p 5151 -mi "$stack_address" -mp 6262 \
+  -s +15550151 -cid_str "$call_id" \
+  -m 1 -timeout 120s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+  fail "a recorded call's voice bot did not put the caller through to the phone"
+fi
+phone_passed "$phone_container" "the extension a voice bot put a recorded call through to"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+timeout 60 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+record="$(call_record "$call_id")"
+jq -e --arg flow "$recorded_bot_transfer_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome == {outcome: "transferred", to: "support", mode: "cold"}
+  and (.trace | any(.node == "tape" and .step == "left" and .port == "next"))' <<<"$record" >/dev/null ||
+  fail "the recorded call a voice bot transferred was kept as $record"
+recorded_call="$(jq -r .id <<<"$record")"
+parts="$(api_call GET "/calls/$recorded_call/recording")"
+[ "$(jq length <<<"$parts")" = 2 ] ||
+  fail "a recorded call a bot put through to a phone must be kept in two parts, not $(jq length <<<"$parts"): $parts"
+jq -e '[.[].position] == [1, 2]
+  and all(.[]; .format == "ogg_opus" and .channels == 2 and .duration_ms > 500)' <<<"$parts" >/dev/null ||
+  fail "the two parts are not numbered one then two, each stereo Ogg Opus: $parts"
+# The first part is the bot's conversation: both sides, as above. The second is the phone's, and the honest
+# limit stands as in the SRTP step: SIPp cannot encrypt, so the phone sends no media and only the caller's
+# side of that part is proven to carry sound.
+for position in 1 2; do
+  api_call GET "/calls/$recorded_call/recording/$position" >"$work/recorded-bot-transfer-part-$position.opus"
+  which=some
+  [ "$position" = 1 ] && which=every
+  assert_recorded_part "$work/recorded-bot-transfer-part-$position.opus" \
+    "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 "$which"
+done
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
+  fail "the transferred recorded call left engine files on the volume"
+api_call DELETE "/calls/$recorded_call/recording" >/dev/null
+
 step "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"
 # **An organisation's own backend asks the PBX to place a call**, with an API token that may, and the PBX
 # places it itself: the bot it is handed to holds no control-plane access of its own. What is proven on the
@@ -6813,23 +7041,16 @@ parts="$(api_call GET "/calls/$recorded_call/recording")"
   fail "a bridged recorded call must be kept in two parts, not $(jq length <<<"$parts"): $parts"
 jq -e '[.[].position] == [1, 2]' <<<"$parts" >/dev/null ||
   fail "the parts are not numbered one then two: $parts"
-jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44)' <<<"$parts" >/dev/null ||
-  fail "a part holds no audio worth the name: $parts"
+jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44 and .format == "ogg_opus" and .channels == 2)' <<<"$parts" >/dev/null ||
+  fail "a part holds no audio worth the name, or is not stereo Ogg Opus: $parts"
 
-# And the bytes decode, independently of the Rust writer and parser, to real non-silent PCM — for BOTH
-# parts. A part that is only a header passes every check above and none of these.
+# And the bytes decode, independently of the Rust writer and parser, to real stereo audio, for BOTH parts:
+# the caller on the left, the carrier on the right, both streaming a real pcap. A part that is only a header
+# passes every check above and none of these.
 for position in 1 2; do
-  api_call GET "/calls/$recorded_call/recording/$position" >"$work/recorded-part-$position.wav"
-  python3 - "$work/recorded-part-$position.wav" <<'PY'
-import sys, wave
-with wave.open(sys.argv[1], 'rb') as part:
-    assert part.getnchannels() == 1, part.getnchannels()
-    assert part.getsampwidth() == 2, part.getsampwidth()
-    # Strictly more than half a second of frames: a header with nothing behind it, which is what a
-    # refused media gate writes, has none at all and reads as a complete file.
-    assert part.getnframes() > part.getframerate() // 2, part.getnframes()
-    assert any(part.readframes(part.getnframes())), "the part is silent"
-PY
+  api_call GET "/calls/$recorded_call/recording/$position" >"$work/recorded-part-$position.opus"
+  assert_recorded_part "$work/recorded-part-$position.opus" \
+    "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 every
 done
 
 # The media engine's own account of it, which is the only place a recording that was accepted and wrote
@@ -6867,13 +7088,13 @@ listed="$(jq -c --arg call "$recorded_call" '[.recordings[] | select(.call.id ==
   "$work/recordings.json")"
 [ "$(jq length <<<"$listed")" = 2 ] ||
   fail "the recorded call's two parts are not both in GET /recordings: $listed"
-jq -e 'all(.[]; .source == "own" and .format == "wav" and .channels == 1)' <<<"$listed" >/dev/null ||
+jq -e 'all(.[]; .source == "own" and .format == "ogg_opus" and .channels == 2)' <<<"$listed" >/dev/null ||
   fail "a listed part does not say what it is: $listed"
 for position in 1 2; do
   recording_id="$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .id' <<<"$listed")"
-  [ "$(as_a_receiver "$recordings_token" "/recordings/$recording_id/audio" "$work/listed-part-$position.wav")" = 200 ] ||
+  [ "$(as_a_receiver "$recordings_token" "/recordings/$recording_id/audio" "$work/listed-part-$position.opus")" = 200 ] ||
     fail "the receiver could not download part $position"
-  cmp -s "$work/listed-part-$position.wav" "$work/recorded-part-$position.wav" ||
+  cmp -s "$work/listed-part-$position.opus" "$work/recorded-part-$position.opus" ||
     fail "part $position from /recordings/{id}/audio is not the bytes the call's own route served"
 done
 [ "$(as_a_receiver "$originate_token" "/recordings")" = 403 ] ||
@@ -6882,7 +7103,7 @@ api_call DELETE "/tokens/$(api_call GET /tokens | jq -r '.[] | select(.name == "
 
 # Nothing is left on the volume: every part was imported and its engine file removed.
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
-  'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||
+  'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
   fail "a recorded call left engine files on the volume"
 
 # Deleting takes every part together, and then there is nothing to play.
@@ -6971,8 +7192,8 @@ parts="$(api_call GET "/calls/$recorded_call/recording")"
   fail "a recording across a crypto bridge is kept in two parts, not $(jq length <<<"$parts"): $parts"
 jq -e '[.[].position] == [1, 2]' <<<"$parts" >/dev/null ||
   fail "the parts are not numbered one then two: $parts"
-jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44)' <<<"$parts" >/dev/null ||
-  fail "a part holds no audio worth the name: $parts"
+jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44 and .format == "ogg_opus" and .channels == 2)' <<<"$parts" >/dev/null ||
+  fail "a part holds no audio worth the name, or is not stereo Ogg Opus: $parts"
 
 # And the bytes decode, independently of the Rust writer and parser, to real non-silent PCM for BOTH parts.
 # A part that is only a header passes every check above and none of these.
@@ -6983,16 +7204,9 @@ jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44)' <<<"$parts" >/dev/null ||
 # all. That a recording carries the *callee's* direction is proven by the plain-RTP step above, where the
 # fake carrier streams a real pcap; it is not proven here and could not be with this UAS.
 for position in 1 2; do
-  api_call GET "/calls/$recorded_call/recording/$position" >"$work/recorded-ring-part-$position.wav"
-  python3 - "$work/recorded-ring-part-$position.wav" <<'PY'
-import sys, wave
-with wave.open(sys.argv[1], 'rb') as part:
-    assert part.getsampwidth() == 2, part.getsampwidth()
-    # Strictly more than half a second of frames: a header with nothing behind it, which is what a refused
-    # media gate writes, has none at all and reads as a complete file.
-    assert part.getnframes() > part.getframerate() // 2, part.getnframes()
-    assert any(part.readframes(part.getnframes())), "the part is silent"
-PY
+  api_call GET "/calls/$recorded_call/recording/$position" >"$work/recorded-ring-part-$position.opus"
+  assert_recorded_part "$work/recorded-ring-part-$position.opus" \
+    "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 some
 done
 
 # **The assertion that makes this step about a crypto bridge rather than about two files.** The engine logs
@@ -7013,7 +7227,7 @@ refusals_after="$(logged siphon-pbx "the call was bridged and this could not be 
   fail "the recording carried on and something was still refused: $refusals_after refusals against \
 $refusals_before before the call"
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
-  'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||
+  'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
   fail "the recorded call left engine files on the volume"
 
 step "a trunk that registers, created through the API: it registers at once, with no restart and no re-render, and stops when it is deleted"

@@ -120,7 +120,6 @@ pub enum IssueCode {
     VoiceBotReplacedByOperators,
     BotUnderATranscript,
     QueuePositionIsNotSpoken,
-    BotUnderARecording,
     /// A voice block narrows its bot to a transfer destination the organisation does not list.
     UnknownTransferDestination,
     /// A voice block names the same transfer destination twice.
@@ -212,7 +211,7 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
         check_block(&node.id, &node.block, directory, &mut validation);
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
-    check_no_voice_block_under_an_attachment(flow, &nodes, &reached, &mut validation);
+    check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
     validation
 }
 
@@ -516,104 +515,45 @@ fn check_own_mailboxes(
     }
 }
 
-/// What the media engine already has running on a call by the time it reaches a block, and so what it
-/// will refuse to do there.
+/// Refuse a flow that hands a caller to a bot while a transcript's tee is already copying the call's audio.
 ///
-/// Both of these are *attachments on the engine's own post-decode pipeline*, which is why they share a
-/// walk and a rule rather than having one each. A node can be under both.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Attached {
-    /// A transcript's tee is copying the call's audio.
-    teed: bool,
-    /// The call's audio is being written to a recording.
-    recorded: bool,
-}
-
-impl Attached {
-    fn any(self) -> bool {
-        self.teed || self.recorded
-    }
-
-    /// Whichever of the two is running, as the reason a bot cannot be handed the leg. A node under both
-    /// names both, in one issue per cause, so an author who removes one still sees the other.
-    fn causes(self) -> impl Iterator<Item = (IssueCode, &'static str)> {
-        [
-            (
-                self.teed,
-                IssueCode::BotUnderATranscript,
-                "a transcript of it",
-            ),
-            (
-                self.recorded,
-                IssueCode::BotUnderARecording,
-                "a recording of it",
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(running, code, what)| running.then_some((code, what)))
-    }
-}
-
-/// Refuse a flow that hands a caller to a bot while something is already attached to the call's audio.
+/// **A recording is no longer part of this rule.** siphon-rtp 0.15.4 records a call a bot has taken over
+/// (the caller decoded on the left, the bot as rendered on the right) and carries one recording across the
+/// takeover, a re-point and the hand-back, so `Record` before a bot is served and the whole conversation
+/// lands in one part. Only a transcript is still refused.
 ///
-/// **This is the one refusal of this family siphon-rtp 0.10.0 did not lift, and its reason changed.** It
-/// used to be that a takeover had no relay to hand back and a tee had no relay to copy from, so the two
-/// were exclusive whichever came first. The engine now hands a single-leg takeover back, so a bot
-/// *followed* by a transcript or a recording is fine: the flow asks for the audio back on the way into
-/// the step (`BlockKind::needs_the_engines_audio`) and the attachment taps the engine's own pipeline.
-/// What is still refused is the other order — something already running when the bot arrives — and it is
-/// refused as a *state* rather than as a pipeline choice. The engine's own words, still these at 0.11.0
-/// — the pinned version — in
-/// `engine/takeover/anchor.rs`:
+/// **A transcript's tee still refuses a takeover**, and a takeover still refuses a tee. It used to be that
+/// a takeover had no relay to hand back and a tee had no relay to copy from, so the two were exclusive
+/// whichever came first. The engine now hands a single-leg takeover back, so a bot *followed* by a
+/// transcript is fine: the flow asks for the audio back on the way into the step
+/// (`BlockKind::needs_the_engines_audio`) and the tee taps the engine's own pipeline. What is still
+/// refused is the other order, a tee already running when the bot arrives, and it is refused as a *state*
+/// rather than as a pipeline choice. The engine's own words, in `engine/takeover/anchor.rs`:
 ///
 /// > `ws-takeover-anchor-busy`: a recording, WebSocket tee, SIPREC subscription, DTMF block, echo or
 /// > lawful-interception delivery runs on the engine's pipeline for this call, and handing the leg to a
 /// > bot would stop it; stop it first
 ///
-/// **A recording is named in that same list, and is refused for exactly the same reason a tee is** — it
-/// takes `PromotionReason::AudioRecording` on the call, and the refusal fires on any reason the bot did
-/// not put there itself. Note what is *not* refused, which was checked rather than assumed: a recording
-/// and a transcript may be on one call together. They are built from the same sinks on the same fan-out
-/// but carry different tags and hold the pipeline under different reasons (`AudioRecording` against
-/// `WsTee`), deliberately so that stopping one cannot demote the other out from under the other. So this
-/// refuses a bot under either, and never one of them under the other.
+/// A live tee refuses a takeover (`engine/takeover.rs`, `ws-takeover-call-is-held`) and a live takeover
+/// refuses a tee (`engine/tee.rs`: "a WebSocket-takeover call (ws_uri) has no relay path to tee; use one
+/// or the other"). A recording is the exception the engine now makes for itself (see above); a transcript
+/// is not.
 ///
-/// **Re-read at 0.11.0 when the tee was wired to a live call, and it holds in both directions, for both
-/// attachments.** A live tee refuses a takeover (`engine/takeover.rs`, `ws-takeover-call-is-held`, which
-/// names a WebSocket tee among what it will not tear down) and a live takeover refuses a tee
-/// (`engine/tee.rs`: "a WebSocket-takeover call (ws_uri) has no relay path to tee; use one or the
-/// other"). A recording is the same both ways: it holds `PromotionReason::AudioRecording`
-/// (`engine/record.rs`), which is one of the reasons `attach_to_anchor` refuses a takeover for, and
-/// `begin_wav_receiving`'s sibling guard refuses a recording on a takeover call outright ("a
-/// WebSocket-takeover call (ws_uri) has no relay path to record"). Checking only the direction this walk
-/// guards would have proved half of it.
-///
-/// **What is NOT exclusive, checked rather than assumed: a recording and a tee may be on one call
-/// together.** They are built from the same sinks on the same post-decode fan-out — `begin_wav_recording`
-/// constructs the tee's own `WsTeeSink` — but carry different tags (`recording_id` against
-/// `tee-{call_id}`) and hold the pipeline under different reasons (`AudioRecording` against `WsTee`),
-/// deliberately so that stopping one cannot demote the other out from under it. Neither consults the
-/// other. So this refuses a bot under either, and never one of them under the other.
-///
-/// **Port-sensitive, and that is the whole point.** Each step leaves by `next` with its attachment
+/// **Port-sensitive, and that is the whole point.** A Transcribe step leaves by `next` with its tee
 /// running or by `failed` with nothing attached, and only the first conflicts. Refusing everything
 /// downstream of the block would forbid the one arrangement that works and is worth having: the voice
-/// block on the `failed` port, so a caller still reaches the assistant when the attachment could not be
-/// started. A blanket rule would have looked right and quietly taken that away.
+/// block on the `failed` port, so a caller still reaches the assistant when the transcript could not be
+/// started.
 ///
-/// An attachment runs from its step to the end of the call and nothing stops it, so the property spreads
-/// along every edge rather than only through instant blocks.
-fn check_no_voice_block_under_an_attachment(
+/// A tee runs from its step to the end of the call and nothing stops it, so the property spreads along
+/// every edge rather than only through instant blocks.
+fn check_no_voice_block_under_a_transcript(
     flow: &Flow,
     nodes: &BTreeMap<&NodeId, &Block>,
     reached: &BTreeSet<&NodeId>,
     validation: &mut Validation,
 ) {
-    let mut attached: BTreeMap<&NodeId, Attached> = flow
-        .nodes
-        .iter()
-        .map(|node| (&node.id, Attached::default()))
-        .collect();
+    let mut teed: BTreeSet<&NodeId> = BTreeSet::new();
     for _ in 0..=flow.nodes.len() {
         let mut changed = false;
         for edge in &flow.edges {
@@ -623,21 +563,11 @@ fn check_no_voice_block_under_an_attachment(
             let Some(block) = nodes.get(&edge.from) else {
                 continue;
             };
-            // An attachment starts on its step's own success port; its `failed` port attaches nothing.
+            // A tee starts on its step's own success port; its `failed` port attaches nothing.
             let success = edge.port.as_str() == port::NEXT;
-            let mut carried = attached.get(&edge.from).copied().unwrap_or_default();
-            match block.kind() {
-                BlockKind::Transcribe if success => carried.teed = true,
-                BlockKind::RecordCall if success => carried.recorded = true,
-                _ => {}
-            }
-            let there = attached.get(&edge.to).copied().unwrap_or_default();
-            let merged = Attached {
-                teed: there.teed || carried.teed,
-                recorded: there.recorded || carried.recorded,
-            };
-            if merged != there {
-                attached.insert(&edge.to, merged);
+            let carried = teed.contains(&edge.from)
+                || (success && matches!(block.kind(), BlockKind::Transcribe));
+            if carried && teed.insert(&edge.to) {
                 changed = true;
             }
         }
@@ -646,27 +576,23 @@ fn check_no_voice_block_under_an_attachment(
         }
     }
     for node in &flow.nodes {
-        if !is_a_voice_block(node.block.kind()) || !reached.contains(&node.id) {
+        if !is_a_voice_block(node.block.kind())
+            || !reached.contains(&node.id)
+            || !teed.contains(&node.id)
+        {
             continue;
         }
-        let running = attached.get(&node.id).copied().unwrap_or_default();
-        if !running.any() {
-            continue;
-        }
-        for (code, what) in running.causes() {
-            validation.error(
-                code,
-                Some(&node.id),
-                None,
-                format!(
-                    "a call can reach this block with {what} already running, and a bot and {what} \
-                     cannot be on one call at the same time: the media engine refuses to hand a leg \
-                     to a bot while it is reading that leg's audio, because doing so would stop it \
-                     without saying so. Put the voice block on the step's failed port, attach it on \
-                     a different path, or attach it after the bot has finished"
-                ),
-            );
-        }
+        validation.error(
+            IssueCode::BotUnderATranscript,
+            Some(&node.id),
+            None,
+            "a call can reach this block with a transcript of it already running, and a bot and a \
+             transcript cannot be on one call at the same time: the media engine refuses to hand a \
+             leg to a bot while it is reading that leg's audio, because doing so would stop it \
+             without saying so. Put the voice block on the step's failed port, attach it on a \
+             different path, or attach it after the bot has finished"
+                .to_owned(),
+        );
     }
 }
 

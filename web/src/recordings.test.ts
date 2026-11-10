@@ -9,6 +9,7 @@ import {
   callLink,
   directionLabel,
   formatLabel,
+  callPartFileName,
   recordingFileName,
   recordingsQuery,
   sourceLabel,
@@ -75,6 +76,11 @@ describe("naming a recording", () => {
   it("saves it with the extension of its format", () => {
     expect(recordingFileName({ id: "r1", format: "wav" })).toBe("recording-r1.wav");
     expect(recordingFileName({ id: "r1", format: "ogg_opus" })).toBe("recording-r1.ogg");
+  });
+
+  it("names each part of a call's recording for the format it was stored as", () => {
+    expect(callPartFileName("c1", { position: 1, format: "ogg_opus" })).toBe("call-c1-part-1.ogg");
+    expect(callPartFileName("c1", { position: 2, format: "wav" })).toBe("call-c1-part-2.wav");
   });
 
   it("says the format and channels in words", () => {

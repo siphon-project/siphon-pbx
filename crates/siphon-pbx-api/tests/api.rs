@@ -11708,6 +11708,7 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
                 position: 1,
                 started_at: at,
                 key: "carve-out-call-recording",
+                format: siphon_pbx_core::call_recordings::Format::Wav,
                 audio: &wav(),
             },
         )
@@ -24386,6 +24387,7 @@ async fn a_recorded_call(
             position: 1,
             started_at: at,
             key: &format!("key-{sip_call_id}"),
+            format: siphon_pbx_core::call_recordings::Format::Wav,
             audio: &wav(),
         },
     )
@@ -24558,6 +24560,18 @@ async fn recordings_are_listed_across_calls_paged_filtered_and_served_with_their
         .audio_bytes(&format!("/api/v1/calls/{}/recording/1", calls[4]), None)
         .await;
     assert_eq!(ogg_per_call, "audio/ogg; codecs=opus");
+    // The call's own list of parts says how each is encoded, so the console names a download for what it
+    // is. Read after the row was changed above, so the answer follows the stored format; the call's other
+    // routes were `wav` a moment ago, which is the control.
+    let parts = office
+        .get(&format!("/api/v1/calls/{}/recording", calls[4]))
+        .await;
+    assert_eq!(parts.status, StatusCode::OK, "{}", parts.body);
+    assert_eq!(parts.body[0]["format"], "ogg_opus");
+    assert_eq!(
+        parts.body[0]["channels"], 1,
+        "the channel count is the WAV's own"
+    );
     assert_eq!(
         office.get(&format!("/api/v1/recordings/{id}")).await.body["format"],
         "ogg_opus"

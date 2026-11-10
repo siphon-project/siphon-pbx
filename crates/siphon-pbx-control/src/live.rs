@@ -14,13 +14,35 @@ use tokio::sync::mpsc;
 use crate::actor::CallInput;
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture,
-    RingTarget, TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture, WhenAnswered,
+    RecordingKind, RingTarget, TeamsCaller, TeamsHop, TeamsLeg, VerbError, VerbFuture,
+    WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
 use siphon_pbx_core::trunks;
 use siphon_pbx_flow::executor::TransferVerdict;
 use tracing::warn;
+
+/// The arguments of a `record_start`, for what `kind` says is being recorded.
+///
+/// A message is what the caller says, mono, in a WAV. A call is both directions in one stereo Ogg Opus
+/// file: siphon-rtp writes the caller decoded on the left and what the other side is sent on the right,
+/// and it does so across a voice bot's takeover too, as one file with one `recording_finished`. The
+/// extension of `path` is chosen by the caller to match: the engine writes to exactly the path it is
+/// given.
+fn record_start_arguments(path: &str, max_secs: u32, kind: RecordingKind) -> serde_json::Value {
+    let max_duration_ms = u64::from(max_secs) * 1000;
+    match kind {
+        RecordingKind::Message => serde_json::json!({
+            "direction": "ingress", "channels": "mono", "path": path,
+            "max_duration_ms": max_duration_ms,
+        }),
+        RecordingKind::Call => serde_json::json!({
+            "format": "ogg_opus", "direction": "both", "channels": "stereo", "path": path,
+            "max_duration_ms": max_duration_ms,
+        }),
+    }
+}
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -96,16 +118,18 @@ impl CallControl for LiveCall {
         }
     }
 
-    fn record_start(&self, path: String, max_secs: u32) -> RecordingFuture<'_> {
+    fn record_start(
+        &self,
+        path: String,
+        max_secs: u32,
+        kind: RecordingKind,
+    ) -> RecordingFuture<'_> {
         Box::pin(async move {
             let reply = self
                 .call
                 .command(
                     "record_start",
-                    serde_json::json!({
-                        "direction": "ingress", "channels": "mono", "path": path,
-                        "max_duration_ms": u64::from(max_secs) * 1000,
-                    }),
+                    record_start_arguments(&path, max_secs, kind),
                 )
                 .await
                 .map_err(verb_error)?;
@@ -1696,6 +1720,39 @@ mod tests {
 
     fn aor(text: &str) -> RingTarget {
         RingTarget::Aor(text.to_owned())
+    }
+
+    #[test]
+    fn a_recorded_call_asks_for_both_directions_as_stereo_ogg_opus() {
+        let arguments = record_start_arguments("/recordings/abc.opus", 3_600, RecordingKind::Call);
+        assert_eq!(
+            arguments,
+            serde_json::json!({
+                "format": "ogg_opus", "direction": "both", "channels": "stereo",
+                "path": "/recordings/abc.opus", "max_duration_ms": 3_600_000u64,
+            })
+        );
+    }
+
+    /// THE POSITIVE CONTROL: a voicemail message is asked for exactly as it was, so the stereo request
+    /// above is what the kind decided and not something every recording now gets.
+    #[test]
+    fn a_voicemail_message_is_still_asked_for_as_mono_wav_from_the_caller_alone() {
+        let arguments = record_start_arguments("/recordings/abc.wav", 120, RecordingKind::Message);
+        assert_eq!(
+            arguments,
+            serde_json::json!({
+                "direction": "ingress", "channels": "mono",
+                "path": "/recordings/abc.wav", "max_duration_ms": 120_000u64,
+            })
+        );
+        assert!(arguments.get("format").is_none());
+    }
+
+    #[test]
+    fn the_file_extension_follows_the_format_the_engine_is_asked_for() {
+        assert_eq!(RecordingKind::Call.extension(), "opus");
+        assert_eq!(RecordingKind::Message.extension(), "wav");
     }
 
     /// A leg to the node that owns its trunk names its own profile, plain RTP toward that node's engine,

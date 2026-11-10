@@ -11,11 +11,12 @@
 //! the audio of one call arrives as a sequence of parts, numbered from one in the order the engine wrote
 //! them. See [`crate::migrate`]'s migration 44 for why they are not stitched together.
 //!
-//! **Audio is measured, never claimed.** Every part's duration comes from [`crate::wav::normalise`]
-//! counting the samples that are there. A WAV header with nothing behind it is what a media gate refusing
-//! every packet produces, and it reads as a complete file; storing one as a recording of some length is
-//! how a call comes to look recorded when nothing was captured. A part with no audio in it is refused
-//! here and is not stored.
+//! **Audio is measured, never claimed.** Every part's duration comes from the file itself: the samples
+//! [`crate::wav::normalise`] counts in a WAV, or the last granule position less the pre-skip that
+//! [`crate::ogg_opus::inspect`] reads from an Ogg Opus file. A header with nothing behind it is what a
+//! media gate refusing every packet produces, and it reads as a complete file; storing one as a recording
+//! of some length is how a call comes to look recorded when nothing was captured. A part with no audio in
+//! it is refused here and is not stored.
 //!
 //! **A recording is also a thing of its own,** with an id, beside the call it belongs to: [`list`] reads an
 //! organisation's recordings across calls, newest first, a page at a time, and [`get()`] and [`file()`] read one
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::access::{Viewer, call_content_visible};
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::{TenantId, is_uuid, time, wav};
+use crate::{TenantId, is_uuid, ogg_opus, time, wav};
 
 /// How long a recording is kept unless the deployment configures otherwise.
 ///
@@ -42,10 +43,10 @@ pub const DEFAULT_RETENTION_DAYS: u16 = 30;
 
 /// The longest retention a deployment may configure.
 ///
-/// The same ceiling captured traffic has, and for a related reason: audio in Postgres is roughly 960 KB a
-/// minute of call, so a busy line held for years belongs in an archive with a lifecycle policy rather than
-/// in the database the PBX answers calls out of. A year is already several tens of gigabytes for an
-/// organisation that records everything.
+/// The same ceiling captured traffic has, and for a related reason: audio in Postgres is roughly 240 KB a
+/// minute of call (960 KB for an older WAV), so a busy line held for years belongs in an archive with a
+/// lifecycle policy rather than in the database the PBX answers calls out of. A year is already several
+/// tens of gigabytes for an organisation that records everything.
 pub const MAX_RETENTION_DAYS: u16 = 366;
 
 /// One part of a recorded call, as it is read back. The audio itself is fetched separately.
@@ -58,6 +59,10 @@ pub struct Part {
     pub duration_ms: i64,
     /// How much storage this part takes, so an operator can see what recording costs them.
     pub bytes: i64,
+    /// How its audio is encoded, so a player and a download know what they are given.
+    pub format: Format,
+    /// How many channels it holds: two for a call the media engine recorded in both directions.
+    pub channels: i16,
 }
 
 /// One part on its way in: the audio the engine wrote, and when it started.
@@ -67,6 +72,8 @@ pub struct NewPart<'a> {
     pub started_at: jiff::Timestamp,
     /// The engine's own file name for this part, which is also what makes storing it idempotent.
     pub key: &'a str,
+    /// What the bytes are: they are measured as that format, and a file that is not one is refused.
+    pub format: Format,
     pub audio: &'a [u8],
 }
 
@@ -105,13 +112,22 @@ impl Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
-    /// 16-bit PCM in a WAV file, which is every recording the Record step has made so far.
+    /// 16-bit PCM in a WAV file, which is what a Record step made before the media engine could record a
+    /// call a bot had taken over. Those recordings are kept and served as they are.
     Wav,
-    /// Opus in an Ogg file.
+    /// Opus in an Ogg file: what a Record step makes now, caller on the left and the other side on the right.
     OggOpus,
 }
 
 impl Format {
+    /// The name the database stores it under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::OggOpus => "ogg_opus",
+        }
+    }
+
     fn parse(text: &str) -> Result<Self> {
         match text {
             "wav" => Ok(Self::Wav),
@@ -271,7 +287,8 @@ pub struct Audio {
 }
 
 const COLUMNS: &str = "call_recordings.call_id::text, call_recordings.position,
-    call_recordings.started_at, call_recordings.duration_ms, length(call_recordings.audio)::bigint";
+    call_recordings.started_at, call_recordings.duration_ms, length(call_recordings.audio)::bigint,
+    call_recordings.format, call_recordings.channels";
 
 fn from_row(row: &tokio_postgres::Row) -> Result<Part> {
     Ok(Part {
@@ -280,7 +297,40 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Part> {
         started_at: time::timestamp(row.get::<_, SystemTime>(2))?,
         duration_ms: row.get(3),
         bytes: row.get(4),
+        format: Format::parse(row.get(5))?,
+        channels: row.get(6),
     })
+}
+
+/// What a part's bytes measure as, and the bytes to keep.
+struct Measured {
+    audio: Vec<u8>,
+    duration_ms: u64,
+    channels: u16,
+}
+
+/// Measure the audio of a part as the format it claims to be, refusing a file that is not one.
+fn measure(part: &NewPart<'_>) -> Result<Measured> {
+    match part.format {
+        Format::Wav => {
+            let (audio, info) =
+                wav::normalise(part.audio).map_err(|error| Error::Invalid(error.to_string()))?;
+            Ok(Measured {
+                audio,
+                duration_ms: info.duration_ms,
+                channels: info.channels,
+            })
+        }
+        Format::OggOpus => {
+            let info =
+                ogg_opus::inspect(part.audio).map_err(|error| Error::Invalid(error.to_string()))?;
+            Ok(Measured {
+                audio: part.audio.to_vec(),
+                duration_ms: info.duration_ms,
+                channels: u16::from(info.channels),
+            })
+        }
+    }
 }
 
 /// Store one part of the organisation's call `call_id`.
@@ -298,18 +348,18 @@ pub async fn store(
     call_id: &str,
     part: &NewPart<'_>,
 ) -> Result<u64> {
-    let (audio, info) =
-        wav::normalise(part.audio).map_err(|error| Error::Invalid(error.to_string()))?;
-    if info.duration_ms == 0 {
+    let measured = measure(part)?;
+    if measured.duration_ms == 0 {
         return Err(Error::Invalid(
             "the media engine recorded no audio at all".to_owned(),
         ));
     }
-    let duration = i64::try_from(info.duration_ms)
+    let duration = i64::try_from(measured.duration_ms)
         .map_err(|_| Error::Invalid("recording too long".to_owned()))?;
-    // Counted from the file, like the duration: the WAV says how many channels it holds.
-    let channels =
-        i16::try_from(info.channels).map_err(|_| Error::Invalid("too many channels".to_owned()))?;
+    // Counted from the file, like the duration: the file says how many channels it holds.
+    let channels = i16::try_from(measured.channels)
+        .map_err(|_| Error::Invalid("too many channels".to_owned()))?;
+    let audio = measured.audio;
     let connection = database.get().await?;
     // The call is named by its row id and the organisation by its own, and both are checked by the
     // statement rather than before it: a part may only be attached to a call this organisation owns.
@@ -318,7 +368,7 @@ pub async fn store(
             "INSERT INTO call_recordings
                  (call_id, position, tenant_id, recording_key, started_at, duration_ms, audio,
                   source, format, channels)
-             SELECT calls.id, $3, calls.tenant_id, $4, $5, $6, $7, 'own', 'wav', $8 FROM calls
+             SELECT calls.id, $3, calls.tenant_id, $4, $5, $6, $7, 'own', $8, $9 FROM calls
              WHERE calls.id = $2::text::uuid AND calls.tenant_id = $1::text::uuid
              ON CONFLICT (recording_key) DO NOTHING",
             &[
@@ -329,6 +379,7 @@ pub async fn store(
                 &time::system_time(part.started_at),
                 &duration,
                 &audio,
+                &part.format.as_str(),
                 &channels,
             ],
         )
@@ -344,7 +395,7 @@ pub async fn store(
             "a call recording part was already stored, or its call is not this organisation's"
         );
     }
-    Ok(info.duration_ms)
+    Ok(measured.duration_ms)
 }
 
 /// Which parts the call `call_id` was recorded in, when `viewer` may read what was said on it.

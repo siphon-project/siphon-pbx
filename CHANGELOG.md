@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A Record step may come before a voice bot, and records the whole conversation.** `Inbound, Record, Voice
+  bot, Hang up` now publishes (the validator no longer refuses a bot under a recording; a bot under a
+  transcript is still refused, because a tee still refuses a takeover). siphon-rtp 0.15.4 records a call a bot
+  has taken over, carrying one recording across the takeover, a re-point and the hand-back, so the bot's
+  conversation is one part. A bot that puts the caller through to a phone adds a second part, as a bridge
+  always has. The stack now pins siphon-rtp 0.15.5.
+
 - **The Trunks page shows each trunk's health.** The Status column used to show only outbound registration, so
   a trunk that does not register showed a dash. It now adds siphon-sip's own OPTIONS probe result for every
   trunk that places calls: "up", "down, n/3 missed", "host does not resolve" (siphon-sip has no address for it),
@@ -703,6 +710,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   somebody who is already on the line — and `b2bua.accept_replaces` stays off, because turning it on
   without the takeover built would stop the refusal and let the transferee's INVITE arrive as an
   ordinary unrelated call.
+
+### Changed
+
+- **A recorded call is now stereo Ogg Opus, caller on the left and the other side (the bot, or the party the
+  call was joined to) on the right**, about 240 KB a minute where the mono WAV of the caller alone was
+  960 KB. The store measures a part from the file (last granule position less the pre-skip) and counts its
+  channels from `OpusHead`; a stream the engine has not closed (no end-of-stream page) is not imported.
+  Recordings already stored stay WAV and play as before. `GET /calls/{id}/recording` now says each part's
+  `format` and `channels`, and the console names a download for the format it is. Voicemail messages are
+  unchanged: mono WAV. The telephony e2e needs `ffmpeg` to decode a recorded part.
 
 ### Fixed
 

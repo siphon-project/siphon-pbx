@@ -263,7 +263,7 @@ services:
 
   siphon-rtp:
     logging: *logging
-    image: ghcr.io/siphon-project/siphon-rtp:0.15.3@sha256:1de1f6e71ab89f1e8e0051e8e74fe08910d2f4a113cc238e4c27d85bb9bd43a2
+    image: ghcr.io/siphon-project/siphon-rtp:0.15.5@sha256:137c4d22b49bd8ff95bfefd6e46db147960712a8d010464f3db35d850ab7ae73
     network_mode: "service:telephony-net"
     # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
     # siphon-pbx's. It binds media on every interface and advertises SIPHON_PBX_SIP_ADDRESS in SDP, so

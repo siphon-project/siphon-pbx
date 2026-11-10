@@ -1,9 +1,11 @@
-//! Import finalised engine WAVs from the private shared recording volume.
+//! Import what the media engine finalised on the private shared recording volume: a voicemail message as a
+//! WAV, a recorded call as an Ogg Opus file.
 
 use siphon_pbx_core::message_waiting::Notifier;
 use siphon_pbx_core::voicemail_email::Wake;
-use siphon_pbx_core::{Error, TenantId, db::Database, voicemail, wav};
+use siphon_pbx_core::{Error, TenantId, db::Database, ogg_opus, voicemail, wav};
 use siphon_pbx_flow::ids::MailboxId;
+use siphon_pbx_flow::validate::MAX_RECORDING_SECS;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::io::AsyncReadExt;
 
@@ -37,13 +39,18 @@ pub type SaveFuture<'a> = Pin<Box<dyn Future<Output = Result<Saved, Error>> + Se
 pub type CompletedFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, Error>> + Send + 'a>>;
 pub trait Recordings: Send + Sync {
+    /// Where the engine writes a voicemail message, given its key: a WAV.
     fn path(&self, key: &str) -> String;
+    /// Where the engine writes one part of a recorded call, given its key: an Ogg Opus file. The engine
+    /// writes to exactly the path it is given, so the extension is ours to get right.
+    fn call_path(&self, key: &str) -> String;
     fn save<'a>(&'a self, message: &'a Message) -> SaveFuture<'a>;
-    /// Read a finalised engine recording at `path`, waiting for the engine to patch its RIFF sizes.
+    /// Read a finalised engine recording of a call at `path` (from [`Self::call_path`]), waiting for the
+    /// engine to close the Ogg stream: the last page carries the end-of-stream flag.
     ///
-    /// `Ok(None)` is a complete file with no audio behind its header — a caller who said nothing, or a
-    /// media gate that refused every packet. It is an answer and not a failure, for the reason
-    /// [`Saved::NoAudio`] gives, and the caller decides what it means.
+    /// `Ok(None)` is a complete file with no audio in it: a call that carried none, or a media gate that
+    /// refused every packet. It is an answer and not a failure, for the reason [`Saved::NoAudio`] gives,
+    /// and the caller decides what it means. An empty or headerless file is not that: it is `Err`.
     ///
     /// Exposed on the trait rather than kept private so that a call's recording ([`crate::media_intent`])
     /// reads an engine file through the same wait a voicemail message does. A second copy of that wait
@@ -51,7 +58,7 @@ pub trait Recordings: Send + Sync {
     ///
     /// Unlike [`Self::save`] it neither stores nor removes anything: where a call's audio belongs is the
     /// caller's business, and the file is removed only once it is safely somewhere else.
-    fn completed<'a>(&'a self, path: &'a str) -> CompletedFuture<'a>;
+    fn completed_call<'a>(&'a self, path: &'a str) -> CompletedFuture<'a>;
 }
 
 pub struct DatabaseRecordings {
@@ -90,6 +97,14 @@ fn io_error(error: impl std::fmt::Display) -> Error {
 
 // One hour of mono PCM at 48 kHz fits; refuse an unexpectedly large engine file before allocating it.
 const MAX_BYTES: u64 = 3600 * 48000 * 2 + 4096;
+
+/// The most a part of a recorded call may hold, and still be read into memory.
+///
+/// The longest part a Record step may ask for ([`MAX_RECORDING_SECS`]), at 64 kbit/s: twice what the
+/// engine writes for stereo Ogg Opus when no bitrate is named (16 kbit/s a channel), so a variable-rate
+/// stream that runs hot still fits. About 115 MB. The 346 MB `MAX_BYTES` above is sized for an hour of
+/// 48 kHz mono PCM, which a call recording no longer is.
+const MAX_CALL_BYTES: u64 = MAX_RECORDING_SECS as u64 * 64_000 / 8 + 4096;
 
 /// What the engine's file turned out to hold.
 enum Finished {
@@ -136,14 +151,60 @@ async fn completed_audio(path: &std::path::Path) -> Result<Finished, Error> {
     }
 }
 
+/// Read the engine's recording of a call once it has closed the Ogg stream.
+///
+/// The same wait as [`completed_audio`], for the same reason: the engine may still be writing when the
+/// caller's BYE arrives. A file whose last page lacks the end-of-stream flag is not finished, so it is read
+/// again; one that is still not finished after the window is an error, never a shorter recording. A closed
+/// stream with no audio in it is [`Finished::Empty`].
+async fn completed_call_audio(path: &std::path::Path) -> Result<Finished, Error> {
+    let mut last_error = None;
+    for _ in 0..30 {
+        if let Ok(file) = tokio::fs::File::open(path).await {
+            let mut audio = Vec::new();
+            file.take(MAX_CALL_BYTES + 1)
+                .read_to_end(&mut audio)
+                .await
+                .map_err(call_io_error)?;
+            if audio.len() as u64 > MAX_CALL_BYTES {
+                return Err(call_io_error("recording exceeds the size limit"));
+            }
+            match ogg_opus::inspect(&audio) {
+                Ok(info) if info.duration_ms == 0 => return Ok(Finished::Empty),
+                Ok(_) => return Ok(Finished::Audio(audio)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    match last_error {
+        Some(error) => Err(call_io_error(error)),
+        None => Err(call_io_error("the engine did not finalise the recording")),
+    }
+}
+
+fn call_io_error(error: impl std::fmt::Display) -> Error {
+    Error::Corrupt {
+        what: "call recording",
+        reason: error.to_string(),
+    }
+}
+
 impl Recordings for DatabaseRecordings {
-    fn completed<'a>(&'a self, path: &'a str) -> CompletedFuture<'a> {
+    fn completed_call<'a>(&'a self, path: &'a str) -> CompletedFuture<'a> {
         Box::pin(async move {
-            match completed_audio(std::path::Path::new(path)).await? {
+            match completed_call_audio(std::path::Path::new(path)).await? {
                 Finished::Audio(bytes) => Ok(Some(bytes)),
                 Finished::Empty => Ok(None),
             }
         })
+    }
+
+    fn call_path(&self, key: &str) -> String {
+        self.directory
+            .join(format!("{key}.opus"))
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn path(&self, key: &str) -> String {
@@ -285,5 +346,133 @@ mod tests {
         tokio::fs::write(&path, &sliver).await.expect("sliver wav");
         assert!(matches!(completed_audio(&path).await, Ok(Finished::Empty)));
         tokio::fs::remove_file(path).await.expect("cleanup");
+    }
+
+    /// What `ffmpeg` (libopus) wrote: a stereo Ogg Opus file of 1.5 s, closed with the end-of-stream flag.
+    const STEREO_OGG_OPUS: &[u8] =
+        include_bytes!("../../siphon-pbx-core/tests/fixtures/ogg_opus/stereo_48k.opus");
+
+    fn scratch_path(extension: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pbx-recording-{}.{extension}",
+            siphon_pbx_core::password::random_hex(8).expect("key")
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_call_recording_is_not_imported_until_the_engine_has_closed_the_ogg_stream() {
+        let path = scratch_path("opus");
+        // The engine is still writing: every page so far, but not the last one, so no end-of-stream flag.
+        let unfinished = &STEREO_OGG_OPUS[..STEREO_OGG_OPUS.len() - 100];
+        tokio::fs::write(&path, unfinished)
+            .await
+            .expect("unfinished recording");
+        let reading = completed_call_audio(&path);
+        let finalise = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::fs::write(&path, STEREO_OGG_OPUS)
+                .await
+                .expect("finalise");
+        };
+        let (result, ()) = tokio::join!(reading, finalise);
+        let Ok(Finished::Audio(audio)) = result else {
+            panic!("expected the finalised audio");
+        };
+        assert_eq!(audio, STEREO_OGG_OPUS);
+        tokio::fs::remove_file(path).await.expect("cleanup");
+    }
+
+    /// The control for the wait above: a file that never gets its last page is an error after the window,
+    /// not a shorter recording stored as if it were whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_recording_the_engine_never_closes_is_an_error_and_not_a_shorter_recording() {
+        let path = scratch_path("opus");
+        let unfinished = &STEREO_OGG_OPUS[..STEREO_OGG_OPUS.len() - 100];
+        tokio::fs::write(&path, unfinished)
+            .await
+            .expect("unfinished recording");
+        assert!(completed_call_audio(&path).await.is_err());
+        tokio::fs::remove_file(path).await.expect("cleanup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_or_headerless_call_recording_is_refused() {
+        let path = scratch_path("opus");
+        tokio::fs::write(&path, b"").await.expect("empty file");
+        assert!(completed_call_audio(&path).await.is_err(), "an empty file");
+        tokio::fs::write(&path, b"RIFF....WAVEfmt ")
+            .await
+            .expect("a wav");
+        assert!(
+            completed_call_audio(&path).await.is_err(),
+            "a WAV is not what a call recording is any more"
+        );
+        // And the control: the same path, holding a finished stream, is accepted.
+        tokio::fs::write(&path, STEREO_OGG_OPUS)
+            .await
+            .expect("a finished stream");
+        assert!(matches!(
+            completed_call_audio(&path).await,
+            Ok(Finished::Audio(_))
+        ));
+        tokio::fs::remove_file(path).await.expect("cleanup");
+    }
+
+    /// A closed stream with no audio in it (the two header pages and an empty end-of-stream page) is the
+    /// empty answer, as a WAV with no samples is.
+    #[tokio::test]
+    async fn a_closed_ogg_stream_with_no_audio_reads_as_empty() {
+        let path = scratch_path("opus");
+        // The pages of `stereo_48k.opus` up to the end of its second one, then an empty EOS page. Built
+        // by cutting the independent file where its audio starts, so the head and tags are real.
+        let mut stream = STEREO_OGG_OPUS.to_vec();
+        let first = page_length(&stream);
+        let second = page_length(&stream[first..]);
+        stream.truncate(first + second);
+        stream.extend_from_slice(&end_of_stream_page(stream_serial(&stream), 2));
+        tokio::fs::write(&path, &stream)
+            .await
+            .expect("empty stream");
+        assert!(matches!(
+            completed_call_audio(&path).await,
+            Ok(Finished::Empty)
+        ));
+        tokio::fs::remove_file(path).await.expect("cleanup");
+    }
+
+    fn page_length(bytes: &[u8]) -> usize {
+        let segments = usize::from(bytes[26]);
+        27 + segments
+            + bytes[27..27 + segments]
+                .iter()
+                .map(|s| usize::from(*s))
+                .sum::<usize>()
+    }
+
+    fn stream_serial(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes(bytes[14..18].try_into().expect("serial"))
+    }
+
+    /// An empty end-of-stream page with granule position 0 and a correct CRC (RFC 3533 section 6).
+    fn end_of_stream_page(serial: u32, sequence: u32) -> Vec<u8> {
+        let mut page = b"OggS".to_vec();
+        page.extend_from_slice(&[0, 4]);
+        page.extend_from_slice(&0i64.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&sequence.to_le_bytes());
+        page.extend_from_slice(&[0, 0, 0, 0, 0]);
+        let mut checksum = 0u32;
+        for byte in &page {
+            checksum ^= u32::from(*byte) << 24;
+            for _ in 0..8 {
+                checksum = if checksum & 0x8000_0000 != 0 {
+                    (checksum << 1) ^ 0x04c1_1db7
+                } else {
+                    checksum << 1
+                };
+            }
+        }
+        page[22..26].copy_from_slice(&checksum.to_le_bytes());
+        page
     }
 }

@@ -690,11 +690,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::NoInstructions
         | IssueCode::NoOptions
         | IssueCode::NoVoiceBot
-        // Both of these are "a bot cannot have the audio while something else has it", which is fixed
-        // by moving the voice block or the step that attached — the shape of the graph, not a name in
-        // the directory.
+        // "A bot cannot have the audio while a transcript's tee has it", which is fixed by moving the
+        // voice block or the step that attached — the shape of the graph, not a name in the directory.
         | IssueCode::BotUnderATranscript
-        | IssueCode::BotUnderARecording
         // The caller's place in a queue's line not being read out is a fact about this release's prompt
         // library, not about the organisation's data: it is the queue's own setting either way.
         | IssueCode::QueuePositionIsNotSpoken

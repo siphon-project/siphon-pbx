@@ -74,7 +74,7 @@ use std::pin::Pin;
 
 use siphon_pbx_core::Error;
 
-use crate::control::{CallControl, VerbError};
+use crate::control::{CallControl, RecordingKind, VerbError};
 use crate::recordings::Recordings;
 
 /// One part of a call's recording that the media engine has been asked for.
@@ -325,8 +325,11 @@ async fn reattach_recording(
             };
         }
     };
-    let path = workspace.recordings.path(&key);
-    match control.record_start(path, recording.max_secs).await {
+    let path = workspace.recordings.call_path(&key);
+    match control
+        .record_start(path, recording.max_secs, RecordingKind::Call)
+        .await
+    {
         Ok(id) => {
             recording.open = Some(OpenPart {
                 id,

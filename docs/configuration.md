@@ -125,7 +125,7 @@ Where the media engine writes voicemail and call recordings before siphon-pbx mo
   change: siphon-pbx restarts; the engine must write to the same directory.
 
 ### `SIPHON_PBX_RECORDING_RETENTION_DAYS`
-How long a recorded call's audio is kept, in days, 1 to 366. Recordings are about 960 KB a minute.
+How long a recorded call's audio is kept, in days, 1 to 366. A call is recorded as stereo Ogg Opus, about 240 KB a minute; recordings made before that are WAV, about 960 KB a minute.
 - Default: `30`. Layers: none, so a compose deployment gets 30 unless an override passes it. Read by:
   siphon-pbx. On change: siphon-pbx restarts.
 

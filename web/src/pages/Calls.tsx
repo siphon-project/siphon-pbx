@@ -33,6 +33,7 @@ import { toast, toastError } from "../components/Toasts";
 import { type Directory, extensionName, useDirectory } from "../directory";
 import type { Flow } from "../flow/model";
 import { ago, duration, offset } from "../format";
+import { callPartFileName } from "../recordings";
 import { navigate, useLocation } from "../router";
 import { useViewing, whyUnavailable } from "../view";
 
@@ -474,7 +475,7 @@ function Recording({ call }: { call: CallRecord }) {
                 key={part.position}
                 className="link"
                 href={api.recordings.audioUrl(call.id, part.position)}
-                download={`call-${call.id}-part-${part.position}.wav`}
+                download={callPartFileName(call.id, part)}
               >
                 Download{parts.length > 1 ? ` part ${part.position}` : ""}
               </a>

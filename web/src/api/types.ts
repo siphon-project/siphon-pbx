@@ -1569,6 +1569,10 @@ export interface CallRecordingPart {
   duration_ms: number;
   /** How much storage this part takes, so an operator can see what recording costs them. */
   bytes: number;
+  /** How its audio is encoded: what a call is recorded as now is Ogg Opus, older parts are WAV. */
+  format: RecordingFormat;
+  /** How many channels it holds: two for a call recorded in both directions. */
+  channels: number;
 }
 
 /** How a recording's audio reached the PBX: a flow's Record step, or another PBX sending it (SIPREC). */

@@ -98,7 +98,9 @@ describe("how a recorded call's parts read", () => {
     position,
     started_at: "2026-10-04T10:00:00Z",
     duration_ms,
-    bytes: duration_ms * 16,
+    bytes: duration_ms * 4,
+    format: "ogg_opus" as const,
+    channels: 2,
   });
 
   it("is just the length when there is one part", () => {

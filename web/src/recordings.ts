@@ -1,7 +1,7 @@
 // The Recordings page's decisions, kept out of the component so they can be tested: what a filter asks the
 // API for, and how a recording is named and described.
 
-import type { CallDirection, Recording, RecordingFormat, RecordingSource } from "./api/types";
+import type { CallDirection, CallRecordingPart, Recording, RecordingFormat, RecordingSource } from "./api/types";
 
 /** What the page filters on. Dates are the `YYYY-MM-DD` a date input gives, in the browser's own zone. */
 export interface RecordingFilter {
@@ -42,9 +42,20 @@ export function recordingsQuery(filter: RecordingFilter, cursor: string | null =
   return `?${parameters.toString()}`;
 }
 
+/** The extension a recording is saved with: Ogg Opus is `.ogg` (the `.opus` the engine writes is for the
+ * volume it lands on, and a browser or a player is happier with the container's own name). */
+export function recordingExtension(format: RecordingFormat): string {
+  return format === "ogg_opus" ? "ogg" : "wav";
+}
+
 /** The file name a download is saved under, with the extension its format has. */
 export function recordingFileName(recording: Pick<Recording, "id" | "format">): string {
-  return `recording-${recording.id}.${recording.format === "ogg_opus" ? "ogg" : "wav"}`;
+  return `recording-${recording.id}.${recordingExtension(recording.format)}`;
+}
+
+/** The file name one part of a call's recording is saved under, for the format that part was stored as. */
+export function callPartFileName(callId: string, part: Pick<CallRecordingPart, "position" | "format">): string {
+  return `call-${callId}-part-${part.position}.${recordingExtension(part.format)}`;
 }
 
 export function directionLabel(direction: CallDirection): string {

@@ -30,8 +30,8 @@ use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
 use crate::control::{
-    BotLeg, CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RingTarget, TeamsLeg,
-    VerbError, WhenAnswered,
+    BotLeg, CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RecordingKind, RingTarget,
+    TeamsLeg, VerbError, WhenAnswered,
 };
 use crate::diversion;
 use crate::history::CallHistory;
@@ -3374,7 +3374,11 @@ impl Calling<'_> {
                 };
                 match self
                     .control
-                    .record_start(services.recordings.path(&key), max_secs)
+                    .record_start(
+                        services.recordings.path(&key),
+                        max_secs,
+                        RecordingKind::Message,
+                    )
                     .await
                 {
                     Ok(id) => {
@@ -6081,8 +6085,8 @@ async fn import_the_recording(
     let mut stored = 0usize;
     let mut total_ms = 0u64;
     for part in &recorded.written {
-        let path = services.recordings.path(&part.key);
-        let audio = match services.recordings.completed(&path).await {
+        let path = services.recordings.call_path(&part.key);
+        let audio = match services.recordings.completed_call(&path).await {
             Ok(Some(audio)) => audio,
             // A finalised file with nothing behind its header. The engine was asked and wrote nothing,
             // which on a bridged call is what a refused media gate looks like; it is not storable as a
@@ -6110,6 +6114,7 @@ async fn import_the_recording(
             position: part.position,
             started_at: part.started_at,
             key: &part.key,
+            format: siphon_pbx_core::call_recordings::Format::OggOpus,
             audio: &audio,
         };
         match services
@@ -6619,6 +6624,11 @@ fn command_arguments(command: &Command) -> String {
 mod tests {
     use super::*;
     use crate::control::OutboundLeg;
+
+    /// A stereo Ogg Opus file written by `ffmpeg` (libopus), 1.5 s long: what a recorded call's part is on
+    /// the volume once the engine has closed it.
+    const STEREO_OGG_OPUS: &[u8] =
+        include_bytes!("../../siphon-pbx-core/tests/fixtures/ogg_opus/stereo_48k.opus");
     use siphon_pbx_core::voice_bot_audio::AudioSettings;
     use siphon_pbx_core::voice_bot_media::BotMedia;
 
@@ -7138,6 +7148,8 @@ mod tests {
         /// sharing an id would make a test pass that the real engine cannot: the id is what stops one
         /// part and what a completion event names.
         record_starts: Mutex<u32>,
+        /// Every `record_start` asked of this call: the path it named and what it was for.
+        record_requests: Mutex<Vec<(String, RecordingKind)>>,
         after_record: Option<Vec<CallInput>>,
         log: Mutex<Vec<Verb>>,
         events: mpsc::Sender<CallInput>,
@@ -7216,6 +7228,7 @@ mod tests {
                 record_start: plan.record_start.clone().map_or(Ok(()), Err),
                 record_start_again: plan.record_start_again.clone(),
                 record_starts: Mutex::new(0),
+                record_requests: Mutex::new(Vec::new()),
                 after_record: plan.after_record.clone(),
                 log: Mutex::new(Vec::new()),
                 events,
@@ -7420,10 +7433,15 @@ mod tests {
 
         fn record_start(
             &self,
-            _path: String,
+            path: String,
             _max_secs: u32,
+            kind: RecordingKind,
         ) -> crate::control::RecordingFuture<'_> {
             self.record(Verb::Record);
+            self.record_requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((path, kind));
             let started = {
                 let mut count = self
                     .record_starts
@@ -7891,10 +7909,13 @@ mod tests {
         fn path(&self, key: &str) -> String {
             format!("/recordings/{key}.wav")
         }
-        /// Real WAV bytes, so a test that asserts on a stored part's length is asserting on audio that
-        /// was measured rather than on a number the fake made up. `no_audio` answers the empty case,
-        /// which is what a refused media gate produces.
-        fn completed<'a>(&'a self, _path: &'a str) -> recordings::CompletedFuture<'a> {
+        fn call_path(&self, key: &str) -> String {
+            format!("/recordings/{key}.opus")
+        }
+        /// Real Ogg Opus bytes (a file `ffmpeg` wrote), so a test that asserts on a stored part's length is
+        /// asserting on audio that was measured rather than on a number the fake made up. `no_audio`
+        /// answers the empty case, which is what a refused media gate produces.
+        fn completed_call<'a>(&'a self, _path: &'a str) -> recordings::CompletedFuture<'a> {
             Box::pin(async move {
                 if self.fail {
                     Err(siphon_pbx_core::Error::Invalid(
@@ -7903,7 +7924,7 @@ mod tests {
                 } else if self.no_audio {
                     Ok(None)
                 } else {
-                    Ok(Some(recordings::beep().to_vec()))
+                    Ok(Some(STEREO_OGG_OPUS.to_vec()))
                 }
             })
         }
@@ -8797,8 +8818,8 @@ mod tests {
         ) -> crate::history::StorePartFuture<'a> {
             // Measured from the bytes, exactly as the real store does, so a test cannot pass on a
             // length nothing counted.
-            let measured = siphon_pbx_core::wav::normalise(part.audio)
-                .map(|(_, info)| info.duration_ms)
+            let measured = siphon_pbx_core::ogg_opus::inspect(part.audio)
+                .map(|info| info.duration_ms)
                 .unwrap_or_default();
             self.parts
                 .lock()
@@ -9584,6 +9605,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// THE POSITIVE CONTROL for the Ogg request a Record step makes: a voicemail message goes the other
+    /// way, as a mono WAV, so the call recording's format is what the step decided and not what every
+    /// recording is asked for now.
+    #[tokio::test(start_paused = true)]
+    async fn a_voicemail_message_is_still_asked_for_as_a_wav() {
+        let flow = flow(
+            vec![node(
+                "message",
+                Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                    mailbox: siphon_pbx_flow::model::VoicemailTarget::Mailbox(
+                        siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                    ),
+                }),
+            )],
+            vec![edge("inbound", port::NEXT, "message")],
+        );
+        let finished = call(Lookup::Live(flow), handover(Some(NUMBER))).await;
+        assert_eq!(finished.record_requests.len(), 1);
+        let (path, kind) = &finished.record_requests[0];
+        assert_eq!(*kind, RecordingKind::Message);
+        assert!(path.ends_with(".wav"), "{path}");
     }
 
     /// A branch on its way out, as `DialBranch` names it.
@@ -10994,6 +11038,7 @@ mod tests {
             &self,
             _path: String,
             _max_secs: u32,
+            _kind: RecordingKind,
         ) -> crate::control::RecordingFuture<'_> {
             Box::pin(async { Ok(String::new()) })
         }
@@ -11172,6 +11217,8 @@ mod tests {
 
     struct Finished {
         summary: CallSummary,
+        /// Every `record_start` the call's control was asked for: the path named and what it was for.
+        record_requests: Vec<(String, RecordingKind)>,
         /// Every consult a warm transfer placed, as it was asked for.
         consult_placements: Vec<crate::originate::Placement>,
         /// Every verb the consult's leg was sent, in order.
@@ -11412,6 +11459,11 @@ mod tests {
             bot_addresses: control.bot_addresses(),
             briefs: control.briefs(),
             context_asks: context_asks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            record_requests: control
+                .record_requests
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
@@ -12723,6 +12775,39 @@ mod tests {
         // And the call itself is unaffected: the phone was bridged and the caller was answered.
         assert_eq!(finished.summary.final_code, Some(200));
         assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A Record step asks the engine for the whole call as stereo Ogg Opus, in a file named `.opus`, and the
+    /// part that comes back is stored as Ogg Opus. The extension and the format asked for must agree, because
+    /// the engine writes to exactly the path it is given.
+    #[tokio::test]
+    async fn a_record_step_asks_for_the_call_as_ogg_opus_and_stores_it_as_such() {
+        let finished = run_call(
+            Lookup::Live(record_then_ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: bridged_by_201(false),
+                after_record: Some(Vec::new()),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.record_requests.len(),
+            1,
+            "{:?}",
+            finished.record_requests
+        );
+        let (path, kind) = &finished.record_requests[0];
+        assert_eq!(*kind, RecordingKind::Call);
+        assert!(path.ends_with(".opus"), "{path}");
+        assert!(!path.ends_with(".wav"), "{path}");
+        assert_eq!(finished.recording_parts.len(), 1);
+        assert_eq!(
+            finished.recording_parts[0].2, 1_500,
+            "the stored length is what the file measures as: 72000 samples at 48 kHz"
+        );
     }
 
     /// **THE POSITIVE CONTROL for the test above, and the thing that makes it non-vacuous.** Without

@@ -21,6 +21,27 @@ pub struct BotLeg {
     pub audio: AudioSettings,
 }
 
+/// What a recording is of, which decides how the media engine is asked to write it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingKind {
+    /// A message left in a mailbox: what the caller says, as a mono WAV the mailbox serves as it is.
+    Message,
+    /// A recorded call: both parties, caller on the left and the other side (a bot, or the party the call
+    /// was joined to) on the right, as stereo Ogg Opus.
+    Call,
+}
+
+impl RecordingKind {
+    /// The extension the file the engine writes carries. The engine writes to exactly the path it is
+    /// given, so the name and the format it is asked for must agree.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Message => "wav",
+            Self::Call => "opus",
+        }
+    }
+}
+
 /// Why a verb did not happen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerbError {
@@ -165,7 +186,10 @@ pub trait CallControl: Send + Sync + 'static {
     /// own outstanding; `not_found` for a call that has gone; `forbidden` for a channel belonging to
     /// another application, which cannot happen here because both calls are ours.
     fn bridge(&self, with: String) -> VerbFuture<'_>;
-    fn record_start(&self, path: String, max_secs: u32) -> RecordingFuture<'_>;
+    /// Start recording the call into the file at `path`, stopping after `max_secs`. `kind` says what is
+    /// being recorded, which decides the format, the channels and which direction of the call is written.
+    fn record_start(&self, path: String, max_secs: u32, kind: RecordingKind)
+    -> RecordingFuture<'_>;
     fn record_stop(&self, recording_id: &str) -> VerbFuture<'_>;
     /// Answer the caller with its media anchored at the engine, so prompts play to it and its
     /// keypresses are heard. The first thing a flow that plays or collects does.

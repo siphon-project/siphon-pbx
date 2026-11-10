@@ -482,7 +482,12 @@ impl CallControl for FakeControl {
     fn bridge(&self, _with: String) -> VerbFuture<'_> {
         self.other("bridge")
     }
-    fn record_start(&self, _path: String, _max_secs: u32) -> RecordingFuture<'_> {
+    fn record_start(
+        &self,
+        _path: String,
+        _max_secs: u32,
+        _kind: crate::control::RecordingKind,
+    ) -> RecordingFuture<'_> {
         self.did(Verb::Other("record_start"));
         Box::pin(async { Ok(String::new()) })
     }

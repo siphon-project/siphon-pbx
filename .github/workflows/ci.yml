@@ -194,6 +194,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      # A recorded call is stored as Ogg Opus, and the script decodes it with ffmpeg, which shares no code
+      # with the engine that wrote it or the reader that measured it. Installed only when not already runnable.
+      - name: ffmpeg
+        run: |
+          if ! ffmpeg -version >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | sed -n 1p
       - run: deploy/e2e/telephony.sh
         env:
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}
@@ -256,6 +265,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      # A recorded call is stored as Ogg Opus, and the script decodes it with ffmpeg, which shares no code
+      # with the engine that wrote it or the reader that measured it. Installed only when not already runnable.
+      - name: ffmpeg
+        run: |
+          if ! ffmpeg -version >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | sed -n 1p
       - run: deploy/e2e/telephony.sh
         env:
           HOST_NETWORK: 1
