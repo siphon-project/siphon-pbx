@@ -15,6 +15,7 @@ import type {
 } from "../api/types";
 import {
   type Leg,
+  callFacts,
   callLegs,
   callLength,
   callPath,
@@ -213,6 +214,12 @@ function CallDetail({ call, member }: { call: CallRecord; member: boolean }) {
         <dd className="mono">{duration(callLength(call))}</dd>
         <dt>Final code</dt>
         <dd className="mono">{call.final_code ?? "none sent"}</dd>
+        {callFacts(call).map((fact, index) => (
+          <Fragment key={`${fact.label}-${index}`}>
+            <dt>{fact.label}</dt>
+            <dd>{fact.value}</dd>
+          </Fragment>
+        ))}
       </dl>
       {member ? null : <Path call={call} directory={directory} />}
       <Recording call={call} />

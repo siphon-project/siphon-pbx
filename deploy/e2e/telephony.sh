@@ -795,6 +795,10 @@ call_record() {
   fail "siphon-pbx kept no record of the call $1"
 }
 
+# jq's reading of a timestamp as seconds, fractions dropped: the record's times carry a fractional second only
+# when there is one, so they cannot be compared as text.
+JQ_SECONDS='def seconds: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;'
+
 # assert_recorded_part <ogg file> <stored duration ms> <channels> <every|some>: a recorded call's part, as
 # stored, decoded by ffmpeg, which shares no code with siphon-rtp's Ogg Opus writer or with the reader that
 # measured it for the store. What it has to hold up: the channel count is the one the part claims, the length
@@ -1227,6 +1231,11 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .flow_version == 1
   and .outcome.outcome == "hung_up" and .outcome.node == "bye" and (.trace | length > 0)' \
   <<<"$record" >/dev/null || fail "the 480 call was kept as $record"
+# The facts a call keeps for a recording's receiver. Refused, never answered: no answer time, and the PBX is
+# the one that ended it. The next step's answered call is the positive control for both.
+jq -e '.answered_at == null and .ended_by == "flow" and .direction == "inbound"
+  and .caller_withheld == false and .voice_bots == [] and .trunk_id == null' \
+  <<<"$record" >/dev/null || fail "the refused call did not keep its facts: $record"
 captured api_call /captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 480"))'
 
 step "a flow that rings an offline extension: the dial finds no contact, so it takes the unavailable port to a 480"
@@ -1300,6 +1309,10 @@ jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "bye"
   and (.trace | map(.node) | any(. == "greeting"))' \
   <<<"$record" >/dev/null || fail "the answered call was kept as $record"
+# Answered by the flow's own answer, between the call's start and its end, and ended by the PBX hanging up.
+jq -e "$JQ_SECONDS"' .answered_at != null and .ended_by == "flow" and .direction == "inbound"
+  and (.answered_at | seconds) >= (.started_at | seconds) and (.answered_at | seconds) <= (.ended_at | seconds)' \
+  <<<"$record" >/dev/null || fail "the answered call did not keep when it was answered and who ended it: $record"
 
 step "a caller that offers video: the engine declines the video stream rather than echoing it back"
 call_id="e2e-video-declined-$run@example.invalid"
@@ -1411,6 +1424,12 @@ for ending in limit hash hangup; do
   record="$(call_record "$call_id")"
   jq -e '.outcome.outcome == "voicemail_left" and .outcome.duration_ms > 1000' <<<"$record" >/dev/null ||
     fail "voicemail $ending was kept as $record"
+  if [ "$ending" = hangup ]; then
+    # The caller's own BYE while the PBX held them, with no one bridged to them: the caller ended it. The
+    # refused call earlier in this file is the control, a call the PBX ended itself.
+    jq -e '.ended_by == "caller" and .answered_at != null' <<<"$record" >/dev/null ||
+      fail "the caller who hung up on the voicemail was not recorded as having ended the call: $record"
+  fi
   if [ "$ending" = hash ]; then
     jq -e '.outcome.duration_ms < 5000' <<<"$record" >/dev/null || fail "hash did not finish recording early"
   fi
@@ -1939,6 +1958,11 @@ jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "chose-sales"
   and (.trace | any(.node == "ask" and .step == "left" and .port == "sales"))' \
   <<<"$record" >/dev/null || fail "the spoken-menu call was kept as $record"
+# What the call kept of the bot it was handed to: its name, and the option it chose. The flow's own hang-up
+# block ended the call after that, so the bot did not.
+jq -e --arg bot "$bot_id" '.voice_bots == [{id: $bot, name: "Assistant", report: {kind: "chose", option: "sales"}}]
+  and .ended_by == "flow" and .direction == "inbound" and .answered_at != null' \
+  <<<"$record" >/dev/null || fail "the spoken-menu call did not keep its bot and who ended it: $record"
 # The engine says it opened the bridge, which is the line that tells a broken bot from a broken media path.
 wait_for_logged siphon-pbx "the media engine opened the voice bot's socket" 1
 printf '   (the bot heard %s frames and spoke %s, at %s Hz; the call left by %s)\n' \
@@ -2629,6 +2653,11 @@ jq -e --arg flow "$unnamed_voice_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "done"
   and (.trace | any(.node == "ask" and .step == "left" and .port == "completed"))' \
   <<<"$record" >/dev/null || fail "the unnamed voice block did not reach the operator's bot: $record"
+# The bot finished the conversation and the flow hung up on that report, so the bot ended the call. The
+# operator's bot is named by the operator's own name for it, though it is in no organisation's list.
+jq -e '.ended_by == "bot" and .caller_withheld == false and .trunk_id == null
+  and (.voice_bots | map(.name) == ["Operator receptionist"]) and .voice_bots[0].report == {kind: "finished"}' \
+  <<<"$record" >/dev/null || fail "the operator's bot's call did not keep the bot's name and report: $record"
 [ -s "$work/bot-operator.json" ] || fail "the stub standing in for the operator's bot wrote no summary"
 # The bot read its brief and reported with the operator's bot's secret, on a token only a served call knows,
 # and carried audio. A secret that is not the operator's bot's is refused on that same live session; its own
@@ -2669,6 +2698,9 @@ jq -e --arg call "$withheld_call_id" '.[1].brief | .call_id == $call
   fail "a withheld caller's number reached the bot: $(jq -c '.[1].brief' <"$work/bot-operator.json")"
 [ "$(call_record "$withheld_call_id" | jq -r '.final_code')" = "200" ] ||
   fail "the withheld caller's call was not answered by the operator's bot"
+# And the record says it was withheld, where the first call above, from the same number, says it was not.
+call_record "$withheld_call_id" | jq -e '.caller_withheld == true' >/dev/null ||
+  fail "the withheld caller's call was not kept as withheld: $(call_record "$withheld_call_id")"
 # Once set, an external reference is neither changed nor removed: other systems find the organisation by it.
 # So clearing it is refused, and it stays; the set above, on this same path, is the control.
 cleared_status="$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$operator_cookies" \
@@ -2782,6 +2814,10 @@ jq -e --arg flow "$fresh_flow" '.final_code == 200 and .flow_id == $flow and .fl
   and .outcome.outcome == "hung_up" and .outcome.node == "bot-finished"
   and (.trace | any(.node == "voice-bot" and .step == "left" and .port == "completed"))' \
   <<<"$record" >/dev/null || fail "the new organisation's call did not reach the operator's bot: $record"
+# The call arrived from the trunk's address, so the record names that trunk (the same resolution a bot's
+# call context uses). The first organisation's call above, from no trunk, is the control: it names none.
+jq -e --arg trunk "$fresh_trunk" '.origin == "sip" and .trunk_id == $trunk and .trunk_name == "Fresh carrier"' \
+  <<<"$record" >/dev/null || fail "the call from the new organisation's trunk did not keep the trunk: $record"
 [ -s "$work/bot-fresh.json" ] || fail "the stub standing in for the operator's bot wrote no summary"
 jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
   and .[0].other_secret_status == 404 and .[0].audio_frames_in > 25' \
@@ -6233,6 +6269,12 @@ jq -e --arg flow "$bot_transfer_flow" --arg desk "$bot_desk" '.flow_id == $flow 
   and (.trace | any(.step == "left" and .node == "talk" and .port == "transferred"))
   and (.legs | map(select(.extension_number == $desk)) | length == 1 and .[0].outcome == "answered")' \
   <<<"$record" >/dev/null || fail "the call a bot transferred cold was kept as $record"
+# Ended by the transfer, with the bot's report being that transfer. The call below, whose transfer nobody
+# answered, is the control: there the bot reports `finished` and ended the call itself.
+jq -e '.ended_by == "transfer" and .answered_at != null and .direction == "inbound"
+  and (.voice_bots | length == 1) and .voice_bots[0].name == "Assistant"
+  and .voice_bots[0].report == {kind: "transferred", to: "support", mode: "cold"}' \
+  <<<"$record" >/dev/null || fail "the call a bot transferred did not keep the transfer as its end: $record"
 bot_transfers_audited "$call_id" '[["transfer.completed", "support (cold)"]]'
 # The audio, from the engine's own per-leg counters, by each party's own media socket. The caller sent, and
 # the relay carried the caller's audio on to the phone. The reverse direction cannot be proven here — the
@@ -6275,6 +6317,8 @@ jq -e '.final_code == 200 and .outcome.outcome == "hung_up" and .outcome.node ==
   and (.trace | any(.step == "transfer" and .verdict == "no_answer"))
   and (.trace | any(.step == "left" and .node == "talk" and .port == "completed"))' <<<"$record" >/dev/null ||
   fail "the call whose transfer was not answered was kept as $record"
+jq -e '.ended_by == "bot" and (.voice_bots | length == 1) and .voice_bots[0].report == {kind: "finished"}' \
+  <<<"$record" >/dev/null || fail "the call whose bot finished after a transfer nobody answered did not keep that: $record"
 bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (cold)"]]'
 
 # ── 3. Refusals, both on one call: a name the organisation does not list, and a number while "any number" is

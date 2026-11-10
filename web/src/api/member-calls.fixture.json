@@ -1,11 +1,15 @@
 [
   {
+    "answered_at": null,
     "api_token": null,
     "caller_extension": "201",
     "caller_name": "Test Caller",
     "caller_number": "+15550142",
+    "caller_withheld": null,
     "dialled_number": "+15550100",
+    "direction": null,
     "ended_at": "2026-09-29T09:00:30Z",
+    "ended_by": null,
     "final_code": 200,
     "flow_id": null,
     "flow_name": null,
@@ -22,15 +26,20 @@
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,
-    "trunk_name": null
+    "trunk_name": null,
+    "voice_bots": []
   },
   {
+    "answered_at": null,
     "api_token": null,
     "caller_extension": null,
     "caller_name": "Test Caller",
     "caller_number": "+15550142",
+    "caller_withheld": null,
     "dialled_number": "+15550100",
+    "direction": null,
     "ended_at": "2026-09-29T09:00:30Z",
+    "ended_by": null,
     "final_code": 200,
     "flow_id": null,
     "flow_name": null,
@@ -60,6 +69,46 @@
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,
-    "trunk_name": null
+    "trunk_name": null,
+    "voice_bots": []
+  },
+  {
+    "answered_at": "2026-09-29T09:00:02Z",
+    "api_token": null,
+    "caller_extension": null,
+    "caller_name": "",
+    "caller_number": "",
+    "caller_withheld": true,
+    "dialled_number": "+15550100",
+    "direction": "inbound",
+    "ended_at": "2026-09-29T09:00:30Z",
+    "ended_by": "bot",
+    "final_code": 200,
+    "flow_id": null,
+    "flow_name": null,
+    "flow_version": 0,
+    "id": "00000000-0000-4000-8000-000000000003",
+    "legs": [],
+    "missed": null,
+    "origin": "sip",
+    "outcome": {
+      "node": "bye",
+      "outcome": "hung_up"
+    },
+    "sip_call_id": "bot@example.invalid",
+    "started_at": "2026-09-29T09:00:00Z",
+    "trace": [],
+    "trunk_id": null,
+    "trunk_name": null,
+    "voice_bots": [
+      {
+        "id": "front-desk",
+        "name": null,
+        "report": {
+          "kind": "failed",
+          "reason": "the bot closed its connection"
+        }
+      }
+    ]
   }
 ]

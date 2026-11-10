@@ -13,14 +13,15 @@
 use std::time::SystemTime;
 
 use serde::Serialize;
-use siphon_pbx_flow::executor::{Outcome, TraceEntry};
+use siphon_pbx_flow::executor::{BotReport, Outcome, TraceEntry, VoiceBotVisit};
 use siphon_pbx_flow::ids::ExtensionId;
+use siphon_pbx_flow::model::FlowDirection;
 
 use crate::access::{Viewer, missed_call, visible_call, visible_leg};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
 use crate::instances::NodeId;
-use crate::{ApiTokenId, FlowId, TenantId, is_uuid, time};
+use crate::{ApiTokenId, FlowId, TenantId, TrunkId, is_uuid, time};
 
 /// A finished call, as the live adapter writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,82 @@ pub struct CallRecord {
     /// nobody, and for one whose every target had no registered phone: a target that yields no branch
     /// put nothing on the wire, so it gets no leg.
     pub legs: Vec<LegRecord>,
+    /// What the call kept beyond what it was: see [`CallDetails`].
+    pub details: CallDetails,
+}
+
+/// The facts of a call that are known while it runs and nowhere else once it is over, which whoever receives
+/// the call's recording needs to describe it.
+///
+/// Every one is optional because "not known" is a real answer, and an older record has none of them: a
+/// missing value never reads as `false` or as a default. The live adapter fills each one where it already
+/// knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallDetails {
+    /// When the caller was answered. `None` for a call that never was.
+    pub answered_at: Option<jiff::Timestamp>,
+    /// Who ended the call.
+    pub ended_by: Option<EndedBy>,
+    /// The direction of the flow the call entered, or of the call an API token placed.
+    pub direction: Option<FlowDirection>,
+    /// Whether the caller withheld their identity.
+    pub caller_withheld: Option<bool>,
+    /// The trunk a call that arrived over SIP came in on, settled from its source address by the same
+    /// resolution a voice bot's call context uses. `None` for a call from a phone, from an S-CSCF, or from an
+    /// address no trunk of the organisation owns. It is written to `calls.trunk_id`, the column that has
+    /// held "the trunk an API-placed call left through" since migration 0061: the two never meet, because an
+    /// API-placed call arrived over no SIP and a SIP call placed nothing through the API, which
+    /// [`Call::origin`] says either way.
+    pub inbound_trunk: Option<TrunkId>,
+    /// Every voice bot the call was handed to, in order, with its report.
+    pub voice_bots: Vec<VoiceBotVisit>,
+}
+
+/// Who ended a call, as far as this PBX can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndedBy {
+    /// The caller hung up or cancelled while the call was with this PBX: during a prompt, a bot, a queue, or
+    /// a ring that had not been answered. A BYE on a call with no one bridged to the caller can only be the
+    /// caller's.
+    Caller,
+    /// A BYE arrived on a call the caller was bridged onto a phone or a carrier for. siphon-sip reports it as
+    /// one `bye` whichever of the two parties sent it, so this PBX cannot say whether the caller or the callee
+    /// ended it. Kept as its own value rather than guessed.
+    BridgedParty,
+    /// The voice bot's own report (it finished, or it failed) was the last thing that happened and this PBX
+    /// hung up on it, with no prompt or other step between.
+    Bot,
+    /// This PBX ended it: a hang-up or reject block, a timeout, a flow error, or siphon-sip tearing the call
+    /// down for a reason of its own (a session timer).
+    Flow,
+    /// A voice bot's transfer took the caller out of the flow, whoever ended the call afterwards.
+    Transfer,
+}
+
+impl EndedBy {
+    /// How it is stored, and how the API reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Caller => "caller",
+            Self::BridgedParty => "bridged_party",
+            Self::Bot => "bot",
+            Self::Flow => "flow",
+            Self::Transfer => "transfer",
+        }
+    }
+
+    /// Read one back from storage.
+    pub fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "caller" => Some(Self::Caller),
+            "bridged_party" => Some(Self::BridgedParty),
+            "bot" => Some(Self::Bot),
+            "flow" => Some(Self::Flow),
+            "transfer" => Some(Self::Transfer),
+            _ => None,
+        }
+    }
 }
 
 /// What a call this PBX placed itself, because an organisation's API token asked it to, keeps besides an
@@ -200,11 +277,36 @@ pub struct Call {
     /// The token that asked for a call placed through the API: its id while it still exists, and its name
     /// as it was then. Null for a call that arrived over SIP.
     pub api_token: Option<CallToken>,
-    /// The trunk a call placed through the API left through, while that trunk still exists. Null for every
-    /// other call.
+    /// The trunk the call used, while that trunk still exists: for a call placed through the API, the one it
+    /// left through; for a call that arrived over SIP, the one it came in on (null when it came from a phone
+    /// or an address no trunk owns). [`Call::origin`] says which.
     pub trunk_id: Option<String>,
     /// That trunk's name as it is now.
     pub trunk_name: Option<String>,
+    /// When the caller was answered. Null for a call that never was, and for one recorded before this was
+    /// kept.
+    pub answered_at: Option<jiff::Timestamp>,
+    /// Who ended the call. Null for a call recorded before this was kept and for one placed through the API.
+    pub ended_by: Option<EndedBy>,
+    /// `inbound` or `outbound`. Null for a call recorded before this was kept.
+    pub direction: Option<FlowDirection>,
+    /// Whether the caller withheld their identity. Null for a call recorded before this was kept, which is
+    /// not the same as false.
+    pub caller_withheld: Option<bool>,
+    /// Every voice bot the call was handed to, in order. Null for a call recorded before this was kept; an
+    /// empty list is a call no bot was given.
+    pub voice_bots: Option<Vec<CallVoiceBot>>,
+}
+
+/// A voice bot a call was handed to, as the record kept it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct CallVoiceBot {
+    /// The bot's id.
+    pub id: String,
+    /// Its name when the call was recorded, null when the bot was already gone.
+    pub name: Option<String>,
+    /// What it reported, or null when the call left it without a report.
+    pub report: Option<BotReport>,
 }
 
 /// The API token a call was placed for.
@@ -227,7 +329,8 @@ fn select_calls(member: usize) -> String {
                 calls.caller_name, calls.flow_id::text, calls.flow_version, calls.started_at,
                 calls.ended_at, calls.final_code, calls.outcome::text, calls.trace::text, flows.name,
                 calls.caller_extension, {}, calls.api_token_id::text, calls.api_token_name,
-                calls.trunk_id::text, trunks.name
+                calls.trunk_id::text, trunks.name, calls.answered_at, calls.ended_by, calls.direction,
+                calls.caller_withheld, calls.voice_bots::text
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -303,20 +406,27 @@ async fn insert(
     // rather than failing the whole record.
     let trunk = origination
         .and_then(|origination| origination.trunk.as_deref())
+        .or(call.details.inbound_trunk.as_ref().map(TrunkId::as_str))
         .filter(|trunk| is_uuid(trunk));
+    let answered_at = call.details.answered_at.map(time::system_time);
+    let ended_by = call.details.ended_by.map(EndedBy::as_str);
+    let direction = call.details.direction.map(FlowDirection::as_str);
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    let voice_bots =
+        stored_voice_bots(&transaction, &call.tenant, &call.details.voice_bots).await?;
     let id: String = transaction
         .query_one(
             "INSERT INTO calls (id, tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
                                 flow_id, flow_version, started_at, ended_at, final_code, outcome, trace,
-                                caller_extension, api_token_id, api_token_name, trunk_id, node_id)
+                                caller_extension, api_token_id, api_token_name, trunk_id, node_id,
+                                answered_at, ended_by, direction, caller_withheld, voice_bots)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
                      $16,
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
-                     $18)
+                     $18, $19, $20, $21, $22, $23::text::jsonb)
              RETURNING id::text",
             &[
                 &call.tenant.as_str(),
@@ -337,6 +447,11 @@ async fn insert(
                 &token_name,
                 &trunk,
                 &node.as_str(),
+                &answered_at,
+                &ended_by,
+                &direction,
+                &call.details.caller_withheld,
+                &voice_bots,
             ],
         )
         .await?
@@ -348,6 +463,37 @@ async fn insert(
     }
     transaction.commit().await?;
     Ok(id)
+}
+
+/// The bots a call was handed to as the JSON the record keeps, each with its name as it is now.
+///
+/// The name is read here, where the record is written, because the flow names a bot by its id, which says
+/// nothing to whoever reads the record, and a bot can be renamed or deleted later. It is looked up among
+/// the organisation's own bots and then the operator's: a call may have been given either.
+async fn stored_voice_bots(
+    transaction: &tokio_postgres::Transaction<'_>,
+    tenant: &TenantId,
+    visits: &[VoiceBotVisit],
+) -> Result<String> {
+    let mut stored = Vec::with_capacity(visits.len());
+    for visit in visits {
+        let name: Option<String> = transaction
+            .query_opt(
+                "SELECT name FROM voice_bots WHERE tenant_id = $1::text::uuid AND id::text = $2
+                 UNION ALL
+                 SELECT name FROM deployment_voice_bot WHERE id::text = $2
+                 LIMIT 1",
+                &[&tenant.as_str(), &visit.bot.as_str()],
+            )
+            .await?
+            .map(|row| row.get(0));
+        stored.push(CallVoiceBot {
+            id: visit.bot.as_str().to_owned(),
+            name,
+            report: visit.report.clone(),
+        });
+    }
+    to_stored("call voice bots", &stored)
 }
 
 /// Refuse a leg that ends before it starts or carries no SIP response code, before anything is written.
@@ -661,6 +807,28 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         api_token,
         trunk_id: row.get(17),
         trunk_name: row.get(18),
+        answered_at: row
+            .get::<_, Option<SystemTime>>(19)
+            .map(time::timestamp)
+            .transpose()?,
+        ended_by: row
+            .get::<_, Option<String>>(20)
+            .map(|stored| {
+                EndedBy::parse(&stored).ok_or_else(|| Error::Corrupt {
+                    what: "call",
+                    reason: format!("ended_by {stored} is not one this release knows"),
+                })
+            })
+            .transpose()?,
+        direction: row
+            .get::<_, Option<String>>(21)
+            .map(|stored| parse_stored::<FlowDirection>("call direction", &format!("\"{stored}\"")))
+            .transpose()?,
+        caller_withheld: row.get(22),
+        voice_bots: row
+            .get::<_, Option<String>>(23)
+            .map(|stored| parse_stored("call voice bots", &stored))
+            .transpose()?,
         id: row.get(0),
         sip_call_id: row.get(1),
         dialled_number: row.get(2),

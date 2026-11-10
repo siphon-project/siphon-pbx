@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CallLeg, CallRecord, LegOutcome, RecordedTraceEntry } from "./api/types";
 import memberCalls from "./api/member-calls.fixture.json";
-import { callLegs, callLength, callPath, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
+import { botReportWords, callFacts, callLegs, callLength, endedByWords, callPath, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
 import type { Directory } from "./directory";
 import type { Flow } from "./flow/model";
 
@@ -87,6 +87,11 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     api_token: null,
     trunk_id: null,
     trunk_name: null,
+    answered_at: null,
+    ended_by: null,
+    direction: null,
+    caller_withheld: null,
+    voice_bots: null,
     ...overrides,
   };
 }
@@ -431,5 +436,69 @@ describe("a member's call log", () => {
     expect(missedByThem(record())).toBe(false);
     expect(missedByThem(record({ missed: false }))).toBe(false);
     expect(placedBy(record({ caller_number: "" }))).toBe("unknown");
+  });
+});
+
+describe("the facts a call kept for a recording's receiver", () => {
+  it("lists each one the record has, in the words an operator reads", () => {
+    const facts = callFacts(
+      record({
+        direction: "inbound",
+        caller_withheld: true,
+        trunk_id: "t1",
+        trunk_name: "Carrier",
+        answered_at: "2026-09-16T15:28:04.5Z",
+        ended_by: "bot",
+        voice_bots: [{ id: "b1", name: "Front desk", report: { kind: "chose", option: "sales" } }],
+      }),
+    );
+    expect(facts).toEqual([
+      { label: "Direction", value: "inbound" },
+      { label: "Caller ID", value: "withheld" },
+      { label: "Came in on", value: "Carrier" },
+      { label: "Answered", value: "after 4.5 s" },
+      { label: "Ended by", value: "the voice bot" },
+      { label: "Voice bot", value: "Front desk chose sales" },
+    ]);
+  });
+
+  it("shows nothing for a call recorded before they were kept, and a caller who did not withhold is a value", () => {
+    // The control for the test above: nothing recorded is nothing shown, never a default that looks like a fact.
+    expect(callFacts(record())).toEqual([]);
+    expect(callFacts(record({ caller_withheld: false }))).toEqual([{ label: "Caller ID", value: "shown" }]);
+  });
+
+  it("does not call the trunk of an API-placed call the one it came in on", () => {
+    expect(callFacts(record({ origin: "api", trunk_name: "Carrier" }))).toEqual([]);
+  });
+
+  it("says each report a bot can make, and that a bot which was never heard from said nothing", () => {
+    expect(botReportWords({ kind: "finished" })).toBe("finished the conversation");
+    expect(botReportWords({ kind: "failed", reason: "no socket" })).toBe("failed: no socket");
+    expect(botReportWords({ kind: "transferred", to: "support", mode: "cold" })).toBe(
+      "transferred the caller to support (cold)",
+    );
+    expect(botReportWords(null)).toBe("reported nothing");
+    expect(callFacts(record({ voice_bots: [{ id: "b1", name: null, report: null }] }))).toEqual([
+      { label: "Voice bot", value: "a bot that is gone reported nothing" },
+    ]);
+  });
+
+  it("does not pin a bridged call's hang-up on the caller", () => {
+    expect(endedByWords("caller")).toBe("the caller");
+    expect(endedByWords("bridged_party")).not.toBe(endedByWords("caller"));
+  });
+
+  it("reads the facts the server emitted for a call a bot ended", () => {
+    const calls = memberCalls as CallRecord[];
+    const emitted = calls.find((call) => call.sip_call_id === "bot@example.invalid");
+    if (!emitted) throw new Error("the fixture has no call bot@example.invalid");
+    expect(callFacts(emitted)).toEqual([
+      { label: "Direction", value: "inbound" },
+      { label: "Caller ID", value: "withheld" },
+      { label: "Answered", value: "after 2 s" },
+      { label: "Ended by", value: "the voice bot" },
+      { label: "Voice bot", value: "a bot that is gone failed: the bot closed its connection" },
+    ]);
   });
 });

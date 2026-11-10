@@ -1,7 +1,7 @@
 // How the call log reads a call record: how the call ended, the blocks it passed through, and its
 // legs. Kept apart from the page so the reading is tested on its own.
 
-import type { CallLeg, CallRecord, LegOutcome, Outcome, RecordedTraceEntry } from "./api/types";
+import type { BotReport, CallLeg, CallRecord, EndedBy, LegOutcome, Outcome, RecordedTraceEntry } from "./api/types";
 import type { IconName } from "./components/Icon";
 import type { Directory } from "./directory";
 import { nodeSummary } from "./editor/summary";
@@ -289,4 +289,66 @@ export function placedBy(call: CallRecord): string {
   }
   if (call.caller_extension) return `extension ${call.caller_extension}`;
   return call.caller_number || "unknown";
+}
+
+/** Who ended a call, in the words an operator reads. */
+export function endedByWords(endedBy: EndedBy): string {
+  switch (endedBy) {
+    case "caller":
+      return "the caller";
+    case "bridged_party":
+      return "one of the two parties (the caller or the person they were connected to)";
+    case "bot":
+      return "the voice bot";
+    case "flow":
+      return "the PBX";
+    case "transfer":
+      return "a transfer";
+    default:
+      return "unknown";
+  }
+}
+
+/** What a voice bot reported, in a sentence. A bot the call left without a report said nothing. */
+export function botReportWords(report: BotReport | null): string {
+  if (!report) return "reported nothing";
+  switch (report.kind) {
+    case "chose":
+      return `chose ${report.option}`;
+    case "finished":
+      return "finished the conversation";
+    case "failed":
+      return `failed: ${report.reason}`;
+    case "transferred":
+      return `transferred the caller to ${report.to} (${report.mode})`;
+    default:
+      return "reported something this version does not know";
+  }
+}
+
+/** One line of the facts a call keeps beyond what it was. */
+export interface CallFact {
+  label: string;
+  value: string;
+}
+
+/**
+ * The facts a call kept for a recording's receiver, as rows for the call detail. A fact the record does not
+ * have is left out rather than shown as a value: a call recorded before they were kept reads as having none,
+ * which is not the same as a caller who did not withhold their number.
+ */
+export function callFacts(call: CallRecord): CallFact[] {
+  const facts: CallFact[] = [];
+  if (call.direction) facts.push({ label: "Direction", value: call.direction });
+  if (call.caller_withheld !== null) facts.push({ label: "Caller ID", value: call.caller_withheld ? "withheld" : "shown" });
+  if (call.trunk_name && call.origin === "sip") facts.push({ label: "Came in on", value: call.trunk_name });
+  if (call.answered_at) {
+    const after = between(call.started_at, call.answered_at);
+    facts.push({ label: "Answered", value: `after ${duration(after)}` });
+  }
+  if (call.ended_by) facts.push({ label: "Ended by", value: endedByWords(call.ended_by) });
+  for (const bot of call.voice_bots ?? []) {
+    facts.push({ label: "Voice bot", value: `${bot.name ?? "a bot that is gone"} ${botReportWords(bot.report)}` });
+  }
+  return facts;
 }

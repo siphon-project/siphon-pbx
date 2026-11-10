@@ -1960,10 +1960,45 @@ export interface CallRecord {
   /** The token that asked for a call placed through the API: its id while it still exists, and its name as it
    *  was then. Null for every other call. */
   api_token: { id: string | null; name: string } | null;
-  /** The trunk a call placed through the API left through, while it still exists, and its name now. */
+  /** The trunk the call used, while it still exists, and its name now: for a call placed through the API
+   *  the one it left through, for a call that arrived over SIP the one it came in on. `origin` says which.
+   *  Null for a call from a phone, and for one from an address no trunk of the organisation owns. */
   trunk_id: string | null;
   trunk_name: string | null;
+  /** When the caller was answered. Null for a call that never was, and for one recorded before this was kept. */
+  answered_at: string | null;
+  /** Who ended the call. Null for a call placed through the API and for one recorded before this was kept. */
+  ended_by: EndedBy | null;
+  /** The direction of the flow the call entered. Null for a call recorded before this was kept. */
+  direction: "inbound" | "outbound" | null;
+  /** Whether the caller withheld their identity. Null (not false) for a call recorded before this was kept. */
+  caller_withheld: boolean | null;
+  /** Every voice bot the call was handed to, in order. Null for a call recorded before this was kept; an
+   *  empty list is a call no bot was given. */
+  voice_bots: CallVoiceBot[] | null;
 }
+
+/**
+ * Who ended a call, as far as the PBX can tell. `bridged_party` is a hang-up on a call the caller was bridged
+ * onto a phone or a carrier for: siphon-sip reports one `bye` whichever of the two sent it.
+ */
+export type EndedBy = "caller" | "bridged_party" | "bot" | "flow" | "transfer";
+
+/** A voice bot a call was handed to, and what it reported. */
+export interface CallVoiceBot {
+  id: string;
+  /** The bot's name when the call was recorded; null once the bot was gone. */
+  name: string | null;
+  /** Null when the call left the bot without a report. */
+  report: BotReport | null;
+}
+
+/** What a voice bot reported about its conversation. */
+export type BotReport =
+  | { kind: "chose"; option: string }
+  | { kind: "finished" }
+  | { kind: "failed"; reason: string }
+  | { kind: "transferred"; to: string; mode: string };
 
 /** What became of one leg a call placed. `ringing` is a leg the control plane never reported an end for. */
 export type LegOutcome = "ringing" | "answered" | "rejected" | "timeout" | "cancelled" | "unsent" | "other";

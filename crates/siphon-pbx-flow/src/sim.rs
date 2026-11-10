@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::directory::{Directory, ExtensionState};
 use crate::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TRANSFER_RING_MS, TimerId,
-    TraceEntry, TransferLeg, TransferVerdict,
+    TraceEntry, TransferLeg, TransferVerdict, VoiceBotVisit,
 };
 use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
 use crate::model::{Flow, PickUpFrom};
@@ -241,6 +241,9 @@ pub struct Simulation {
     pub commands: Vec<TimedCommand>,
     pub queue_actions: Vec<TimedQueueAction>,
     pub ended_at: Timestamp,
+    /// The voice bots the call was handed to, in order, with what each reported: what the live adapter
+    /// writes on the call's record, read off the same executor.
+    pub voice_bots: Vec<VoiceBotVisit>,
 }
 
 /// The one simulated caller's handle in any queue it joins.
@@ -1451,5 +1454,6 @@ pub fn simulate(
         commands: log,
         queue_actions: world.queue_log,
         ended_at: now,
+        voice_bots: executor.voice_bots().to_vec(),
     })
 }

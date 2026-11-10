@@ -3725,6 +3725,7 @@ async fn a_transcript_is_taken_only_from_the_organisations_own_transcriber() {
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -3923,6 +3924,7 @@ async fn a_transcript_comes_back_on_the_calls_own_route_and_only_for_its_organis
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -4017,6 +4019,108 @@ async fn a_transcript_comes_back_on_the_calls_own_route_and_only_for_its_organis
     test.finish().await.expect("cleanup");
 }
 
+/// The facts a call keeps for a recording's receiver are on the call as the API sends it, in the shape the
+/// console and a receiver's own code read: a value where one was recorded and null where it was not, so a
+/// call recorded before they were kept is told from a call the caller did not withhold.
+#[tokio::test]
+async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
+    use siphon_pbx_core::calls::{CallDetails, CallRecord, EndedBy};
+    use siphon_pbx_flow::executor::{BotReport, VoiceBotVisit};
+    use siphon_pbx_flow::model::FlowDirection;
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut app) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    let answered: jiff::Timestamp = "2026-09-16T15:28:02Z".parse().expect("timestamp");
+    let record = |sip_call_id: &str, details: CallDetails| CallRecord {
+        details,
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
+        flow_id: None,
+        flow_version: 0,
+        started_at: at,
+        ended_at: answered,
+        final_code: Some(200),
+        outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+            node: siphon_pbx_flow::ids::NodeId::from("bye"),
+        },
+        trace: Vec::new(),
+        legs: Vec::new(),
+    };
+    let node = siphon_pbx_core::instances::NodeId::default();
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &node,
+        &record(
+            "kept@example.invalid",
+            CallDetails {
+                answered_at: Some(answered),
+                ended_by: Some(EndedBy::BridgedParty),
+                direction: Some(FlowDirection::Inbound),
+                caller_withheld: Some(false),
+                inbound_trunk: None,
+                voice_bots: vec![VoiceBotVisit {
+                    bot: siphon_pbx_flow::ids::VoiceBotId::from("front-desk"),
+                    report: Some(BotReport::Transferred {
+                        to: "support".to_owned(),
+                        mode: "cold".to_owned(),
+                    }),
+                }],
+            },
+        ),
+    )
+    .await
+    .expect("record");
+    let listed = app.get("/api/v1/calls?call_id=kept@example.invalid").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let call = &listed.body[0];
+    assert_eq!(call["answered_at"], json!("2026-09-16T15:28:02Z"));
+    assert_eq!(call["ended_by"], json!("bridged_party"));
+    assert_eq!(call["direction"], json!("inbound"));
+    assert_eq!(call["caller_withheld"], json!(false));
+    assert_eq!(call["trunk_id"], json!(null));
+    assert_eq!(
+        call["voice_bots"],
+        json!([{
+            "id": "front-desk",
+            "name": null,
+            "report": { "kind": "transferred", "to": "support", "mode": "cold" },
+        }])
+    );
+
+    // The control: a row an older release wrote has none of them, and says so with nulls rather than with
+    // values that would read as facts.
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
+                                flow_version, started_at, ended_at, outcome, trace)
+             VALUES ($1::text::uuid, 'older@example.invalid', '+15550100', '', '', 0, now(), now(),
+                     '{\"outcome\":\"caller_hung_up\"}'::jsonb, '[]'::jsonb)",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("an older release's row");
+    drop(connection);
+    let listed = app.get("/api/v1/calls?call_id=older@example.invalid").await;
+    let call = &listed.body[0];
+    for field in [
+        "answered_at",
+        "ended_by",
+        "direction",
+        "caller_withheld",
+        "voice_bots",
+    ] {
+        assert_eq!(call[field], json!(null), "{field}: {call}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_finished_call_is_read_back_by_its_call_id() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -4036,6 +4140,7 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: tenant_of(&test, "office.test").await,
             sip_call_id: "e2e-480-1@example.invalid".to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -4115,6 +4220,7 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: tenant_of(&test, "office.test").await,
             sip_call_id: "e2e-legs-1@example.invalid".to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -4205,6 +4311,7 @@ async fn the_call_log_lists_an_organisations_own_calls_over_a_window_of_hours() 
             &test.database,
             &siphon_pbx_core::instances::NodeId::default(),
             &siphon_pbx_core::calls::CallRecord {
+                details: Default::default(),
                 tenant: tenant.clone(),
                 sip_call_id: sip_call_id.to_owned(),
                 dialled_number: "+15550100".to_owned(),
@@ -11669,6 +11776,7 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -16113,6 +16221,7 @@ async fn transcribed_call(
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &CallRecord {
+            details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -16481,6 +16590,61 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
         }
         calls.push(call);
     }
+    // A call a voice bot ended, with every fact a call keeps for a recording's receiver set: an
+    // administrator's to read, since no member placed it or rang for it. It is here so the client's reading
+    // of those facts is checked against what the server emits, not only against null.
+    use siphon_pbx_core::calls::{CallDetails, EndedBy};
+    let at: jiff::Timestamp = "2026-09-29T09:00:00Z".parse().expect("timestamp");
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &siphon_pbx_core::calls::CallRecord {
+            details: CallDetails {
+                answered_at: Some(
+                    at.checked_add(jiff::SignedDuration::from_secs(2))
+                        .expect("time"),
+                ),
+                ended_by: Some(EndedBy::Bot),
+                direction: Some(siphon_pbx_flow::model::FlowDirection::Inbound),
+                caller_withheld: Some(true),
+                inbound_trunk: None,
+                voice_bots: vec![siphon_pbx_flow::executor::VoiceBotVisit {
+                    bot: siphon_pbx_flow::ids::VoiceBotId::from("front-desk"),
+                    report: Some(siphon_pbx_flow::executor::BotReport::Failed {
+                        reason: "the bot closed its connection".to_owned(),
+                    }),
+                }],
+            },
+            tenant: tenant.clone(),
+            sip_call_id: "bot@example.invalid".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: String::new(),
+            caller_name: String::new(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the bot's call");
+    let reply = office
+        .get("/api/v1/calls?call_id=bot@example.invalid")
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let mut call = reply.body[0].clone();
+    call["id"] = json!("00000000-0000-4000-8000-000000000003");
+    call["started_at"] = json!("2026-09-29T09:00:00Z");
+    call["ended_at"] = json!("2026-09-29T09:00:30Z");
+    call["answered_at"] = json!("2026-09-29T09:00:02Z");
+    calls.push(call);
     let expected = format!("{}\n", serde_json::to_string_pretty(&calls).expect("json"));
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../web/src/api/member-calls.fixture.json");
@@ -17116,6 +17280,7 @@ async fn the_runtimes_token_opens_only_a_hosted_transcription_and_a_secret_only_
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: office_id.clone(),
             sip_call_id: "b2b-ours@example.invalid".to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -21877,6 +22042,7 @@ async fn a_token_reads_back_only_the_calls_it_placed_and_the_history_says_which_
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: request.tenant.clone(),
             sip_call_id: "placed-1@siphon".to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -24359,6 +24525,7 @@ async fn a_recorded_call(
         &test.database,
         &siphon_pbx_core::instances::NodeId::default(),
         &siphon_pbx_core::calls::CallRecord {
+            details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
             dialled_number: "+15550100".to_owned(),

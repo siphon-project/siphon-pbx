@@ -1724,14 +1724,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, and a trunk's optional port. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, and the facts a call keeps for a recording's receiver. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
         ]
     );
     drop(connection);
@@ -3787,14 +3787,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
             ]
         );
     }
@@ -5586,6 +5586,7 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
         },
     ];
     let record = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: "e2e-500-1@example.invalid".to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -5657,6 +5658,7 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
 
     // A record that ends before it started is refused rather than stored.
     let backwards = CallRecord {
+        details: Default::default(),
         started_at: ended,
         ended_at: started,
         ..record
@@ -5695,6 +5697,7 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
         }),
     };
     let record = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: "legs-1@example.invalid".to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -5817,6 +5820,7 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
     let database = &test.database;
     let at: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
     let record = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: "legs-bad@example.invalid".to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -5870,6 +5874,7 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
     // The positive control: the same call with a response code in range is stored, legs and all, so the
     // refusal above is the code and not something else about this call.
     let good = CallRecord {
+        details: Default::default(),
         legs: vec![calls::LegRecord {
             ended: Some(calls::LegEnd {
                 outcome: calls::LegOutcome::Rejected,
@@ -5934,6 +5939,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
     let call = |tenant: &TenantId, flow_id: &FlowId, sip_call_id: &str, started_at: &str| {
         let started_at = at(started_at);
         CallRecord {
+            details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: sip_call_id.to_owned(),
             dialled_number: "+15550100".to_owned(),
@@ -16481,6 +16487,7 @@ async fn a_transcript_posted_against_a_session_reaches_the_call_after_it_has_end
     // The call ends and its record is written. **In this order on purpose**: the session was opened while
     // the call was up, and the transcript arrives after it is over.
     let call = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: sip_call_id.to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -16671,6 +16678,7 @@ async fn a_finished_call(
     sip_call_id: &str,
 ) -> String {
     let call = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: sip_call_id.to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -17114,6 +17122,7 @@ async fn a_recorded_call(
 ) -> String {
     let ended = started + jiff::SignedDuration::from_secs(42);
     let call = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: sip_call_id.to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -17651,7 +17660,23 @@ async fn an_organisation_lists_only_its_own_recordings_and_a_member_only_their_o
 async fn migration_0078_names_every_stored_recording_and_an_older_releases_insert_still_works() {
     let (test, tenant, _) = set_up_at(77).await;
     let database = &test.database;
-    let call_id = a_finished_call(database, &tenant, "before-77@example.invalid").await;
+    // Written as the release at 77 wrote it: this release's own insert names the columns 0086 added, which a
+    // schema stopped at 77 does not have.
+    let call_id: String = {
+        let connection = database.get().await.expect("connection");
+        connection
+            .query_one(
+                "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
+                                    flow_version, started_at, ended_at, outcome, trace)
+                 VALUES ($1::text::uuid, 'before-77@example.invalid', '+15550100', '', '', 0, now(), now(),
+                         '{\"outcome\":\"caller_hung_up\"}'::jsonb, '[]'::jsonb)
+                 RETURNING id::text",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("a call as 77 stored it")
+            .get(0)
+    };
     let insert_as_77 = "INSERT INTO call_recordings
              (call_id, position, tenant_id, recording_key, started_at, duration_ms, audio)
          VALUES ($1::text::uuid, $2, $3::text::uuid, $4, now(), 500, $5)";
@@ -17838,6 +17863,7 @@ async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone(
     let database = &test.database;
 
     let call = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: "b2b-transcribed@invalid".to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -21057,6 +21083,7 @@ async fn transcribed_call(
     let started: jiff::Timestamp = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5);
     let ended = started + jiff::SignedDuration::from_secs(30);
     let record = CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: sip_call_id.to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -26888,6 +26915,7 @@ async fn an_ims_lines_devices_register_expire_and_deregister_as_the_s_cscf_repor
 fn placed_call(tenant: &TenantId, sip_call_id: &str) -> CallRecord {
     let now = now();
     CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: sip_call_id.to_owned(),
         dialled_number: "+15550100".to_owned(),
@@ -26905,6 +26933,239 @@ fn placed_call(tenant: &TenantId, sip_call_id: &str) -> CallRecord {
         trace: Vec::new(),
         legs: Vec::new(),
     }
+}
+
+/// A finished call of `tenant` carrying `details`.
+fn call_with(tenant: &TenantId, sip_call_id: &str, details: calls::CallDetails) -> CallRecord {
+    CallRecord {
+        details,
+        ..placed_call(tenant, sip_call_id)
+    }
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back() {
+    use siphon_pbx_core::calls::{CallDetails, CallVoiceBot, EndedBy};
+    use siphon_pbx_core::voice_bots::{self, PrivateNetworks};
+    use siphon_pbx_flow::executor::{BotReport, VoiceBotVisit};
+    use siphon_pbx_flow::ids::VoiceBotId;
+    use siphon_pbx_flow::model::FlowDirection;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let trunk = trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[]))
+        .await
+        .expect("trunk");
+    let their_trunk = trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        None,
+        &ip_trunk("Their carrier", &["203.0.113.0/24"]),
+    )
+    .await
+    .expect("their trunk");
+    let bot = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &PrivateNetworks::none(),
+        &endpoint_bot("Front desk", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("a bot");
+    let node = siphon_pbx_core::instances::NodeId::default();
+    let viewer = Viewer::Everything(tenant.clone());
+
+    let details = CallDetails {
+        answered_at: Some(later(2)),
+        ended_by: Some(EndedBy::Bot),
+        direction: Some(FlowDirection::Inbound),
+        caller_withheld: Some(true),
+        inbound_trunk: Some(trunk.id.clone()),
+        voice_bots: vec![
+            VoiceBotVisit {
+                bot: VoiceBotId::new(bot.id.as_str()),
+                report: Some(BotReport::Chose {
+                    option: "sales".to_owned(),
+                }),
+            },
+            // A bot the organisation does not have: kept by its id with no name, rather than dropped.
+            VoiceBotVisit {
+                bot: VoiceBotId::new("5a7c1d3e-0000-4000-8000-000000000001"),
+                report: None,
+            },
+        ],
+    };
+    calls::record(
+        database,
+        &node,
+        &call_with(&tenant, "facts-1@siphon", details),
+    )
+    .await
+    .expect("record");
+    let found = calls::by_sip_call_id(database, &viewer, "facts-1@siphon")
+        .await
+        .expect("read");
+    let [call] = found.as_slice() else {
+        panic!("one call, got {found:?}");
+    };
+    assert_eq!(call.answered_at, Some(later(2)));
+    assert_eq!(call.ended_by, Some(EndedBy::Bot));
+    assert_eq!(call.direction, Some(FlowDirection::Inbound));
+    assert_eq!(call.caller_withheld, Some(true));
+    assert_eq!(call.trunk_id.as_deref(), Some(trunk.id.as_str()));
+    assert_eq!(call.trunk_name.as_deref(), Some("Carrier"));
+    // A call that arrived over SIP, which is what tells this trunk from one a call left through.
+    assert_eq!(call.origin, "sip");
+    assert_eq!(
+        call.voice_bots,
+        Some(vec![
+            CallVoiceBot {
+                id: bot.id.as_str().to_owned(),
+                name: Some("Front desk".to_owned()),
+                report: Some(BotReport::Chose {
+                    option: "sales".to_owned()
+                }),
+            },
+            CallVoiceBot {
+                id: "5a7c1d3e-0000-4000-8000-000000000001".to_owned(),
+                name: None,
+                report: None,
+            },
+        ])
+    );
+
+    // The control: a call recorded with the opposite of each says the opposite, so none of the above is a
+    // default that reads back whatever was written.
+    let opposite = CallDetails {
+        answered_at: None,
+        ended_by: Some(EndedBy::Caller),
+        direction: Some(FlowDirection::Outbound),
+        caller_withheld: Some(false),
+        inbound_trunk: None,
+        voice_bots: Vec::new(),
+    };
+    calls::record(
+        database,
+        &node,
+        &call_with(&tenant, "facts-2@siphon", opposite),
+    )
+    .await
+    .expect("record");
+    let call = &calls::by_sip_call_id(database, &viewer, "facts-2@siphon")
+        .await
+        .expect("read")[0];
+    assert_eq!(call.answered_at, None);
+    assert_eq!(call.ended_by, Some(EndedBy::Caller));
+    assert_eq!(call.direction, Some(FlowDirection::Outbound));
+    assert_eq!(call.caller_withheld, Some(false));
+    assert_eq!(call.trunk_id, None);
+    assert_eq!(call.voice_bots, Some(Vec::new()));
+
+    // A trunk of another organisation is never named, whatever id a record carries.
+    calls::record(
+        database,
+        &node,
+        &call_with(
+            &tenant,
+            "facts-3@siphon",
+            CallDetails {
+                inbound_trunk: Some(their_trunk.id.clone()),
+                ..CallDetails::default()
+            },
+        ),
+    )
+    .await
+    .expect("record");
+    let call = &calls::by_sip_call_id(database, &viewer, "facts-3@siphon")
+        .await
+        .expect("read")[0];
+    assert_eq!(call.trunk_id, None);
+
+    // A row an older release wrote, with none of the new columns, reads as not known: neither a value nor
+    // an error.
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
+                                flow_version, started_at, ended_at, outcome, trace)
+             VALUES ($1::text::uuid, 'legacy-1@siphon', '+15550100', '', '', 0, now(), now(),
+                     '{\"outcome\":\"caller_hung_up\"}'::jsonb, '[]'::jsonb)",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("an older release's row");
+    drop(connection);
+    let call = &calls::by_sip_call_id(database, &viewer, "legacy-1@siphon")
+        .await
+        .expect("read")[0];
+    assert_eq!(call.answered_at, None);
+    assert_eq!(call.ended_by, None);
+    assert_eq!(call.direction, None);
+    assert_eq!(call.caller_withheld, None);
+    assert_eq!(call.voice_bots, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_columns_of_a_calls_facts_refuse_what_this_release_does_not_write() {
+    use siphon_pbx_core::calls::EndedBy;
+
+    let (test, tenant, _) = set_up().await;
+    let connection = test.database.get().await.expect("connection");
+    let insert = |ended_by: &'static str, direction: &'static str| {
+        format!(
+            "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
+                               flow_version, started_at, ended_at, outcome, trace, ended_by, direction)
+             VALUES ('{}', 'check@siphon', '', '', '', 0, now(), now(), '{{}}', '[]', '{ended_by}',
+                     '{direction}')",
+            tenant.as_str()
+        )
+    };
+    // The control: every value this release writes is allowed.
+    for ended_by in [
+        EndedBy::Caller,
+        EndedBy::BridgedParty,
+        EndedBy::Bot,
+        EndedBy::Flow,
+        EndedBy::Transfer,
+    ] {
+        connection
+            .batch_execute(&insert(ended_by.as_str(), "inbound"))
+            .await
+            .unwrap_or_else(|error| panic!("{ended_by:?} is refused: {error}"));
+    }
+    connection
+        .batch_execute(&insert("caller", "outbound"))
+        .await
+        .expect("outbound");
+    // And what it does not is refused, in each column.
+    assert!(
+        connection
+            .batch_execute(&insert("callee", "inbound"))
+            .await
+            .is_err(),
+        "an ended_by nothing writes"
+    );
+    assert!(
+        connection
+            .batch_execute(&insert("caller", "sideways"))
+            .await
+            .is_err(),
+        "a direction nothing writes"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -27550,6 +27811,7 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
         database,
         &siphon_pbx_core::instances::NodeId::default(),
         &CallRecord {
+            details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: "doomed-1@example.invalid".to_owned(),
             dialled_number: "+15550190".to_owned(),
@@ -27736,6 +27998,7 @@ async fn an_organisation_with_a_call_in_progress_is_not_deleted_until_the_call_h
         .expect("disabled");
     let started = jiff::Timestamp::now();
     let call_record = |sip_call_id: &str, legs: Vec<calls::LegRecord>| CallRecord {
+        details: Default::default(),
         tenant: tenant.clone(),
         sip_call_id: sip_call_id.to_owned(),
         dialled_number: "+15550190".to_owned(),

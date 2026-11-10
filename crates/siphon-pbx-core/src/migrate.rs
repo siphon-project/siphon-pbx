@@ -778,6 +778,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 85,
         sql: include_str!("../migrations/0085_trunk_port_optional.sql"),
     },
+    // Expanding: it only adds nullable columns to `calls`, so a release that knows nothing about them keeps
+    // reading and writing the table as it did. `compatible_from` stays at 85.
+    Migration {
+        version: 86,
+        name: "call facts",
+        compatible_from: 85,
+        sql: include_str!("../migrations/0086_call_facts.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

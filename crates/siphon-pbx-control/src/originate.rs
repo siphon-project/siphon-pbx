@@ -39,7 +39,7 @@ use siphon_control_client::sip::{AorRing, OriginateMedia, OriginateOptions};
 use siphon_control_client::{Call, SipClient};
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
-use siphon_pbx_core::calls::{CallRecord, LegEnd, LegOutcome, LegRecord, Origination};
+use siphon_pbx_core::calls::{CallDetails, CallRecord, LegEnd, LegOutcome, LegRecord, Origination};
 use siphon_pbx_core::originate::{Destination, Limits, Originate, Permit, Refusal, Request};
 use siphon_pbx_core::siphon_sip::{PHONE_ANCHOR_PROFILE, voice_bot_profile_name};
 use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, VoiceReport};
@@ -1443,6 +1443,14 @@ impl Run<'_> {
             outcome: ending.outcome,
             trace: std::mem::take(&mut self.trace),
             legs: std::mem::take(&mut self.legs),
+            // A call this PBX places is outbound and shows its own extension's number, so nothing is
+            // withheld. The rest is not kept for it: no one is told who ended it or when it was answered,
+            // which stays null rather than a guess.
+            details: CallDetails {
+                direction: Some(siphon_pbx_flow::model::FlowDirection::Outbound),
+                caller_withheld: Some(false),
+                ..CallDetails::default()
+            },
         };
         let origination = Origination {
             id: self.request.call_id.clone(),

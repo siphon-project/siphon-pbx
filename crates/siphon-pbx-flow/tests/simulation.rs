@@ -15,10 +15,10 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord, ConsultTarget, DivertTo, Event,
-    HangupCause, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
+    BotReport, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord, ConsultTarget, DivertTo,
+    Event, HangupCause, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
     REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg,
-    TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceOption,
+    TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -7781,4 +7781,122 @@ fn a_caller_number_case_written_without_its_plus_is_warned_of_and_one_with_it_is
         );
     }
     assert_eq!(warned(variable::CALLER_DELIVERED, equals("995550142")), 0);
+}
+
+// ── what a call keeps of the voice bots it was handed to ────────────────────────────────────────────
+
+fn visit(report: Option<BotReport>) -> VoiceBotVisit {
+    VoiceBotVisit {
+        bot: VoiceBotId::from(ASSISTANT),
+        report,
+    }
+}
+
+#[test]
+fn a_call_keeps_the_option_a_bot_chose() {
+    let mut build = Build::new();
+    build.node("ask", spoken_menu(&["sales"], 30));
+    build.wire("in", port::NEXT, "ask");
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = bot_says("sales", 5_000);
+    let simulation = run(build.finish(), &scenario);
+    assert_eq!(
+        simulation.voice_bots,
+        vec![visit(Some(BotReport::Chose {
+            option: "sales".to_owned()
+        }))]
+    );
+}
+
+#[test]
+fn a_call_keeps_that_a_bot_finished_and_that_one_failed_with_its_reason() {
+    for (answer, expected) in [
+        (BotAnswer::Finishes { after_ms: 1_000 }, BotReport::Finished),
+        (
+            BotAnswer::Unavailable {
+                reason: "the bot's socket would not open".to_owned(),
+            },
+            BotReport::Failed {
+                reason: "the bot's socket would not open".to_owned(),
+            },
+        ),
+    ] {
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.bot = Some(answer);
+        let simulation = run(bot_flow(60), &scenario);
+        assert_eq!(simulation.voice_bots, vec![visit(Some(expected))]);
+    }
+}
+
+#[test]
+fn a_bot_that_never_reports_is_kept_as_having_failed_to_in_time() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Silent);
+    let simulation = run(bot_flow(90), &scenario);
+    assert_eq!(
+        simulation.voice_bots,
+        vec![visit(Some(BotReport::Failed {
+            reason: "the bot did not report within 90 s".to_owned()
+        }))]
+    );
+}
+
+#[test]
+fn a_call_keeps_the_transfer_that_took_the_caller_and_not_one_that_did_not() {
+    // The transfer that goes through is the bot's report.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.refer = Some(ReferAnswer::Completes { after_ms: 2_000 });
+    scenario.bot = transfers(5_000, refer(), None);
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.voice_bots,
+        vec![visit(Some(BotReport::Transferred {
+            to: "support".to_owned(),
+            mode: "refer".to_owned()
+        }))]
+    );
+    // The control: a transfer the caller's side refuses leaves the caller with the bot, so what the bot
+    // reports afterwards is what is kept, not the transfer it asked for.
+    let mut scenario = scenario_with_a_refused_refer();
+    scenario.bot = transfers(
+        5_000,
+        refer(),
+        Some(BotAnswer::Finishes { after_ms: 1_000 }),
+    );
+    let simulation = run(bot_flow(300), &scenario);
+    assert_eq!(
+        simulation.voice_bots,
+        vec![visit(Some(BotReport::Finished))]
+    );
+}
+
+fn scenario_with_a_refused_refer() -> Scenario {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.refer = Some(ReferAnswer::Refuses);
+    scenario
+}
+
+#[test]
+fn a_call_that_was_handed_to_no_bot_keeps_none() {
+    // The control for the tests above: a flow with no voice block records no visit.
+    let mut build = Build::new();
+    build.node("hello", announcement_block("closed"));
+    build.wire("in", port::NEXT, "hello");
+    let simulation = run(build.finish(), &scenario(WEDNESDAY_1728));
+    assert_eq!(simulation.voice_bots, Vec::new());
+}
+
+#[test]
+fn a_voice_block_that_finds_no_bot_to_hand_the_call_to_keeps_no_visit() {
+    // Nothing was given the call, so nothing is a visit: the block took its unavailable port at once.
+    let mut build = Build::new();
+    build.node("bot", voice_bot_of(None, 300));
+    build.wire("in", port::NEXT, "bot");
+    let simulation = run_with(
+        build.finish_as_stored(),
+        &directory_with_bots(&[]),
+        &scenario(WEDNESDAY_1728),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert_eq!(simulation.voice_bots, Vec::new());
 }

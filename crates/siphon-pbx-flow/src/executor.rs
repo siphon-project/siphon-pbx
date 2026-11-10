@@ -793,6 +793,37 @@ pub enum Outcome {
     Transferred { to: String, mode: String },
 }
 
+/// One voice bot a call was handed to, and what the bot made of the conversation.
+///
+/// A call keeps one per voice block that gave a bot the caller, in the order they ran, because a flow may
+/// hand the caller from one bot to another and a record naming only the last would lose the first. A
+/// voice block that found no bot to hand the call to (none configured, the named one deleted) is not a
+/// visit: nothing was given the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct VoiceBotVisit {
+    /// The bot the block settled on: the organisation's own, or the operator's.
+    pub bot: VoiceBotId,
+    /// What it reported, or `None` when the call left the bot without one: the caller hung up while the
+    /// bot had them, or the call ended some other way.
+    pub report: Option<BotReport>,
+}
+
+/// What a voice bot reported about its conversation, as the call keeps it. Mirrors the bot's own
+/// reports, with the transfer settled: only a transfer that took the caller is a report here, one the
+/// backend refused or that failed leaves the caller with the bot, which goes on to report something else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BotReport {
+    /// The caller asked for this option, in the bot's own words (bounded: it is untrusted).
+    Chose { option: String },
+    /// The conversation ended without naming an option.
+    Finished,
+    /// The bot could not serve the call, or reported a failure, or did not report in time.
+    Failed { reason: String },
+    /// The bot's transfer took the caller to `to`, a destination's name or a number, in `mode`.
+    Transferred { to: String, mode: String },
+}
+
 /// How a warm transfer's consult went, as the call's record keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ConsultRecord {
@@ -1037,17 +1068,27 @@ enum VoiceKind {
 /// than any option name and enough to recognise what was said.
 const MAX_REPORTED_OPTION: usize = 40;
 
-/// `option` as a trace line may repeat it: bounded, and with nothing in it that is not printable.
-fn said(option: &str) -> String {
-    let mut shown: String = option
+/// How much of a bot's reported failure a call's record keeps. Longer than an option, since a reason is a
+/// sentence, and bounded for the same reason: it is written by the bot.
+const MAX_REPORTED_REASON: usize = 200;
+
+/// `text` as a record may repeat it: at most `limit` characters, and with nothing in it that is not
+/// printable.
+fn bounded(text: &str, limit: usize) -> String {
+    let mut shown: String = text
         .chars()
         .filter(|character| !character.is_control())
-        .take(MAX_REPORTED_OPTION)
+        .take(limit)
         .collect();
-    if option.chars().filter(|c| !c.is_control()).count() > MAX_REPORTED_OPTION {
+    if text.chars().filter(|c| !c.is_control()).count() > limit {
         shown.push('…');
     }
     shown
+}
+
+/// `option` as a trace line may repeat it.
+fn said(option: &str) -> String {
+    bounded(option, MAX_REPORTED_OPTION)
 }
 
 /// Why `number` could not be sent, in words that point at what to change: the organisation's settings
@@ -1115,6 +1156,8 @@ pub struct CallExecutor {
     instant_steps: u32,
     trace: Vec<TraceEntry>,
     outcome: Option<Outcome>,
+    /// Every voice bot the call was handed to, with what it reported. See [`VoiceBotVisit`].
+    voice_bots: Vec<VoiceBotVisit>,
 }
 
 /// The variables a call starts with.
@@ -1171,6 +1214,7 @@ impl CallExecutor {
             instant_steps: 0,
             trace: Vec::new(),
             outcome: None,
+            voice_bots: Vec::new(),
         };
         let mut commands = Vec::new();
         match entry {
@@ -1276,6 +1320,19 @@ impl CallExecutor {
     /// How the call ended for the flow, once it has (connected counts as ended for the flow).
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
+    }
+
+    /// The voice bots the call was handed to so far, in order, each with what it reported.
+    pub fn voice_bots(&self) -> &[VoiceBotVisit] {
+        &self.voice_bots
+    }
+
+    /// Note what the bot now holding the call reported. The last visit is the one the report belongs to:
+    /// a report names the session of the block now running, and only one block runs at a time.
+    fn report_bot(&mut self, report: BotReport) {
+        if let Some(visit) = self.voice_bots.last_mut() {
+            visit.report = Some(report);
+        }
     }
 
     /// Whether the call is over and no further events matter.
@@ -2790,6 +2847,10 @@ impl CallExecutor {
             }
         };
         let timeout_ms = u64::from(max_secs) * 1000;
+        self.voice_bots.push(VoiceBotVisit {
+            bot: bot.clone(),
+            report: None,
+        });
         out.push(Command::StartVoiceBot {
             bot,
             instructions,
@@ -3173,6 +3234,10 @@ impl CallExecutor {
                         reason: format!("transferred to {}", said(&transfer.to)),
                     },
                 );
+                self.report_bot(BotReport::Transferred {
+                    to: transfer.to.clone(),
+                    mode: mode.to_owned(),
+                });
                 let outcome = Outcome::Transferred {
                     to: transfer.to,
                     mode: mode.to_owned(),
@@ -3317,6 +3382,22 @@ impl CallExecutor {
             );
             return;
         };
+        let report = match &event {
+            Event::VoiceChose { option } => Some(BotReport::Chose {
+                option: bounded(option.trim(), MAX_REPORTED_OPTION),
+            }),
+            Event::VoiceFinished => Some(BotReport::Finished),
+            Event::VoiceUnavailable { reason } => Some(BotReport::Failed {
+                reason: bounded(reason, MAX_REPORTED_REASON),
+            }),
+            Event::TimerFired { timer } if Some(*timer) == state.timer => Some(BotReport::Failed {
+                reason: format!(
+                    "the bot did not report within {} s",
+                    state.timeout_ms / 1000
+                ),
+            }),
+            _ => None,
+        };
         let (port, reason) = match event {
             Event::VoiceChose { option } => match &kind {
                 VoiceKind::Menu(declared) => {
@@ -3385,6 +3466,9 @@ impl CallExecutor {
                 return;
             }
         };
+        if let Some(report) = report {
+            self.report_bot(report);
+        }
         // The session closes here and the audio does not come back here: the block the call goes on to
         // asks for it if it needs it, which is what lets a bot hand the caller to another bot without the
         // engine throwing the bridge's wire shape away. See `Command::DetachVoiceBot`.

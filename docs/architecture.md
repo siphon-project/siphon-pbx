@@ -1650,6 +1650,27 @@ can also write) and a channel count read from the file.
 - **Direction** is worked out from the call's record, not stored: placed through the API, or by one of the
   organisation's phones with a leg dialled to a URI as written (a carrier), is `outbound`; one of its phones
   calling something that stayed inside the PBX is `internal`; anything else is `inbound`.
+- **The facts a call keeps** for whoever receives its recording are on the call itself (`GET /calls`, and the
+  console's call detail), each null where a call recorded before they were kept has none, which is not a
+  default:
+  - `answered_at`, the instant the caller was answered, taken from the one place every pass of the call's
+    loop starts, so a sixth way of answering would not leave it unset;
+  - `direction` (`inbound` or `outbound`), the direction of the flow the call entered. A different question
+    from the recordings' derived direction above, which also tells an internal call apart;
+  - `caller_withheld`, from the INVITE's `Privacy` header or an anonymous From;
+  - `trunk_id` for a call that arrived over SIP: the one trunk of the organisation that owns its source
+    address, settled by the resolution a voice bot's call context uses, and looked up when the call ends so it
+    costs the caller nothing. The column is the one an API-placed call names its outgoing trunk in; `origin`
+    says which it is, since a call cannot be both;
+  - `ended_by`: `caller` (a BYE or CANCEL while the call was with this PBX), `bridged_party` (a BYE on a call
+    the caller was bridged onto a phone or carrier for), `bot` (the voice bot's report was the last thing the
+    flow heard and it hung up on it), `flow` (this PBX ended it, or siphon-sip tore it down for a reason of
+    its own) or `transfer` (a bot's transfer took the caller out of the flow). siphon-sip reports every BYE as
+    `bye` whichever leg sent it, so a bridged call's two parties are not told apart;
+  - `voice_bots`, every bot the call was handed to in order, each `{id, name, report}`: `name` is read when
+    the record is written (null once the bot is gone), and `report` is `chose` (with the option), `finished`,
+    `failed` (with the reason) or `transferred` (with where and how), or null when the call left the bot
+    without one. A block that found no bot to hand the call to is not a visit.
 - **Who reads them** is the call's own rule (`call_content_visible`): an administrator everything, a member
   the recordings of calls whose content is theirs. An operator acting as the organisation reads the list and
   each recording's metadata, and is refused the audio (`call_content_in_a_view`), as a call's own recording

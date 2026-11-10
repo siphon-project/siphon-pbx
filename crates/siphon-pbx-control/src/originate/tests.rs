@@ -270,6 +270,15 @@ impl FlowResolver for FakeResolver {
         Box::pin(async move { Ok(found) })
     }
 
+    fn inbound_trunk<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        _source: std::net::IpAddr,
+        _now: jiff::Timestamp,
+    ) -> crate::resolve::InboundTrunkFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn transfer_settings<'a>(
         &'a self,
         _tenant: &'a TenantId,

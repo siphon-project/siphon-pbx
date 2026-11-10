@@ -524,6 +524,10 @@ pub struct ReachedBot {
 pub type ContextSourcesFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ContextSources, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// The trunk of the call's own organisation a call came over, once it has been looked up.
+pub type InboundTrunkFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<TrunkContext>, siphon_pbx_core::Error>> + Send + 'a>>;
+
 /// An extension's IMS line, once it has been looked up.
 pub type ImsLineFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<ImsLine>, siphon_pbx_core::Error>> + Send + 'a>>;
@@ -753,6 +757,16 @@ pub trait FlowResolver: Send + Sync + 'static {
         trunk_source: Option<std::net::IpAddr>,
         now: Timestamp,
     ) -> ContextSourcesFuture<'a>;
+    /// The one trunk of `tenant` a call from `source` came over, or `None` when no single trunk of the
+    /// organisation owns that address. The resolution a voice bot's call context reads the trunk with
+    /// ([`FlowResolver::context_sources`] calls it), asked on its own so a call's record can name the trunk it
+    /// came in on without reading the rest of the organisation's brief.
+    fn inbound_trunk<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        source: std::net::IpAddr,
+        now: Timestamp,
+    ) -> InboundTrunkFuture<'a>;
     /// What a voice bot on a call of `tenant` may transfer the caller to: the organisation's own
     /// destinations, targets and all, whether any number is allowed (off where the operator forbids it), and
     /// the hold prompt a warm transfer plays to the caller.
@@ -1826,25 +1840,30 @@ impl FlowResolver for DatabaseResolver {
                 (organisation, dialling_plan, transfer)
             };
             let trunk = match trunk_source {
-                Some(address) => {
-                    trunks::of_organisation_at(
-                        &self.database,
-                        &self.trunk_hosts,
-                        tenant,
-                        address,
-                        now,
-                    )
-                    .await?
-                }
+                Some(address) => self.inbound_trunk(tenant, address, now).await?,
                 None => None,
-            }
-            .map(|(id, name)| TrunkContext { id, name });
+            };
             Ok(ContextSources {
                 organisation,
                 dialling_plan,
                 trunk,
                 transfer,
             })
+        })
+    }
+
+    fn inbound_trunk<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        source: std::net::IpAddr,
+        now: Timestamp,
+    ) -> InboundTrunkFuture<'a> {
+        Box::pin(async move {
+            Ok(
+                trunks::of_organisation_at(&self.database, &self.trunk_hosts, tenant, source, now)
+                    .await?
+                    .map(|(id, name)| TrunkContext { id, name }),
+            )
         })
     }
 

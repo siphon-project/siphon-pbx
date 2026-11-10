@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A call keeps the facts its recording's receiver needs.** Each call now stores when the caller was
+  answered, who ended it (the caller, a bridged party, the voice bot, the PBX or a transfer), the direction of
+  the flow it entered, whether the caller withheld their identity, the trunk it came in on, and every voice bot
+  it was handed to with its name and what it reported. They are on `GET /calls` and in the call detail, and
+  null on a call recorded before they were kept. A bridged call's hang-up is `bridged_party` rather than the
+  caller or the callee: siphon-sip reports one `bye` whichever side sent it.
+
 - **A Record step may come before a voice bot, and records the whole conversation.** `Inbound, Record, Voice
   bot, Hang up` now publishes (the validator no longer refuses a bot under a recording; a bot under a
   transcript is still refused, because a tee still refuses a takeover). siphon-rtp 0.15.4 records a call a bot

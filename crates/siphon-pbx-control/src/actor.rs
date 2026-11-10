@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
-use siphon_pbx_core::calls::CallRecord;
+use siphon_pbx_core::calls::{CallDetails, CallRecord, EndedBy};
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_sessions::{
@@ -766,6 +766,10 @@ pub async fn run(
         sip_call_id,
         timers: Timers::default(),
         answered: false,
+        answered_at: None,
+        bridged: false,
+        ended_as_reported: None,
+        bot_had_the_last_word: false,
         anchored: false,
         dial_answer_reported: false,
         ringing: Vec::new(),
@@ -803,6 +807,9 @@ pub async fn run(
         )
         .await;
     while !executor.is_finished() {
+        // The point every pass over the loop starts from, and so the one place that sees an answer a verb
+        // made, however it was reached.
+        calling.note_the_answer(services.clock.now());
         let event = tokio::select! {
             input = mailbox.recv() => {
                 // **One hook for "the ring is over", before anything that might `continue` past it.**
@@ -811,6 +818,7 @@ pub async fn run(
                 // forgetting it leaves a call in the pickup registry that nobody is ringing, which a
                 // later `*8` would claim and fail to take.
                 calling.note_whether_the_ring_is_over(input.as_ref()).await;
+                calling.note_how_it_was_ended(input.as_ref());
                 match input {
                     // Another phone of the organisation is taking this ringing call over. Answered here
                     // and not given to the flow: this call's flow is parked at its ring, and what
@@ -1081,6 +1089,11 @@ pub async fn run(
                 }
             }
         };
+        // A dial's answer arrives as this event, so the instant the caller was answered is read here too,
+        // before the flow acts on it.
+        calling.note_the_answer(services.clock.now());
+        calling.bot_had_the_last_word =
+            matches!(event, Event::VoiceFinished | Event::VoiceUnavailable { .. });
         calling.queue_offer_answered(&event).await;
         // The one place a copy asked for before the call had audio is started. Every way a call comes to
         // have audio passes through here before the flow acts on it: an anchored answer is followed by the
@@ -1100,6 +1113,7 @@ pub async fn run(
             .await;
     }
 
+    calling.note_the_answer(services.clock.now());
     // Belt and braces on the way out. Every path that leaves a voice block already closes its session —
     // the executor emits `StopVoiceBot` on each of them — but a session is named by a token a bot can
     // still present, so "every path" is not a thing to take on trust. Idempotent, and the adapter's tests
@@ -1156,6 +1170,9 @@ pub async fn run(
     // rather than left on the volume: the engine finalises the file as it tears the call down, and the
     // import waits for that.
     let recorded = calling.close_the_recording();
+    let details = calling
+        .details(&outcome, executor.voice_bots(), services, &tenant)
+        .await;
     let unsupported = calling.unsupported;
     let record = CallRecord {
         tenant,
@@ -1172,6 +1189,7 @@ pub async fn run(
         outcome,
         trace: executor.trace().to_vec(),
         legs,
+        details,
     };
     match services.history.record(&record).await {
         Ok(call_id) => {
@@ -1207,6 +1225,19 @@ struct Calling<'a> {
     timers: Timers,
     /// Whether the caller has been answered: once it has, ending the call is a hang-up, not a reject.
     answered: bool,
+    /// When the caller was answered, taken the first time [`Self::answered`] is seen set. See
+    /// [`Calling::note_the_answer`].
+    answered_at: Option<jiff::Timestamp>,
+    /// Whether the caller is bridged onto a phone or a carrier that answered, which is what makes a `bye` on
+    /// the call one of two parties' rather than certainly the caller's. Never goes back to false: a bridge
+    /// that forms ends with the call.
+    bridged: bool,
+    /// Who siphon-sip's own end of the call says ended it, read from the `StasisEnd` this actor received.
+    /// `None` while the call ends some other way, which is the flow's own hang-up.
+    ended_as_reported: Option<EndedBy>,
+    /// Whether the last event the flow was given was a voice bot's report that the conversation was over
+    /// (it finished, or it failed), which is what makes a hang-up straight after it the bot's doing.
+    bot_had_the_last_word: bool,
     /// Whether the caller is answered **and** its media is anchored at the engine, which is what a ring
     /// has to bridge a phone onto rather than connect it to. Not the same fact as [`Self::answered`],
     /// and reading one for the other is how a ring after a prompt came to be refused: the flow's own
@@ -1530,6 +1561,7 @@ impl Calling<'_> {
                 // Bridged to the party that was being rung for, so there is no anchor left for a further
                 // ring to bridge onto — the same state a dial that answered leaves a call in.
                 self.anchored = false;
+                self.bridged = true;
                 let from = taken_from.unwrap_or_else(|| ExtensionId::from(String::new()));
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
@@ -1628,6 +1660,101 @@ impl Calling<'_> {
     async fn ring_is_over(&mut self) {
         if let Some(alerting) = self.alerting.take() {
             alerting.stopped().await;
+        }
+    }
+
+    /// Note the instant the caller was answered, the first time the call is seen to have been.
+    ///
+    /// Read from the one place every pass of the call's loop starts from rather than set where each verb
+    /// answers, because the caller is answered in five places (the flow's own answer, a bot attaching, a
+    /// ring that was answered, a pickup, a pickup that had to answer first) and a sixth added later would
+    /// otherwise be the one that left the record with no answer time.
+    fn note_the_answer(&mut self, now: jiff::Timestamp) {
+        if self.answered && self.answered_at.is_none() {
+            self.answered_at = Some(now);
+        }
+    }
+
+    /// Read how siphon-sip's own end of the call says it ended, from the `StasisEnd` this call is sent.
+    ///
+    /// `cancelled` is a CANCEL, which only the caller can send. `bye` is the caller's own on a call nobody
+    /// was bridged to, and either party's on one that was: siphon-sip names the reason `bye` whichever leg
+    /// sent it, so the two parties cannot be told apart and this does not pretend to. Any other reason is
+    /// siphon-sip ending the call for a reason of its own.
+    fn note_how_it_was_ended(&mut self, input: Option<&CallInput>) {
+        if let Some(CallInput::Ended { reason }) = input
+            && self.ended_as_reported.is_none()
+        {
+            self.ended_as_reported = Some(match reason.as_str() {
+                "cancelled" => EndedBy::Caller,
+                "bye" if self.bridged => EndedBy::BridgedParty,
+                "bye" => EndedBy::Caller,
+                _ => EndedBy::Flow,
+            });
+        }
+    }
+
+    /// Where the INVITE came from, when a carrier could have delivered the call: a call from one of the
+    /// organisation's own phones, or one an S-CSCF handed over, came over no trunk, and its source is a phone
+    /// or the S-CSCF.
+    fn trunk_source(&self) -> Option<std::net::IpAddr> {
+        (self.caller_origin == CallerOrigin::Elsewhere && self.ims.is_none())
+            .then_some(self.source_address)
+            .flatten()
+    }
+
+    /// What the call keeps beyond what it was, read once it is over. See [`CallDetails`].
+    ///
+    /// The trunk it came in on is looked up here and not when the call arrives, so the lookup costs the
+    /// caller nothing; a lookup that fails leaves it unnamed, loudly, and never fails the record.
+    async fn details(
+        &self,
+        outcome: &Outcome,
+        voice_bots: &[siphon_pbx_flow::executor::VoiceBotVisit],
+        services: &Services,
+        tenant: &TenantId,
+    ) -> CallDetails {
+        let inbound_trunk = match self.trunk_source() {
+            Some(address) => match services
+                .resolver
+                .inbound_trunk(tenant, address, services.clock.now())
+                .await
+            {
+                Ok(trunk) => trunk.map(|trunk| trunk.id),
+                Err(error) => {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        %error,
+                        "the trunk this call came in on could not be looked up; the record leaves it unnamed"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        CallDetails {
+            answered_at: self.answered_at,
+            ended_by: Some(self.ended_by(outcome)),
+            direction: self.call_facts.direction,
+            caller_withheld: Some(self.call_facts.caller_withheld),
+            inbound_trunk,
+            voice_bots: voice_bots.to_vec(),
+        }
+    }
+
+    /// Who ended the call. A transfer comes first: the call left the flow through a bot's transfer, and
+    /// whoever hung up afterwards, it is that the record is for. Then what siphon-sip reported. With nothing
+    /// reported, this PBX ended it, and it was the bot's doing when the bot's report was the last thing the
+    /// flow heard and the flow's answer to it was to hang up.
+    fn ended_by(&self, outcome: &Outcome) -> EndedBy {
+        match (outcome, self.ended_as_reported) {
+            (Outcome::Transferred { .. }, _) => EndedBy::Transfer,
+            (_, Some(reported)) => reported,
+            // The caller's hang-up reaches the flow without a `StasisEnd` too, as a verb that finds the call
+            // gone, and it is the same fact.
+            (Outcome::CallerHungUp { .. }, None) => EndedBy::Caller,
+            (Outcome::HungUp { .. }, None) if self.bot_had_the_last_word => EndedBy::Bot,
+            (_, None) => EndedBy::Flow,
         }
     }
 
@@ -1759,6 +1886,7 @@ impl Calling<'_> {
         // Bridged to the phone that took it, so there is no anchor left for a further ring to bridge
         // onto — the same state a dial that answered leaves the call in.
         self.anchored = false;
+        self.bridged = true;
         Ok(())
     }
 
@@ -3040,6 +3168,7 @@ impl Calling<'_> {
     /// answered by its third phone used to be recorded against its first.
     fn answer_event(&mut self) -> Event {
         self.answered = true;
+        self.bridged = true;
         self.dial_answer_reported = true;
         // Whichever way the dial was placed, its answer leaves the caller joined to the phone that took
         // the call: a connecting dial answered it with that phone's own answer, and a bridging dial
@@ -4464,11 +4593,9 @@ impl Calling<'_> {
                 // The trunk is asked for only where a carrier could have delivered the call: a call from one
                 // of the organisation's own phones, or one an S-CSCF handed over, came over no trunk, and its
                 // source is a phone or the S-CSCF.
-                let trunk_source = (level == BotContext::Full
-                    && self.caller_origin == CallerOrigin::Elsewhere
-                    && self.ims.is_none())
-                .then_some(self.source_address)
-                .flatten();
+                let trunk_source = (level == BotContext::Full)
+                    .then(|| self.trunk_source())
+                    .flatten();
                 match services
                     .resolver
                     .context_sources(tenant, trunk_source, services.clock.now())
@@ -4942,11 +5069,9 @@ impl Calling<'_> {
         let context = match reached.context {
             BotContext::None => None,
             level => {
-                let trunk_source = (level == BotContext::Full
-                    && self.caller_origin == CallerOrigin::Elsewhere
-                    && self.ims.is_none())
-                .then_some(self.source_address)
-                .flatten();
+                let trunk_source = (level == BotContext::Full)
+                    .then(|| self.trunk_source())
+                    .flatten();
                 match services
                     .resolver
                     .context_sources(tenant, trunk_source, services.clock.now())
@@ -8214,6 +8339,8 @@ mod tests {
         /// The audio settings the organisation's bots change from their preset.
         bot_audio: AudioSettings,
         context_sources_fail: bool,
+        /// The trunk a call came in on cannot be looked up (the database is away).
+        inbound_trunk_fails: bool,
         /// The source each request for a context's organisation half asked a trunk to be found at, in
         /// order: one entry per voice block that needed one.
         context_asks: Arc<Mutex<Vec<Option<std::net::IpAddr>>>>,
@@ -8248,6 +8375,7 @@ mod tests {
                 bot_media: BotMedia::EngineTurns,
                 bot_audio: AudioSettings::default(),
                 context_sources_fail: false,
+                inbound_trunk_fails: false,
                 context_asks: Arc::default(),
                 transfer_settings: Some(Default::default()),
             }
@@ -8428,6 +8556,25 @@ mod tests {
                         "no database to read the destinations from".to_owned(),
                     )
                 })
+            })
+        }
+
+        fn inbound_trunk<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _source: std::net::IpAddr,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::InboundTrunkFuture<'a> {
+            Box::pin(async move {
+                if self.inbound_trunk_fails {
+                    return Err(siphon_pbx_core::Error::Invalid(
+                        "no database to read the trunks from".to_owned(),
+                    ));
+                }
+                Ok(Some(siphon_pbx_core::call_context::TrunkContext {
+                    id: siphon_pbx_core::TrunkId::new(TRUNK_ID),
+                    name: "Carrier".to_owned(),
+                }))
             })
         }
 
@@ -17871,5 +18018,363 @@ mod tests {
             verdict(false, TransferStage::NoOutcome, None),
             TransferVerdict::Failed
         );
+    }
+
+    // ── the facts a call keeps for a recording's receiver ───────────────────────────────────────────────
+
+    fn the_only_record(finished: &Finished) -> &CallRecord {
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        record
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_is_answered_when_the_flow_answers_it_and_a_call_it_rejects_never_was() {
+        // A clock that moves on every reading, so "when" can be told from "the start".
+        let answered = run_call(
+            Lookup::Live(announcement_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                clock_step_ms: 1_000,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&answered);
+        let at = record
+            .details
+            .answered_at
+            .expect("a prompt answers the call, so it has an answer time");
+        assert!(
+            record.started_at < at && at <= record.ended_at,
+            "answered at {at}, between {} and {}",
+            record.started_at,
+            record.ended_at
+        );
+        // The control: a flow that hangs up on an unanswered call is a 480, and nothing answered it.
+        let rejected = run_call(
+            Lookup::Live(hang_up_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                clock_step_ms: 1_000,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&rejected);
+        assert_eq!(record.final_code, Some(480));
+        assert_eq!(record.details.answered_at, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_answered_by_a_phone_has_the_answer_time_of_the_bridge() {
+        // No prompt answers this one: the phone's answer is the caller's.
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                clock_step_ms: 1_000,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&finished);
+        let at = record.details.answered_at.expect("a phone answered it");
+        assert!(record.started_at < at && at <= record.ended_at, "{at}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_while_the_pbx_has_them_is_the_one_who_ended_the_call() {
+        // Both of the ways a caller ends a call with the PBX: a BYE, and a CANCEL.
+        for reason in ["bye", "cancelled"] {
+            let finished = run_call(
+                Lookup::Live(announcement_flow()),
+                handover(Some(NUMBER)),
+                Plan {
+                    after_play: vec![vec![CallInput::Ended {
+                        reason: reason.to_owned(),
+                    }]],
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                the_only_record(&finished).details.ended_by,
+                Some(EndedBy::Caller),
+                "{reason}"
+            );
+        }
+        // And one siphon-sip ends for a reason of its own is not the caller's.
+        let finished = run_call(
+            Lookup::Live(announcement_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                after_play: vec![vec![CallInput::Ended {
+                    reason: "session_timer".to_owned(),
+                }]],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            the_only_record(&finished).details.ended_by,
+            Some(EndedBy::Flow)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bye_on_a_bridged_call_is_not_pinned_on_the_caller() {
+        // The same `bye` as the test above, which is the caller's when nobody is bridged to them. Here a
+        // phone answered, and siphon-sip does not say which of the two hung up.
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&finished);
+        assert!(
+            matches!(record.outcome, Outcome::Answered { .. }),
+            "{:?}",
+            record.outcome
+        );
+        assert_eq!(record.details.ended_by, Some(EndedBy::BridgedParty));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_on_a_bot_ended_the_call_and_the_bot_that_finished_did_not_need_to()
+     {
+        let hung_up_on = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot: vec![CallInput::Ended {
+                    reason: "bye".to_owned(),
+                }],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&hung_up_on);
+        assert_eq!(record.details.ended_by, Some(EndedBy::Caller));
+        // The bot had the caller and never reported: kept as a visit with no report.
+        assert_eq!(
+            record.details.voice_bots,
+            vec![siphon_pbx_flow::executor::VoiceBotVisit {
+                bot: VoiceBotId::from(BOT_ID),
+                report: None,
+            }]
+        );
+        // The control: the bot's own report ends the conversation and the flow hangs up on it.
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot: vec![CallInput::VoiceReported {
+                    report: VoiceReport::Finished,
+                }],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&finished);
+        assert_eq!(
+            record.outcome,
+            Outcome::HungUp {
+                node: NodeId::from("bye")
+            }
+        );
+        assert_eq!(record.details.ended_by, Some(EndedBy::Bot));
+        assert_eq!(
+            record.details.voice_bots,
+            vec![siphon_pbx_flow::executor::VoiceBotVisit {
+                bot: VoiceBotId::from(BOT_ID),
+                report: Some(siphon_pbx_flow::executor::BotReport::Finished),
+            }]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hang_up_the_flow_chose_after_a_menu_is_the_flows_and_not_the_bots() {
+        // The bot chose `sales` and the flow's answer was a hang-up block: the bot named an option, it did
+        // not end the call. The control for the bot's own ending in the test above.
+        let finished = call_with_a_bot(spoken_menu_flow(), bot_reporting("sales")).await;
+        let record = the_only_record(&finished);
+        assert_eq!(visited(record), vec!["inbound", "ask", "end-sales"]);
+        assert_eq!(record.details.ended_by, Some(EndedBy::Flow));
+        assert_eq!(
+            record.details.voice_bots,
+            vec![siphon_pbx_flow::executor::VoiceBotVisit {
+                bot: VoiceBotId::from(BOT_ID),
+                report: Some(siphon_pbx_flow::executor::BotReport::Chose {
+                    option: "sales".to_owned()
+                }),
+            }]
+        );
+    }
+
+    async fn call_with_a_bot(flow: Flow, plan: Plan) -> Finished {
+        run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_a_bots_transfer_took_is_ended_by_the_transfer() {
+        let (after_bot, answer) = bot_transferring(named("support"), TransferMode::Cold);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                ring: Some(RingResult::Answered),
+                branches: vec![branch_ended(
+                    "leg-1",
+                    "sip:201@office.test",
+                    LegOutcome::Answered,
+                    200,
+                )],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Completed
+        );
+        let record = the_only_record(&finished);
+        assert_eq!(record.details.ended_by, Some(EndedBy::Transfer));
+        assert_eq!(
+            record.details.voice_bots,
+            vec![siphon_pbx_flow::executor::VoiceBotVisit {
+                bot: VoiceBotId::from(BOT_ID),
+                report: Some(siphon_pbx_flow::executor::BotReport::Transferred {
+                    to: "support".to_owned(),
+                    mode: "cold".to_owned(),
+                }),
+            }]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_that_refuses_the_call_is_the_one_that_ended_it() {
+        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
+        let record = the_only_record(&finished);
+        assert_eq!(record.details.ended_by, Some(EndedBy::Flow));
+        assert!(record.details.voice_bots.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_records_the_direction_of_the_flow_it_entered() {
+        let inbound = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
+        assert_eq!(
+            the_only_record(&inbound).details.direction,
+            Some(siphon_pbx_flow::model::FlowDirection::Inbound)
+        );
+        // The control: a flow that starts at an outbound block is the other direction.
+        let outbound = run_call_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk))),
+            handover(Some("0015550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            the_only_record(&outbound).details.direction,
+            Some(siphon_pbx_flow::model::FlowDirection::Outbound)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_records_whether_the_caller_withheld_their_identity() {
+        let mut withheld = handover(Some(NUMBER));
+        withheld.call.caller_withheld = true;
+        let finished = call(Lookup::Live(hang_up_flow()), withheld).await;
+        assert_eq!(
+            the_only_record(&finished).details.caller_withheld,
+            Some(true)
+        );
+        // The control: the same call from a caller who did not is recorded as not withheld, which is a
+        // value and not a missing one.
+        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
+        assert_eq!(
+            the_only_record(&finished).details.caller_withheld,
+            Some(false)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_from_a_carrier_records_the_trunk_it_came_in_on_and_one_from_a_phone_does_not() {
+        let mut from_a_carrier = handover(Some(NUMBER));
+        from_a_carrier.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere(),
+            from_a_carrier.clone(),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            the_only_record(&finished).details.inbound_trunk,
+            Some(siphon_pbx_core::TrunkId::new(TRUNK_ID))
+        );
+        // The control: the same source address on a call one of the organisation's own phones placed
+        // came over no trunk, so nothing is looked up for it.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(hang_up_flow())).placed_by("201"),
+            from_a_carrier,
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(the_only_record(&finished).details.inbound_trunk, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trunk_that_cannot_be_looked_up_leaves_the_record_unnamed_and_the_call_recorded() {
+        let mut from_a_carrier = handover(Some(NUMBER));
+        from_a_carrier.call.source_address = Some("192.0.2.10".parse().expect("address"));
+        let mut resolver =
+            FakeResolver::new(Lookup::Live(hang_up_flow())).called_in_from_elsewhere();
+        resolver.inbound_trunk_fails = true;
+        let finished = run_call_with(
+            resolver,
+            from_a_carrier,
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        let record = the_only_record(&finished);
+        assert_eq!(record.details.inbound_trunk, None);
+        // Still a whole record: the answer to the caller and the path were not lost with the lookup.
+        assert_eq!(record.final_code, Some(480));
+        assert_eq!(visited(record), vec!["inbound", "bye"]);
     }
 }
