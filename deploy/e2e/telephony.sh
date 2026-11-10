@@ -803,7 +803,9 @@ call_record() {
 # what tells a stereo part holding both sides of a conversation from one side written twice or one side and
 # silence; `some` wants sound somewhere, for a stretch where one side is a phone SIPp cannot make speak.
 assert_recorded_part() {
-  local part="$1" stored="$2" channels="$3" which="$4" decoded="$part.decoded.wav"
+  local part="$1" stored="$2" channels="$3" which="$4"
+  # A second `local`: bash expands every word of one before assigning any, so `$part` is unset there.
+  local decoded="$part.decoded.wav"
   command -v ffmpeg >/dev/null 2>&1 ||
     fail "ffmpeg is not installed, and it is what decodes a recorded call's Ogg Opus without trusting the code that wrote and read it"
   ffmpeg -v error -nostdin -y -i "$part" -f wav -acodec pcm_s16le "$decoded" ||
