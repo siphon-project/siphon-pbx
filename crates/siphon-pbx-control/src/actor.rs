@@ -1170,8 +1170,18 @@ pub async fn run(
     // rather than left on the volume: the engine finalises the file as it tears the call down, and the
     // import waits for that.
     let recorded = calling.close_the_recording();
+    // How many parts the import below is to store, which is what the call's upload waits for.
+    let recorded_parts = recorded.as_ref().map_or(0, |recorded| {
+        u32::try_from(recorded.written.len()).unwrap_or(u32::MAX)
+    });
     let details = calling
-        .details(&outcome, executor.voice_bots(), services, &tenant)
+        .details(
+            &outcome,
+            executor.voice_bots(),
+            recorded_parts,
+            services,
+            &tenant,
+        )
         .await;
     let unsupported = calling.unsupported;
     let record = CallRecord {
@@ -1711,6 +1721,7 @@ impl Calling<'_> {
         &self,
         outcome: &Outcome,
         voice_bots: &[siphon_pbx_flow::executor::VoiceBotVisit],
+        recorded_parts: u32,
         services: &Services,
         tenant: &TenantId,
     ) -> CallDetails {
@@ -1739,6 +1750,7 @@ impl Calling<'_> {
             caller_withheld: Some(self.call_facts.caller_withheld),
             inbound_trunk,
             voice_bots: voice_bots.to_vec(),
+            recorded_parts,
         }
     }
 
@@ -6268,6 +6280,20 @@ async fn import_the_recording(
             ),
         }
     }
+    // The end of the import is the only place that knows the call has ended and its audio is in the database,
+    // which is what the call's upload to the organisation's receiver waits for. A failure here is not the
+    // call's: the upload is made due by the worker after a wait either way, so it is said and nothing more.
+    if let Err(error) = services
+        .history
+        .recordings_imported(call_id, u32::try_from(stored).unwrap_or(u32::MAX))
+        .await
+    {
+        tracing::error!(
+            call_id,
+            %error,
+            "the call's recording is imported but its upload could not be made due; it is sent when its wait ends"
+        );
+    }
     if stored == recorded.written.len() && recorded.stopped_because.is_none() {
         tracing::info!(
             call_id,
@@ -8843,6 +8869,8 @@ mod tests {
         claims_fail: bool,
         /// Every recording part stored, as (call id, position, measured length in ms).
         parts: Mutex<Vec<(String, i32, u64)>>,
+        /// Every report that a call's recording is imported, as (call id, parts stored).
+        imported: Mutex<Vec<(String, u32)>>,
         /// Every hop's legs appended to the calling node's record, by the hop's Call-ID.
         hop_legs: Mutex<Vec<(String, Vec<siphon_pbx_core::calls::LegRecord>)>>,
         /// Every voice bot's transfer written to an audit log, with the organisation whose log it is.
@@ -8973,6 +9001,18 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((call_id.to_owned(), part.position, measured));
             Box::pin(async move { Ok(measured) })
+        }
+
+        fn recordings_imported<'a>(
+            &'a self,
+            call_id: &'a str,
+            stored: u32,
+        ) -> crate::history::ImportedFuture<'a> {
+            self.imported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((call_id.to_owned(), stored));
+            Box::pin(async { Ok(true) })
         }
 
         fn append_hop_legs<'a>(
@@ -11407,6 +11447,8 @@ mod tests {
         transcription_sessions: Vec<(String, bool)>,
         /// Every recording part stored, as (call id, position, measured length in ms).
         recording_parts: Vec<(String, i32, u64)>,
+        /// Every report that a call's recording was imported, as (call id, parts stored).
+        imported: Vec<(String, u32)>,
         /// The legs this node appended to another node's call record, by the hop's Call-ID.
         hop_legs: Vec<(String, Vec<siphon_pbx_core::calls::LegRecord>)>,
         /// What each call registered as ringing elsewhere was asked, as (the extension that asked, the
@@ -11632,6 +11674,11 @@ mod tests {
             records: history.records(),
             claims: history.claims(),
             recording_parts: history.recording_parts(),
+            imported: history
+                .imported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             hop_legs: history.hop_legs(),
             audited_transfers,
             pickups_asked: pickups_asked
@@ -12955,6 +13002,53 @@ mod tests {
             finished.recording_parts[0].2, 1_500,
             "the stored length is what the file measures as: 72000 samples at 48 kHz"
         );
+    }
+
+    /// The upload to the organisation's receiver waits for exactly this: the call's record says how many parts
+    /// its recording was written as (so the outbox row is written in the record's own transaction), and the
+    /// end of the import reports how many were stored, against the row the record was written as.
+    #[tokio::test]
+    async fn a_recorded_call_says_how_many_parts_to_expect_and_reports_when_they_are_imported() {
+        let finished = run_call(
+            Lookup::Live(record_then_ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: bridged_by_201(false),
+                after_record: Some(Vec::new()),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.records.len(), 1);
+        assert_eq!(finished.records[0].details.recorded_parts, 1);
+        assert_eq!(
+            finished.imported,
+            vec![(CALL_ROW_ID.to_owned(), 1)],
+            "the import's end is reported once, against the call's row, with what it stored"
+        );
+    }
+
+    /// The positive control beside the test above: a call that recorded nothing expects no parts and reports
+    /// no import, so it is never queued for an upload.
+    #[tokio::test]
+    async fn a_call_that_recorded_nothing_expects_no_parts_and_reports_no_import() {
+        let finished = run_call(
+            Lookup::Live(record_then_ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                record_start: Some(VerbError::Refused {
+                    code: "bad_request".to_owned(),
+                    message: "not supported".to_owned(),
+                }),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.records.len(), 1);
+        assert_eq!(finished.records[0].details.recorded_parts, 0);
+        assert!(finished.imported.is_empty(), "{:?}", finished.imported);
     }
 
     /// **THE POSITIVE CONTROL for the test above, and the thing that makes it non-vacuous.** Without

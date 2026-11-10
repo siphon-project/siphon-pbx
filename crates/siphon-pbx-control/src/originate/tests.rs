@@ -359,6 +359,14 @@ impl CallHistory for FakeHistory {
         Box::pin(async { Ok(0) })
     }
 
+    fn recordings_imported<'a>(
+        &'a self,
+        _call_id: &'a str,
+        _stored: u32,
+    ) -> crate::history::ImportedFuture<'a> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn append_hop_legs<'a>(
         &'a self,
         _hop_sip_call_id: &'a str,

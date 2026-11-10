@@ -78,6 +78,10 @@ pub struct CallDetails {
     pub inbound_trunk: Option<TrunkId>,
     /// Every voice bot the call was handed to, in order, with its report.
     pub voice_bots: Vec<VoiceBotVisit>,
+    /// How many parts the call's recording was written as: what its import is to store, and so what
+    /// [`crate::recording_upload`] waits for. Zero for a call that recorded nothing, which sends nothing.
+    /// Not stored on the call: it is the outbox row's `expected_parts`, written in the same transaction.
+    pub recorded_parts: u32,
 }
 
 /// Who ended a call, as far as this PBX can tell.
@@ -461,6 +465,11 @@ async fn insert(
             .map_err(|_| Error::Invalid(format!("call {} has too many legs", call.sip_call_id)))?;
         insert_leg(&transaction, &id, position, leg, node).await?;
     }
+    // In the same transaction as the call's record, so a crash between the call ending and its audio being
+    // imported cannot lose the upload. Nothing is queued for a call that recorded nothing, or for an
+    // organisation that has no receiver.
+    crate::recording_upload::enqueue(&transaction, &id, &call.tenant, call.details.recorded_parts)
+        .await?;
     transaction.commit().await?;
     Ok(id)
 }

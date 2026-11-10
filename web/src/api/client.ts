@@ -131,7 +131,14 @@ import type {
   VoiceBotMediaDescription,
   AudioSettingDescription,
   VoiceBotSettings,
+  DeploymentRecordingDelivery,
+  DeploymentRecordingDeliverySettings,
   DeploymentVoiceBot,
+  RecordingDeliveryRead,
+  RecordingDeliverySettings,
+  RecordingDeliveryWritten,
+  RecordingUpload,
+  RecordingUploadState,
   DeploymentVoiceBotSettings,
   ProvidedVoiceBot,
   VoiceRuntimeHosting,
@@ -536,6 +543,16 @@ export const api = {
       set: (settings: DeploymentVoiceBotSettings) => put<DeploymentVoiceBot>("/operator/voice-bot", settings),
       remove: () => remove("/operator/voice-bot"),
     },
+    /** The receiver every organisation's recorded calls are sent to. Its token goes in and never comes back
+     *  out; the signing secret comes back once, when it is made or rotated. */
+    recordingDelivery: {
+      get: () => get<DeploymentRecordingDelivery>("/operator/recording-delivery"),
+      set: (settings: DeploymentRecordingDeliverySettings) =>
+        put<RecordingDeliveryWritten<DeploymentRecordingDelivery>>("/operator/recording-delivery", settings),
+      rotate: () =>
+        post<RecordingDeliveryWritten<DeploymentRecordingDelivery>>("/operator/recording-delivery/signing-secret"),
+      remove: () => remove("/operator/recording-delivery"),
+    },
     /** The deployment's brand. A refused value is a 422 saying which and why. */
     branding: {
       get: () => get<Branding>("/operator/branding"),
@@ -676,6 +693,18 @@ export const api = {
     get: () => get<ProvidedVoiceBot | null>("/provided-voice-bot"),
   },
 
+  /** Where the organisation's recorded calls are sent, with the same secrecy as the operator's, and the
+   *  uploads waiting or done: a dead one is kept and can be sent again. */
+  recordingDelivery: {
+    get: () => get<RecordingDeliveryRead>("/recording-delivery"),
+    set: (settings: RecordingDeliverySettings) =>
+      put<RecordingDeliveryWritten<RecordingDeliveryRead>>("/recording-delivery", settings),
+    rotate: () => post<RecordingDeliveryWritten<RecordingDeliveryRead>>("/recording-delivery/signing-secret"),
+    remove: () => remove("/recording-delivery"),
+    uploads: (state?: RecordingUploadState) =>
+      get<RecordingUpload[]>(state ? `/recording-deliveries?state=${state}` : "/recording-deliveries"),
+    resend: (callId: string) => post<null>(`/recording-deliveries/${callId}/resend`),
+  },
   /** The organisation's transcriber: where a transcribed call's audio is streamed, and the secret a
    *  posted transcript is proved with. The secret goes in and never comes back out, and the answer carries
    *  the sentences that say what crosses that address — so a page cannot show the host without them. */

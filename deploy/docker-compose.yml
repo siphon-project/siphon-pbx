@@ -123,6 +123,10 @@ services:
       # Over ws:// every caller's voice and the bot's secret cross that network in clear text. voice-bot-apply
       # reads the same variable, so it accepts exactly the bots the console does.
       SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS: ${SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS:-}
+      # How long a recorded call's upload waits after its first failed attempt, in seconds (1 to 3600); it
+      # doubles up to an hour and the upload is given up after 8 attempts. Blank keeps 60. Only an end-to-end
+      # test sets it short, to watch a retry; production leaves it.
+      SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS: ${SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS:-}
       # The proxies whose X-Forwarded-For names the client, as comma-separated networks. Blank keeps the
       # default (loopback and the private ranges), which covers the TLS layer's proxy on this network. A
       # request from anywhere else is from the address that connected, whatever header it carries.
@@ -250,6 +254,44 @@ services:
     volumes:
       - secrets:/secrets:ro
       - ${SIPHON_PBX_VOICE_BOT_DIR:-./voice-bot}:/voice-bot:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # One-shot, and never part of `up` (its profile is never activated): sets the receiver every organisation's
+  # recorded calls are sent to, from a directory, for configuration management. Run it by name:
+  #
+  #   SIPHON_PBX_RECORDING_DELIVERY_OPERATOR=operator@example.com docker compose run --rm recording-delivery-apply
+  #
+  # The directory (SIPHON_PBX_RECORDING_DELIVERY_DIR, default ./recording-delivery beside this file) holds
+  # recording-delivery.yaml and the two files holding the receiver's token and the signing secret, which the YAML
+  # names; it is mounted read-only. A secret is never a value in the YAML and never an argument. It runs as
+  # root, like voice-bot-apply, so the secret files can be 0600 to whoever wrote them and it can read the master
+  # key they are sealed under. The change is recorded against the operator named, who must already exist. The
+  # last line it prints is `recording-delivery: unchanged` or `recording-delivery: changed (...)`. To see what
+  # would change without writing anything:
+  #
+  #   docker compose run --rm recording-delivery-apply recording-delivery apply /recording-delivery --as operator@example.com --check
+  #
+  # docs/architecture.md (Delivering recorded calls) has the recording-delivery.yaml format.
+  recording-delivery-apply:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    profiles: ["recording-delivery"]
+    command: ["recording-delivery", "apply", "/recording-delivery", "--as", "${SIPHON_PBX_RECORDING_DELIVERY_OPERATOR:-}"]
+    environment:
+      <<: *database
+      SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
+      # The same private networks siphon-pbx reads, so this checks a receiver's address exactly as the console.
+      SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS: ${SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS:-}
+    volumes:
+      - secrets:/secrets:ro
+      - ${SIPHON_PBX_RECORDING_DELIVERY_DIR:-./recording-delivery}:/recording-delivery:ro
     depends_on:
       postgres:
         condition: service_healthy

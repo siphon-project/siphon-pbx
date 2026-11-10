@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Each recorded call is sent to the organisation's receiver.** After a call that recorded something ends and
+  its audio is imported, one signed `multipart/form-data` POST carries the call's facts (JSON) and every audio
+  part to the receiver the organisation names, or the operator's for every organisation. It has a Bearer token
+  the receiver supplied and a separate signing secret siphon-pbx generates and shows once, and goes through an
+  outbox: retried with a doubling wait, given up after 8 attempts but kept, listed on the new Recording delivery
+  page (organisation and operator) with a Resend button, and counted on `/metrics`. A call that recorded nothing
+  sends nothing. `recording-delivery.yaml` sets the operator's receiver from code
+  (`siphon-pbx recording-delivery apply`). The receiver contract is in `docs/architecture.md`.
+
 - **A call keeps the facts its recording's receiver needs.** Each call now stores when the caller was
   answered, who ended it (the caller, a bridged party, the voice bot, the PBX or a transfer), the direction of
   the flow it entered, whether the caller withheld their identity, the trunk it came in on, and every voice bot

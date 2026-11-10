@@ -2360,3 +2360,68 @@ export interface WrittenWildcard {
   api_token?: string;
   zone_token?: string | null;
 }
+
+// ── Delivering recorded calls to a receiver ─────────────────────────────────────────────────────────
+
+/** Where an organisation's recorded calls go now. */
+export type RecordingDeliverySource = "none" | "deployment" | "organisation";
+
+/** The operator's receiver for every organisation. Neither secret is in it. */
+export interface DeploymentRecordingDelivery {
+  url: string | null;
+  has_token: boolean;
+  has_signing_secret: boolean;
+  organisations_may_set_their_own: boolean;
+}
+
+/** The operator's receiver as written. A token is required the first time and kept when left out after. */
+export interface DeploymentRecordingDeliverySettings {
+  url: string;
+  token?: string | null;
+  organisations_may_set_their_own?: boolean | null;
+}
+
+/** An organisation's own receiver. Neither secret is in it. */
+export interface OwnRecordingDelivery {
+  url: string;
+  enabled: boolean;
+  has_token: boolean;
+  has_signing_secret: boolean;
+}
+
+export interface RecordingDeliveryRead {
+  own: OwnRecordingDelivery | null;
+  /** The operator's say: false while organisations may not set a receiver of their own. */
+  organisations_may_set_their_own: boolean;
+  in_use: RecordingDeliverySource;
+  /** Where recorded calls go now, when they go anywhere. */
+  url: string | null;
+}
+
+export interface RecordingDeliverySettings {
+  url: string;
+  token?: string | null;
+  enabled?: boolean | null;
+}
+
+/** A write's answer: the settings, and the signing secret **once** when this write made one. */
+export type RecordingDeliveryWritten<Settings> = Settings & { signing_secret: string | null };
+
+export type RecordingUploadState = "awaiting_recordings" | "due" | "delivered" | "dead";
+
+/** One recorded call's upload. */
+export interface RecordingUpload {
+  call_id: string;
+  sip_call_id: string;
+  call_started_at: string;
+  state: RecordingUploadState;
+  attempts: number;
+  expected_parts: number;
+  next_attempt_at: string;
+  last_error: string | null;
+  last_status: number | null;
+  queued_at: string;
+  delivered_at: string | null;
+  /** False once retention removed the audio, which is when a resend is refused. */
+  audio_kept: boolean;
+}

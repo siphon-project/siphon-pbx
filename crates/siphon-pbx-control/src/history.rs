@@ -26,6 +26,10 @@ pub type RecordFuture<'a> =
 pub type StorePartFuture<'a> =
     Pin<Box<dyn Future<Output = Result<u64, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// Whether the call had an upload waiting on its recording, once the import is reported.
+pub type ImportedFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<bool, siphon_pbx_core::Error>> + Send + 'a>>;
+
 /// A claim's result, once it is done: whether it was the first claim for its Call-ID.
 pub type ClaimFuture<'a> =
     Pin<Box<dyn Future<Output = Result<bool, siphon_pbx_core::Error>> + Send + 'a>>;
@@ -71,6 +75,11 @@ pub trait CallHistory: Send + Sync + 'static {
         part: &'a calls_recordings::NewPart<'a>,
     ) -> StorePartFuture<'a>;
 
+    /// Say the call's recording is imported: `stored` of its parts are in the database. Makes the call's upload
+    /// due, or drops it when nothing was stored, since there is nothing to send. A failure is logged by the
+    /// caller and never fails the call: the upload is also made due by the worker after a wait.
+    fn recordings_imported<'a>(&'a self, call_id: &'a str, stored: u32) -> ImportedFuture<'a>;
+
     /// Add the legs this node placed for another node's hop to the record of the call that node owns, found
     /// by the hop's own Call-ID. `false` when that record is not written yet. See
     /// `siphon_pbx_core::calls::append_hop_legs`.
@@ -94,11 +103,23 @@ pub trait CallHistory: Send + Sync + 'static {
 pub struct DatabaseHistory {
     database: Database,
     node: NodeId,
+    /// Woken when a call's upload becomes due, so it is sent now rather than at the worker's next poll.
+    upload_wake: Option<siphon_pbx_core::outbox::Wake>,
 }
 
 impl DatabaseHistory {
     pub fn new(database: Database, node: NodeId) -> Self {
-        Self { database, node }
+        Self {
+            database,
+            node,
+            upload_wake: None,
+        }
+    }
+
+    /// Wake the recording upload worker whenever a call's upload becomes due.
+    pub fn waking(mut self, wake: siphon_pbx_core::outbox::Wake) -> Self {
+        self.upload_wake = Some(wake);
+        self
     }
 }
 
@@ -144,6 +165,21 @@ impl CallHistory for DatabaseHistory {
             call_id,
             part,
         ))
+    }
+
+    fn recordings_imported<'a>(&'a self, call_id: &'a str, stored: u32) -> ImportedFuture<'a> {
+        Box::pin(async move {
+            let queued = siphon_pbx_core::recording_upload::recordings_imported(
+                &self.database,
+                call_id,
+                stored,
+            )
+            .await?;
+            if queued && let Some(wake) = &self.upload_wake {
+                wake.wake();
+            }
+            Ok(queued)
+        })
     }
 
     fn append_hop_legs<'a>(

@@ -185,6 +185,16 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/voice-bot", VOICE_BOT),
     route("PUT", "/operator/voice-bot", VOICE_BOT),
     route("DELETE", "/operator/voice-bot", VOICE_BOT),
+    // Where recorded calls are sent, and its secrets: an operator at the console only. A token with a scope
+    // of its own would be a credential that could redirect every organisation's recordings.
+    route("GET", "/operator/recording-delivery", SESSION),
+    route("PUT", "/operator/recording-delivery", SESSION),
+    route("DELETE", "/operator/recording-delivery", SESSION),
+    route(
+        "POST",
+        "/operator/recording-delivery/signing-secret",
+        SESSION,
+    ),
     // Whether organisations may let their voice bot send a caller to any number, for every organisation at once.
     route("GET", "/operator/transfer-policy", SESSION),
     route("PUT", "/operator/transfer-policy", SESSION),

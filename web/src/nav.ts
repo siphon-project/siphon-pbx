@@ -68,6 +68,7 @@ const ADMINISTRATOR: NavSection[] = [
       { to: "/ai-providers", label: "AI providers", icon: "braces" },
       { to: "/voice-bots", label: "Voice bots", icon: "bot" },
       { to: "/transcription", label: "Transcription", icon: "speaker" },
+      { to: "/recording-delivery", label: "Recording delivery", icon: "record" },
       { to: "/tokens", label: "API tokens", icon: "shield" },
       { to: "/settings", label: "Settings", icon: "settings" },
     ],

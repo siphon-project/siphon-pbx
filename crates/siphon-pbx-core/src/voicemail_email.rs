@@ -24,7 +24,6 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::Notify;
 use tokio_postgres::GenericClient;
 
 use crate::TenantId;
@@ -79,24 +78,11 @@ impl Default for Policy {
 impl Policy {
     /// How long to wait after the `attempts`th attempt failed.
     fn wait_after(&self, attempts: i32) -> Duration {
-        let doublings = u32::try_from(attempts.saturating_sub(1).clamp(0, 30)).unwrap_or(0);
-        self.first_retry
-            .saturating_mul(2u32.saturating_pow(doublings))
-            .min(self.longest_wait)
+        crate::outbox::backoff(self.first_retry, self.longest_wait, attempts)
     }
 }
 
-/// Wakes the worker when a message has been queued, so it is emailed now rather than at the next poll.
-/// Waking is only about promptness: a message queued with nobody to wake is still sent at the next poll.
-#[derive(Debug, Clone, Default)]
-pub struct Wake(Arc<Notify>);
-
-impl Wake {
-    /// Say a message was queued.
-    pub fn wake(&self) {
-        self.0.notify_one();
-    }
-}
+pub use crate::outbox::Wake;
 
 /// What one pass over the outbox did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -169,7 +155,7 @@ impl Outbox {
                 tracing::warn!(%error, "the voicemail email outbox could not be worked; trying again shortly");
             }
             tokio::select! {
-                () = wake.0.notified() => {}
+                () = wake.woken() => {}
                 () = tokio::time::sleep(POLL_EVERY) => {}
             }
         }

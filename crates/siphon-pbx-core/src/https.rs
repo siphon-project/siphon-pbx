@@ -101,6 +101,10 @@ pub struct Request {
     /// Whether the caller has checked that the host is another node's address on the cluster network the
     /// operator declared, which is the one non-loopback place a secret may go over plain HTTP.
     on_the_cluster_network: bool,
+    /// Whether the caller has checked that the host is an address written out inside one of the private
+    /// networks the operator named for plain-HTTP receivers (`crate::voice_bots::PrivateNetworks`), the other
+    /// non-loopback place a secret may go over plain HTTP.
+    on_a_private_network: bool,
 }
 
 /// A request's `Debug` names its secret headers without their values, so a request can be logged whole.
@@ -128,17 +132,22 @@ impl fmt::Debug for Request {
             )
             .field("body_bytes", &self.body.len())
             .field("on_the_cluster_network", &self.on_the_cluster_network)
+            .field("on_a_private_network", &self.on_a_private_network)
             .finish()
     }
 }
 
 impl Request {
     /// A POST of `body` to `url`, which must be an absolute http or https URL.
-    pub fn post(url: &str, content_type: &'static str, body: Vec<u8>) -> Result<Self, HttpError> {
+    ///
+    /// `content_type` is owned by the caller's lifetime rather than `'static`, since a multipart body's
+    /// boundary is chosen per request.
+    pub fn post(url: &str, content_type: &str, body: Vec<u8>) -> Result<Self, HttpError> {
         let mut request = Self::empty("POST", url)?;
         request.headers.push((
             hyper::header::CONTENT_TYPE,
-            HeaderValue::from_static(content_type),
+            HeaderValue::from_str(content_type)
+                .map_err(|_| HttpError::Header("content-type".to_owned()))?,
         ));
         request.body = body;
         Ok(request)
@@ -184,6 +193,7 @@ impl Request {
             secret_headers: Vec::new(),
             body: Vec::new(),
             on_the_cluster_network: false,
+            on_a_private_network: false,
         })
     }
 
@@ -214,6 +224,15 @@ impl Request {
         self
     }
 
+    /// Say that the host is an address written out inside a private network the operator named for plain
+    /// HTTP, which the caller has checked ([`crate::voice_bots::check_plain_transport`]). That is the
+    /// operator's own statement that the network is one nobody else listens on, and that a secret crosses it
+    /// in clear text is what naming it accepts. Nothing else may say it.
+    pub fn on_a_private_network(mut self) -> Self {
+        self.on_a_private_network = true;
+        self
+    }
+
     /// The host as it will be reached, for a message that names where a request went.
     pub fn host(&self) -> &str {
         self.uri.host().unwrap_or("")
@@ -222,7 +241,10 @@ impl Request {
     /// Whether this request may carry a credential: over TLS, to a loopback address, or to another node on
     /// the cluster network.
     fn may_carry_a_secret(&self) -> bool {
-        if self.uri.scheme_str() == Some("https") || self.on_the_cluster_network {
+        if self.uri.scheme_str() == Some("https")
+            || self.on_the_cluster_network
+            || self.on_a_private_network
+        {
             return true;
         }
         is_loopback(self.host())
@@ -791,6 +813,35 @@ mod tests {
         };
         assert!(!to_a_node().may_carry_a_secret());
         assert!(to_a_node().on_the_cluster_network().may_carry_a_secret());
+    }
+
+    #[test]
+    fn a_secret_crosses_plain_http_to_a_private_address_only_when_the_caller_says_it_is_on_a_named_network()
+     {
+        let to_a_receiver = || {
+            Request::post(
+                "http://10.1.2.3:9000/in",
+                "multipart/form-data; boundary=siphon-0",
+                Vec::new(),
+            )
+            .expect("a request")
+            .secret_header("authorization", &format!("Bearer {KEY}"))
+            .expect("a secret header")
+        };
+        assert!(!to_a_receiver().may_carry_a_secret());
+        assert!(to_a_receiver().on_a_private_network().may_carry_a_secret());
+    }
+
+    #[test]
+    fn a_content_type_that_cannot_be_a_header_value_is_refused_rather_than_sent() {
+        assert!(
+            Request::post(
+                "https://receiver.example.com/in",
+                "text/plain\r\nX: y",
+                Vec::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -184,6 +184,8 @@ pub struct AppState {
     /// or `ws://` to loopback written out, and nothing else. Read by every route that saves a bot's
     /// address, through `voice_bots::check_bot_endpoint`.
     pub voice_bot_private_networks: Arc<siphon_pbx_core::voice_bots::PrivateNetworks>,
+    /// Wakes the recording upload worker, so a resend is sent now rather than at its next poll.
+    pub recording_upload_wake: siphon_pbx_core::outbox::Wake,
     /// siphon-sip's admin API, when this deployment configured one, which is how the operator console's
     /// System view reads siphon-sip's registrations, live calls, bans and recent warnings. `None` means
     /// the System view says siphon-sip is not configured for it rather than that siphon-sip is down.
@@ -532,6 +534,18 @@ pub fn router(state: AppState) -> Router {
             get(routes::voice::operator_get)
                 .put(routes::voice::operator_set)
                 .delete(routes::voice::operator_delete),
+        )
+        // Where every organisation's recorded calls are sent, and whether an organisation may name its own.
+        // The token goes in and never comes back out; the signing secret comes back once, when it is made.
+        .route(
+            "/operator/recording-delivery",
+            get(routes::recording_delivery::operator_get)
+                .put(routes::recording_delivery::operator_set)
+                .delete(routes::recording_delivery::operator_delete),
+        )
+        .route(
+            "/operator/recording-delivery/signing-secret",
+            post(routes::recording_delivery::operator_rotate),
         )
         // The deployment's brand. The mark arrives as the raw body, its type read from its bytes.
         .route(
@@ -918,6 +932,26 @@ pub fn router(state: AppState) -> Router {
             get(routes::transcription::get)
                 .put(routes::transcription::set)
                 .delete(routes::transcription::remove),
+        )
+        // Where the organisation's recorded calls are sent, with the same rules for the secrets, and the
+        // uploads waiting or done: a dead one is kept and can be sent again.
+        .route(
+            "/recording-delivery",
+            get(routes::recording_delivery::get)
+                .put(routes::recording_delivery::set)
+                .delete(routes::recording_delivery::remove),
+        )
+        .route(
+            "/recording-delivery/signing-secret",
+            post(routes::recording_delivery::rotate),
+        )
+        .route(
+            "/recording-deliveries",
+            get(routes::recording_delivery::list),
+        )
+        .route(
+            "/recording-deliveries/{id}/resend",
+            post(routes::recording_delivery::resend),
         )
         .route(
             "/calls",

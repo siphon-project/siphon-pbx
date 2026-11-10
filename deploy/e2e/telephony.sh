@@ -309,6 +309,9 @@ TRANSCRIBER_PORT=9200
 # Where the fake carrier's registrar listens, inside the same namespace: clear of every port the stack
 # binds, of the SIPp signalling ports (5070-5086) and of the loopback carrier's 5090.
 REGISTRAR_PORT=5092
+# Where the recording receiver listens, inside the same namespace: clear of the stub bots (9101-9103), the voice
+# runtime and its provider (9111-9112), the transcriber (9200) and every port the stack binds there.
+RECEIVER_PORT=9300
 run="$(date +%s)"
 
 # The address this run's stack answers on, and the address of a caller no trunk of it names.
@@ -421,6 +424,11 @@ layers+=(-f "$deploy/docker-compose.voice.yml")
 # rules set it decides nothing, so it changes no other step; the geo step sets rules and clears them.
 export SIPHON_PBX_GEOIP_DIR="$here/fixtures/geoip"
 layers+=(-f "$deploy/docker-compose.geoip.yml")
+# A recorded call's upload waits a minute after its first failed attempt in production and doubles from there.
+# The step that proves a receiver that is down and then up still gets the call cannot wait minutes, so this run
+# shortens only that setting (SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS, documented in
+# docs/configuration.md): the code that retries is the one that ships, with a different first wait.
+export SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS=2
 # A voice bot's own audio settings travel to siphon-sip per call as `media_flags` beside the profile, which
 # needs a siphon-sip release that takes them. MEDIA_FLAGS_SINCE is the first one that does: left empty, the
 # step proving them ("a bot's own audio setting reaches the engine per call") prints SKIPPED and the stack is
@@ -543,6 +551,10 @@ finish() {
   # the removal takes the script out, and without them a failed run leaves a detached SIPp holding 5090.
   if [ -n "${transcriber_container:-}" ]; then
     docker rm --force "$transcriber_container" >/dev/null 2>&1 || true
+  fi
+  # The recording receiver, outside the project like the stub bots.
+  if [ -n "${receiver_container:-}" ]; then
+    docker rm --force "$receiver_container" >/dev/null 2>&1 || true
   fi
   if [ -n "${transcribed_carrier:-}" ]; then
     docker rm --force "$transcribed_carrier" >/dev/null 2>&1 || true
@@ -833,6 +845,70 @@ heard = [peak > 500 for peak in peaks]
 assert (all(heard) if which == 'every' else any(heard)), f"channel peaks {peaks}"
 print(f"   (decoded {decoded_ms} ms, {channels} channels, peaks {peaks})")
 PY
+}
+
+# start_receiver <signing secret> [extra receiver arguments]: the recording receiver (recording_receiver.py),
+# listening on RECEIVER_PORT inside the stack's namespace, checking uploads against $receiver_token and the
+# secret it is given, and keeping what it receives in $receiver_dir. Sets `receiver_container`.
+start_receiver() {
+  local secret="$1"
+  shift
+  mkdir -p "$receiver_dir"
+  receiver_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$receiver_dir:/out" "$python_image" \
+    python /scenarios/recording_receiver.py --host "$stack_address" --port "$RECEIVER_PORT" \
+    --token "$receiver_token" --secret "$secret" --out /out "$@")"
+  local listening=""
+  for _ in $(seq 40); do
+    if [ "$(said "$receiver_container" "is listening on")" -ge 1 ]; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || fail "the recording receiver did not start listening"
+}
+
+stop_receiver() {
+  if [ -n "${receiver_container:-}" ]; then
+    docker rm --force "$receiver_container" >/dev/null 2>&1 || true
+    receiver_container=""
+  fi
+}
+
+# received <call id> <jq filter over one upload record>: how many logged uploads of that call satisfy the filter.
+received() {
+  local log="$receiver_dir/received.jsonl"
+  [ -f "$log" ] || { echo 0; return 0; }
+  jq -s --arg call "$1" "[.[] | select(.call_id == \$call) | select($2)] | length" "$log"
+}
+
+# wait_for_upload <call id> <jq filter>: waits up to a minute for an upload of the call that satisfies it.
+wait_for_upload() {
+  for _ in $(seq 60); do
+    [ "$(received "$1" "$2")" -ge 1 ] && return 0
+    sleep 1
+  done
+  [ -f "$receiver_dir/received.jsonl" ] && tail -n 5 "$receiver_dir/received.jsonl" >&2
+  fail "the receiver was not sent an upload of the call $1 satisfying: $2"
+}
+
+# delivery_of <call id>: the organisation's upload row for the call, as the API lists it.
+delivery_of() {
+  api_call GET "/recording-deliveries?limit=500" | jq -c --arg call "$1" '[.[] | select(.call_id == $call)] | .[0] // empty'
+}
+
+# wait_for_delivery <call id> <jq filter>: waits up to 90 seconds for the call's upload row to satisfy it.
+wait_for_delivery() {
+  local row=""
+  for _ in $(seq 90); do
+    row="$(delivery_of "$1")"
+    if [ -n "$row" ] && jq -e "$2" <<<"$row" >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  fail "the upload of the call $1 is $row, which does not satisfy: $2"
 }
 
 # bot_transfers_audited <call id> <expected>: the voice bot's transfers on that call as the organisation's audit
@@ -6637,6 +6713,28 @@ cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_
 cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 configure_stub_bots
+# ── The receiver the recorded calls below are sent to. The organisation names it (its own receiver, with the
+# operator's left unset), and the signing secret is shown ONCE in the answer to that write: the receiver below
+# is started with it, so a body signed with any other key fails at the receiver, which is what proves the
+# signature and not only that a header was present. It is set BEFORE the calls: a call is queued for upload
+# when its record is written, and only if there is a receiver then.
+receiver_dir="$work/receiver"
+receiver_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+cp "$here/recording_receiver.py" "$work/scenarios/recording_receiver.py"
+receiver_set="$(api_call PUT /recording-delivery "$(jq -cn --arg url "http://$stack_address:$RECEIVER_PORT/in" \
+  --arg token "$receiver_token" '{url: $url, token: $token}')")"
+jq -e '.in_use == "organisation" and .own.has_token == true and .own.has_signing_secret == true
+  and (.signing_secret | type == "string" and length == 64)' <<<"$receiver_set" >/dev/null ||
+  fail "the organisation's receiver was not set up with a signing secret shown once: $receiver_set"
+receiver_secret="$(jq -r .signing_secret <<<"$receiver_set")"
+# Shown once: no later read carries it, and neither carries the token.
+receiver_read="$(api_call GET /recording-delivery)"
+jq -e 'has("signing_secret") | not' <<<"$receiver_read" >/dev/null ||
+  fail "a read of the receiver carries the signing secret: $receiver_read"
+if grep -q -F -e "$receiver_secret" -e "$receiver_token" <<<"$receiver_read"; then
+  fail "a read of the receiver carries a secret: $receiver_read"
+fi
+start_receiver "$receiver_secret"
 recorded_bot_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
   name: "Recorded assistant",
   nodes: [
@@ -6672,6 +6770,23 @@ recorded_bot_transfer_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
     {from: "inbound", port: "next", to: "tape"},
     {from: "tape", port: "next", to: "talk"},
     {from: "tape", port: "failed", to: "no-tape"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+
+# The same conversation with no Record step, on a third number: the control for "only a recorded call is sent".
+unrecorded_bot_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Unrecorded assistant",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550152"]}},
+    {id: "talk", position: {x: 200, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Help the caller.", max_secs: 60}},
+    {id: "done", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 100}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "talk"},
     {from: "talk", port: "completed", to: "done"},
     {from: "talk", port: "unavailable", to: "no-bot"}
   ]
@@ -6725,6 +6840,40 @@ jq -e '.[0].position == 1 and .[0].format == "ogg_opus" and .[0].channels == 2 a
   <<<"$parts" >/dev/null || fail "the part is not stereo Ogg Opus of some length: $parts"
 api_call GET "/calls/$recorded_call/recording/1" >"$work/recorded-bot-part-1.opus"
 assert_recorded_part "$work/recorded-bot-part-1.opus" "$(jq -r '.[0].duration_ms' <<<"$parts")" 2 every
+# **The upload.** ONE signed multipart POST after the call ended and its audio was imported, to the receiver
+# above, which checked the bearer, the timestamp and the signature itself (recording_receiver.py). What is
+# asserted is what the receiver saw, not what siphon-pbx logged: the verdicts, the layout (metadata first, then
+# audio_1), the call's facts, and the audio it was sent byte for byte against the part the API serves.
+wait_for_upload "$recorded_call" '.status == 200'
+upload="$(jq -s -c --arg call "$recorded_call" '[.[] | select(.call_id == $call and .status == 200)] | .[0]' \
+  "$receiver_dir/received.jsonl")"
+jq -e '.bearer_ok and .timestamp_ok and .signature_ok and .first_part == "metadata"
+  and ([.parts[].name] == ["metadata", "audio_1"])
+  and (.parts[0].content_type == "application/json")
+  and (.parts[1] | .content_type == "audio/ogg" and (.filename | endswith(".opus")) and .bytes > 1000)' \
+  <<<"$upload" >/dev/null || fail "the upload of the recorded call did not pass the receiver's checks or has the wrong layout: $upload"
+jq -e --arg call "$recorded_call" --arg sip "$call_id" --arg flow "$recorded_bot_flow" '.metadata
+  | .version == 1 and .call_id == $call and .sip_call_id == $sip
+  and (.organisation.id | type == "string") and .direction == "inbound"
+  and .caller.withheld == false and .caller.number == "+15550142" and .called.number == "+15550150"
+  and (.answered_at | type == "string") and (.started_at < .ended_at) and .duration_ms > 1000
+  and (.ended_by | IN("caller", "bridged_party", "bot", "flow", "transfer"))
+  and .outcome.kind == "completed" and .flow.id == $flow and .flow.version >= 1
+  and .bot.report.kind == "finished" and (.bot.name | type == "string")
+  and (.recordings | length == 1) and .recordings[0].position == 1
+  and .recordings[0].format == "ogg_opus" and .recordings[0].channels == 2
+  and .recordings[0].field == "audio_1" and .complete == true and .missing_recordings == 0' \
+  <<<"$upload" >/dev/null || fail "the upload's metadata is not the call's facts: $upload"
+cmp -s "$work/recorded-bot-part-1.opus" "$receiver_dir/$recorded_call-audio_1.opus" ||
+  fail "the audio the receiver was sent is not the part the PBX stores"
+assert_recorded_part "$receiver_dir/$recorded_call-audio_1.opus" \
+  "$(jq -r '.metadata.recordings[0].duration_ms' <<<"$upload")" 2 every
+# Once, and the console's list says delivered at the first attempt. Slept past the (short) first retry so a
+# second send would have shown.
+sleep 4
+[ "$(received "$recorded_call" '.status == 200')" = 1 ] ||
+  fail "the recorded call was sent more than once: $(cat "$receiver_dir/received.jsonl")"
+wait_for_delivery "$recorded_call" '.state == "delivered" and .attempts == 1 and .last_status == 200'
 # Served as what it is.
 recorded_type="$(curl --silent --show-error --output /dev/null --write-out '%{content_type}' \
   --cookie "$office_cookies" --resolve "office.test:$port:$stack_address" \
@@ -6737,6 +6886,48 @@ compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
   fail "the recorded call to a voice bot left engine files on the volume"
 api_call DELETE "/calls/$recorded_call/recording" >/dev/null
+
+# ── 1b. The same conversation with no Record step sends NOTHING. The positive control is the call above, which
+# the same receiver took: so the silence here is the call being unrecorded, not the receiver being unreachable.
+bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$bot_container" "is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || fail "the stub bot did not start listening"
+unrecorded_call_id="e2e-unrecorded-bot-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_greeting_then_bot_uac.xml \
+  -i "$stack_address" -p 5152 -mi "$stack_address" -mp 6264 \
+  -s +15550152 -cid_str "$unrecorded_call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$unrecorded_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$unrecorded_call_id.log" >&2
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+  fail "the unrecorded call to a voice bot was not set up"
+fi
+timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
+docker rm --force "$bot_container" >/dev/null 2>&1 || true
+bot_container=""
+record="$(call_record "$unrecorded_call_id")"
+jq -e --arg flow "$unrecorded_bot_flow" '.flow_id == $flow and .final_code == 200' <<<"$record" >/dev/null ||
+  fail "the unrecorded call to a voice bot was kept as $record"
+unrecorded_call="$(jq -r .id <<<"$record")"
+# Long enough for the call to have been queued and sent had it been going to be: the recorded call above was
+# delivered within a couple of seconds, and the first retry here is two.
+sleep 8
+[ "$(received "$unrecorded_call" 'true')" = 0 ] ||
+  fail "an unrecorded call was sent to the receiver: $(cat "$receiver_dir/received.jsonl")"
+[ -z "$(delivery_of "$unrecorded_call")" ] || fail "an unrecorded call was queued for upload: $(delivery_of "$unrecorded_call")"
 
 # ── 2. The bot puts the caller through to a phone. Bridging a party onto the call replaces the engine's
 # media session, which is what ends a part, so the transfer adds a second one: the conversation with the bot,
@@ -6807,9 +6998,71 @@ for position in 1 2; do
   assert_recorded_part "$work/recorded-bot-transfer-part-$position.opus" \
     "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 "$which"
 done
+# **The upload of a transferred call**: sent after the transferred leg ended (the call's record is written when
+# the call ends, and its upload is queued then), once, with the outcome the call had and BOTH parts, each
+# byte for byte the part the API serves.
+wait_for_upload "$recorded_call" '.status == 200'
+upload="$(jq -s -c --arg call "$recorded_call" '[.[] | select(.call_id == $call and .status == 200)] | .[0]' \
+  "$receiver_dir/received.jsonl")"
+jq -e '.bearer_ok and .timestamp_ok and .signature_ok
+  and ([.parts[].name] == ["metadata", "audio_1", "audio_2"])' <<<"$upload" >/dev/null ||
+  fail "the upload of the transferred call is not signed and laid out as metadata then two parts: $upload"
+jq -e '.metadata | .outcome.kind == "transferred" and .outcome.destination == "support" and .outcome.mode == "cold"
+  and .ended_by == "transfer" and .called.number == "+15550151"
+  and (.recordings | length == 2) and ([.recordings[].position] == [1, 2])
+  and ([.recordings[].field] == ["audio_1", "audio_2"])
+  and all(.recordings[]; .format == "ogg_opus" and .channels == 2) and .complete == true
+  and (.bot.report.kind == "transferred") and .bot.report.to == "support"' <<<"$upload" >/dev/null ||
+  fail "the transferred call's upload does not say it was transferred, in two parts: $upload"
+for position in 1 2; do
+  cmp -s "$work/recorded-bot-transfer-part-$position.opus" "$receiver_dir/$recorded_call-audio_$position.opus" ||
+    fail "the audio the receiver was sent for part $position is not the part the PBX stores"
+done
+sleep 4
+[ "$(received "$recorded_call" '.status == 200')" = 1 ] ||
+  fail "the transferred call was sent more than once: $(cat "$receiver_dir/received.jsonl")"
+transferred_upload_call="$recorded_call"
+wait_for_delivery "$recorded_call" '.state == "delivered"'
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
   fail "the transferred recorded call left engine files on the volume"
+
+# ── 3. A body signed with a key the receiver does not hold FAILS at the receiver, and a receiver that is down and
+# then up still gets the call. Both through one resend of the transferred call (still delivered, its audio still
+# kept), so no further call is needed. The receiver is first stopped and restarted holding another secret: it
+# refuses the signature with a 400, which the console's list shows, and is not delivered (the control is the
+# delivery above, to the receiver holding the right secret). Then it is stopped altogether: the upload is tried
+# again at the (two second) first wait and the ones after it, refused by a connection that is not there. Then it
+# is started with the right secret, and the next retry delivers the call with nobody doing anything.
+stop_receiver
+rm -f "$receiver_dir/received.jsonl"
+start_receiver "a signing secret the PBX never made, so no signature of its verifies"
+api_call POST "/recording-deliveries/$transferred_upload_call/resend" >/dev/null
+wait_for_upload "$transferred_upload_call" '.signature_ok == false'
+jq -e -s '[.[] | select(.call_id != null)] | all(.[]; .status == 400 and .bearer_ok and .signature_ok == false)' \
+  "$receiver_dir/received.jsonl" >/dev/null ||
+  fail "a body signed with another key was not refused at the receiver with a 400: $(cat "$receiver_dir/received.jsonl")"
+wait_for_delivery "$transferred_upload_call" '.state == "due" and .last_status == 400 and .attempts >= 1'
+stop_receiver
+# Down: refused by the connection, so no status, and tried again more than once.
+wait_for_delivery "$transferred_upload_call" '.state == "due" and .last_status == null and .attempts >= 3
+  and (.last_error | type == "string")'
+rm -f "$receiver_dir/received.jsonl"
+start_receiver "$receiver_secret"
+wait_for_delivery "$transferred_upload_call" '.state == "delivered" and .last_status == 200 and .last_error == null'
+[ "$(received "$transferred_upload_call" '.status == 200 and .signature_ok')" = 1 ] ||
+  fail "the call was not delivered once, signed, after the receiver came back: $(cat "$receiver_dir/received.jsonl")"
+# Nothing waits or is given up, and the gauges say so.
+[ "$(metric siphon_pbx_recording_uploads_dead)" = 0 ] ||
+  fail "an upload is dead after all of that: $(metric siphon_pbx_recording_uploads_dead)"
+[ "$(metric siphon_pbx_recording_uploads_due)" = 0 ] ||
+  fail "an upload is still waiting after all of that: $(metric siphon_pbx_recording_uploads_due)"
+stop_receiver
+# Removing the organisation's receiver stops the calls after this from being queued for a receiver that is
+# no longer there, and takes its secrets with it.
+api_call DELETE /recording-delivery >/dev/null
+api_call GET /recording-delivery | jq -e '.in_use == "none" and .own == null' >/dev/null ||
+  fail "the organisation's receiver was not removed"
 api_call DELETE "/calls/$recorded_call/recording" >/dev/null
 
 step "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"

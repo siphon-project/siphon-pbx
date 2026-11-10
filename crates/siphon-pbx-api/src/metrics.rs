@@ -356,6 +356,35 @@ pub async fn render(state: &AppState) -> String {
         Err(error) => tracing::warn!(%error, "metrics could not read the instance registry"),
     }
 
+    match siphon_pbx_core::recording_upload::counts(&state.database).await {
+        Ok(counts) => {
+            metric(
+                &mut out,
+                "siphon_pbx_recording_uploads_due",
+                "gauge",
+                "Recorded calls whose upload to the organisation's receiver is waiting to be sent or tried again. Stays above zero while a receiver is down.",
+                counts.due,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_recording_uploads_awaiting_recordings",
+                "gauge",
+                "Recorded calls whose upload is waiting for the call's audio to be imported.",
+                counts.awaiting_recordings,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_recording_uploads_dead",
+                "gauge",
+                "Recorded calls whose upload was given up. They are kept and can be sent again from the console; alert when this is above zero.",
+                counts.dead,
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, "metrics could not read the recording upload outbox");
+        }
+    }
+
     live_call_metrics(&mut out, &state.live_calls.snapshot());
     out
 }

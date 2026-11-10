@@ -128,7 +128,7 @@ impl Format {
         }
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         match text {
             "wav" => Ok(Self::Wav),
             "ogg_opus" => Ok(Self::OggOpus),

@@ -129,6 +129,13 @@ How long a recorded call's audio is kept, in days, 1 to 366. A call is recorded 
 - Default: `30`. Layers: none, so a compose deployment gets 30 unless an override passes it. Read by:
   siphon-pbx. On change: siphon-pbx restarts.
 
+### `SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS`
+How long a recorded call's upload to the organisation's receiver waits after its first failed attempt, in seconds, 1 to
+3600. The wait doubles with every attempt after, up to an hour, and the upload is given up after 8 attempts (the
+defaults give about two hours). Left at the default in production; set it short only to watch a retry in an
+end-to-end test.
+- Default: `60`. Layers: none. Read by: siphon-pbx. On change: siphon-pbx restarts.
+
 ### `SIPHON_PBX_GEOIP_DIR`
 A directory holding `GeoLite2-Country.mmdb` and/or `GeoLite2-ASN.mmdb` (GeoIP2 databases of the same kind
 under those names work too), which the deployment's country and network rules place addresses with. You
@@ -602,6 +609,16 @@ the bot's secret cross that network in clear text. See docs/architecture.md (A b
 ### `SIPHON_PBX_VOICE_BOT_OPERATOR`
 The email of the operator the voice-bot change is recorded against. Must already exist.
 - Default: none, required. Layers: base. Read by: voice-bot-apply.
+
+### `SIPHON_PBX_RECORDING_DELIVERY_DIR`
+The host directory holding `recording-delivery.yaml` and the token and signing-secret files it names, mounted
+read-only into recording-delivery-apply.
+- Default: `./recording-delivery` beside the compose files. Layers: base. Read by: Docker Compose
+  (recording-delivery-apply).
+
+### `SIPHON_PBX_RECORDING_DELIVERY_OPERATOR`
+The email of the operator the recording-delivery change is recorded against. Must already exist.
+- Default: none, required. Layers: base. Read by: recording-delivery-apply.
 
 ### `SIPHON_PBX_OPERATOR_TOKEN_OPERATOR`
 The email of the operator an issued token acts as.

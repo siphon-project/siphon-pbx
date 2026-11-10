@@ -155,6 +155,11 @@ pub struct Config {
     /// How many calls one organisation may ask for through the API in a minute.
     #[serde(default = "default_originate_calls_per_minute")]
     pub originate_calls_per_minute: u32,
+    /// How long a recorded call's upload waits after its first failed attempt before the next one, in
+    /// seconds; the wait doubles with every attempt after, up to an hour. See
+    /// [`crate::recording_upload::Policy`]. Set short only to watch a retry in an end-to-end test.
+    #[serde(default = "default_recording_delivery_first_retry_seconds")]
+    pub recording_delivery_first_retry_seconds: u64,
     #[serde(default)]
     pub database: DatabaseConfig,
     /// siphon-sip's control plane, when this process takes live calls. Without it the API, the UI
@@ -734,6 +739,8 @@ impl Default for Config {
             recording_retention_days: default_recording_retention_days(),
             originate_concurrent_calls: default_originate_concurrent_calls(),
             originate_calls_per_minute: default_originate_calls_per_minute(),
+            recording_delivery_first_retry_seconds: default_recording_delivery_first_retry_seconds(
+            ),
             database: DatabaseConfig::default(),
             control: None,
             master_key_file: None,
@@ -789,6 +796,12 @@ fn default_originate_calls_per_minute() -> u32 {
     crate::originate::DEFAULT_CALLS_PER_MINUTE
 }
 
+fn default_recording_delivery_first_retry_seconds() -> u64 {
+    crate::recording_upload::Policy::default()
+        .first_retry
+        .as_secs()
+}
+
 fn default_control_app() -> String {
     DEFAULT_CONTROL_APP.to_owned()
 }
@@ -806,6 +819,9 @@ pub mod environment {
     pub const ORIGINATE_CONCURRENT_CALLS: &str = "SIPHON_PBX_ORIGINATE_CONCURRENT_CALLS";
     /// See `Config::originate_calls_per_minute`.
     pub const ORIGINATE_CALLS_PER_MINUTE: &str = "SIPHON_PBX_ORIGINATE_CALLS_PER_MINUTE";
+    /// See `Config::recording_delivery_first_retry_seconds`.
+    pub const RECORDING_DELIVERY_FIRST_RETRY_SECONDS: &str =
+        "SIPHON_PBX_RECORDING_DELIVERY_FIRST_RETRY_SECONDS";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
     /// See `DatabaseConfig::admin_url`. Blank is unset.
@@ -953,6 +969,16 @@ impl Config {
             config.originate_calls_per_minute =
                 calls.parse().map_err(|error| ConfigError::Environment {
                     variable: environment::ORIGINATE_CALLS_PER_MINUTE,
+                    reason: format!("{error}"),
+                })?;
+        }
+        // Blank is unset: the compose file passes the variable through empty when nobody set it.
+        if let Some(seconds) = lookup(environment::RECORDING_DELIVERY_FIRST_RETRY_SECONDS)
+            .filter(|seconds| !seconds.trim().is_empty())
+        {
+            config.recording_delivery_first_retry_seconds =
+                seconds.parse().map_err(|error| ConfigError::Environment {
+                    variable: environment::RECORDING_DELIVERY_FIRST_RETRY_SECONDS,
                     reason: format!("{error}"),
                 })?;
         }
@@ -1174,6 +1200,11 @@ impl Config {
         if self.originate_concurrent_calls == 0 || self.originate_calls_per_minute == 0 {
             return Err(ConfigError::Invalid(
                 "originate_concurrent_calls and originate_calls_per_minute must be at least 1; calls placed through the API are turned off by issuing no token with the calls:originate scope".to_owned(),
+            ));
+        }
+        if !(1..=3600).contains(&self.recording_delivery_first_retry_seconds) {
+            return Err(ConfigError::Invalid(
+                "recording_delivery_first_retry_seconds must be 1 to 3600: the wait between a recorded call's upload attempts starts there and doubles up to an hour".to_owned(),
             ));
         }
         // Refused rather than dropped, like a trusted source on ISC below: dropping a proxy that did not parse
@@ -2259,6 +2290,42 @@ mod tests {
             retention("a fortnight"),
             Err(ConfigError::Environment { .. })
         ));
+    }
+
+    #[test]
+    fn the_first_wait_between_upload_attempts_is_a_minute_unless_set_and_never_zero_or_over_an_hour()
+     {
+        let first = |seconds: &str| {
+            Config::load(
+                None,
+                environment(&[(environment::RECORDING_DELIVERY_FIRST_RETRY_SECONDS, seconds)]),
+            )
+        };
+        assert_eq!(
+            Config::load(None, environment(&[]))
+                .expect("load")
+                .recording_delivery_first_retry_seconds,
+            60
+        );
+        assert_eq!(
+            first("2")
+                .expect("load")
+                .recording_delivery_first_retry_seconds,
+            2
+        );
+        assert!(matches!(first("0"), Err(ConfigError::Invalid(_))));
+        assert!(matches!(first("3601"), Err(ConfigError::Invalid(_))));
+        assert!(matches!(
+            first("soon"),
+            Err(ConfigError::Environment { .. })
+        ));
+        // Blank is unset, which is how the compose file passes it through when nobody set it.
+        assert_eq!(
+            first(" ")
+                .expect("load")
+                .recording_delivery_first_retry_seconds,
+            60
+        );
     }
 
     #[test]

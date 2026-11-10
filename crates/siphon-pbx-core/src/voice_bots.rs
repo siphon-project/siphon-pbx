@@ -243,12 +243,12 @@ impl Endpoint {
 }
 
 /// Whether `host` is a loopback address written out.
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     written_out_address(host).is_some_and(|address| address.is_loopback())
 }
 
 /// `host` as an IP address, when it is one written out (an IPv6 one in its brackets), and `None` for a name.
-fn written_out_address(host: &str) -> Option<IpAddr> {
+pub(crate) fn written_out_address(host: &str) -> Option<IpAddr> {
     host.trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<IpAddr>()
@@ -373,27 +373,73 @@ impl fmt::Display for PrivateNetworks {
 /// WebSocket upgrade, crosses that private network in clear text too. That is what naming the network
 /// accepts.
 pub fn check_bot_endpoint(endpoint: &Endpoint, private_networks: &PrivateNetworks) -> Result<()> {
-    if endpoint.is_protected() {
+    check_plain_transport(
+        &PlainTransport {
+            address: endpoint.as_str(),
+            host: endpoint.host(),
+            secure: endpoint.is_protected(),
+            scheme: "ws://",
+            exposure: "every caller's voice would cross the network in clear text",
+            instead: "serve the bot over wss://, or run it on this machine and reach it over loopback",
+            crossing: "the bot's secret then crosses that network in clear text too",
+        },
+        private_networks,
+    )
+}
+
+/// What [`check_plain_transport`] is asked about: an address that is reached over a transport which is
+/// either protected (TLS, or loopback written out) or not, and the words that say what is at stake.
+pub struct PlainTransport<'a> {
+    /// The address as it is stored, named in a refusal.
+    pub address: &'a str,
+    /// Its host, as written.
+    pub host: &'a str,
+    /// Whether it is protected already: TLS, or a loopback address written out. Then nothing is checked.
+    pub secure: bool,
+    /// The plain scheme, such as `ws://`, named in a refusal.
+    pub scheme: &'a str,
+    /// What would cross the network in clear text, as a clause: "every caller's voice would ...".
+    pub exposure: &'a str,
+    /// What to do instead.
+    pub instead: &'a str,
+    /// The sentence completing "name that network in ..., and give the address as an IP address inside it;".
+    pub crossing: &'a str,
+}
+
+/// Whether an address may be reached over a plain (unencrypted) transport: the one check behind
+/// [`check_bot_endpoint`] and every other receiver that is allowed onto a private network the operator named
+/// ([`PRIVATE_NETWORKS_VARIABLE`]), so they cannot come to accept different addresses.
+///
+/// Allowed: a protected transport; and plain to an IP address **written out** inside one of the operator's
+/// [`PrivateNetworks`]. A name is refused even where it resolves into a listed network today, because what it
+/// resolves to can change after this check.
+pub fn check_plain_transport(
+    transport: &PlainTransport<'_>,
+    private_networks: &PrivateNetworks,
+) -> Result<()> {
+    if transport.secure {
         return Ok(());
     }
     let refused = |reason: String| {
         Error::Invalid(format!(
-            "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the bot over wss://, or run it on this machine and reach it over loopback. {reason}",
-            endpoint.as_str()
+            "{} is plain {} to a host that is not loopback, so {}: {}. {reason}",
+            transport.address, transport.scheme, transport.exposure, transport.instead
         ))
     };
     if private_networks.is_empty() {
         return Err(refused(format!(
-            "For a bot on a private network this deployment runs, name that network in {PRIVATE_NETWORKS_VARIABLE} and give the bot's address as an IP address inside it; the bot's secret then crosses that network in clear text too"
+            "For a receiver on a private network this deployment runs, name that network in {PRIVATE_NETWORKS_VARIABLE} and give the address as an IP address inside it; {}",
+            transport.crossing
         )));
     }
-    match written_out_address(endpoint.host()) {
+    match written_out_address(transport.host) {
         Some(address) if private_networks.contains(address) => Ok(()),
         Some(_) => Err(refused(format!(
             "Its address is outside the private networks {PRIVATE_NETWORKS_VARIABLE} names ({private_networks})"
         ))),
         None => Err(refused(format!(
-            "Plain ws:// to a private network takes an IP address written out, not a name: what a name resolves to can change after this check, and the audio would follow it in clear text ({PRIVATE_NETWORKS_VARIABLE} names {private_networks})"
+            "Plain {} to a private network takes an IP address written out, not a name: what a name resolves to can change after this check ({PRIVATE_NETWORKS_VARIABLE} names {private_networks})",
+            transport.scheme
         ))),
     }
 }

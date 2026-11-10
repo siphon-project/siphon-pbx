@@ -174,6 +174,7 @@ class Layers(unittest.TestCase):
             # clients a check that forgot the profiles would never see, so say they were looked at.
             self.assertIn("brand-apply", clients, label)
             self.assertIn("voice-bot-apply", clients, label)
+            self.assertIn("recording-delivery-apply", clients, label)
             self.assertIn("operator-token", clients, label)
             for name in clients:
                 service = project["services"][name]
@@ -190,6 +191,12 @@ class Layers(unittest.TestCase):
         self.assertNotEqual(project["services"]["brand-apply"].get("network_mode"), "host")
         self.assertNotIn("postgres", mapped_names(project["services"]["voice-bot-apply"]))
         self.assertNotEqual(project["services"]["voice-bot-apply"].get("network_mode"), "host")
+        self.assertNotIn(
+            "postgres", mapped_names(project["services"]["recording-delivery-apply"])
+        )
+        self.assertNotEqual(
+            project["services"]["recording-delivery-apply"].get("network_mode"), "host"
+        )
         self.assertNotIn("postgres", mapped_names(project["services"]["operator-token"]))
         self.assertNotEqual(project["services"]["operator-token"].get("network_mode"), "host")
 
@@ -233,7 +240,7 @@ class Layers(unittest.TestCase):
             # The services that slipped a hand-written list before, named so a check that saw none of them
             # cannot pass: init-prompts (the flake this exists for) and the one-shots profiled out of `up`.
             covered = image_override.covered(project)
-            for name in ("init-prompts", "brand-apply", "voice-bot-apply"):
+            for name in ("init-prompts", "brand-apply", "voice-bot-apply", "recording-delivery-apply"):
                 self.assertIn(name, covered, label)
             if "voice-runtime" in project["services"]:
                 self.assertEqual(

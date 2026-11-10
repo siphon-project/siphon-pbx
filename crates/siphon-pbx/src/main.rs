@@ -22,6 +22,9 @@
 //! siphon-pbx voice-bot apply <dir> --as <operator email> [--check]
 //!                                            set the voice bot the deployment provides from
 //!                                            <dir>/voice-bot.yaml
+//! siphon-pbx recording-delivery apply <dir> --as <operator email> [--check]
+//!                                            set the receiver of every organisation's recorded
+//!                                            calls from <dir>/recording-delivery.yaml
 //! siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
 //!                                 [--expires <days>] [--name <name>] --out <file>
 //!                                            issue an operator token, written to <file> only
@@ -43,6 +46,7 @@ mod one_shot;
 mod operator_token;
 mod probe;
 mod proxy;
+mod recording_delivery;
 mod recording_retention;
 mod reset;
 mod secrets;
@@ -139,6 +143,13 @@ usage:
                                              from the file that names, recorded against that
                                              operator; --check writes nothing and says what would
                                              change; reads the server's configuration and master key
+  siphon-pbx recording-delivery apply <dir> --as <operator email> [--check]
+                                             set the receiver every organisation's recorded calls are
+                                             sent to from <dir>/recording-delivery.yaml, its token and
+                                             signing secret read from the files that names, recorded
+                                             against that operator; --check writes nothing and says
+                                             what would change; reads the server's configuration and
+                                             master key
   siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
                                   [--expires <days>] [--name <name>] --out <file>
                                              issue an operator token acting as that operator, with
@@ -173,6 +184,7 @@ enum Command {
     ResetPassword(reset::Account),
     BrandApply(brand::Apply),
     VoiceBotApply(voice_bot::Apply),
+    RecordingDeliveryApply(recording_delivery::Apply),
     OperatorTokenIssue(operator_token::Issue),
     GeoClear { operator: String },
     Version,
@@ -269,6 +281,13 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         }
         [command, subcommand, rest @ ..] if command == "voice-bot" && subcommand == "apply" => {
             Ok(Command::VoiceBotApply(voice_bot::parse_apply(rest)?))
+        }
+        [command, subcommand, rest @ ..]
+            if command == "recording-delivery" && subcommand == "apply" =>
+        {
+            Ok(Command::RecordingDeliveryApply(
+                recording_delivery::parse_apply(rest)?,
+            ))
         }
         [command, subcommand, rest @ ..] if command == "geo" && subcommand == "clear" => {
             Ok(Command::GeoClear {
@@ -543,6 +562,7 @@ fn main() -> ExitCode {
         }
         Command::BrandApply(apply) => print_lines(brand::run(&apply)),
         Command::VoiceBotApply(apply) => print_lines(voice_bot::run(&apply)),
+        Command::RecordingDeliveryApply(apply) => print_lines(recording_delivery::run(&apply)),
         Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
         Command::GeoClear { operator } => print_lines(geo::run_clear(&operator)),
         Command::Serve { config } => {
@@ -821,6 +841,25 @@ async fn serve(
         .run(voicemail_email_wake.clone()),
     );
 
+    // Sends each recorded call, with its facts and its audio, to the organisation's receiver. The call's record
+    // queues it in the same transaction that writes the record, the end of the audio import makes it due and
+    // wakes this worker, and the worker also makes one due after a wait if the import never reported.
+    let recording_upload_wake = siphon_pbx_core::outbox::Wake::default();
+    let uploading_recordings = tokio::spawn(
+        siphon_pbx_core::recording_upload::Worker::new(
+            database.clone(),
+            master_key.clone(),
+            voice_bot_private_networks.clone(),
+            siphon_pbx_core::recording_upload::Policy {
+                first_retry: std::time::Duration::from_secs(
+                    config.recording_delivery_first_retry_seconds,
+                ),
+                ..siphon_pbx_core::recording_upload::Policy::default()
+            },
+        )
+        .run(recording_upload_wake.clone()),
+    );
+
     let live_calls = Arc::new(LiveCalls::default());
     // Shared with the API, which is where a voice bot's report arrives: a bot is a media peer and
     // reports to siphon-pbx over its own HTTP API, never to siphon-sip's control plane.
@@ -952,10 +991,10 @@ async fn serve(
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(
                     database.clone(),
                 )),
-                history: Arc::new(DatabaseHistory::new(
-                    database.clone(),
-                    registration.node.clone(),
-                )),
+                history: Arc::new(
+                    DatabaseHistory::new(database.clone(), registration.node.clone())
+                        .waking(recording_upload_wake.clone()),
+                ),
                 prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
                 clock: Arc::new(SystemClock),
                 unroutable: Arc::new(siphon_pbx_control::unroutable::UnroutableCalls::default()),
@@ -1146,6 +1185,7 @@ async fn serve(
         dialog_presence,
         voice_runtime,
         voice_bot_private_networks,
+        recording_upload_wake: recording_upload_wake.clone(),
         sip_admin,
         provisioning_refresh,
         credential_cache,
@@ -1235,6 +1275,8 @@ async fn serve(
     }
     // A message it was sending stays in the outbox and is sent by the next process to start.
     emailing_voicemail.abort();
+    // An upload it was sending stays in the outbox and is sent by the next process to start.
+    uploading_recordings.abort();
     if let Some(pruning) = pruning {
         pruning.abort();
     }
@@ -1703,6 +1745,34 @@ mod tests {
             "{without_operator:?}"
         );
         for refused in [&["voice-bot"][..], &["voice-bot", "show", "/voice-bot"]] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn recording_delivery_apply_is_its_own_command_and_needs_an_operator() {
+        match parse(&arguments(&[
+            "recording-delivery",
+            "apply",
+            "/recording-delivery",
+            "--as",
+            "operator@example.com",
+        ])) {
+            Ok(Command::RecordingDeliveryApply(apply)) => {
+                assert_eq!(apply.directory, PathBuf::from("/recording-delivery"));
+                assert_eq!(apply.operator, "operator@example.com");
+            }
+            other => panic!("expected recording-delivery apply, got {other:?}"),
+        }
+        let without_operator = parse(&arguments(&["recording-delivery", "apply", "/rd"]));
+        assert!(
+            matches!(&without_operator, Err(message) if message.contains("--as")),
+            "{without_operator:?}"
+        );
+        for refused in [
+            &["recording-delivery"][..],
+            &["recording-delivery", "show", "/rd"],
+        ] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

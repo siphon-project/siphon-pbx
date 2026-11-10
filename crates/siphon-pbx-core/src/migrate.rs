@@ -786,6 +786,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 85,
         sql: include_str!("../migrations/0086_call_facts.sql"),
     },
+    // Expanding: it only adds tables (the receiver settings and the upload outbox), which a release that
+    // knows nothing about them neither reads nor writes. `compatible_from` stays at 85.
+    Migration {
+        version: 87,
+        name: "recording delivery",
+        compatible_from: 85,
+        sql: include_str!("../migrations/0087_recording_delivery.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

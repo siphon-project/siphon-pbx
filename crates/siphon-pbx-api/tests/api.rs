@@ -124,6 +124,7 @@ impl App {
             voice_runtime: None,
             // No private networks named: a bot is reached over wss:// or loopback, today's rule.
             voice_bot_private_networks: Arc::default(),
+            recording_upload_wake: Default::default(),
             // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
             // server configures none of them: every panel then reports "not configured", which is one of
             // the three states those endpoints have to answer in and the one this suite can assert on
@@ -4071,6 +4072,7 @@ async fn a_call_carries_the_facts_it_kept_and_null_for_the_ones_it_did_not() {
                         mode: "cold".to_owned(),
                     }),
                 }],
+                recorded_parts: 0,
             },
         ),
     )
@@ -16614,6 +16616,7 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                         reason: "the bot closed its connection".to_owned(),
                     }),
                 }],
+                recorded_parts: 0,
             },
             tenant: tenant.clone(),
             sip_call_id: "bot@example.invalid".to_owned(),
@@ -25964,4 +25967,319 @@ async fn trunk_health_says_so_when_siphon_sip_cannot_be_asked() {
     assert_eq!(read.body["unavailable"], Value::Null, "{}", read.body);
     assert_eq!(read.body["value"].as_array().map(Vec::len), Some(1));
     test.finish().await.expect("cleanup");
+}
+
+// ── recorded calls' receiver ─────────────────────────────────────────────────────────────────────────
+
+/// The operator's receiver: the token goes in and never comes out, the signing secret comes back once, when it
+/// is made or rotated, and in no read after.
+#[tokio::test]
+async fn the_operators_receiver_shows_its_signing_secret_once_and_never_the_token() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    const TOKEN: &str = "operator-bearer-token-value";
+
+    let empty = operator.get("/api/v1/operator/recording-delivery").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["url"], serde_json::Value::Null);
+    assert_eq!(empty.body["has_token"], false);
+    assert_eq!(empty.body["organisations_may_set_their_own"], true);
+
+    // The first write needs a token, and says so; the control is the write below that carries one.
+    let without = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/recording-delivery",
+            json!({ "url": "https://receiver.example.com/in" }),
+        )
+        .await;
+    assert_eq!(
+        without.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        without.body
+    );
+    let refused = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/recording-delivery",
+            json!({ "url": "http://receiver.example.com/in", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("plain http://")
+    );
+
+    let created = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/recording-delivery",
+            json!({ "url": "https://receiver.example.com/in", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let secret = created.body["signing_secret"]
+        .as_str()
+        .expect("shown once")
+        .to_owned();
+    assert_eq!(secret.len(), 64);
+    assert_eq!(created.body["has_token"], true);
+    assert_eq!(created.body["has_signing_secret"], true);
+    assert!(!created.body.to_string().contains(TOKEN));
+
+    // Never again: a read, and a write without a token.
+    let read = operator.get("/api/v1/operator/recording-delivery").await;
+    assert_eq!(read.body["url"], "https://receiver.example.com/in");
+    assert!(read.body.get("signing_secret").is_none(), "{}", read.body);
+    assert!(!read.body.to_string().contains(&secret) && !read.body.to_string().contains(TOKEN));
+    let changed = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/recording-delivery",
+            json!({ "url": "https://receiver.example.com/other", "organisations_may_set_their_own": false }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["signing_secret"], serde_json::Value::Null);
+    assert_eq!(changed.body["organisations_may_set_their_own"], false);
+
+    // Rotating shows a new one, once.
+    let rotated = operator
+        .post("/api/v1/operator/recording-delivery/signing-secret")
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let fresh = rotated.body["signing_secret"]
+        .as_str()
+        .expect("shown on rotation");
+    assert_ne!(fresh, secret);
+    let read = operator.get("/api/v1/operator/recording-delivery").await;
+    assert!(!read.body.to_string().contains(fresh));
+
+    // Removing it clears it, and a rotation then has nothing to rotate.
+    assert_eq!(
+        operator
+            .delete("/api/v1/operator/recording-delivery")
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/recording-delivery")
+            .await
+            .body["has_signing_secret"],
+        false
+    );
+    assert_eq!(
+        operator
+            .post("/api/v1/operator/recording-delivery/signing-secret")
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    // The organisation's address is not the operator's.
+    assert_eq!(
+        office
+            .get("/api/v1/operator/recording-delivery")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The organisation's receiver and its uploads: its own wins where the operator allows it, the same secrecy,
+/// a refusal while the operator forbids it, the list's filter and the resend's refusals.
+#[tokio::test]
+async fn an_organisation_sets_its_own_receiver_lists_its_uploads_and_sends_one_again() {
+    use siphon_pbx_core::calls::{CallDetails, CallRecord};
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut app) = onboard(&test).await;
+    const TOKEN: &str = "organisation-bearer-token";
+
+    let empty = app.get("/api/v1/recording-delivery").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["in_use"], "none");
+    assert_eq!(empty.body["organisations_may_set_their_own"], true);
+
+    let created = app
+        .json(
+            "PUT",
+            "/api/v1/recording-delivery",
+            json!({ "url": "https://own.example.com/in", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.body["in_use"], "organisation");
+    let secret = created.body["signing_secret"]
+        .as_str()
+        .expect("shown once")
+        .to_owned();
+    assert_eq!(secret.len(), 64);
+    let read = app.get("/api/v1/recording-delivery").await;
+    assert!(read.body.get("signing_secret").is_none(), "{}", read.body);
+    assert!(!read.body.to_string().contains(&secret) && !read.body.to_string().contains(TOKEN));
+    assert_eq!(read.body["own"]["has_token"], true);
+    let rotated = app.post("/api/v1/recording-delivery/signing-secret").await;
+    assert_ne!(
+        rotated.body["signing_secret"].as_str(),
+        Some(secret.as_str())
+    );
+
+    // The operator forbids it: it is treated as off and cannot be set again. THE CONTROL is the write above.
+    let forbidden = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/recording-delivery",
+            json!({
+                "url": "https://deployment.example.com/in",
+                "token": "deployment-token",
+                "organisations_may_set_their_own": false
+            }),
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::OK, "{}", forbidden.body);
+    let told = app.get("/api/v1/recording-delivery").await;
+    assert_eq!(told.body["in_use"], "deployment");
+    assert_eq!(told.body["url"], "https://deployment.example.com/in");
+    assert!(!told.body.to_string().contains("deployment-token"));
+    let refused = app
+        .json(
+            "PUT",
+            "/api/v1/recording-delivery",
+            json!({ "url": "https://own.example.com/in", "token": TOKEN }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+
+    // The list: filtered by state, refused for a state that is none, and the organisation's own.
+    let tenant = tenant_of(&test, "office.test").await;
+    let record = |sip_call_id: &str| CallRecord {
+        details: CallDetails {
+            recorded_parts: 1,
+            ..CallDetails::default()
+        },
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: String::new(),
+        caller_extension: None,
+        flow_id: None,
+        flow_version: 0,
+        started_at: "2026-09-16T15:28:00Z".parse().expect("timestamp"),
+        ended_at: "2026-09-16T15:28:02Z".parse().expect("timestamp"),
+        final_code: Some(200),
+        outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+            node: siphon_pbx_flow::ids::NodeId::from("bye"),
+        },
+        trace: Vec::new(),
+        legs: Vec::new(),
+    };
+    let node = siphon_pbx_core::instances::NodeId::default();
+    let call = siphon_pbx_core::calls::record(
+        &test.database,
+        &node,
+        &record("deliveries@example.invalid"),
+    )
+    .await
+    .expect("record");
+    let listed = app.get("/api/v1/recording-deliveries").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(listed.body[0]["call_id"], call);
+    assert_eq!(listed.body[0]["state"], "awaiting_recordings");
+    assert_eq!(listed.body[0]["audio_kept"], false);
+    let waiting = app
+        .get("/api/v1/recording-deliveries?state=awaiting_recordings")
+        .await;
+    assert_eq!(waiting.body.as_array().map(Vec::len), Some(1));
+    let dead = app.get("/api/v1/recording-deliveries?state=dead").await;
+    assert_eq!(
+        dead.body.as_array().map(Vec::len),
+        Some(0),
+        "the filter narrows"
+    );
+    let bad = app.get("/api/v1/recording-deliveries?state=sent").await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.body);
+
+    // Resend: refused while it is still queued (409), unknown (404) and malformed (404).
+    let queued = app
+        .post(&format!("/api/v1/recording-deliveries/{call}/resend"))
+        .await;
+    assert_eq!(queued.status, StatusCode::CONFLICT, "{}", queued.body);
+    assert_eq!(
+        app.post("/api/v1/recording-deliveries/00000000-0000-4000-8000-000000000000/resend")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post("/api/v1/recording-deliveries/not-an-id/resend")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // A dead one whose audio is gone is refused with the retention reason; with audio it is accepted.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE recording_upload_outbox SET state = 'dead' WHERE call_id = $1::text::uuid",
+            &[&call],
+        )
+        .await
+        .expect("kill");
+    let gone = app
+        .post(&format!("/api/v1/recording-deliveries/{call}/resend"))
+        .await;
+    assert_eq!(gone.status, StatusCode::CONFLICT, "{}", gone.body);
+    assert!(
+        gone.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("retention")
+    );
+    siphon_pbx_core::call_recordings::store(
+        &test.database,
+        &tenant,
+        &call,
+        &siphon_pbx_core::call_recordings::NewPart {
+            position: 1,
+            started_at: "2026-09-16T15:28:00Z".parse().expect("timestamp"),
+            key: "api-part",
+            format: siphon_pbx_core::call_recordings::Format::OggOpus,
+            audio: include_bytes!("../../siphon-pbx-core/tests/fixtures/ogg_opus/stereo_48k.opus"),
+        },
+    )
+    .await
+    .expect("store the audio");
+    let accepted = app
+        .post(&format!("/api/v1/recording-deliveries/{call}/resend"))
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(
+        app.get("/api/v1/recording-deliveries?state=due").await.body[0]["call_id"],
+        call
+    );
+
+    // Removing its own receiver.
+    assert_eq!(
+        app.delete("/api/v1/recording-delivery").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.delete("/api/v1/recording-delivery").await.status,
+        StatusCode::NOT_FOUND
+    );
 }

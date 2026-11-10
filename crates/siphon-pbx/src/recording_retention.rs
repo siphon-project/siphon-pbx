@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::recording_upload;
 use siphon_pbx_core::{instances, leader};
 
 /// How often recordings past their window are deleted.
@@ -70,6 +71,27 @@ pub fn sweep(
                     // After the delete, so the number is what the deployment is holding now. It is the
                     // one figure that says what recording is costing a disk somebody has to size, and it
                     // is the deployment's, so the leader says it.
+                    // The finished uploads go on the same sweep, so there is one place a per-kind retention
+                    // policy takes over from.
+                    match recording_upload::prune(
+                        &database,
+                        &registration,
+                        retention_days,
+                        jiff::Timestamp::now(),
+                    )
+                    .await
+                    {
+                        Ok(Some(removed)) if removed > 0 => tracing::info!(
+                            removed,
+                            delivered_kept_days = recording_upload::DELIVERED_KEPT_DAYS,
+                            dead_kept_days = retention_days,
+                            "removed finished recording uploads past their retention"
+                        ),
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "finished recording uploads could not be swept");
+                        }
+                    }
                     match call_recordings::stored_bytes(&database).await {
                         Ok(bytes) => tracing::info!(
                             stored_bytes = bytes,
