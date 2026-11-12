@@ -29,7 +29,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   transcript is still refused, because a tee still refuses a takeover). siphon-rtp 0.15.4 records a call a bot
   has taken over, carrying one recording across the takeover, a re-point and the hand-back, so the bot's
   conversation is one part. A bot that puts the caller through to a phone adds a second part, as a bridge
-  always has. The stack now pins siphon-rtp 0.15.5.
+  always has. This needs siphon-rtp 0.15.4 or later.
 
 - **The Trunks page shows each trunk's health.** The Status column used to show only outbound registration, so
   a trunk that does not register showed a dash. It now adds siphon-sip's own OPTIONS probe result for every
@@ -738,6 +738,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   unchanged: mono WAV. The telephony e2e needs `ffmpeg` to decode a recorded part.
 
 ### Fixed
+
+- **Hanging up a recorded voice-bot call no longer stalls every other call.** When a bot stopped reading its
+  WebSocket, the media engine's delete for that call waited forever, and because the engine served one command
+  at a time, every other call's commands timed out until it was restarted. The stack now pins siphon-rtp
+  0.19.1, which bounds that wait and runs a call's teardown in its own lane.
 
 - **A carrier published only through SRV is recognised by its targets' addresses.** The sweep that learns
   which addresses a trunk named by DNS is at now asks for the SRV records of a trunk with no port (by its
