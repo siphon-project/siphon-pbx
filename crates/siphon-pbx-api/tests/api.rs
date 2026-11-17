@@ -13546,6 +13546,317 @@ async fn what_a_bot_is_told_is_the_organisations_own_decision_and_not_an_operato
     test.finish().await.expect("cleanup");
 }
 
+/// **A bot's `prepare_url` and `instance_domain` are set, kept, cleared and refused through both routes**, and
+/// an operator acting as an organisation cannot set the prepare URL (the brief leaves the machine). Each
+/// refusal sits beside the same write passing with a good value.
+#[tokio::test]
+async fn a_bots_prepare_url_and_instance_domain_are_set_kept_cleared_and_refused_through_both_routes()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let runtime_token = "0123456789abcdef0123";
+    let mut office = office.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+    let secret = "the-assistants-own-secret";
+    let bot_json = |extra: serde_json::Value| {
+        let mut body = json!({
+            "name": "Assistant", "endpoint": "wss://bot.example.com/stream", "secret": secret,
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+
+    // Not told anything by default, and then set, kept when left out, and cleared by an empty string.
+    let created = office
+        .json("POST", "/api/v1/voice-bots", bot_json(json!({})))
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert!(
+        created.body.get("prepare_url").is_none(),
+        "{}",
+        created.body
+    );
+    assert!(
+        created.body.get("instance_domain").is_none(),
+        "{}",
+        created.body
+    );
+    let path = format!(
+        "/api/v1/voice-bots/{}",
+        created.body["id"].as_str().expect("id")
+    );
+    let set = office
+        .json(
+            "PUT",
+            &path,
+            bot_json(json!({
+                "prepare_url": "https://bot.example.com/prepare",
+                "instance_domain": "Bots.Example.com",
+            })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["prepare_url"], "https://bot.example.com/prepare");
+    assert_eq!(set.body["instance_domain"], "bots.example.com");
+    let listed = office.get("/api/v1/voice-bots").await;
+    assert_eq!(
+        listed.body[0]["prepare_url"],
+        "https://bot.example.com/prepare"
+    );
+    let kept = office.json("PUT", &path, bot_json(json!({}))).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body["prepare_url"], "https://bot.example.com/prepare");
+    assert_eq!(kept.body["instance_domain"], "bots.example.com");
+
+    // Refused, naming the setting; the stored values stay.
+    for (extra, mentions) in [
+        (
+            json!({ "prepare_url": "http://bot.example.com/prepare" }),
+            "clear text",
+        ),
+        (
+            json!({ "prepare_url": "https://bot.example.com/prepare?token=1" }),
+            "query",
+        ),
+        (
+            json!({ "prepare_url": "ftp://bot.example.com/prepare" }),
+            "http",
+        ),
+        (
+            json!({ "instance_domain": "*.bots.example.com" }),
+            "wildcard",
+        ),
+        (
+            json!({ "instance_domain": "bots.example.com:8443" }),
+            "port",
+        ),
+        (json!({ "instance_domain": "com" }), "two labels"),
+    ] {
+        let refused = office.json("PUT", &path, bot_json(extra.clone())).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{extra}: {}",
+            refused.body
+        );
+        assert!(
+            refused.body.to_string().contains(mentions),
+            "{extra}: {}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        office.get(&path).await.body["prepare_url"],
+        "https://bot.example.com/prepare"
+    );
+    // The positive control: the same writes with an allowed address and domain pass.
+    let allowed = office
+        .json(
+            "PUT",
+            &path,
+            bot_json(json!({
+                "prepare_url": "http://127.0.0.1:9001/prepare",
+                "instance_domain": "other.example.com",
+            })),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    // A bot with no secret is posted to only on this machine's own network.
+    let unsigned = |prepare_url: &str| {
+        json!({
+            "name": "Unsigned", "endpoint": "ws://127.0.0.1:9003/stream", "prepare_url": prepare_url,
+        })
+    };
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            unsigned("https://bot.example.com/prepare"),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body.to_string().contains("no signature"),
+        "{}",
+        refused.body
+    );
+    let local = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            unsigned("http://127.0.0.1:9003/prepare"),
+        )
+        .await;
+    assert_eq!(local.status, StatusCode::OK, "{}", local.body);
+    assert_eq!(local.body["prepare_url"], "http://127.0.0.1:9003/prepare");
+
+    // A bot this PBX runs takes neither: refused on it, and accepted on the bot at an endpoint just above.
+    let hosted = a_hosted_bot(&mut office, "Hosted", "the-offices-own-key", 9109).await;
+    let models = office.get("/api/v1/ai/models").await;
+    let voices = office.get("/api/v1/ai/voices").await;
+    let model_of = |capability: &str| {
+        models
+            .body
+            .as_array()
+            .expect("models")
+            .iter()
+            .find(|model| model["capability"] == capability)
+            .map(|model| model["id"].clone())
+            .expect("a model")
+    };
+    let hosted_json = |extra: serde_json::Value| {
+        let mut body = json!({
+            "name": "Hosted", "kind": "hosted",
+            "language_model": model_of("language-model"),
+            "speech_to_text": model_of("speech-to-text"),
+            "voice": voices.body[0]["id"],
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let hosted_path = format!("/api/v1/voice-bots/{hosted}");
+    for extra in [
+        json!({ "prepare_url": "https://bot.example.com/prepare" }),
+        json!({ "instance_domain": "bots.example.com" }),
+    ] {
+        let refused = office
+            .json("PUT", &hosted_path, hosted_json(extra.clone()))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{extra}: {}",
+            refused.body
+        );
+        assert!(
+            refused.body.to_string().contains("takes no"),
+            "{extra}: {}",
+            refused.body
+        );
+    }
+    let fine = office
+        .json("PUT", &hosted_path, hosted_json(json!({})))
+        .await;
+    assert_eq!(fine.status, StatusCode::OK, "{}", fine.body);
+    assert!(fine.body.get("prepare_url").is_none(), "{}", fine.body);
+
+    // An operator acting as the organisation cannot set the prepare URL (the secretless bot, since the one
+    // holding a secret is closed to the operator altogether), and can still write it as it is.
+    let night_path = format!(
+        "/api/v1/voice-bots/{}",
+        local.body["id"].as_str().expect("id")
+    );
+    let mut inside = enter_as_the_operator(&mut operator, &office_id, "office.test").await;
+    let night = |prepare_url: &str| {
+        json!({
+            "name": "Unsigned", "endpoint": "ws://127.0.0.1:9003/stream", "prepare_url": prepare_url,
+        })
+    };
+    let refused = inside
+        .json("PUT", &night_path, night("http://127.0.0.1:9003/changed"))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "disclosure_in_a_view");
+    let same = inside
+        .json("PUT", &night_path, night("http://127.0.0.1:9003/prepare"))
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{}", same.body);
+
+    // Cleared by an empty string.
+    let cleared = office
+        .json(
+            "PUT",
+            &path,
+            bot_json(json!({ "prepare_url": "", "instance_domain": "" })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(
+        cleared.body.get("prepare_url").is_none(),
+        "{}",
+        cleared.body
+    );
+    assert!(
+        cleared.body.get("instance_domain").is_none(),
+        "{}",
+        cleared.body
+    );
+
+    // The operator's own bot, through its own route: set, kept, refused, cleared.
+    let provided = |extra: serde_json::Value| {
+        let mut body = json!({
+            "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+            "secret": "the-operators-own-secret",
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+    let set = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            provided(json!({
+                "prepare_url": "https://bot.example.com/prepare", "instance_domain": "bots.example.com",
+            })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["prepare_url"], "https://bot.example.com/prepare");
+    assert_eq!(set.body["instance_domain"], "bots.example.com");
+    let kept = operator
+        .json("PUT", "/api/v1/operator/voice-bot", provided(json!({})))
+        .await;
+    assert_eq!(kept.body["prepare_url"], "https://bot.example.com/prepare");
+    let read = operator.get("/api/v1/operator/voice-bot").await;
+    assert_eq!(read.body["instance_domain"], "bots.example.com");
+    for extra in [
+        json!({ "prepare_url": "http://bot.example.com/prepare" }),
+        json!({ "instance_domain": "*.example.com" }),
+    ] {
+        let refused = operator
+            .json("PUT", "/api/v1/operator/voice-bot", provided(extra.clone()))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{extra}: {}",
+            refused.body
+        );
+    }
+    let cleared = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            provided(json!({ "prepare_url": "", "instance_domain": "" })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(
+        cleared.body.get("prepare_url").is_none(),
+        "{}",
+        cleared.body
+    );
+    // An organisation sees neither of the operator's settings.
+    let provided_view = office.get("/api/v1/provided-voice-bot").await;
+    assert!(
+        !provided_view.body.to_string().contains("prepare"),
+        "{}",
+        provided_view.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// A bot on the operator's own private network, reached over plain ws:// at an address written out: refused
 /// by both routes while no network is named, accepted by both once the operator names it, and still refused
 /// outside it or by name. Both routes reach the one check, so the verdicts and the words agree.

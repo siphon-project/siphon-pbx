@@ -802,6 +802,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 85,
         sql: include_str!("../migrations/0088_announcement_endpoints.sql"),
     },
+    // Expanding: it only adds nullable columns (a bot's prepare URL and instance domain) that a release
+    // which knows nothing about them neither reads nor writes. `compatible_from` stays at 85.
+    Migration {
+        version: 89,
+        name: "voice bot prepare",
+        compatible_from: 85,
+        sql: include_str!("../migrations/0089_voice_bot_prepare.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

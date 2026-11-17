@@ -31,6 +31,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   set `remote_announcements.allow_private_networks` (and `trust_anchors_file` for a private authority) in the
   YAML configuration.
 
+- **A voice bot has a prepare URL and an instance domain.** Both are optional settings of a bot somebody else
+  runs, on an organisation's bots and on the operator's bot (`prepare_url` and `instance_domain` on
+  `/api/v1/voice-bots` and `/api/v1/operator/voice-bot`, the Voice bots pages, and `voice-bot.yaml`). The
+  prepare URL is where a call's brief is to be sent while the caller is still ringing: `https://`, or plain
+  `http://` only to loopback or a private address the operator named, and a bot with no secret only to those.
+  The instance domain is a bare DNS suffix, such as `bots.example.com`, under which the bot may ask the media
+  connection to go. Left out of a change they keep what they were; an empty string clears them. They are
+  stored and shown, and nothing reads them yet. An operator acting as an organisation cannot set a prepare URL.
+
 - **Each recorded call is sent to the organisation's receiver.** After a call that recorded something ends and
   its audio is imported, one signed `multipart/form-data` POST carries the call's facts (JSON) and every audio
   part to the receiver the organisation names, or the operator's for every organisation. It has a Bearer token

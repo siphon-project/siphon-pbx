@@ -102,6 +102,8 @@ describe("a voice bot this PBX runs", () => {
       context: "none",
       media: "engine_turns",
       audio: {},
+      prepare_url: "",
+      instance_domain: "",
     });
   });
 

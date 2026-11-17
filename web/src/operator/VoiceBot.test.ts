@@ -100,3 +100,21 @@ describe("the operator's bot on an organisation's voice bots page", () => {
     expect(onlyTheOperatorsBot(null)).toBe(false);
   });
 });
+
+describe("the operator's prepare settings", () => {
+  const form = { name: "Receptionist", endpoint: "wss://bot.example.com/stream", secret: "" };
+
+  it("are checked beside the rest of the form, with the same form passing when they are good", () => {
+    expect(deploymentVoiceBotProblem(form, true)).toBeNull();
+    expect(
+      deploymentVoiceBotProblem(
+        { ...form, prepareUrl: "https://bot.example.com/prepare", instanceDomain: "bots.example.com" },
+        true,
+      ),
+    ).toBeNull();
+    expect(deploymentVoiceBotProblem({ ...form, prepareUrl: "http://bot.example.com/prepare" }, true)).toContain(
+      "https://",
+    );
+    expect(deploymentVoiceBotProblem({ ...form, instanceDomain: "*.example.com" }, true)).toContain("wildcard");
+  });
+});

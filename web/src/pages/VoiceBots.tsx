@@ -45,6 +45,7 @@ import type {
 } from "../api/types";
 import { AudioSettings, type VoiceBotTab, VoiceBotTabs } from "../components/AudioSettings";
 import { ContextPicker } from "../components/ContextPicker";
+import { PrepareFields } from "../components/PrepareFields";
 import { MediaPicker } from "../components/MediaPicker";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
@@ -549,6 +550,7 @@ function BotEditor({
             host={host}
             storedHasSecret={stored?.has_secret ?? false}
             plainWsOnPrivateNetworks={hosting?.plain_ws_on_private_networks ?? false}
+            prepareClosed={viewing ? whyUnavailable("disclosure") : undefined}
           />
         )}
         {/* Closed to an operator acting as the organisation, as the server closes it: who called and on which
@@ -596,12 +598,15 @@ function EndpointFields({
   host,
   storedHasSecret,
   plainWsOnPrivateNetworks,
+  prepareClosed,
 }: {
   form: VoiceBotForm;
   update: (changes: Partial<VoiceBotForm>) => void;
   host: string | null;
   storedHasSecret: boolean;
   plainWsOnPrivateNetworks: boolean;
+  /** Why the prepare URL cannot be changed here, which is the same carve-out as the context setting. */
+  prepareClosed?: string;
 }) {
   return (
     <>
@@ -645,6 +650,13 @@ function EndpointFields({
           onChange={(event) => update({ secret: event.target.value })}
         />
       </Field>
+      <PrepareFields
+        prepareUrl={form.prepareUrl}
+        instanceDomain={form.instanceDomain}
+        onPrepareUrl={(prepareUrl) => update({ prepareUrl })}
+        onInstanceDomain={(instanceDomain) => update({ instanceDomain })}
+        prepareClosed={prepareClosed}
+      />
     </>
   );
 }

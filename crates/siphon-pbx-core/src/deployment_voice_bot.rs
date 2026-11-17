@@ -35,7 +35,8 @@ use crate::seal::{self, Context, MasterKey, SealError};
 use crate::voice_bot_audio::{self, AudioSettings};
 use crate::voice_bot_media::BotMedia;
 use crate::voice_bots::{
-    BotSecret, Endpoint, PrivateNetworks, Reach, Reached, check_bot_endpoint, checked_secret,
+    BotSecret, Endpoint, InstanceDomain, PrivateNetworks, Reach, Reached, check_bot_endpoint,
+    check_prepare_url, checked_secret,
 };
 use crate::{VoiceBotId, clean_name};
 
@@ -73,6 +74,14 @@ pub struct DeploymentVoiceBot {
     /// The audio settings the bot changes from its `media` preset, each one the engine's own name: see
     /// [`crate::voice_bot_audio`]. `{}` when it changes none.
     pub audio: AudioSettings,
+    /// Where the call's brief is posted while the caller is still ringing. Absent when it is told nothing
+    /// before the call is answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_url: Option<String>,
+    /// The DNS suffix under which the bot may name the instance that takes the media connection. Absent
+    /// when it may not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_domain: Option<String>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -122,6 +131,15 @@ pub struct DeploymentVoiceBotSettings {
     /// refused by name.
     #[serde(default)]
     pub audio: Option<serde_json::Value>,
+    /// Where the call's brief is posted while the caller is still ringing ([`check_prepare_url`]). Absent
+    /// keeps the stored address (none the first time) and an empty string clears it. The bot always has a
+    /// secret to sign the post with.
+    #[serde(default)]
+    pub prepare_url: Option<String>,
+    /// The DNS suffix under which the bot may name the instance that takes the media connection
+    /// ([`InstanceDomain`]). Absent keeps the stored one and an empty string clears it.
+    #[serde(default)]
+    pub instance_domain: Option<String>,
 }
 
 /// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
@@ -141,6 +159,41 @@ pub(crate) struct Checked {
     /// `None` keeps the stored settings, which are none for a bot set for the first time. Read and typed;
     /// whether each value is in range under the preset it ends up on is [`check_audio`]'s.
     pub(crate) audio: Option<AudioSettings>,
+    /// What the write says about the prepare address: keep, clear or set.
+    pub(crate) prepare_url: Change,
+    /// What the write says about the instance domain: keep, clear or set.
+    pub(crate) instance_domain: Change,
+}
+
+/// What a write says about an optional text setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Absent: the stored value stays.
+    Keep,
+    /// An empty string: the stored value goes.
+    Clear,
+    /// A checked value.
+    Set(String),
+}
+
+impl Change {
+    /// The value a column holds afterwards, given the one it holds now.
+    pub(crate) fn applied(&self, stored: Option<&str>) -> Option<String> {
+        match self {
+            Self::Keep => stored.map(str::to_owned),
+            Self::Clear => None,
+            Self::Set(value) => Some(value.clone()),
+        }
+    }
+}
+
+/// An optional text setting as written, checked by `check` when it says something.
+fn changed(given: Option<&str>, check: impl FnOnce(&str) -> Result<String>) -> Result<Change> {
+    match given.map(str::trim) {
+        None => Ok(Change::Keep),
+        Some("") => Ok(Change::Clear),
+        Some(value) => check(value).map(Change::Set),
+    }
 }
 
 /// One setting that was refused, by the field it is about.
@@ -150,6 +203,8 @@ pub(crate) enum Field {
     Endpoint,
     Secret,
     Audio,
+    PrepareUrl,
+    InstanceDomain,
 }
 
 /// Check each setting, with the rules an organisation's endpoint bot is held to: a name, an address a
@@ -185,19 +240,37 @@ pub(crate) fn check_each(
     let audio = voice_bot_audio::requested(settings.audio.as_ref())
         .map_err(|refusal| refused.push((Field::Audio, Error::from(refusal))))
         .ok();
-    match (name, endpoint, secret, audio) {
-        (Some(name), Some(endpoint), Some(secret), Some(audio)) if refused.is_empty() => {
-            Ok(Checked {
-                name,
-                endpoint,
-                secret,
-                default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
-                context: settings.context,
-                organisations_may_add_bots: settings.organisations_may_add_bots,
-                media: settings.media,
-                audio,
-            })
-        }
+    // The post is signed with the bot's secret, which this bot always has: required the first time.
+    let prepare_url = changed(settings.prepare_url.as_deref(), |value| {
+        check_prepare_url(value, private_networks, true)
+    })
+    .map_err(|error| refused.push((Field::PrepareUrl, error)))
+    .ok();
+    let instance_domain = changed(settings.instance_domain.as_deref(), |value| {
+        InstanceDomain::parse(value).map(|domain| domain.as_str().to_owned())
+    })
+    .map_err(|error| refused.push((Field::InstanceDomain, error)))
+    .ok();
+    match (name, endpoint, secret, audio, prepare_url, instance_domain) {
+        (
+            Some(name),
+            Some(endpoint),
+            Some(secret),
+            Some(audio),
+            Some(prepare_url),
+            Some(instance_domain),
+        ) if refused.is_empty() => Ok(Checked {
+            name,
+            endpoint,
+            secret,
+            default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
+            context: settings.context,
+            organisations_may_add_bots: settings.organisations_may_add_bots,
+            media: settings.media,
+            audio,
+            prepare_url,
+            instance_domain,
+        }),
         _ => Err(refused),
     }
 }
@@ -216,7 +289,8 @@ pub(crate) fn check(
 }
 
 const COLUMNS: &str = "id::text, name, endpoint, created_at, updated_at, \
-     default_flow_for_new_organisations, context, organisations_may_add_bots, media, audio::text";
+     default_flow_for_new_organisations, context, organisations_may_add_bots, media, audio::text, \
+     prepare_url, instance_domain";
 
 fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
     let context = BotContext::from_stored(row.get(6))?;
@@ -238,6 +312,8 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
         media,
         media_describes: media.describes(),
         audio,
+        prepare_url: row.get(10),
+        instance_domain: row.get(11),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
     })
@@ -413,7 +489,16 @@ pub(crate) async fn store(
     key: Option<&MasterKey>,
     checked: &Checked,
 ) -> Result<DeploymentVoiceBot> {
-    check_audio(fetch(client).await?.as_ref(), checked)?;
+    let current = fetch(client).await?;
+    check_audio(current.as_ref(), checked)?;
+    let prepare_url = checked
+        .prepare_url
+        .applied(current.as_ref().and_then(|bot| bot.prepare_url.as_deref()));
+    let instance_domain = checked.instance_domain.applied(
+        current
+            .as_ref()
+            .and_then(|bot| bot.instance_domain.as_deref()),
+    );
     let stored: Option<(String, bool, bool)> = client
         .query_opt(
             "SELECT id::text, default_flow_for_new_organisations, organisations_may_add_bots
@@ -444,6 +529,7 @@ pub(crate) async fn store(
                              COALESCE($6::boolean, organisations_may_add_bots),
                          media = COALESCE($7, media),
                          audio = COALESCE($8::text::jsonb, audio),
+                         prepare_url = $9, instance_domain = $10,
                          updated_at = now()",
                     &[
                         &checked.name,
@@ -454,6 +540,8 @@ pub(crate) async fn store(
                         &checked.organisations_may_add_bots,
                         &checked.media.map(BotMedia::as_str),
                         &checked.audio.map(|audio| audio.to_json().to_string()),
+                        &prepare_url,
+                        &instance_domain,
                     ],
                 )
                 .await?;
@@ -474,8 +562,8 @@ pub(crate) async fn store(
                 .execute(
                     "INSERT INTO deployment_voice_bot
                          (id, name, endpoint, secret, default_flow_for_new_organisations, context,
-                          organisations_may_add_bots, media, audio)
-                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb)",
+                          organisations_may_add_bots, media, audio, prepare_url, instance_domain)
+                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10, $11)",
                     &[
                         &id,
                         &checked.name,
@@ -486,6 +574,8 @@ pub(crate) async fn store(
                         &checked.organisations_may_add_bots.unwrap_or(true),
                         &checked.media.unwrap_or_default().as_str(),
                         &checked.audio.unwrap_or_default().to_json().to_string(),
+                        &prepare_url,
+                        &instance_domain,
                     ],
                 )
                 .await?;
@@ -680,6 +770,8 @@ mod tests {
             organisations_may_add_bots: None,
             media: None,
             audio: None,
+            prepare_url: None,
+            instance_domain: None,
         }
     }
 

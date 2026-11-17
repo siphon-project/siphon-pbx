@@ -20,12 +20,13 @@ import type {
 import { AudioSettings, type VoiceBotTab, VoiceBotTabs } from "../components/AudioSettings";
 import { ContextPicker } from "../components/ContextPicker";
 import { MediaPicker } from "../components/MediaPicker";
+import { PrepareFields } from "../components/PrepareFields";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
-import { endpointHost } from "../voiceBot";
+import { endpointHost, instanceDomainProblem, prepareUrlProblem } from "../voiceBot";
 import { audioProblems, changedCount } from "../voiceBotAudio";
 
 export function VoiceBotPage() {
@@ -124,6 +125,8 @@ function VoiceBotForm({
   const [media, setMedia] = useState<VoiceBotMedia>(stored?.media ?? "engine_turns");
   const [mediaServed, setMediaServed] = useState<VoiceBotMediaDescription[] | null>(null);
   const [audio, setAudio] = useState<VoiceBotAudio>(stored?.audio ?? {});
+  const [prepareUrl, setPrepareUrl] = useState(stored?.prepare_url ?? "");
+  const [instanceDomain, setInstanceDomain] = useState(stored?.instance_domain ?? "");
   const [audioCatalogue, setAudioCatalogue] = useState<AudioSettingDescription[] | null>(null);
   const [tab, setTab] = useState<VoiceBotTab>("general");
   useEffect(() => {
@@ -154,7 +157,7 @@ function VoiceBotForm({
   const [error, setError] = useState<string | null>(null);
   const host = endpointHost(endpoint);
   const problem =
-    deploymentVoiceBotProblem({ name, endpoint, secret }, stored?.has_secret ?? false) ??
+    deploymentVoiceBotProblem({ name, endpoint, secret, prepareUrl, instanceDomain }, stored?.has_secret ?? false) ??
     (audioCatalogue ? (audioProblems(audioCatalogue, audio)[0] ?? null) : null);
 
   const submit = async (event: FormEvent) => {
@@ -171,6 +174,9 @@ function VoiceBotForm({
         context,
         media,
         audio,
+        // Sent either way: a blank clears a stored one and the same value is no change.
+        prepare_url: prepareUrl.trim(),
+        instance_domain: instanceDomain.trim(),
       };
       const bot = await api.operator.voiceBot.set(settings);
       setSecret("");
@@ -230,6 +236,12 @@ function VoiceBotForm({
           onChange={(event) => setSecret(event.target.value)}
         />
       </Field>
+      <PrepareFields
+        prepareUrl={prepareUrl}
+        instanceDomain={instanceDomain}
+        onPrepareUrl={setPrepareUrl}
+        onInstanceDomain={setInstanceDomain}
+      />
       <NewOrganisationsSetting checked={startsNewOrganisations} onChange={setStartsNewOrganisations} />
       <OrganisationBotsSetting checked={organisationsMayAddBots} onChange={setOrganisationsMayAddBots} />
       <ContextPicker
@@ -350,11 +362,11 @@ export function OrganisationBotsSetting({
 /** Why the form cannot be sent yet, or null. The server checks everything again; this only saves a round
  *  trip for the three things it can tell from here. */
 export function deploymentVoiceBotProblem(
-  form: { name: string; endpoint: string; secret: string },
+  form: { name: string; endpoint: string; secret: string; prepareUrl?: string; instanceDomain?: string },
   storedHasSecret: boolean,
 ): string | null {
   if (form.name.trim() === "") return "Give it a name.";
   if (endpointHost(form.endpoint) === null) return "Give the address it is reached at.";
   if (!storedHasSecret && form.secret.trim() === "") return "Give it a secret.";
-  return null;
+  return prepareUrlProblem(form.prepareUrl ?? "") ?? instanceDomainProblem(form.instanceDomain ?? "");
 }

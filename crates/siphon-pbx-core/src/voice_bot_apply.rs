@@ -13,6 +13,8 @@
 //! media: bot_turns         # optional: engine_turns, bot_turns or raw
 //! audio:                   # optional: the media engine's settings this bot changes from its preset
 //!   echo_cancellation: false
+//! prepare_url: https://bot.example.com/prepare   # optional: where a call's brief is posted while it rings
+//! instance_domain: bots.example.com   # optional: where the bot may ask the media connection to go
 //! ```
 //!
 //! **The secret is never a value in the YAML and never an argument.** A YAML file is templated, diffed and
@@ -94,6 +96,14 @@ pub struct VoiceBotFile {
     /// settings, and `{}` clears them.
     #[serde(default)]
     pub audio: Option<serde_json::Value>,
+    /// Where the call's brief is posted while the caller is still ringing. Left out keeps the stored
+    /// address; an empty string clears it.
+    #[serde(default)]
+    pub prepare_url: Option<String>,
+    /// The DNS suffix under which the bot may name the instance that takes the media connection. Left out
+    /// keeps the stored one; an empty string clears it.
+    #[serde(default)]
+    pub instance_domain: Option<String>,
 }
 
 /// Why the bot was not applied. Whatever the reason, nothing was written.
@@ -164,6 +174,8 @@ fn key_of(field: &Field) -> &'static str {
         Field::Endpoint => "endpoint",
         Field::Secret => "secret_file",
         Field::Audio => "audio",
+        Field::PrepareUrl => "prepare_url",
+        Field::InstanceDomain => "instance_domain",
     }
 }
 
@@ -243,6 +255,8 @@ pub fn prepare(
         organisations_may_add_bots: file.organisations_may_add_bots,
         media: file.media,
         audio: file.audio,
+        prepare_url: file.prepare_url,
+        instance_domain: file.instance_domain,
     };
     match deployment_voice_bot::check_each(&settings, private_networks) {
         Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
@@ -264,7 +278,7 @@ pub fn prepare(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     /// Each key that differed — `name`, `endpoint`, `secret`, `default_flow_for_new_organisations`,
-    /// `context`, `organisations_may_add_bots`, `media`, `audio` — in that order; the first three always when no bot was
+    /// `context`, `organisations_may_add_bots`, `media`, `audio`, `prepare_url`, `instance_domain` — in that order; the first three always when no bot was
     /// set, none when the bot already was what the directory describes. The others only when the file names
     /// them and they move the stored value (off, `none`, on and `engine_turns` for a bot not yet set).
     pub changed: Vec<&'static str>,
@@ -338,6 +352,19 @@ pub async fn apply(
             reason: error.to_string(),
         }])
     })?;
+    // And the two prepare settings, which for a bot not yet set are none: only a value that moves the stored
+    // one differs, and clearing differs only where there is something to clear.
+    let prepare_url_differs = wanted.prepare_url != deployment_voice_bot::Change::Keep
+        && wanted
+            .prepare_url
+            .applied(current.as_ref().and_then(|bot| bot.prepare_url.as_deref()))
+            != current.as_ref().and_then(|bot| bot.prepare_url.clone());
+    let instance_domain_differs = wanted.instance_domain != deployment_voice_bot::Change::Keep
+        && wanted.instance_domain.applied(
+            current
+                .as_ref()
+                .and_then(|bot| bot.instance_domain.as_deref()),
+        ) != current.as_ref().and_then(|bot| bot.instance_domain.clone());
     let changed: Vec<&'static str> = match &current {
         None => [
             ("name", true),
@@ -348,6 +375,8 @@ pub async fn apply(
             (ORGANISATION_BOTS_KEY, allowed_differs),
             ("media", media_differs),
             ("audio", audio_differs),
+            ("prepare_url", prepare_url_differs),
+            ("instance_domain", instance_domain_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -362,6 +391,8 @@ pub async fn apply(
             (ORGANISATION_BOTS_KEY, allowed_differs),
             ("media", media_differs),
             ("audio", audio_differs),
+            ("prepare_url", prepare_url_differs),
+            ("instance_domain", instance_domain_differs),
         ]
         .into_iter()
         .filter(|(_, differs)| *differs)
@@ -520,6 +551,70 @@ mod tests {
         );
         let prepared = prepare(&directory, &PrivateNetworks::none()).expect("prepared");
         assert_eq!(prepared.checked.media, None);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_documented_file_names_a_prepare_url_and_an_instance_domain() {
+        let file = parse(documented_voice_bot_file()).expect("the documented voice-bot file");
+        assert_eq!(
+            file.prepare_url.as_deref(),
+            Some("https://bot.example.com/prepare")
+        );
+        assert_eq!(file.instance_domain.as_deref(), Some("bots.example.com"));
+    }
+
+    #[test]
+    fn the_prepare_keys_reach_what_is_written_and_are_checked_by_the_consoles_rules() {
+        use crate::deployment_voice_bot::Change;
+        let directory = scratch("prepare");
+        write(&directory, "secret", b"a-long-enough-secret-for-the-bot\n");
+        let base =
+            "name: Receptionist\nendpoint: wss://bot.example.com/stream\nsecret_file: secret\n";
+        let with = |extra: &str| format!("{base}{extra}");
+        write(
+            &directory,
+            VOICE_BOT_FILE,
+            with(
+                "prepare_url: https://bot.example.com/prepare\ninstance_domain: bots.example.com\n",
+            )
+            .as_bytes(),
+        );
+        let prepared = prepare(&directory, &PrivateNetworks::none()).expect("prepared");
+        assert_eq!(
+            prepared.checked.prepare_url,
+            Change::Set("https://bot.example.com/prepare".to_owned())
+        );
+        assert_eq!(
+            prepared.checked.instance_domain,
+            Change::Set("bots.example.com".to_owned())
+        );
+        // Empty clears, and left out keeps.
+        write(
+            &directory,
+            VOICE_BOT_FILE,
+            with("prepare_url: ''\ninstance_domain: ''\n").as_bytes(),
+        );
+        let prepared = prepare(&directory, &PrivateNetworks::none()).expect("prepared");
+        assert_eq!(prepared.checked.prepare_url, Change::Clear);
+        assert_eq!(prepared.checked.instance_domain, Change::Clear);
+        write(&directory, VOICE_BOT_FILE, base.as_bytes());
+        let prepared = prepare(&directory, &PrivateNetworks::none()).expect("prepared");
+        assert_eq!(prepared.checked.prepare_url, Change::Keep);
+        assert_eq!(prepared.checked.instance_domain, Change::Keep);
+        // Refused by key, as the console refuses them.
+        write(
+            &directory,
+            VOICE_BOT_FILE,
+            with("prepare_url: http://bot.example.com/prepare\ninstance_domain: '*.example.com'\n")
+                .as_bytes(),
+        );
+        let refused = refusals(prepare(&directory, &PrivateNetworks::none()));
+        let keys: Vec<&str> = refused
+            .iter()
+            .map(|refusal| refusal.what.as_str())
+            .collect();
+        assert_eq!(keys, ["prepare_url", "instance_domain"]);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -690,6 +785,8 @@ mod tests {
                     organisations_may_add_bots: None,
                     media: None,
                     audio: None,
+                    prepare_url: None,
+                    instance_domain: None,
                 },
                 private_networks,
             );

@@ -318,6 +318,8 @@ fn endpoint_bot(
         context: None,
         media: None,
         audio: None,
+        prepare_url: None,
+        instance_domain: None,
     }
 }
 
@@ -1724,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, and an organisation's announcement endpoints. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, and a voice bot's prepare URL and instance domain. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1732,6 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
+            89,
         ]
     );
     drop(connection);
@@ -3787,14 +3790,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
             ]
         );
     }
@@ -19478,6 +19481,8 @@ fn hosted_bot(
         context: None,
         media: None,
         audio: None,
+        prepare_url: None,
+        instance_domain: None,
     }
 }
 
@@ -24109,6 +24114,8 @@ fn deployment_bot(
         organisations_may_add_bots: None,
         media: None,
         audio: None,
+        prepare_url: None,
+        instance_domain: None,
     }
 }
 
@@ -25386,6 +25393,82 @@ async fn voice_bot_apply_sets_the_new_organisation_setting_and_a_file_without_it
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn voice_bot_apply_sets_the_prepare_keys_once_keeps_them_when_left_out_and_clears_them_when_empty()
+ {
+    use siphon_pbx_core::deployment_voice_bot;
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let directory = voice_bot_directory(
+        "prepare-keys",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let file = directory.join(voice_bot_apply::VOICE_BOT_FILE);
+    let base = "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\n";
+    let keys = "prepare_url: https://bot.example.com/prepare\ninstance_domain: bots.example.com\n";
+    let mut applied = Vec::new();
+    for text in [
+        format!("{base}{keys}"),
+        // The same file again: unchanged.
+        format!("{base}{keys}"),
+        // Left out keeps them.
+        base.to_owned(),
+        // Empty clears them.
+        format!("{base}prepare_url: ''\ninstance_domain: ''\n"),
+        // And clearing what is already clear changes nothing.
+        format!("{base}prepare_url: ''\ninstance_domain: ''\n"),
+    ] {
+        std::fs::write(&file, text).expect("voice-bot.yaml");
+        let prepared = voice_bot_apply::prepare(
+            &directory,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        )
+        .expect("prepared");
+        let result =
+            voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+                .await
+                .expect("applied");
+        let stored = deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set");
+        applied.push((result.changed, stored.prepare_url, stored.instance_domain));
+    }
+    let set = || {
+        (
+            Some("https://bot.example.com/prepare".to_owned()),
+            Some("bots.example.com".to_owned()),
+        )
+    };
+    assert_eq!(
+        applied,
+        [
+            (
+                vec![
+                    "name",
+                    "endpoint",
+                    "secret",
+                    "prepare_url",
+                    "instance_domain"
+                ],
+                set().0,
+                set().1
+            ),
+            (vec![], set().0, set().1),
+            (vec![], set().0, set().1),
+            (vec!["prepare_url", "instance_domain"], None, None),
+            (vec![], None, None),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
 // ── what a voice bot is told about whose call it is ───────────────────────────────────────────────────
 
 #[tokio::test]
@@ -25798,6 +25881,475 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
         .expect("reach")
         .expect("found");
     assert_eq!(reached.context, BotContext::Full);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_bots_prepare_url_and_instance_domain_are_kept_cleared_checked_and_not_an_operators_to_set_in_a_view()
+ {
+    use siphon_pbx_core::voice_bots::{self, PrivateNetworks, VoiceBotSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let user = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let in_a_view = Actor::Operator(&operator);
+    let key = MasterKey::new([0x5a; 32]);
+    let none = PrivateNetworks::none();
+    let with_secret = |prepare_url: Option<&str>, instance_domain: Option<&str>| VoiceBotSettings {
+        prepare_url: prepare_url.map(str::to_owned),
+        instance_domain: instance_domain.map(str::to_owned),
+        ..endpoint_bot(
+            "Assistant",
+            "wss://bot.example.com/stream",
+            Some("a-long-enough-secret"),
+        )
+    };
+
+    // Created with both, read back by list and by get.
+    let bot = voice_bots::create(
+        database,
+        user,
+        &tenant,
+        Some(&key),
+        false,
+        &none,
+        &with_secret(
+            Some("https://bot.example.com/prepare"),
+            Some("Bots.Example.com"),
+        ),
+    )
+    .await
+    .expect("created");
+    assert_eq!(
+        bot.prepare_url.as_deref(),
+        Some("https://bot.example.com/prepare")
+    );
+    assert_eq!(bot.instance_domain.as_deref(), Some("bots.example.com"));
+    let listed = voice_bots::list(database, &tenant).await.expect("list");
+    assert_eq!(listed, vec![bot.clone()]);
+
+    // Left out, both stay.
+    let kept = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        Some(&key),
+        false,
+        &none,
+        &bot.id,
+        &with_secret(None, None),
+    )
+    .await
+    .expect("left out");
+    assert_eq!(kept.prepare_url, bot.prepare_url);
+    assert_eq!(kept.instance_domain, bot.instance_domain);
+
+    // Refusals, each with the positive control beside it, on the same bot.
+    for (prepare_url, instance_domain, mentions) in [
+        (Some("http://bot.example.com/prepare"), None, "clear text"),
+        (
+            Some("https://bot.example.com/prepare?token=1"),
+            None,
+            "query",
+        ),
+        (
+            Some("https://user:pass@bot.example.com/prepare"),
+            None,
+            "user name",
+        ),
+        (None, Some("*.bots.example.com"), "wildcard"),
+        (None, Some("https://bots.example.com"), "scheme"),
+        (None, Some("com"), "two labels"),
+    ] {
+        match voice_bots::update(
+            database,
+            user,
+            &tenant,
+            Some(&key),
+            false,
+            &none,
+            &bot.id,
+            &with_secret(prepare_url, instance_domain),
+        )
+        .await
+        {
+            Err(Error::Invalid(message)) => {
+                assert!(message.contains(mentions), "{message}")
+            }
+            other => panic!("expected a refusal naming {mentions}, got {other:?}"),
+        }
+    }
+    let moved = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        Some(&key),
+        false,
+        &none,
+        &bot.id,
+        &with_secret(
+            Some("https://other.example.com/prepare"),
+            Some("other.example.com"),
+        ),
+    )
+    .await
+    .expect("moved");
+    assert_eq!(
+        moved.prepare_url.as_deref(),
+        Some("https://other.example.com/prepare")
+    );
+    assert_eq!(moved.instance_domain.as_deref(), Some("other.example.com"));
+
+    // The operator acting as the organisation may not set or change the prepare URL, against the row the
+    // write locked, on a bot that holds no secret (one that holds one is closed to it altogether).
+    let night_line = voice_bots::create(
+        database,
+        in_a_view,
+        &tenant,
+        None,
+        false,
+        &none,
+        &VoiceBotSettings {
+            name: "Night line".to_owned(),
+            ..endpoint_bot("x", "ws://127.0.0.1:9002/stream", None)
+        },
+    )
+    .await
+    .expect("a bot told nothing before the call");
+    let night = |prepare_url: Option<&str>| VoiceBotSettings {
+        name: "Night line".to_owned(),
+        prepare_url: prepare_url.map(str::to_owned),
+        ..endpoint_bot("x", "ws://127.0.0.1:9002/stream", None)
+    };
+    assert!(matches!(
+        voice_bots::update(
+            database,
+            in_a_view,
+            &tenant,
+            None,
+            false,
+            &none,
+            &night_line.id,
+            &night(Some("http://127.0.0.1:9002/prepare")),
+        )
+        .await,
+        Err(Error::DisclosureInAView)
+    ));
+    assert!(matches!(
+        voice_bots::create(
+            database,
+            in_a_view,
+            &tenant,
+            None,
+            false,
+            &none,
+            &VoiceBotSettings {
+                name: "Second night line".to_owned(),
+                ..night(Some("http://127.0.0.1:9002/prepare"))
+            },
+        )
+        .await,
+        Err(Error::DisclosureInAView)
+    ));
+    // The positive control, on the same bot: the same write without the setting passes, and so does the
+    // organisation's own administrator setting it.
+    voice_bots::update(
+        database,
+        in_a_view,
+        &tenant,
+        None,
+        false,
+        &none,
+        &night_line.id,
+        &night(None),
+    )
+    .await
+    .expect("left out");
+    let set_by_the_organisation = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &night_line.id,
+        &night(Some("http://127.0.0.1:9002/prepare")),
+    )
+    .await
+    .expect("the organisation's own administrator");
+    assert_eq!(
+        set_by_the_organisation.prepare_url.as_deref(),
+        Some("http://127.0.0.1:9002/prepare")
+    );
+    // Once set, writing it as it is passes for the operator and changing it does not.
+    voice_bots::update(
+        database,
+        in_a_view,
+        &tenant,
+        None,
+        false,
+        &none,
+        &night_line.id,
+        &night(Some("http://127.0.0.1:9002/prepare")),
+    )
+    .await
+    .expect("as it is");
+    assert!(matches!(
+        voice_bots::update(
+            database,
+            in_a_view,
+            &tenant,
+            None,
+            false,
+            &none,
+            &night_line.id,
+            &night(Some("http://127.0.0.1:9002/changed")),
+        )
+        .await,
+        Err(Error::DisclosureInAView)
+    ));
+
+    // A bot with no secret may be posted to only on this machine's own network.
+    let secretless = |name: &str, prepare_url: &str| VoiceBotSettings {
+        prepare_url: Some(prepare_url.to_owned()),
+        ..endpoint_bot(name, "ws://127.0.0.1:9003/stream", None)
+    };
+    match voice_bots::create(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &secretless("Unsigned", "https://bot.example.com/prepare"),
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => assert!(message.contains("no signature"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let local = voice_bots::create(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &none,
+        &secretless("Unsigned", "http://127.0.0.1:9003/prepare"),
+    )
+    .await
+    .expect("loopback is fine unsigned");
+    assert_eq!(
+        local.prepare_url.as_deref(),
+        Some("http://127.0.0.1:9003/prepare")
+    );
+
+    // An empty string clears both.
+    let cleared = voice_bots::update(
+        database,
+        user,
+        &tenant,
+        Some(&key),
+        false,
+        &none,
+        &bot.id,
+        &with_secret(Some(""), Some("")),
+    )
+    .await
+    .expect("cleared");
+    assert_eq!(cleared.prepare_url, None);
+    assert_eq!(cleared.instance_domain, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_prepare_url_or_instance_domain_of_the_wrong_shape() {
+    use siphon_pbx_core::voice_bots;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let user = Actor::User(&administrator);
+    let bot = voice_bots::create(
+        database,
+        user,
+        &tenant,
+        None,
+        false,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        &endpoint_bot("Assistant", "ws://127.0.0.1:9001/stream", None),
+    )
+    .await
+    .expect("created");
+    let connection = database.get().await.expect("connection");
+    for table in ["voice_bots", "deployment_voice_bot"] {
+        // The deployment's bot is not an organisation's, so it is checked on a row of its own.
+        if table == "deployment_voice_bot" {
+            connection
+                .execute(
+                    "INSERT INTO deployment_voice_bot (id, name, endpoint, secret)
+                     VALUES (gen_random_uuid(), 'Receptionist', 'ws://127.0.0.1:9001/s', '\\x00')",
+                    &[],
+                )
+                .await
+                .expect("the operator's bot");
+        }
+        let filter = if table == "voice_bots" {
+            format!("WHERE id = '{}'::uuid", bot.id.as_str())
+        } else {
+            String::new()
+        };
+        for (column, value, accepted) in [
+            ("prepare_url", "https://bot.example.com/p", true),
+            ("prepare_url", "http://127.0.0.1:9001/p", true),
+            ("prepare_url", "http://[::1]:9001/p", true),
+            ("prepare_url", "http://10.1.2.3/p", true),
+            ("prepare_url", "http://172.16.0.9:8080/p", true),
+            ("prepare_url", "http://192.168.1.2/p", true),
+            ("prepare_url", "http://100.64.0.1/p", true),
+            ("prepare_url", "http://[fd00::1]/p", true),
+            ("prepare_url", "http://bot.example.com/p", false),
+            ("prepare_url", "http://192.0.2.7/p", false),
+            ("prepare_url", "http://172.32.0.1/p", false),
+            ("prepare_url", "http://100.128.0.1/p", false),
+            ("prepare_url", "ftp://bot.example.com/p", false),
+            ("prepare_url", "https://user@bot.example.com/p", false),
+            ("prepare_url", "https://bot.example.com/p?x=1", false),
+            ("prepare_url", "https://bot.example.com/p#x", false),
+            ("prepare_url", "https://bot.example.com/a b", false),
+            ("prepare_url", "https://", false),
+            ("instance_domain", "bots.example.com", true),
+            ("instance_domain", "example.com", true),
+            ("instance_domain", "xn--bcher-kva.example.com", true),
+            ("instance_domain", "Bots.example.com", false),
+            ("instance_domain", "com", false),
+            ("instance_domain", "*.example.com", false),
+            ("instance_domain", ".example.com", false),
+            ("instance_domain", "example.com.", false),
+            ("instance_domain", "example.com:8443", false),
+            ("instance_domain", "192.0.2.7", false),
+            ("instance_domain", "-a.example.com", false),
+        ] {
+            let result = connection
+                .execute(
+                    &format!("UPDATE {table} SET {column} = $1 {filter}"),
+                    &[&value],
+                )
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{table}.{column} = {value:?}: {result:?}"
+            );
+        }
+        let long = format!("https://bot.example.com/{}", "p".repeat(512));
+        assert!(
+            connection
+                .execute(
+                    &format!("UPDATE {table} SET prepare_url = $1 {filter}"),
+                    &[&long]
+                )
+                .await
+                .is_err()
+        );
+    }
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_bot_keeps_clears_and_checks_its_prepare_url_and_instance_domain() {
+    use siphon_pbx_core::voice_bots::PrivateNetworks;
+    use siphon_pbx_core::{deployment_voice_bot, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let none = PrivateNetworks::none();
+    let bot = |prepare_url: Option<&str>, instance_domain: Option<&str>| {
+        deployment_voice_bot::DeploymentVoiceBotSettings {
+            prepare_url: prepare_url.map(str::to_owned),
+            instance_domain: instance_domain.map(str::to_owned),
+            ..deployment_bot(
+                "wss://bot.example.com/stream",
+                Some("the-operators-bot-secret"),
+            )
+        }
+    };
+
+    let set = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &bot(
+            Some("https://bot.example.com/prepare"),
+            Some("bots.example.com"),
+        ),
+    )
+    .await
+    .expect("set");
+    assert_eq!(
+        set.prepare_url.as_deref(),
+        Some("https://bot.example.com/prepare")
+    );
+    assert_eq!(set.instance_domain.as_deref(), Some("bots.example.com"));
+
+    // Left out keeps both, and the organisation's own bots never see them.
+    let kept = deployment_voice_bot::set(database, &operator, Some(&key), &none, &bot(None, None))
+        .await
+        .expect("kept");
+    assert_eq!(kept.prepare_url, set.prepare_url);
+    assert_eq!(kept.instance_domain, set.instance_domain);
+    assert!(
+        voice_bots::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    // Refused, each with its control: the same write passes with a good value.
+    for (prepare_url, instance_domain) in [
+        (Some("http://bot.example.com/prepare"), None),
+        (None, Some("*.bots.example.com")),
+    ] {
+        assert!(matches!(
+            deployment_voice_bot::set(
+                database,
+                &operator,
+                Some(&key),
+                &none,
+                &bot(prepare_url, instance_domain)
+            )
+            .await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(
+        deployment_voice_bot::set(
+            database,
+            &operator,
+            Some(&key),
+            &none,
+            &bot(Some("https://bot.example.com/other"), Some("example.com")),
+        )
+        .await
+        .is_ok()
+    );
+    let cleared = deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &none,
+        &bot(Some(""), Some("")),
+    )
+    .await
+    .expect("cleared");
+    assert_eq!(cleared.prepare_url, None);
+    assert_eq!(cleared.instance_domain, None);
     test.finish().await.expect("cleanup");
 }
 

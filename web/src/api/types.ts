@@ -1190,6 +1190,12 @@ export interface VoiceBot {
   /** The audio settings the bot changes from its `media` preset, by the engine's own names. `{}` when it
    *  changes none. */
   audio: VoiceBotAudio;
+  /** Where the call's brief is sent while the caller is still ringing. Absent when it is told nothing
+   *  before the call is answered, and always for a bot this PBX runs. */
+  prepare_url?: string;
+  /** The DNS suffix under which the bot may name the instance that takes the media connection. Absent when
+   *  it may not, and always for a bot this PBX runs. */
+  instance_domain?: string;
   created_at: string;
   updated_at: string;
 }
@@ -1330,6 +1336,12 @@ export interface VoiceBotSettings {
   media?: VoiceBotMedia;
   /** Replaces the stored settings as a whole: left out keeps them, `{}` clears them. */
   audio?: VoiceBotAudio;
+  /** Where the call's brief is sent while the caller is still ringing. Left out keeps the stored address and
+   *  an empty string clears it. Refused on a bot this PBX runs. */
+  prepare_url?: string;
+  /** The DNS suffix under which the bot may name the instance that takes the media connection. Left out keeps
+   *  the stored one and an empty string clears it. Refused on a bot this PBX runs. */
+  instance_domain?: string;
 }
 
 /**
@@ -1413,6 +1425,10 @@ export interface DeploymentVoiceBot {
   /** The audio settings the bot changes from its `media` preset, by the engine's own names. `{}` when it
    *  changes none. */
   audio: VoiceBotAudio;
+  /** Where the call's brief is sent while the caller is still ringing. Absent when it is told nothing. */
+  prepare_url?: string;
+  /** The DNS suffix under which the bot may name the instance that takes the media connection. */
+  instance_domain?: string;
   created_at: string;
   updated_at: string;
 }
@@ -1433,6 +1449,10 @@ export interface DeploymentVoiceBotSettings {
   media?: VoiceBotMedia;
   /** Replaces the stored settings as a whole: left out keeps them, `{}` clears them. */
   audio?: VoiceBotAudio;
+  /** Left out keeps the stored address; an empty string clears it. */
+  prepare_url?: string;
+  /** Left out keeps the stored domain; an empty string clears it. */
+  instance_domain?: string;
 }
 
 /** The organisation's transcriber as it is read back: whether it has a secret, never the secret.

@@ -47,6 +47,12 @@ export interface VoiceBotForm {
   /** The audio settings the bot changes from that preset (the Advanced tab). Sent either way, as a whole:
    *  the same settings are no change, and `{}` gives every one back to the preset. */
   audio: VoiceBotAudio;
+  /** Where the call's brief is sent while the caller is still ringing. Blank is none, and clears a stored
+   *  one. For a bot somebody else runs. */
+  prepareUrl: string;
+  /** The DNS suffix under which the bot may name the instance that takes the media connection. Blank is
+   *  none. For a bot somebody else runs. */
+  instanceDomain: string;
 }
 
 /** Whether each of the two swappable roles uses one of the organisation's providers or a local model. */
@@ -83,6 +89,8 @@ export function blankVoiceBotForm(kind: VoiceBotKind = "endpoint"): VoiceBotForm
     context: "none",
     media: "engine_turns",
     audio: {},
+    prepareUrl: "",
+    instanceDomain: "",
   };
 }
 
@@ -105,6 +113,8 @@ export function voiceBotForm(bot: VoiceBot | null, roles: Partial<VoiceBotForm> 
     context: bot?.context ?? "none",
     media: bot?.media ?? "engine_turns",
     audio: bot?.audio ?? {},
+    prepareUrl: bot?.prepare_url ?? "",
+    instanceDomain: bot?.instance_domain ?? "",
     ...roles,
   };
 }
@@ -177,6 +187,68 @@ export function isAddressWrittenOut(host: string): boolean {
   return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
 }
 
+/** The longest prepare URL the server takes. Matches the column. */
+export const MAX_PREPARE_URL_LENGTH = 512;
+
+/** The longest instance domain the server takes: a DNS name's own limit. Matches the column. */
+export const MAX_INSTANCE_DOMAIN_LENGTH = 253;
+
+/**
+ * What is wrong with a prepare URL as typed, or null. Blank is none and is fine.
+ *
+ * The coarse half of the rule the server holds in Rust and in a database constraint: `https://` anywhere,
+ * plain `http://` only to a loopback address or an IP address written out (the server checks that one against
+ * the private networks the operator named, which the console is not told), no credentials, no query string,
+ * no fragment. Whether a bot with no secret may be posted to a public address is the server's to say.
+ */
+export function prepareUrlProblem(text: string): string | null {
+  const url = text.trim();
+  if (!url) return null;
+  if ([...url].length > MAX_PREPARE_URL_LENGTH) {
+    return `A prepare URL may have at most ${MAX_PREPARE_URL_LENGTH} characters.`;
+  }
+  const match = /^(https?):\/\/([^/?#]*)/i.exec(url);
+  if (!match) return "The prepare URL must begin https://, such as https://bot.example.com/prepare.";
+  const authority = match[2] ?? "";
+  if (!authority) return "The prepare URL names no host.";
+  if (authority.includes("@")) return "The prepare URL carries no user name or password; the secret is a setting of its own.";
+  if (/\s/.test(url)) return "The prepare URL must have no spaces in it.";
+  if (url.includes("?") || url.includes("#")) return "Leave off any query string or fragment.";
+  if (match[1]?.toLowerCase() === "http") {
+    const host = authority.startsWith("[") ? authority.slice(0, authority.indexOf("]") + 1) : (authority.split(":")[0] ?? "");
+    if (!isLoopback(host) && !isAddressWrittenOut(host)) {
+      return "Plain http:// is only for this machine or an IP address on a private network. Use https://.";
+    }
+  }
+  return null;
+}
+
+/**
+ * What is wrong with an instance domain as typed, or null. Blank is none and is fine.
+ *
+ * A bare DNS name of at least two labels, such as bots.example.com: no scheme, port or wildcard (every
+ * subdomain is covered already), and not an IP address. Upper case is folded by the server.
+ */
+export function instanceDomainProblem(text: string): string | null {
+  const domain = text.trim();
+  if (!domain) return null;
+  if (domain.length > MAX_INSTANCE_DOMAIN_LENGTH) {
+    return `An instance domain may have at most ${MAX_INSTANCE_DOMAIN_LENGTH} characters.`;
+  }
+  if (domain.includes("*")) {
+    return "No wildcard: the domain and every subdomain under it are covered already.";
+  }
+  if (domain.includes("://") || domain.includes(":") || domain.includes("/")) {
+    return "Give a bare name such as bots.example.com, with no scheme, port or path.";
+  }
+  const labels = domain.toLowerCase().split(".");
+  if (labels.length < 2 || !labels.every((label) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    return "An instance domain is a DNS name of at least two labels, such as bots.example.com.";
+  }
+  if (/^\d+$/.test(labels[labels.length - 1] ?? "")) return "An instance domain is a name, not an IP address.";
+  return null;
+}
+
 /** The longest identifier of a model the runtime loads itself. Matches the server and the column. */
 export const MAX_LOCAL_MODEL_LENGTH = 128;
 
@@ -240,6 +312,10 @@ export function voiceBotProblems(
   if (secret && /\s/.test(form.secret.trim())) {
     problems.push("A secret cannot hold spaces; check what was pasted.");
   }
+  const prepare = prepareUrlProblem(form.prepareUrl);
+  if (prepare) problems.push(prepare);
+  const domain = instanceDomainProblem(form.instanceDomain);
+  if (domain) problems.push(domain);
   if (!secret && !hasStoredSecret) {
     problems.push("Give the secret the bot will present when it reports, so a stranger's report is refused.");
   }
@@ -331,5 +407,8 @@ export function voiceBotSettings(form: VoiceBotForm): VoiceBotSettings {
     context: form.context,
     media: form.media,
     audio: form.audio,
+    // Sent either way: a blank clears a stored one and the same value is no change.
+    prepare_url: form.prepareUrl.trim(),
+    instance_domain: form.instanceDomain.trim(),
   };
 }

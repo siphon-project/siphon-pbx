@@ -60,6 +60,10 @@ use crate::{AiModelId, AiProviderId, AiVoiceId, TenantId, VoiceBotId, clean_name
 
 /// The longest endpoint accepted, matching the column.
 const MAX_ENDPOINT: usize = 512;
+/// The longest prepare URL accepted, matching the column.
+const MAX_PREPARE_URL: usize = 512;
+/// The longest instance domain accepted, matching the column: a DNS name's own limit.
+const MAX_INSTANCE_DOMAIN: usize = 253;
 /// The longest identifier of a model the runtime loads itself, matching the column.
 const MAX_LOCAL_MODEL: usize = 128;
 /// The longest secret accepted, in characters.
@@ -342,7 +346,7 @@ impl PrivateNetworks {
     }
 
     /// Whether `address` is in one of the listed networks.
-    fn contains(&self, address: IpAddr) -> bool {
+    pub(crate) fn contains(&self, address: IpAddr) -> bool {
         self.0.iter().any(|network| network.contains(address))
     }
 }
@@ -442,6 +446,211 @@ pub fn check_plain_transport(
             transport.scheme
         ))),
     }
+}
+
+/// The DNS suffix under which a voice bot may name the instance that takes a call's media connection.
+///
+/// A bot behind a load balancer is told, per call, to be reached at the address its endpoint names; the bot
+/// may answer that the call should go to one particular instance instead, and this is how far that answer
+/// is trusted. A bare lowercase name of at least two labels, such as `bots.example.com`: no scheme, no port,
+/// no wildcard (every subdomain is covered already, see [`Self::covers`]) and not an IP address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceDomain(String);
+
+impl InstanceDomain {
+    /// Parse an instance domain, or say what is wrong with it. Upper case is folded to lower; a trailing
+    /// dot is refused, because the column and every comparison hold the name without one.
+    pub fn parse(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        let refused = |reason: &str| {
+            Error::Invalid(format!(
+                "{trimmed:?} is not an instance domain: {reason}. Give a bare DNS name such as bots.example.com"
+            ))
+        };
+        if trimmed.is_empty() {
+            return Err(refused("it is empty"));
+        }
+        if trimmed.len() > MAX_INSTANCE_DOMAIN {
+            return Err(refused(&format!(
+                "it may have at most {MAX_INSTANCE_DOMAIN} characters"
+            )));
+        }
+        if trimmed.contains("://") {
+            return Err(refused("it must be a name, with no scheme"));
+        }
+        if trimmed.contains('*') {
+            return Err(refused(
+                "it must have no wildcard: the domain and every subdomain of it are covered already",
+            ));
+        }
+        if trimmed.contains(':') || trimmed.contains('/') {
+            return Err(refused("it must have no port and no path"));
+        }
+        if trimmed.starts_with('.') || trimmed.ends_with('.') {
+            return Err(refused("it must not begin or end with a dot"));
+        }
+        let name = trimmed.to_ascii_lowercase();
+        let labels: Vec<&str> = name.split('.').collect();
+        if labels.len() < 2 {
+            return Err(refused(
+                "it needs at least two labels, since a single one such as com would cover every host under it",
+            ));
+        }
+        for label in &labels {
+            let well_formed = !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+            if !well_formed {
+                return Err(refused(
+                    "each label is 1 to 63 letters, digits or hyphens, and does not begin or end with a hyphen; spell an international name in its xn-- form",
+                ));
+            }
+        }
+        // A name whose last label is all digits is an IP address written out, or reads like one.
+        if labels
+            .last()
+            .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Err(refused("it is an IP address, not a name"));
+        }
+        Ok(Self(name))
+    }
+
+    /// The domain as it is stored.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `host` is this domain or a name under it.
+    ///
+    /// **On a label boundary**: `bots.example.com` covers `bots.example.com` and `a.bots.example.com` and
+    /// not `evilbots.example.com`, which merely ends in the same characters. Case is ignored and one
+    /// trailing dot (a fully qualified name) is. An IP address, written out or in brackets, is never
+    /// covered, nor is anything with a port, a path or a user name in it: this is asked about a host and
+    /// answers no to anything that is not one.
+    pub fn covers(&self, host: &str) -> bool {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.is_empty()
+            || host.contains(['[', ']', ':', '/', '@', '?', '#', '*'])
+            || host.chars().any(|character| character.is_whitespace())
+            || host.parse::<IpAddr>().is_ok()
+        {
+            return false;
+        }
+        let host = host.to_ascii_lowercase();
+        host == self.0
+            || host.strip_suffix(self.0.as_str()).is_some_and(|prefix| {
+                prefix.ends_with('.') && prefix.len() > 1 && !prefix.contains("..")
+            })
+    }
+}
+
+impl fmt::Display for InstanceDomain {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// The address a call's brief is posted to while the caller is still ringing, checked.
+///
+/// The one rule [`crate::recording_delivery::check_address`] holds a recording receiver to (`https://`
+/// anywhere; plain `http://` to a loopback address written out or an address written out inside one of the
+/// operator's [`PrivateNetworks`]), at most 512 characters, and no query string: what is
+/// posted is the call, and a query is somewhere a stray credential would sit.
+///
+/// `signed` is whether the bot has a secret to sign the post with. Without one the post carries nothing
+/// that proves it is ours, and it carries the brief, so it may go only where it cannot leave the machine's
+/// own network: a loopback address or an address inside a private network the operator named, written
+/// out. Over `https` to a name it would be a call's details handed to whoever answers, unsigned.
+pub fn check_prepare_url(
+    text: &str,
+    private_networks: &PrivateNetworks,
+    signed: bool,
+) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > MAX_PREPARE_URL {
+        return Err(Error::Invalid(format!(
+            "a prepare URL may have at most {MAX_PREPARE_URL} characters"
+        )));
+    }
+    if trimmed.contains('?') {
+        return Err(Error::Invalid(format!(
+            "{trimmed:?} is not a prepare address: it must have no query string. Give one such as https://bot.example.com/prepare"
+        )));
+    }
+    let (url, host) = crate::recording_delivery::check_address(
+        trimmed,
+        private_networks,
+        &crate::recording_delivery::AddressWords {
+            noun: "prepare address",
+            example: "https://bot.example.com/prepare",
+            credentials: "the bot's secret is a setting of its own",
+            exposure: "the call's brief would cross the network in clear text",
+            instead: "serve the bot's prepare address over https://, or run the bot on this machine and reach it over loopback",
+            crossing: "the brief and its signature then cross that network in clear text too",
+        },
+    )?;
+    if !signed
+        && !(is_loopback(&host)
+            || written_out_address(&host).is_some_and(|address| private_networks.contains(address)))
+    {
+        return Err(Error::Invalid(format!(
+            "{url} would be posted the call's brief with no signature, because this bot has no secret to sign it with: give the bot a secret, or use an address on this machine or inside a private network {PRIVATE_NETWORKS_VARIABLE} names"
+        )));
+    }
+    Ok(url)
+}
+
+/// What a write says about the two prepare settings, settled against what is stored: the value the bot
+/// ends up with, `None` for none.
+///
+/// **Absent keeps the stored value, an empty string clears it, and anything else replaces it** — the
+/// convention `secret` and `audio` use, spelt the way a string spells "nothing". A new bot has no stored
+/// value, so absent is none.
+///
+/// Only a bot somebody else runs may have either: a hosted bot is the deployment's own runtime, which
+/// needs no webhook to be told about a call and is never the place a connection is steered away from. A
+/// value is refused on one, and a stored value is dropped when a bot turns into one, as its secret is.
+fn settled_prepare(
+    kind: BotKind,
+    settings: &VoiceBotSettings,
+    stored: (Option<&str>, Option<&str>),
+    signed: bool,
+    private_networks: &PrivateNetworks,
+) -> Result<(Option<String>, Option<String>)> {
+    fn requested(value: &Option<String>) -> Option<&str> {
+        value.as_deref().map(str::trim)
+    }
+    if kind == BotKind::Hosted {
+        for (given, field) in [
+            (requested(&settings.prepare_url), "prepare URL"),
+            (requested(&settings.instance_domain), "instance domain"),
+        ] {
+            if given.is_some_and(|given| !given.is_empty()) {
+                return Err(not_for_this_kind(
+                    BotKind::Hosted,
+                    field,
+                    "this deployment runs it, so there is no other party to tell about a call or to steer a connection to",
+                ));
+            }
+        }
+        return Ok((None, None));
+    }
+    let prepare_url = match requested(&settings.prepare_url) {
+        None => stored.0.map(str::to_owned),
+        Some("") => None,
+        Some(given) => Some(check_prepare_url(given, private_networks, signed)?),
+    };
+    let instance_domain = match requested(&settings.instance_domain) {
+        None => stored.1.map(str::to_owned),
+        Some("") => None,
+        Some(given) => Some(InstanceDomain::parse(given)?.0),
+    };
+    Ok((prepare_url, instance_domain))
 }
 
 /// How a bot is reached, which is the one thing 0041 deliberately left unsaid.
@@ -825,6 +1034,14 @@ pub struct VoiceBot {
     /// The audio settings the bot changes from its `media` preset, each one the engine's own name: see
     /// [`crate::voice_bot_audio`]. `{}` when it changes none.
     pub audio: AudioSettings,
+    /// Where the call's brief is posted while the caller is still ringing. Absent for a bot that is told
+    /// nothing before the call is answered, and always for a hosted bot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_url: Option<String>,
+    /// The DNS suffix under which the bot may name the instance that takes the media connection. Absent
+    /// when it may not, and always for a hosted bot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_domain: Option<String>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -876,6 +1093,16 @@ pub struct VoiceBotSettings {
     /// refused by name. Refused while the operator lets organisations use only its own bot.
     #[serde(default)]
     pub audio: Option<serde_json::Value>,
+    /// Where the call's brief is posted while the caller is still ringing (see [`check_prepare_url`]).
+    /// Absent keeps the stored address (none for a new bot) and an empty string clears it. Refused on a
+    /// hosted bot, and, as it sends the call's details off the machine, an organisation's own to change.
+    #[serde(default)]
+    pub prepare_url: Option<String>,
+    /// The DNS suffix under which the bot may name the instance that takes the media connection (see
+    /// [`InstanceDomain`]). Absent keeps the stored one and an empty string clears it. Refused on a hosted
+    /// bot.
+    #[serde(default)]
+    pub instance_domain: Option<String>,
 }
 
 /// The columns [`from_row`] reads, in its order.
@@ -889,7 +1116,8 @@ const COLUMNS: &str = "voice_bots.id::text, voice_bots.name, voice_bots.endpoint
      speech_to_text.name, speech_to_text_provider.name, speech_to_text_provider.base_url,
      voice_bots.local_speech_to_text,
      voice.name, voice_provider.name, voice_provider.base_url, voice_bots.local_voice,
-     voice_bots.context, voice_bots.media, voice_bots.audio::text";
+     voice_bots.context, voice_bots.media, voice_bots.audio::text,
+     voice_bots.prepare_url, voice_bots.instance_domain";
 
 /// The joins [`COLUMNS`] reads. Each role reaches its provider through the composite key, so a join can
 /// never wander into another organisation's row even if an id were somehow wrong.
@@ -988,6 +1216,8 @@ fn from_row(row: &Row) -> Result<VoiceBot> {
         media,
         media_describes: media.describes(),
         audio,
+        prepare_url: row.get(21),
+        instance_domain: row.get(22),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
     })
@@ -1409,7 +1639,22 @@ pub async fn create(
     let media = settings.media.unwrap_or_default();
     let audio = voice_bot_audio::requested(settings.audio.as_ref())?.unwrap_or_default();
     voice_bot_audio::check(media, &audio)?;
-    by.may_change_a_disclosure(context != BotContext::None)?;
+    let has_secret = matches!(
+        &checked,
+        Checked::Endpoint {
+            secret: Some(_),
+            ..
+        }
+    );
+    let (prepare_url, instance_domain) = settled_prepare(
+        checked.kind(),
+        settings,
+        (None, None),
+        has_secret,
+        private_networks,
+    )?;
+    // The brief leaves the machine before the call is answered, which is a disclosure like `context`.
+    by.may_change_a_disclosure(context != BotContext::None || prepare_url.is_some())?;
     let sealing = match &checked {
         Checked::Endpoint {
             secret: Some(secret),
@@ -1469,10 +1714,10 @@ pub async fn create(
         .execute(
             "INSERT INTO voice_bots (id, tenant_id, name, kind, endpoint, secret,
                  language_model_id, speech_to_text_id, local_speech_to_text, voice_id, local_voice,
-                 context, media, audio)
+                 context, media, audio, prepare_url, instance_domain)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6::bytea,
                  $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11, $12, $13,
-                 $14::text::jsonb)",
+                 $14::text::jsonb, $15, $16)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1488,6 +1733,8 @@ pub async fn create(
                 &context.as_str(),
                 &media.as_str(),
                 &audio.to_json().to_string(),
+                &prepare_url,
+                &instance_domain,
             ],
         )
         .await
@@ -1574,7 +1821,8 @@ pub async fn update(
     let transaction = connection.transaction().await?;
     let stored = transaction
         .query_opt(
-            "SELECT secret IS NOT NULL, context, media, audio::text FROM voice_bots
+            "SELECT secret IS NOT NULL, context, media, audio::text, prepare_url, instance_domain
+             FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -1584,6 +1832,8 @@ pub async fn update(
     let stored_context = BotContext::from_stored(stored.get(1))?;
     let stored_media = BotMedia::from_stored(stored.get(2))?;
     let stored_audio = voice_bot_audio::from_stored(stored.get(3))?;
+    let stored_prepare_url: Option<String> = stored.get(4);
+    let stored_instance_domain: Option<String> = stored.get(5);
     // Checked under the preset the bot ends up on, with the settings it ends up with: one rule (the
     // canceller's posture) turns on both, so changing the preset alone can make stored settings unrunnable.
     voice_bot_audio::check(
@@ -1602,7 +1852,26 @@ pub async fn update(
     // record holding a secret is one rule nobody has to reason about per record: a bot holding one is the
     // organisation's alone to change.
     by.may_change_what_holds_a_secret("the voice bot", has_secret)?;
-    by.may_change_a_disclosure(context != stored_context)?;
+    // A secret submitted with this write signs the post as much as one already stored does.
+    let signed = has_secret
+        || matches!(
+            &checked,
+            Checked::Endpoint {
+                secret: Some(_),
+                ..
+            }
+        );
+    let (prepare_url, instance_domain) = settled_prepare(
+        checked.kind(),
+        settings,
+        (
+            stored_prepare_url.as_deref(),
+            stored_instance_domain.as_deref(),
+        ),
+        signed,
+        private_networks,
+    )?;
+    by.may_change_a_disclosure(context != stored_context || prepare_url != stored_prepare_url)?;
     let (endpoint, roles) = match &checked {
         Checked::Endpoint { endpoint, .. } => (Some(endpoint.as_str()), None),
         Checked::Hosted { roles, .. } => (None, Some(roles)),
@@ -1641,7 +1910,8 @@ pub async fn update(
                  language_model_id = $8::text::uuid, speech_to_text_id = $9::text::uuid,
                  local_speech_to_text = $10, voice_id = $11::text::uuid, local_voice = $12,
                  context = $13, media = COALESCE($14, media),
-                 audio = COALESCE($15::text::jsonb, audio), updated_at = now()
+                 audio = COALESCE($15::text::jsonb, audio), prepare_url = $16,
+                 instance_domain = $17, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1659,6 +1929,8 @@ pub async fn update(
                 &context.as_str(),
                 &settings.media.map(BotMedia::as_str),
                 &requested_audio.map(|audio| audio.to_json().to_string()),
+                &prepare_url,
+                &instance_domain,
             ],
         )
         .await
@@ -2003,6 +2275,8 @@ mod tests {
             context: None,
             media: None,
             audio: None,
+            prepare_url: None,
+            instance_domain: None,
         }
     }
 
@@ -2033,6 +2307,303 @@ mod tests {
     /// `checked` on a deployment that runs bots, which is what the hosted tests are about.
     fn checked_here(settings: &VoiceBotSettings) -> Result<Checked> {
         checked(settings, true, &PrivateNetworks::none())
+    }
+
+    fn domain(text: &str) -> InstanceDomain {
+        InstanceDomain::parse(text).expect("an instance domain")
+    }
+
+    #[test]
+    fn an_instance_domain_covers_itself_and_what_is_under_it_on_a_label_boundary() {
+        let bots = domain("bots.example.com");
+        assert!(bots.covers("bots.example.com"));
+        assert!(bots.covers("a.bots.example.com"));
+        assert!(bots.covers("a.b.bots.example.com"));
+        // Ends in the same characters, is not under the name.
+        assert!(!bots.covers("evilbots.example.com"));
+        assert!(!bots.covers("xbots.example.com"));
+        assert!(!bots.covers("example.com"));
+        assert!(!bots.covers("com"));
+        assert!(!bots.covers("bots.example.com.evil.test"));
+        assert!(!bots.covers("bots.example.invalid"));
+        // The name with something in front that is not a label.
+        assert!(!bots.covers(".bots.example.com"));
+        assert!(!bots.covers("a..bots.example.com"));
+        assert!(!bots.covers(""));
+        assert!(!bots.covers("."));
+    }
+
+    #[test]
+    fn an_instance_domain_ignores_case_and_one_trailing_dot_in_the_host() {
+        let bots = domain("bots.example.com");
+        assert!(bots.covers("BOTS.Example.COM"));
+        assert!(bots.covers("A.Bots.Example.Com"));
+        assert!(bots.covers("bots.example.com."));
+        assert!(bots.covers("a.bots.example.com."));
+        assert!(!bots.covers("bots.example.com.."));
+        // Folded when parsed, so a stored one is always lower case.
+        assert_eq!(domain("Bots.Example.COM").as_str(), "bots.example.com");
+    }
+
+    #[test]
+    fn an_instance_domain_never_covers_an_ip_address_or_anything_that_is_not_a_host() {
+        let bots = domain("bots.example.com");
+        for not_a_host in [
+            "192.0.2.7",
+            "127.0.0.1",
+            "[::1]",
+            "::1",
+            "[2001:db8::1]",
+            "2001:db8::1",
+            "bots.example.com:443",
+            "bots.example.com/path",
+            "user@bots.example.com",
+            "bots.example.com?x",
+            "*.bots.example.com",
+            "a.bots.example.com#x",
+            "a b.bots.example.com",
+        ] {
+            assert!(!bots.covers(not_a_host), "{not_a_host:?} was covered");
+        }
+        // The positive control: the same domain does cover a plain host under it.
+        assert!(bots.covers("a.bots.example.com"));
+    }
+
+    #[test]
+    fn an_instance_domain_is_a_bare_name_of_at_least_two_labels() {
+        for refused in [
+            "",
+            "   ",
+            "com",
+            "localhost",
+            "https://bots.example.com",
+            "bots.example.com:8443",
+            "bots.example.com/path",
+            "*.bots.example.com",
+            "*",
+            ".bots.example.com",
+            "bots.example.com.",
+            "bots..example.com",
+            "-bots.example.com",
+            "bots-.example.com",
+            "bo ts.example.com",
+            "bots_1.example.com",
+            "b\u{fc}cher.example.com",
+            "192.0.2.7",
+            "bots.example.123",
+        ] {
+            assert!(
+                InstanceDomain::parse(refused).is_err(),
+                "{refused:?} was accepted"
+            );
+        }
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        assert!(InstanceDomain::parse(&long_label).is_err());
+        let long_name = format!("{}.com", vec!["a".repeat(60); 5].join("."));
+        assert!(long_name.len() > MAX_INSTANCE_DOMAIN);
+        assert!(InstanceDomain::parse(&long_name).is_err());
+        // The controls: the shapes that are accepted.
+        for accepted in [
+            "bots.example.com",
+            "example.com",
+            "a-b.example.co.uk",
+            "xn--bcher-kva.example.com",
+            "1bots.example.com",
+        ] {
+            assert!(
+                InstanceDomain::parse(accepted).is_ok(),
+                "{accepted:?} was refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prepare_url_is_https_anywhere_or_plain_http_only_to_loopback_or_a_named_private_network() {
+        let none = PrivateNetworks::none();
+        let private = PrivateNetworks::parse(&["10.0.0.0/8"]).expect("networks");
+        for refused in [
+            "http://bot.example.com/prepare",
+            "http://192.0.2.7/prepare",
+            "http://10.1.2.3/prepare",
+            "ftp://bot.example.com/prepare",
+            "bot.example.com/prepare",
+            "wss://bot.example.com/prepare",
+            "https://",
+            "https://user:pass@bot.example.com/prepare",
+            "https://bot.example.com/prepare?token=1",
+            "https://bot.example.com/prepare#part",
+            "https://bot.example.com/pre pare",
+        ] {
+            assert!(
+                check_prepare_url(refused, &none, true).is_err(),
+                "{refused:?} was accepted"
+            );
+        }
+        // The controls: the same paths over what is allowed.
+        for accepted in [
+            "https://bot.example.com/prepare",
+            "https://bot.example.com:8443/prepare",
+            "http://127.0.0.1:9001/prepare",
+            "http://[::1]:9001/prepare",
+        ] {
+            assert_eq!(
+                check_prepare_url(accepted, &none, true).expect("accepted"),
+                accepted
+            );
+        }
+        assert!(check_prepare_url("http://10.1.2.3/prepare", &private, true).is_ok());
+        assert!(check_prepare_url("http://192.0.2.7/prepare", &private, true).is_err());
+        let long = format!("https://bot.example.com/{}", "p".repeat(MAX_PREPARE_URL));
+        let message = invalid_message(check_prepare_url(&long, &none, true));
+        assert!(message.contains("at most"), "{message}");
+        // Worded for what is posted, not for a recording's receiver.
+        let message = invalid_message(check_prepare_url("http://bot.example.com/p", &none, true));
+        assert!(message.contains("brief"), "{message}");
+        assert!(!message.contains("recorded"), "{message}");
+    }
+
+    #[test]
+    fn a_bot_with_no_secret_may_be_posted_to_only_on_loopback_or_a_named_private_network() {
+        let none = PrivateNetworks::none();
+        let private = PrivateNetworks::parse(&["10.0.0.0/8"]).expect("networks");
+        let message = invalid_message(check_prepare_url(
+            "https://bot.example.com/prepare",
+            &none,
+            false,
+        ));
+        assert!(message.contains("no signature"), "{message}");
+        assert!(check_prepare_url("https://192.0.2.7/prepare", &none, false).is_err());
+        assert!(check_prepare_url("https://10.1.2.3/prepare", &none, false).is_err());
+        assert!(check_prepare_url("http://127.0.0.1:9001/prepare", &none, false).is_ok());
+        assert!(check_prepare_url("http://10.1.2.3/prepare", &private, false).is_ok());
+        assert!(check_prepare_url("https://10.1.2.3/prepare", &private, false).is_ok());
+        // The positive control: the same public address is fine once the post can be signed.
+        assert!(check_prepare_url("https://bot.example.com/prepare", &none, true).is_ok());
+    }
+
+    fn with_prepare(prepare_url: Option<&str>, instance_domain: Option<&str>) -> VoiceBotSettings {
+        VoiceBotSettings {
+            prepare_url: prepare_url.map(str::to_owned),
+            instance_domain: instance_domain.map(str::to_owned),
+            ..settings("wss://bot.example.com/s", Some("a-long-enough-secret"))
+        }
+    }
+
+    fn settle(
+        settings: &VoiceBotSettings,
+        stored: (Option<&str>, Option<&str>),
+        signed: bool,
+    ) -> Result<(Option<String>, Option<String>)> {
+        settled_prepare(
+            BotKind::Endpoint,
+            settings,
+            stored,
+            signed,
+            &PrivateNetworks::none(),
+        )
+    }
+
+    #[test]
+    fn absent_keeps_the_stored_prepare_settings_and_an_empty_string_clears_them() {
+        let stored = (
+            Some("https://bot.example.com/prepare"),
+            Some("bots.example.com"),
+        );
+        let kept = settle(&with_prepare(None, None), stored, true).expect("kept");
+        assert_eq!(
+            kept,
+            (
+                Some("https://bot.example.com/prepare".to_owned()),
+                Some("bots.example.com".to_owned())
+            )
+        );
+        let cleared = settle(&with_prepare(Some(" "), Some("")), stored, true).expect("cleared");
+        assert_eq!(cleared, (None, None));
+        let replaced = settle(
+            &with_prepare(
+                Some("https://other.example.com/p"),
+                Some("Other.Example.com"),
+            ),
+            stored,
+            true,
+        )
+        .expect("replaced");
+        assert_eq!(
+            replaced,
+            (
+                Some("https://other.example.com/p".to_owned()),
+                Some("other.example.com".to_owned())
+            )
+        );
+        // A new bot has nothing stored, so absent is none.
+        assert_eq!(
+            settle(&with_prepare(None, None), (None, None), true).expect("none"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_hosted_bot_takes_neither_prepare_setting_and_drops_what_it_had() {
+        let hosted_with = |prepare_url, instance_domain| VoiceBotSettings {
+            prepare_url,
+            instance_domain,
+            ..hosted()
+        };
+        let settle_hosted = |settings: &VoiceBotSettings| {
+            settled_prepare(
+                BotKind::Hosted,
+                settings,
+                (Some("https://bot.example.com/p"), Some("bots.example.com")),
+                false,
+                &PrivateNetworks::none(),
+            )
+        };
+        let message = invalid_message(settle_hosted(&hosted_with(
+            Some("https://bot.example.com/p".to_owned()),
+            None,
+        )));
+        assert!(message.contains("prepare URL"), "{message}");
+        let message = invalid_message(settle_hosted(&hosted_with(
+            None,
+            Some("bots.example.com".to_owned()),
+        )));
+        assert!(message.contains("instance domain"), "{message}");
+        // The control: left out or empty, it is accepted, and what was stored goes.
+        assert_eq!(
+            settle_hosted(&hosted_with(None, None)).expect("settled"),
+            (None, None)
+        );
+        assert_eq!(
+            settle_hosted(&hosted_with(Some(String::new()), Some(String::new()))).expect("settled"),
+            (None, None)
+        );
+        // And the same two values are fine on a bot somebody else runs.
+        assert!(
+            settle(
+                &with_prepare(Some("https://bot.example.com/p"), Some("bots.example.com")),
+                (None, None),
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_secret_submitted_with_the_write_lets_a_public_prepare_url_through() {
+        let message = invalid_message(settle(
+            &with_prepare(Some("https://bot.example.com/prepare"), None),
+            (None, None),
+            false,
+        ));
+        assert!(message.contains("no signature"), "{message}");
+        assert!(
+            settle(
+                &with_prepare(Some("https://bot.example.com/prepare"), None),
+                (None, None),
+                true
+            )
+            .is_ok()
+        );
     }
 
     #[test]

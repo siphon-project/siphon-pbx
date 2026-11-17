@@ -54,13 +54,54 @@ const SIGNING_SECRET_BYTES: usize = 32;
 /// The longest URL accepted.
 pub const MAX_URL: usize = 2048;
 
-/// A receiver's address, checked: absolute `http` or `https`, naming a host, with no credentials in it and no
-/// fragment, and plain `http` only where [`check_plain_transport`] allows it.
+/// The words a refusal of an address is written in, so every receiver the PBX sends to is held to one rule
+/// ([`check_address`]) and each says what is at stake for it.
+pub struct AddressWords<'a> {
+    /// What the address is, as in "is not a receiver address".
+    pub noun: &'a str,
+    /// An address that would have been accepted, quoted in the refusal.
+    pub example: &'a str,
+    /// Why credentials do not belong in the address, completing "must not carry a user name or a password;".
+    pub credentials: &'a str,
+    /// What would cross the network in clear text over plain `http`, as a clause.
+    pub exposure: &'a str,
+    /// What to do instead of crossing it.
+    pub instead: &'a str,
+    /// The sentence completing "name that network ..., and give the address as an IP address inside it;".
+    pub crossing: &'a str,
+}
+
+/// A recording receiver's address, checked: absolute `http` or `https`, naming a host, with no credentials in
+/// it and no fragment, and plain `http` only where [`check_plain_transport`] allows it.
 pub fn check_url(text: &str, private_networks: &PrivateNetworks) -> Result<String> {
+    check_address(
+        text,
+        private_networks,
+        &AddressWords {
+            noun: "receiver address",
+            example: "https://receiver.example.com/recordings",
+            credentials: "the token is a setting of its own",
+            exposure: "the receiver's token and every recorded call's audio would cross the network in clear text",
+            instead: "serve the receiver over https://, or run it on this machine and reach it over loopback",
+            crossing: "the token, the signature and the audio then cross that network in clear text too",
+        },
+    )
+    .map(|(url, _)| url)
+}
+
+/// An address the PBX sends to, checked: [`check_url`]'s rule in the words of whoever is asking. Answers the
+/// address as it is stored and its host as written, so a caller that has to decide something about where it
+/// points does not parse it a second time.
+pub fn check_address(
+    text: &str,
+    private_networks: &PrivateNetworks,
+    words: &AddressWords<'_>,
+) -> Result<(String, String)> {
     let trimmed = text.trim();
     let refused = |reason: &str| {
         Error::Invalid(format!(
-            "{trimmed:?} is not a receiver address: {reason}. Give one such as https://receiver.example.com/recordings"
+            "{trimmed:?} is not a {}: {reason}. Give one such as {}",
+            words.noun, words.example
         ))
     };
     if trimmed.is_empty() || trimmed.len() > MAX_URL {
@@ -87,9 +128,10 @@ pub fn check_url(text: &str, private_networks: &PrivateNetworks) -> Result<Strin
         return Err(refused("it names no host"));
     }
     if authority.contains('@') {
-        return Err(refused(
-            "it must not carry a user name or a password; the token is a setting of its own",
-        ));
+        return Err(refused(&format!(
+            "it must not carry a user name or a password; {}",
+            words.credentials
+        )));
     }
     if rest.contains('#') {
         return Err(refused("it must have no fragment"));
@@ -116,13 +158,13 @@ pub fn check_url(text: &str, private_networks: &PrivateNetworks) -> Result<Strin
             host: &host,
             secure: secure || is_loopback(&host),
             scheme: "http://",
-            exposure: "the receiver's token and every recorded call's audio would cross the network in clear text",
-            instead: "serve the receiver over https://, or run it on this machine and reach it over loopback",
-            crossing: "the token, the signature and the audio then cross that network in clear text too",
+            exposure: words.exposure,
+            instead: words.instead,
+            crossing: words.crossing,
         },
         private_networks,
     )?;
-    Ok(trimmed.to_owned())
+    Ok((trimmed.to_owned(), host))
 }
 
 /// A receiver's Bearer token, checked: visible ASCII only, since it travels in a header.

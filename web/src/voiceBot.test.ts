@@ -6,6 +6,8 @@ import {
   MAX_NAME_LENGTH,
   MIN_SECRET_LENGTH,
   blankVoiceBotForm,
+  instanceDomainProblem,
+  prepareUrlProblem,
   voiceBotForm,
   voiceBotProblems,
   voiceBotSettings,
@@ -139,6 +141,9 @@ describe("a voice-bot endpoint", () => {
       media: "engine_turns",
       // And changes none of its preset's audio settings.
       audio: {},
+      // And is told nothing before the call is answered, and may steer the connection nowhere.
+      prepareUrl: "",
+      instanceDomain: "",
     });
   });
 
@@ -209,5 +214,108 @@ describe("a voice bot's name", () => {
     expect([...eighty].length).toBe(MAX_NAME_LENGTH);
     expect(eighty.length).toBe(MAX_NAME_LENGTH * 2);
     expect(voiceBotProblems({ ...good, name: eighty }, false)).toEqual([]);
+  });
+});
+
+describe("a voice bot's prepare URL", () => {
+  it("is optional, and blank sends an empty string so a stored one is cleared", () => {
+    expect(voiceBotProblems(good, false)).toEqual([]);
+    expect(voiceBotSettings(good).prepare_url).toBe("");
+    expect(voiceBotSettings(good).instance_domain).toBe("");
+  });
+
+  it("takes https anywhere, and plain http only to loopback or an address written out", () => {
+    for (const accepted of [
+      "https://bot.example.com/prepare",
+      "https://bot.example.com:8443/prepare",
+      "http://127.0.0.1:9001/prepare",
+      "http://[::1]:9001/prepare",
+      "http://10.1.2.3/prepare",
+    ]) {
+      expect(prepareUrlProblem(accepted), accepted).toBeNull();
+    }
+    for (const refused of [
+      "http://bot.example.com/prepare",
+      "ftp://bot.example.com/prepare",
+      "bot.example.com/prepare",
+      "https://",
+      "https://user:pass@bot.example.com/prepare",
+      "https://bot.example.com/prepare?token=1",
+      "https://bot.example.com/prepare#part",
+      "https://bot.example.com/pre pare",
+      `https://bot.example.com/${"p".repeat(512)}`,
+    ]) {
+      expect(prepareUrlProblem(refused), refused).not.toBeNull();
+    }
+  });
+
+  it("raises a problem on the form, and goes to the server trimmed", () => {
+    expect(voiceBotProblems({ ...good, prepareUrl: "http://bot.example.com/p" }, false).join(" ")).toContain("https://");
+    const sent = voiceBotSettings({ ...good, prepareUrl: "  https://bot.example.com/prepare \n" });
+    expect(sent.prepare_url).toBe("https://bot.example.com/prepare");
+  });
+
+  it("is left out of what is sent for a bot this PBX runs, which the server refuses to give one", () => {
+    const hosted = voiceBotSettings({
+      ...good,
+      kind: "hosted",
+      prepareUrl: "https://bot.example.com/prepare",
+      instanceDomain: "bots.example.com",
+    });
+    expect(hosted.prepare_url).toBeUndefined();
+    expect(hosted.instance_domain).toBeUndefined();
+  });
+
+  it("comes back into the form from the stored bot", () => {
+    const form = voiceBotForm({
+      id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+      name: "Assistant",
+      kind: "endpoint",
+      endpoint: "wss://bot.example.com/stream",
+      endpoint_host: "bot.example.com",
+      is_protected: true,
+      has_secret: true,
+      roles: [],
+      context: "none",
+      context_sends: "x",
+      media: "engine_turns",
+      media_describes: "x",
+      audio: {},
+      prepare_url: "https://bot.example.com/prepare",
+      instance_domain: "bots.example.com",
+      created_at: "2026-11-17T00:00:00Z",
+      updated_at: "2026-11-17T00:00:00Z",
+    });
+    expect(form.prepareUrl).toBe("https://bot.example.com/prepare");
+    expect(form.instanceDomain).toBe("bots.example.com");
+  });
+});
+
+describe("a voice bot's instance domain", () => {
+  it("is a bare name of at least two labels", () => {
+    for (const accepted of ["bots.example.com", "example.com", "Bots.Example.com", "xn--bcher-kva.example.com"]) {
+      expect(instanceDomainProblem(accepted), accepted).toBeNull();
+    }
+    for (const refused of [
+      "com",
+      "*.bots.example.com",
+      "https://bots.example.com",
+      "bots.example.com:8443",
+      "bots.example.com/path",
+      ".bots.example.com",
+      "bots.example.com.",
+      "bots..example.com",
+      "-bots.example.com",
+      "192.0.2.7",
+      "bots.example.123",
+    ]) {
+      expect(instanceDomainProblem(refused), refused).not.toBeNull();
+    }
+    expect(instanceDomainProblem("")).toBeNull();
+  });
+
+  it("raises a problem on the form and goes to the server trimmed", () => {
+    expect(voiceBotProblems({ ...good, instanceDomain: "*.example.com" }, false).join(" ")).toContain("wildcard");
+    expect(voiceBotSettings({ ...good, instanceDomain: " bots.example.com " }).instance_domain).toBe("bots.example.com");
   });
 });

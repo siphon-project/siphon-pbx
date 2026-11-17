@@ -2103,6 +2103,22 @@ needs (echo, timing, the wire rate); the bot owns conversation behaviour when it
 - **The bot is told**: the brief carries `media` on every call, so a bot can check the line is what it was
   built for.
 
+### A bot's prepare URL and instance domain
+
+Two optional settings of a bot somebody else runs; a hosted bot takes neither and refuses them.
+
+- **`prepare_url`** is where a call's brief is to be posted while the caller is still ringing. It is checked
+  by the rule a recording receiver's address is (`https://` anywhere, plain `http://` only to loopback or an
+  address written out inside a private network the operator named), at most 512 characters, with no
+  credentials, query string or fragment. The post is signed with the bot's secret, so a bot with none may be
+  given only a loopback or named-private address. Setting or changing it is a disclosure, like `context`:
+  an operator acting as an organisation cannot (`disclosure_in_a_view`).
+- **`instance_domain`** is a bare lowercase DNS suffix of at least two labels, with no scheme, port or
+  wildcard, and not an IP address. `InstanceDomain::covers` says whether a host is the domain or a name under
+  it, on a label boundary (`evilbots.example.com` is not under `bots.example.com`).
+- **Absent keeps, empty clears.** Set on `/api/v1/voice-bots`, `/api/v1/operator/voice-bot` and in
+  `voice-bot.yaml`; each stored bot returns them when set.
+
 ### A bot's own audio settings (Advanced)
 
 The preset is the first choice. Tuning a bot to one line takes the settings themselves: a speech-to-speech bot
@@ -2168,6 +2184,8 @@ organisations_may_add_bots: true   # optional: false makes this the only bot any
 media: bot_turns         # optional: engine_turns, bot_turns or raw
 audio:                   # optional: the media engine's settings this bot changes from its preset
   echo_cancellation: false
+prepare_url: https://bot.example.com/prepare   # optional: where a call's brief is posted while it rings
+instance_domain: bots.example.com   # optional: where the bot may ask the media connection to go
 ```
 
 - **The secret is a file, never a value and never an argument.** A YAML file is templated, diffed and printed
