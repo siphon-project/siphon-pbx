@@ -211,6 +211,13 @@ pub trait CallControl: Send + Sync + 'static {
     /// leg behind is the ring-then-voicemail scenario in the telephony e2e, where the ring builds one,
     /// nobody answers, and the mailbox then answers the caller anchored.
     fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_>;
+    /// Send `180 Ringing` to the unanswered caller and nothing else: alerting, no early media, no answer.
+    ///
+    /// For a Prepare bot block, which keeps the caller ringing while a voice bot gets ready and answers
+    /// only when a later block needs the caller answered. siphon-sip's `ring` verb (1.15.5) takes no body
+    /// and refuses one, so a 180 sent here can never be early media. Sent only while the call is
+    /// unanswered; a refusal is the caller of this one's to turn into the block's `unavailable` port.
+    fn ring(&self) -> VerbFuture<'_>;
     /// Play a prompt to the answered caller: `path` is a WAV on the volume the media engine reads,
     /// which it opens itself and transcodes to the caller's codec.
     /// [`crate::actor::CallInput::PlaybackFinished`] follows when it ends unless it is stopped.

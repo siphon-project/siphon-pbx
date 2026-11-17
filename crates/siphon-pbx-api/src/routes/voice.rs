@@ -358,6 +358,7 @@ enum SessionRoute {
     Brief,
     Report,
     Transfer,
+    Ready,
 }
 
 /// The longest a transfer request is held open waiting for its verdict: 210 s.
@@ -452,10 +453,11 @@ async fn answered_elsewhere(
         SessionRoute::Brief => format!("http://{target}/voice/sessions/{token}"),
         SessionRoute::Report => format!("http://{target}/voice/sessions/{token}/report"),
         SessionRoute::Transfer => format!("http://{target}/voice/sessions/{token}/transfer"),
+        SessionRoute::Ready => format!("http://{target}/voice/sessions/{token}/ready"),
     };
     let request = match route {
         SessionRoute::Brief => https::Request::get(&url),
-        SessionRoute::Report | SessionRoute::Transfer => {
+        SessionRoute::Report | SessionRoute::Transfer | SessionRoute::Ready => {
             https::Request::post(&url, "application/json", body.to_vec())
         }
     }
@@ -473,7 +475,7 @@ async fn answered_elsewhere(
         // A transfer is held open on the owning node until it is settled, so its forward waits as long.
         deadline: match route {
             SessionRoute::Transfer => TRANSFER_ANSWER_DEADLINE + FORWARD_DEADLINE,
-            SessionRoute::Brief | SessionRoute::Report => FORWARD_DEADLINE,
+            SessionRoute::Brief | SessionRoute::Report | SessionRoute::Ready => FORWARD_DEADLINE,
         },
         max_response_bytes: FORWARD_MAX_RESPONSE_BYTES,
     };
@@ -489,9 +491,26 @@ async fn answered_elsewhere(
             )
                 .into_response(),
         ),
-        Ok(answer) if answer.status == 204 && matches!(route, SessionRoute::Report) => {
+        Ok(answer)
+            if answer.status == 204
+                && matches!(route, SessionRoute::Report | SessionRoute::Ready) =>
+        {
             Some(StatusCode::NO_CONTENT.into_response())
         }
+        // A refused `connect` carries the owning node's own short reason, which the bot is owed so it can
+        // retry within the wait; the bot proved the session before it was asked anything.
+        Ok(answer) if answer.status == 422 && matches!(route, SessionRoute::Ready) => Some(
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                no_store(),
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                answer.body,
+            )
+                .into_response(),
+        ),
         // A transfer's verdict, its refusal and a request it could not read all carry the owning node's own
         // answer, which says nothing about whether a session exists that the bot has not already proved.
         Ok(answer)
@@ -747,6 +766,129 @@ pub async fn report(
                 bot = %owner.bot,
                 %error,
                 "a voice bot's report was not delivered"
+            );
+            nothing()
+        }
+    }
+}
+
+/// What a bot says when it is ready for a call it was told about before the call was answered.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadyBody {
+    /// The instance that is to take the media connection, when the bot sits behind a load balancer and
+    /// wants this call to reach the instance that was prepared. A `ws://` or `wss://` address.
+    #[serde(default)]
+    connect: Option<String>,
+}
+
+/// A refused `connect`, with a reason short enough for a log line. Never names the deployment's networks or
+/// the bot's configured domain beyond what the bot itself set.
+fn connect_refused(reason: &'static str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        no_store(),
+        Json(serde_json::json!({ "reason": reason })),
+    )
+        .into_response()
+}
+
+/// A bot says it is ready for the call a Prepare bot block told it about.
+///
+/// Authenticated as a report is, and answered as one is: the same bare `404` for an unknown token, another
+/// bot's, a wrong or missing secret, a call that is not being prepared (one already handed to a voice
+/// block, or released) and a body that cannot be read. Past that the bot has proved the session, so a
+/// refused `connect` is told why, `422`, and the bot may retry within the wait.
+///
+/// `connect` is the address of the instance that is to take the media connection. It must read as a bot
+/// address, pass the same transport rule every bot address does (`wss://`, or `ws://` to loopback or a
+/// private network the operator named), and be a name **under the bot's own instance domain**: the bot may
+/// steer a call among its own instances and nowhere else. A bot with no instance domain may name none.
+/// Said twice, the second is accepted and tells the call nothing more.
+pub async fn ready(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Response {
+    let token = SessionToken::new(token);
+    if let Some(answer) =
+        answered_elsewhere(&state, &headers, &token, SessionRoute::Ready, &body).await
+    {
+        return answer;
+    }
+    let Some(authorised) = authorised(&state, &headers, &token).await else {
+        return nothing();
+    };
+    let owner = authorised.owner;
+    // A hosted bot is told everything when the media connection opens and has no prepare step, so it has
+    // nothing to say here.
+    if authorised.is_the_runtime || !state.voice_sessions.is_preparing(&token) {
+        return nothing();
+    }
+    let said = if body.iter().all(u8::is_ascii_whitespace) {
+        ReadyBody::default()
+    } else {
+        match serde_json::from_slice::<ReadyBody>(&body) {
+            Ok(said) => said,
+            Err(_) => return nothing(),
+        }
+    };
+    let connect = match said.connect.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(address) => {
+            let Ok(endpoint) = voice_bots::Endpoint::parse(address) else {
+                return connect_refused("connect is not a ws:// or wss:// address");
+            };
+            if voice_bots::check_bot_endpoint(&endpoint, &state.voice_bot_private_networks).is_err()
+            {
+                return connect_refused(
+                    "connect must be wss://, or ws:// to a private address this deployment allows",
+                );
+            }
+            let domain = match voice_bots::prepare_settings(
+                &state.database,
+                state.master_key.as_deref(),
+                &owner.tenant,
+                &owner.bot,
+            )
+            .await
+            {
+                Ok(Some(settings)) => settings.instance_domain,
+                Ok(None) => return nothing(),
+                Err(error) => {
+                    tracing::error!(
+                        organisation = %owner.tenant,
+                        bot = %owner.bot,
+                        %error,
+                        "a voice bot's instance domain could not be read"
+                    );
+                    return nothing();
+                }
+            };
+            match domain {
+                Some(domain) if domain.covers(endpoint.host()) => {
+                    Some(endpoint.as_str().to_owned())
+                }
+                Some(_) => {
+                    return connect_refused("connect is not under this bot's instance domain");
+                }
+                None => {
+                    return connect_refused(
+                        "this bot has no instance domain, so it may not name an instance",
+                    );
+                }
+            }
+        }
+    };
+    match state.voice_sessions.ready(&token, &owner, connect) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            tracing::debug!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                %error,
+                "a voice bot's ready callback was not delivered"
             );
             nothing()
         }

@@ -1117,7 +1117,7 @@ answer "what happens if" questions exactly.
 - **A Prepare bot block rings the caller while a bot gets ready.** It tells the named bot about the call
   without answering it, leaves by `ready` once the bot says so and by `unavailable` if the bot refuses, cannot
   be reached or is not ready within the block's wait (1 to 60 s), and a later voice block naming the same bot
-  reuses what was prepared. Simulator only for now: on a live call the block takes `unavailable` at once.
+  reuses what was prepared. See Preparing a bot before the call is answered.
 - **A spoken menu is policed by the PBX, not by the prompt.** The block declares its options, one output
   port each; the bot is told what they are, and when it answers, the answer is checked against the ports
   the block draws. Anything else takes `no_match`. So an option a model invents, or one a caller talks it
@@ -2130,6 +2130,51 @@ Two optional settings of a bot somebody else runs; a hosted bot takes neither an
   it, on a label boundary (`evilbots.example.com` is not under `bots.example.com`).
 - **Absent keeps, empty clears.** Set on `/api/v1/voice-bots`, `/api/v1/operator/voice-bot` and in
   `voice-bot.yaml`; each stored bot returns them when set.
+
+### Preparing a bot before the call is answered
+
+A Prepare bot block ahead of the first answer lets the caller hear ringing while the bot looks the caller up and
+opens its model session. What happens, in order, on a live call:
+
+1. **Ring.** If the call is unanswered, siphon-sip's `ring` verb sends a bare `180 Ringing` (no body, so never
+   early media). An already answered call is prepared with no ring. A ring that fails leaves by `unavailable`.
+2. **A session opens early** in a *preparing* state, with the call's context at the bot's own `context` level and
+   nothing the Voice bot block will bring (no instructions, no options). The bot may read this brief and say it
+   is ready; it may report nothing. Closing it (release, hang-up, timeout) kills the token: brief and ready
+   answer `404`.
+3. **The webhook.** A spawned task (never the call's actor) POSTs to the bot's `prepare_url`, 3 s deadline, no
+   redirects, answer capped. The address is checked again immediately before every send, so a secret removed
+   since the bot was saved cannot lead to an unsigned post. Body:
+
+   ```json
+   {"event":"prepare","session":"<token>","call_id":"<SIP Call-ID>","context":{...},
+    "brief_url":"<base>/voice/sessions/<token>","ready_url":"<base>/voice/sessions/<token>/ready",
+    "deadline_secs":10}
+   ```
+
+   `context` is left out for a bot set to `none`. `<base>` is where bots reach this PBX: `SIPHON_PBX_PUBLIC_URL`,
+   or the address it listens on. It is signed as a recording delivery is: `X-Siphon-Timestamp` (Unix seconds)
+   and `X-Siphon-Signature`, the lowercase hex of `HMAC-SHA256(bot secret, timestamp + "." + body)`. The secret
+   is never sent. A non-2xx answer, a transport error, the deadline, no `prepare_url` or a failed re-check leaves
+   the block by `unavailable` with the reason in the call's trace. The deployment's own runtime has no prepare
+   step and is ready at once.
+4. **Ready.** `POST /voice/sessions/{token}/ready` with the bot's Bearer secret (same `404`-on-anything rules as
+   a report, and forwarded to the owning node like one), body `{"connect":"wss://..."}` optional. A `connect` must
+   read as a bot address, pass the usual transport rule, and be a name under the bot's `instance_domain` (a bot
+   with none may name none), else `422` with a short reason and the bot may retry within the wait. `204` tells
+   the call once; a repeat is `204` and tells it nothing.
+5. **The Voice bot block takes the call.** Naming the same bot, it reuses the session: same token, now complete
+   (instructions, options, deadline, destinations), and the media engine dials `connect` when the bot gave one,
+   else the configured address, with `?call={call_id}&session=<token>` either way. A load balancer can hash on
+   `session` when the bot names no instance. A different bot closes the prepared session and opens its own.
+6. **Cancelled.** Release, a hang-up while preparing or the wait running out sends one signed
+   `{"event":"cancelled","session":"<token>","call_id":"<Call-ID>"}` to the same address (one try, 3 s, logged on
+   failure). A bot whose prepare post failed is not sent one. A session the Voice bot block took is the live one
+   and is never cancelled.
+
+**A restart.** The session lives in memory. siphon-sip hands a call a restarted PBX no longer holds back as
+reattached, and that call is refused `500` rather than left ringing; while the PBX is up the block's own timer
+ends any wait.
 
 ### A bot's own audio settings (Advanced)
 

@@ -26142,6 +26142,72 @@ async fn a_bots_context_is_kept_when_left_out_and_is_not_an_operators_to_change_
 }
 
 #[tokio::test]
+async fn a_bots_prepare_settings_are_read_back_for_the_call_with_its_secret_opened_and_a_miss_is_none()
+ {
+    use siphon_pbx_core::voice_bots::{self, PrivateNetworks, VoiceBotSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let bot = voice_bots::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&key),
+        false,
+        &PrivateNetworks::none(),
+        &VoiceBotSettings {
+            prepare_url: Some("https://bot.example.com/prepare".to_owned()),
+            instance_domain: Some("Bots.Example.com".to_owned()),
+            ..endpoint_bot(
+                "Assistant",
+                "wss://bot.example.com/stream",
+                Some("a-long-enough-secret"),
+            )
+        },
+    )
+    .await
+    .expect("created");
+
+    let settings = voice_bots::prepare_settings(database, Some(&key), &tenant, &bot.id)
+        .await
+        .expect("read")
+        .expect("the bot exists");
+    assert!(!settings.hosted);
+    assert_eq!(
+        settings.prepare_url.as_deref(),
+        Some("https://bot.example.com/prepare")
+    );
+    assert_eq!(
+        settings
+            .instance_domain
+            .as_ref()
+            .map(|domain| domain.as_str()),
+        Some("bots.example.com")
+    );
+    // The secret opened is the one stored: it matches what was saved and nothing else.
+    let secret = settings.secret.expect("a secret");
+    assert!(secret.matches("a-long-enough-secret"));
+    assert!(!secret.matches("another-secret-entirely"));
+    // Without the master key it cannot be opened, which is an error and never a bot with no secret.
+    assert!(
+        voice_bots::prepare_settings(database, None, &tenant, &bot.id)
+            .await
+            .is_err()
+    );
+    // A bot that does not exist, in this organisation or the operator's, is `None`.
+    let unknown = siphon_pbx_core::VoiceBotId::new("00000000-0000-4000-8000-0000000000ff");
+    assert!(
+        voice_bots::prepare_settings(database, Some(&key), &tenant, &unknown)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_bots_prepare_url_and_instance_domain_are_kept_cleared_checked_and_not_an_operators_to_set_in_a_view()
  {
     use siphon_pbx_core::voice_bots::{self, PrivateNetworks, VoiceBotSettings};

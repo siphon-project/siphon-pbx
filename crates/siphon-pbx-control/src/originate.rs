@@ -1043,6 +1043,9 @@ impl Run<'_> {
                     // A verdict is a consult's to give, and the session refuses it on this one before it is
                     // ever sent here.
                     Some(VoiceReport::Accept | VoiceReport::Decline { .. }) => {}
+                    // Only a session being prepared takes a ready callback, and a call placed through the API
+                    // opens its session live.
+                    Some(VoiceReport::Ready { .. }) => {}
                     // The session is closed only by this driver, so this does not happen. If it does, the bot
                     // can no longer report and the call's own end, or the conversation's limit, ends it.
                     None => reports_open = false,

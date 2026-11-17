@@ -38,6 +38,16 @@ reattached, which reports as told — the bot carrying on with the caller after 
 each says which it was (`consult`, `reattached`), and the caller's first one says when its verdict came
 (`verdict_at`) so the harness can measure how soon the caller was back (`reattached_at`).
 
+**A Prepare bot block is two more kinds of connection on the same port**: a plain HTTP `POST /prepare`, which is
+the PBX telling the bot about a call that is still ringing, and a later one carrying `{"event": "cancelled"}`
+when the call is not coming. Both are signed (`X-Siphon-Timestamp`, `X-Siphon-Signature`: the hex
+HMAC-SHA256 of `timestamp + "." + body` under `--secret`), and the summary of each says whether the signature
+verified (`signature_valid`) and whether the secret itself was ever sent (`secret_sent`). `--prepare` is what
+the bot does with a `prepare`: `ready` (the default) answers 200, waits `--prepare-delay-secs`, reads its brief
+and posts `/ready` (naming `--connect` when given); `refuse` answers 500; `silent` answers 200 and never says
+it is ready. The summary of a prepare carries the payload as received and the brief the bot read, which is
+where the harness asserts the call's context reached the bot while the caller was still ringing.
+
 `--other-secret` is for the one thing only a real bot on a real session can show: an organisation may have
 several bots, each with a secret of its own, and one bot's secret must not open another's session. Given
 another bot's secret, this re-reads its **own** live session with it and records the status under
@@ -50,6 +60,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -83,28 +94,36 @@ TONE_AMPLITUDE = 0.25
 TONE_HZ = 440.0
 
 
-def handshake(connection: socket.socket) -> str:
-    """Complete the RFC 6455 upgrade and return the request target.
-
-    The target is what carries the call's identifiers: the engine expands `{call_id}` into the address it
-    dials and siphon-pbx put the session token there, so this is where the bot learns which call it is on.
-    """
+def read_head(connection: socket.socket) -> tuple[bytes, bytes]:
+    """Read an HTTP request's head, and whatever of its body arrived with it."""
     request = b""
     while b"\r\n\r\n" not in request:
         chunk = connection.recv(4096)
         if not chunk:
-            raise ConnectionError("the engine closed the connection during the handshake")
+            raise ConnectionError("the peer closed the connection during the request")
         request += chunk
         if len(request) > 65536:
-            raise ConnectionError("the handshake request is implausibly large")
-    head, _, _ = request.partition(b"\r\n\r\n")
+            raise ConnectionError("the request is implausibly large")
+    head, _, rest = request.partition(b"\r\n\r\n")
+    return head, rest
+
+
+def parse_head(head: bytes) -> tuple[str, str, dict[str, str]]:
+    """The method, the request target and the headers (names lowercased) of a request's head."""
     lines = head.decode("latin-1").split("\r\n")
-    target = lines[0].split(" ")[1] if " " in lines[0] else "/"
-    key = ""
+    parts = lines[0].split(" ")
+    method = parts[0]
+    target = parts[1] if len(parts) > 1 else "/"
+    headers: dict[str, str] = {}
     for line in lines[1:]:
         name, _, value = line.partition(":")
-        if name.strip().lower() == "sec-websocket-key":
-            key = value.strip()
+        headers[name.strip().lower()] = value.strip()
+    return method, target, headers
+
+
+def complete_handshake(connection: socket.socket, headers: dict[str, str]) -> None:
+    """Answer an RFC 6455 upgrade request whose headers have been read."""
+    key = headers.get("sec-websocket-key", "")
     if not key:
         raise ConnectionError("the upgrade request carried no Sec-WebSocket-Key")
     accept = base64.b64encode(
@@ -116,6 +135,17 @@ def handshake(connection: socket.socket) -> str:
         b"Connection: Upgrade\r\n"
         b"Sec-WebSocket-Accept: " + accept.encode("ascii") + b"\r\n\r\n"
     )
+
+
+def handshake(connection: socket.socket) -> str:
+    """Complete the RFC 6455 upgrade and return the request target.
+
+    The target is what carries the call's identifiers: the engine expands `{call_id}` into the address it
+    dials and siphon-pbx put the session token there, so this is where the bot learns which call it is on.
+    """
+    head, _ = read_head(connection)
+    _, target, headers = parse_head(head)
+    complete_handshake(connection, headers)
     return target
 
 
@@ -288,8 +318,74 @@ def wait_for_close(connection: socket.socket, seconds: float, seen: dict) -> boo
     return False
 
 
+def serve_prepare(
+    connection: socket.socket,
+    headers: dict[str, str],
+    rest: bytes,
+    arguments: argparse.Namespace,
+) -> dict:
+    """Serve one signed post from the PBX about a call that is still ringing: a `prepare`, or a `cancelled`.
+
+    The signature is verified here against the raw bytes received, with the standard library's HMAC and not
+    anything of the PBX's, so a mistake in how the PBX signs cannot agree with itself. The reply goes first
+    and the slow part (reading the brief, saying it is ready) after it, because the PBX's post has a short
+    deadline of its own and the bot's preparation is meant to outlast it.
+    """
+    length = int(headers.get("content-length", "0") or 0)
+    body = rest
+    while len(body) < length:
+        chunk = connection.recv(length - len(body))
+        if not chunk:
+            break
+        body += chunk
+    body = body[:length]
+    timestamp = headers.get("x-siphon-timestamp", "")
+    expected = hmac.new(
+        arguments.secret.encode("utf-8"), timestamp.encode("ascii") + b"." + body, hashlib.sha256
+    ).hexdigest()
+    seen: dict = {
+        "prepare_post": True,
+        "timestamp": timestamp,
+        "signature_valid": bool(arguments.secret)
+        and hmac.compare_digest(expected, headers.get("x-siphon-signature", "")),
+        # The secret itself must never travel: only a signature made with it.
+        "secret_sent": bool(arguments.secret)
+        and any(arguments.secret in value for value in headers.values()),
+    }
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except ValueError:
+        payload = {}
+    event = str(payload.get("event", ""))
+    seen["event"] = event
+    seen["payload"] = payload
+    status = 500 if (event == "prepare" and arguments.prepare == "refuse") else 200
+    connection.sendall(
+        f"HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".encode("ascii")
+    )
+    seen["answered"] = status
+    if event != "prepare" or arguments.prepare != "ready" or not arguments.pbx:
+        return seen
+    # The bot getting ready: the time a lookup or a model session takes, then its brief, then the word.
+    time.sleep(arguments.prepare_delay_secs)
+    seen["prepared_at"] = time.time()
+    brief_path = urllib.parse.urlsplit(str(payload.get("brief_url", ""))).path
+    ready_path = urllib.parse.urlsplit(str(payload.get("ready_url", ""))).path
+    status, brief = call_pbx(arguments.pbx, brief_path, arguments.secret, None)
+    seen["brief_status"] = status
+    seen["brief"] = brief
+    said = {"connect": arguments.connect} if arguments.connect else {}
+    seen["ready_status"], _ = call_pbx(arguments.pbx, ready_path, arguments.secret, said)
+    seen["ready_said"] = said
+    return seen
+
+
 def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> dict:
     """Serve one call: read its brief, speak, report, and say what happened."""
+    head, rest = read_head(connection)
+    method, target, headers = parse_head(head)
+    if method == "POST" and target.split("?")[0] == "/prepare":
+        return serve_prepare(connection, headers, rest, arguments)
     seen: dict = {
         "brief": None,
         "audio_frames_in": 0,
@@ -297,7 +393,7 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
         "report": None,
         "events": {},
     }
-    target = handshake(connection)
+    complete_handshake(connection, headers)
     parameters = session_parameters(target)
     seen["target"] = target
     seen["call_id"] = parameters.get("call", "")
@@ -510,6 +606,25 @@ def main() -> int:
         help="what the bot reports on a consult: the destination takes the call, will not, or never says",
     )
     parser.add_argument("--close-wait-secs", type=float, default=30.0)
+    parser.add_argument(
+        "--prepare",
+        default="ready",
+        choices=["ready", "refuse", "silent"],
+        help="what the bot does when the PBX tells it about a call that is still ringing: gets ready and says "
+        "so, answers 500, or takes the notice and never says it is ready",
+    )
+    parser.add_argument(
+        "--prepare-delay-secs",
+        type=float,
+        default=2.0,
+        help="how long the bot takes to get ready, between taking the notice and saying so",
+    )
+    parser.add_argument(
+        "--connect",
+        default="",
+        help="an instance address to name in the ready callback, which the PBX checks against the bot's "
+        "instance domain",
+    )
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")
     arguments = parser.parse_args()
 

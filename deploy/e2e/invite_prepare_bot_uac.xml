@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- A caller who is rung while a voice bot gets ready, and is then greeted and handed to the bot.
+
+     The flow is Inbound, Prepare bot, Announcement, Voice bot. The stub bot is told about the call the moment
+     it arrives, takes its time getting ready (its prepare delay) and then says so; the PBX answers the
+     caller only after that. So the INVITE is answered by a `180` straight away and by **nothing** until the
+     bot is ready, and the one `200` is the announcement's.
+
+     What this scenario proves is the shape on the wire: a `180` with no body, then a `200`, then the audio.
+     *When* the `200` arrived relative to the stub's ready is not something SIPp can assert, so the harness
+     reads SIPp's own message log (`-trace_msg`) for the two arrival times and compares them with the time
+     the stub says it was ready.
+
+     The `c=` line names the address the media really leaves, as in `invite_greeting_then_bot_uac.xml`, for
+     the same reason: the bot is handed the engine's own anchored leg. -->
+<scenario name="A caller is rung while the bot gets ready, then greeted and handed to it">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+
+  <!-- The ringing is a plain 180 and carries no session description: an SDP on a provisional response is
+       early media, which a Prepare bot block must not open (the caller is only being alerted). A body here
+       fails the call, and SIPp reports a failed check only in its exit status, which the harness reads. -->
+  <recv response="180">
+    <action>
+      <ereg regexp="m=audio" search_in="msg" check_it_inverse="true" assign_to="sdp_in_the_ringing" />
+    </action>
+  </recv>
+
+  <!-- Nothing may be answered before the bot is ready, and the ring is only left once it is: SIPp waits
+       here for as long as that takes. -->
+  <recv response="200" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The audio runs for the whole call, greeting and conversation alike. -->
+  <pause milliseconds="1000" />
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

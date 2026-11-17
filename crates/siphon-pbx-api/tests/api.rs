@@ -13134,6 +13134,301 @@ async fn a_verdict_is_taken_on_a_consult_only_and_a_consult_may_not_transfer() {
     ));
 }
 
+/// A session of `bot` opened the way a Prepare bot block opens one: the call is still ringing, so the bot may
+/// read its brief and say it is ready and may report nothing yet.
+fn open_a_preparing_session(
+    app: &App,
+    token: &str,
+    organisation: &str,
+    bot: &str,
+) -> tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport> {
+    app.state.voice_sessions.open_preparing(
+        siphon_pbx_core::voice_sessions::SessionToken::new(token),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(organisation),
+            bot: siphon_pbx_core::VoiceBotId::new(bot),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            call_id: format!("b2b-{token}@example.invalid"),
+            instructions: String::new(),
+            options: Vec::new(),
+            deadline_secs: 10,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::effective(
+                siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+                &siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
+            ),
+            context: None,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            summary: None,
+        },
+    )
+}
+
+/// **`POST /voice/sessions/{token}/ready` is authenticated like a report and answered like one.** The wrong
+/// secret, another bot's secret, a browser's Origin, an unknown token, a session that is not being prepared
+/// and a session already released are all the same bare `404`; the right secret on a preparing session is a
+/// `204` that tells the call once.
+#[tokio::test]
+async fn a_ready_callback_is_authenticated_like_a_report_and_answered_with_a_bare_404_otherwise() {
+    use siphon_pbx_core::voice_sessions::VoiceReport;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Assistant", "endpoint": "ws://127.0.0.1:9001/stream", "secret": secret }),
+        )
+        .await;
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
+    let other = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Other", "endpoint": "ws://127.0.0.1:9002/stream", "secret": "the-others-own-secret" }),
+        )
+        .await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.body);
+    let path = "/voice/sessions/00000000000000e1/ready";
+    let mut reports = open_a_preparing_session(&office, "00000000000000e1", &office_id, &bot_id);
+
+    for (credential, why) in [
+        ("not-the-secret", "a wrong secret"),
+        ("the-others-own-secret", "a sibling bot's secret"),
+    ] {
+        let refused = office
+            .session_request(path, credential, Some(json!({})), None)
+            .await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{why}");
+    }
+    let browser = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::HOST, &office.host)
+        .header(header::ORIGIN, format!("http://{}", office.host))
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(office.send(browser).await.status, StatusCode::NOT_FOUND);
+    let unknown = office
+        .session_request(
+            "/voice/sessions/00000000000000ff/ready",
+            secret,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert!(
+        reports.try_recv().is_err(),
+        "a refused callback reached the call"
+    );
+
+    // The positive control beside every refusal above: the right secret on the same session.
+    let accepted = office
+        .session_request(path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(accepted.status, StatusCode::NO_CONTENT, "{}", accepted.body);
+    assert_eq!(
+        reports.recv().await,
+        Some(VoiceReport::Ready { connect: None })
+    );
+
+    // A second callback is accepted and says nothing more to the call.
+    let again = office
+        .session_request(path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(again.status, StatusCode::NO_CONTENT);
+    assert!(
+        reports.try_recv().is_err(),
+        "a second event reached the call"
+    );
+
+    // A session already serving a conversation is not one being prepared, and one released is gone.
+    let _live = open_a_session(&office, "00000000000000e2", &office_id, &bot_id);
+    let live = office
+        .session_request(
+            "/voice/sessions/00000000000000e2/ready",
+            secret,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(live.status, StatusCode::NOT_FOUND);
+    let mut released = open_a_preparing_session(&office, "00000000000000e3", &office_id, &bot_id);
+    let released_path = "/voice/sessions/00000000000000e3/ready";
+    office
+        .state
+        .voice_sessions
+        .close(&siphon_pbx_core::voice_sessions::SessionToken::new(
+            "00000000000000e3",
+        ));
+    let after_release = office
+        .session_request(released_path, secret, Some(json!({})), None)
+        .await;
+    assert_eq!(after_release.status, StatusCode::NOT_FOUND);
+    assert!(released.recv().await.is_none());
+}
+
+/// **A `connect` is the bot's to name only inside its own instance domain**, on a transport a bot address may
+/// use. Each refusal is a `422` with a short reason, beside a `204` for the shape that is allowed, and the
+/// refused callback is not delivered so the bot may try again within the wait.
+#[tokio::test]
+async fn a_ready_callbacks_connect_must_be_inside_the_bots_instance_domain_on_a_protected_transport()
+ {
+    use siphon_pbx_core::voice_sessions::VoiceReport;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let secret = "the-assistants-own-secret";
+    let bot = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Balanced", "endpoint": "wss://bots.example.com/stream", "secret": secret,
+                "instance_domain": "bots.example.com",
+            }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    let balanced = bot.body["id"].as_str().expect("id").to_owned();
+    let plain = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Plain", "endpoint": "wss://plain.example.com/stream", "secret": secret }),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    let no_domain = plain.body["id"].as_str().expect("id").to_owned();
+
+    let cases = [
+        // (token, bot, connect, expected status, why)
+        (
+            "00000000000000f1",
+            &balanced,
+            "wss://a.bots.example.com/stream",
+            204,
+            "a subdomain",
+        ),
+        (
+            "00000000000000f2",
+            &balanced,
+            "wss://bots.example.com/stream",
+            204,
+            "the domain itself",
+        ),
+        (
+            "00000000000000f3",
+            &balanced,
+            "wss://evilbots.example.com/stream",
+            422,
+            "a name that only ends the same",
+        ),
+        (
+            "00000000000000f4",
+            &balanced,
+            "wss://bots.example.com.evil.test/stream",
+            422,
+            "the domain as a prefix",
+        ),
+        (
+            "00000000000000f5",
+            &balanced,
+            "wss://other.example.invalid/stream",
+            422,
+            "another domain",
+        ),
+        (
+            "00000000000000f6",
+            &balanced,
+            "ws://a.bots.example.com/stream",
+            422,
+            "plain ws to a public name",
+        ),
+        (
+            "00000000000000f7",
+            &balanced,
+            "https://a.bots.example.com/stream",
+            422,
+            "not a ws address",
+        ),
+        (
+            "00000000000000f8",
+            &balanced,
+            "wss://203.0.113.9/stream",
+            422,
+            "an address, which no domain covers",
+        ),
+        (
+            "00000000000000f9",
+            &no_domain,
+            "wss://a.bots.example.com/stream",
+            422,
+            "a bot with no instance domain",
+        ),
+    ];
+    for (token, bot, connect, status, why) in cases {
+        let mut reports = open_a_preparing_session(&office, token, &office_id, bot);
+        let reply = office
+            .session_request(
+                &format!("/voice/sessions/{token}/ready"),
+                secret,
+                Some(json!({ "connect": connect })),
+                None,
+            )
+            .await;
+        assert_eq!(reply.status.as_u16(), status, "{why}: {}", reply.body);
+        if status == 204 {
+            assert_eq!(
+                reports.recv().await,
+                Some(VoiceReport::Ready {
+                    connect: Some(connect.to_owned())
+                }),
+                "{why}"
+            );
+        } else {
+            assert!(
+                reply.body["reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty()),
+                "{why}: {}",
+                reply.body
+            );
+            assert!(
+                reports.try_recv().is_err(),
+                "{why}: a refused connect reached the call"
+            );
+            // Still being prepared, so the bot may retry within the wait.
+            let retry = office
+                .session_request(
+                    &format!("/voice/sessions/{token}/ready"),
+                    secret,
+                    Some(json!({})),
+                    None,
+                )
+                .await;
+            assert_eq!(retry.status, StatusCode::NO_CONTENT, "{why}");
+        }
+    }
+    // A body with a field it does not know is not a ready callback.
+    let _reports = open_a_preparing_session(&office, "00000000000000fa", &office_id, &balanced);
+    let unknown_field = office
+        .session_request(
+            "/voice/sessions/00000000000000fa/ready",
+            secret,
+            Some(json!({ "connect": null, "extra": 1 })),
+            None,
+        )
+        .await;
+    assert_eq!(unknown_field.status, StatusCode::NOT_FOUND);
+}
+
 /// A transfer the call stops answering for — it ended, or left the bot — is answered `failed` rather than
 /// left open until the route's own deadline.
 #[tokio::test]
@@ -23683,6 +23978,88 @@ async fn a_bots_request_reaching_the_wrong_node_is_served_by_the_node_holding_it
         .await;
     assert_eq!(wrong.status, StatusCode::NOT_FOUND, "{}", wrong.body);
     assert_eq!(wrong.body, Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_ready_callback_reaching_the_wrong_node_is_served_by_the_node_holding_the_session() {
+    // The same two nodes as above. The bot's ready callback lands on node B; the call's actor is on node A,
+    // which authorises it, checks the `connect` against the bot's instance domain and tells the call. A
+    // refused `connect` comes back as node A's own `422` and reason, so the bot can retry within the wait.
+    use siphon_pbx_core::voice_sessions::VoiceReport;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Balanced", "endpoint": "wss://bots.example.com/stream",
+                "secret": "the-balanced-bots-secret", "instance_domain": "bots.example.com",
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let bot = created.body["id"].as_str().expect("id").to_owned();
+
+    let node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+
+    let token = node_a.state.voice_sessions.mint().expect("minted");
+    let token = token.as_str().to_owned();
+    let mut reports = open_a_preparing_session(&node_a, &token, &office_id, &bot);
+    assert!(token.ends_with(".node-a"), "{token}");
+    let path = format!("/voice/sessions/{token}/ready");
+
+    // Refused by node A for a `connect` outside the bot's domain, relayed with its reason.
+    let refused = node_b
+        .session_request(
+            &path,
+            "the-balanced-bots-secret",
+            Some(json!({ "connect": "wss://evilbots.example.com/stream" })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body["reason"].as_str().is_some(),
+        "{}",
+        refused.body
+    );
+    assert!(reports.try_recv().is_err());
+    // A wrong secret is node A's bare 404 through node B too.
+    let wrong = node_b
+        .session_request(&path, "not-the-secret", Some(json!({})), None)
+        .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+
+    // The positive control: an address inside the domain is told to node A's call.
+    let accepted = node_b
+        .session_request(
+            &path,
+            "the-balanced-bots-secret",
+            Some(json!({ "connect": "wss://a.bots.example.com/stream" })),
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::NO_CONTENT, "{}", accepted.body);
+    assert_eq!(
+        reports
+            .try_recv()
+            .expect("the callback reached node A's call"),
+        VoiceReport::Ready {
+            connect: Some("wss://a.bots.example.com/stream".to_owned())
+        }
+    );
     test.finish().await.expect("cleanup");
 }
 

@@ -756,6 +756,33 @@ pub(crate) async fn authentication(
     open_secret(sealing_key(key)?, id.as_str(), &sealed).map(Some)
 }
 
+/// What the operator's bot is told about a call before it is answered, when it has this id: its prepare
+/// address and instance domain as stored, and its secret opened. `None` when the deployment's bot has not.
+pub(crate) async fn prepare_settings(
+    client: &impl GenericClient,
+    key: Option<&MasterKey>,
+    id: &VoiceBotId,
+) -> Result<Option<crate::voice_bots::PrepareSettings>> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT secret, prepare_url, instance_domain FROM deployment_voice_bot
+             WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let sealed: Vec<u8> = row.get(0);
+    let secret = open_secret(sealing_key(key)?, id.as_str(), &sealed)?;
+    Ok(Some(crate::voice_bots::PrepareSettings::from_stored(
+        false,
+        row.get(1),
+        row.get(2),
+        Some(secret),
+    )?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,6 +16,7 @@ pub mod api_tokens;
 pub mod apply_directory;
 pub mod audit;
 pub mod base64url;
+pub mod bot_prepare;
 pub mod brand_apply;
 pub mod branding;
 pub mod caddy;

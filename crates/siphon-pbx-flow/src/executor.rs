@@ -472,7 +472,14 @@ pub enum Command {
     ///
     /// **Never answers the call.** Answering is the first block after this one that needs the caller
     /// to be answered, as it is for every other block.
-    PrepareVoiceBot { bot: VoiceBotId, ring: bool },
+    ///
+    /// `max_wait_secs` is how long the block waits, which the bot is told so it knows how long it has.
+    /// The executor's own timer is what ends the wait; the adapter only reports the number.
+    PrepareVoiceBot {
+        bot: VoiceBotId,
+        ring: bool,
+        max_wait_secs: u16,
+    },
     /// The flow no longer wants the bot it prepared: tell the bot the call is not coming and close
     /// the session that was opened for it.
     ///
@@ -3084,6 +3091,7 @@ impl CallExecutor {
         out.push(Command::PrepareVoiceBot {
             bot: bot.clone(),
             ring: !self.answered,
+            max_wait_secs,
         });
         let timer = self.start_timer(u64::from(max_wait_secs) * 1000, out);
         self.phase = Phase::PreparingABot { node, timer, bot };

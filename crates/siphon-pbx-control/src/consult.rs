@@ -130,7 +130,12 @@ pub async fn pump(
                 },
                 Some(VoiceReport::Failed { reason }) => ConsultInput::BotEnded { reason },
                 // The session refuses these on a consult before they are ever sent here.
-                Some(VoiceReport::Chose { .. } | VoiceReport::Transfer(_)) => continue,
+                //
+                // Nor does a ready callback, which only a session being prepared takes, and a consult's
+                // session is opened live.
+                Some(
+                    VoiceReport::Chose { .. } | VoiceReport::Transfer(_) | VoiceReport::Ready { .. },
+                ) => continue,
                 None => {
                     reports_open = false;
                     continue;

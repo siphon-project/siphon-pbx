@@ -2761,6 +2761,239 @@ jq -e '.start.media.sampleRate == 16000 and .start.media.encoding == "L16"' <<<"
 printf '   (greeted, then attached: the bot heard %s frames at %s Hz — the same media as the answering path)\n' \
   "$(jq -r '.audio_frames_in' <<<"$seen")" "$(jq -r '.start.media.sampleRate' <<<"$seen")"
 
+step "a Prepare bot block rings the caller while the bot gets ready, and the bot then takes the call on the session it was told about"
+# The Prepare bot block keeps the call unanswered and ringing (a bare 180) while the bot is told about the call
+# over a signed POST and gets ready. Only when the bot says so does the flow go on, and the Voice bot block
+# after it dials the same bot on the SAME session token, so its brief, its ready callback and a load balancer
+# hashing on `session` all name one thing.
+#
+# The stub bot is both halves: its prepare handler verifies the signature with the standard library's HMAC
+# (never the PBX's own code), waits as long as it is told to, reads the brief the PBX served it while the
+# caller was still ringing, and posts ready; its WebSocket side is the media connection the engine dials.
+#
+# **What SIPp cannot assert, the harness does from SIPp's own message log**: SIPp stamps every message it
+# logs (`-trace_msg`), so the arrival time of the 180 and of the 200 are compared with the time the stub says
+# it was ready. A 200 that came before the bot was ready, or a 180 that came after, fails.
+cp "$here/invite_prepare_bot_uac.xml" "$work/scenarios/invite_prepare_bot_uac.xml"
+cp "$here/invite_prepare_bot_timeout_uac.xml" "$work/scenarios/invite_prepare_bot_timeout_uac.xml"
+mkdir -p "$work/sipp-out"
+configure_stub_bots
+
+# Say where the Assistant is told about calls (`$5`, or nothing to clear it) and how much of the call it is told
+# (`$6`). A PUT without the secret would keep it, but it is sent anyway: the stub verifies the signature with it.
+set_stub_bot_prepare() {
+  local id="$1" name="$2" listening_on="$3" secret="$4" url="$5" context="$6" stored
+  stored="$(api_call PUT "/voice-bots/$id" "$(jq -cn --arg name "$name" \
+    --arg endpoint "ws://$stack_address:$listening_on/stream" --arg secret "$secret" \
+    --arg url "$url" --arg context "$context" \
+    '{name: $name, endpoint: $endpoint, secret: $secret, prepare_url: $url, context: $context}')")"
+  jq -e --arg url "$url" --arg context "$context" \
+    '((.prepare_url // "") == $url) and .context == $context' <<<"$stored" >/dev/null ||
+    fail "the voice bot's prepare address was not set to '$url': $stored"
+}
+
+# The epoch second SIPp logged the first message of `$2` (the start of a message, such as "SIP/2.0 180"), read
+# from the message log `$1`. SIPp stamps each logged message with a line ending in the epoch and a colon.
+sipp_logged_epoch() {
+  awk -v want="$2" '
+    /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ \t]/ { stamp = $NF; sub(/:$/, "", stamp); next }
+    index($0, want) == 1 { print stamp; exit }' "$1"
+}
+
+# Run the stub bot with `$4` flags for `$5` connections, place the call `$1` to `$2` as `$3`, and leave SIPp's
+# message log in $work/sipp-out and the bot's own log beside it. The stub serves the PBX's POSTs as well as the
+# engine's media connection, which is why it is told how many connections to expect.
+serve_prepared_call() {
+  local scenario="$1" number="$2" call_id="$3" flags="$4" connections="$5"
+  bot_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "${stub_bot_host:-$stack_address}" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+    $flags --listen-secs 4 --linger-secs 1 --calls "$connections")"
+  local listening=""
+  for _ in $(seq 40); do
+    if docker logs "$bot_container" 2>&1 | grep -q "is listening on"; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || {
+    docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+    fail "the stub bot did not start listening"
+  }
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/sipp-out:/out" "$sipp_image" \
+    -sf "/scenarios/$scenario" -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6083 \
+    -s "$number" -cid_str "$call_id" -trace_msg -message_file "/out/$call_id.log" \
+    -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+    fail "the call through the Prepare bot block did not complete"
+  fi
+  # Bounded, for the reason `serve_one_bot_call` is: a bot nothing ever connected to is still in accept().
+  timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
+  docker logs "$bot_container" >"$work/bot-$call_id.log" 2>&1 || true
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+}
+
+# One bot summary per connection the stub served, as the lines of its log.
+stub_summaries() { sed -n 's/^served: //p' "$work/bot-$1.log"; }
+
+prepare_url="http://$stack_address:$BOT_PORT/prepare"
+set_stub_bot_prepare "$bot_id" Assistant "$BOT_PORT" "$bot_secret" "$prepare_url" full
+
+prepare_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg bot "$bot_id" '{
+  name: "Prepared, greeted, then the assistant",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550126"]}},
+    {id: "prepare", position: {x: 200, y: 0}, block: {type: "prepare_voice_bot", bot: $bot, max_wait_secs: 20}},
+    {id: "greeting", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "talk", position: {x: 600, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Greet the caller by name and ask how you can help.", max_secs: 30}},
+    {id: "done", position: {x: 800, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "prepare"},
+    {from: "prepare", port: "ready", to: "greeting"},
+    {from: "prepare", port: "unavailable", to: "no-bot"},
+    {from: "greeting", port: "next", to: "talk"},
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+
+# 1. The bot is told, takes four seconds to get ready, says so; only then is the call answered.
+call_id="e2e-prepare-bot-$run@example.invalid"
+serve_prepared_call invite_prepare_bot_uac.xml +15550126 "$call_id" \
+  "--finish --prepare ready --prepare-delay-secs 4" 2
+told="$(stub_summaries "$call_id" | jq -c 'select(.prepare_post == true and .event == "prepare")')"
+media="$(stub_summaries "$call_id" | jq -c 'select(.target != null)')"
+[ -n "$told" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot was never told about the call before it was answered"
+}
+[ -n "$media" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the engine never dialled the stub bot's media connection after it was ready"
+}
+# The notice: signed, with a signature the stub verified itself and without the secret, carrying the call and
+# where the bot reads its brief and says it is ready. With the bot set to `full` it carries whose call it is.
+session="$(jq -r '.payload.session' <<<"$told")"
+[ -n "$session" ] && [ "$session" != "null" ] || fail "the prepare notice named no session: $told"
+jq -e --arg id "$call_id" --arg session "$session" '.signature_valid == true and .secret_sent == false
+  and .answered == 200 and .payload.event == "prepare" and .payload.call_id == $id
+  and .payload.deadline_secs == 20
+  and (.payload.brief_url | endswith("/voice/sessions/" + $session))
+  and (.payload.ready_url | endswith("/voice/sessions/" + $session + "/ready"))
+  and .payload.context.caller.number == "+15550142" and .payload.context.called.number == "+15550126"' \
+  <<<"$told" >/dev/null || fail "the prepare notice was not what a bot is owed: $told"
+# The bot read its brief while the caller was still ringing: it is complete about whose call it is and empty
+# of what the Voice bot block has yet to say, and ready was accepted.
+jq -e '.brief_status == 200 and .brief.instructions == "" and .brief.context.caller.number == "+15550142"
+  and .ready_status == 204' <<<"$told" >/dev/null ||
+  fail "the bot's early read of its brief, or its ready callback, was refused: $told"
+# **The same session on the media connection**: the engine dialled the bot with the token the bot was told about,
+# so the brief it then read is the finished one (the Voice bot block's own words), and audio crossed both ways.
+jq -e --arg session "$session" '(.target | contains("session=" + $session))
+  and .brief_status == 200 and (.brief.instructions | contains("Greet the caller by name"))
+  and .report_status == 204 and .audio_frames_in > 25 and .audio_frames_out > 25' <<<"$media" >/dev/null ||
+  fail "the media connection was not on the prepared session, or carried nothing: $media"
+# The wire: the SIPp scenario passed (a 180 with no body, then one 200), and the log says WHEN. The bot said
+# it was ready four seconds after it was told, so the ring came before that and the answer after it.
+sipp_log="$work/sipp-out/$call_id.log"
+rang_at="$(sipp_logged_epoch "$sipp_log" "SIP/2.0 180")"
+answered_at="$(sipp_logged_epoch "$sipp_log" "SIP/2.0 200")"
+ready_at="$(jq -r '.prepared_at' <<<"$told")"
+[ -n "$rang_at" ] && [ -n "$answered_at" ] || {
+  head -n 30 "$sipp_log" >&2
+  fail "SIPp's message log had no timestamped 180 and 200 to read"
+}
+awk -v ring="$rang_at" -v ready="$ready_at" -v answer="$answered_at" \
+  'BEGIN { exit !(ring < ready && ready < answer && answer - ring >= 3) }' ||
+  fail "the call was not rung until the bot was ready: 180 at $rang_at, bot ready at $ready_at, 200 at $answered_at"
+printf '   (rung at +0.0 s, the bot ready at +%.1f s, answered at +%.1f s, on the same session)\n' \
+  "$(awk -v a="$ready_at" -v b="$rang_at" 'BEGIN { print a - b }')" \
+  "$(awk -v a="$answered_at" -v b="$rang_at" 'BEGIN { print a - b }')"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$prepare_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "done"
+  and (.trace | any(.node == "prepare" and .step == "left" and .port == "ready"))
+  and (.trace | any(.node == "talk" and .step == "left" and .port == "completed"))' \
+  <<<"$record" >/dev/null || fail "the prepared call was kept as $record"
+jq -e '[.trace[] | select(.step == "entered") | .node] | index("prepare") < index("greeting")' \
+  <<<"$record" >/dev/null || fail "the greeting was not behind the Prepare bot block: $record"
+
+# 2. A bot that refuses the notice: the block leaves by `unavailable` at once, without waiting out its wait.
+call_id="e2e-prepare-bot-refused-$run@example.invalid"
+serve_prepared_call invite_prepare_bot_timeout_uac.xml +15550126 "$call_id" \
+  "--finish --prepare refuse" 1
+told="$(stub_summaries "$call_id" | jq -c 'select(.prepare_post == true and .event == "prepare")')"
+jq -e '.signature_valid == true and .answered == 500' <<<"$told" >/dev/null ||
+  fail "the refusing stub bot was not told about the call, signed: $told"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$prepare_flow" '.flow_id == $flow and .outcome.node == "no-bot"
+  and (.trace | any(.node == "prepare" and .step == "left" and .port == "unavailable"))' \
+  <<<"$record" >/dev/null || fail "the call to a bot that refused to prepare was kept as $record"
+rang_at="$(sipp_logged_epoch "$work/sipp-out/$call_id.log" "SIP/2.0 180")"
+refused_at="$(sipp_logged_epoch "$work/sipp-out/$call_id.log" "SIP/2.0 480")"
+[ -n "$rang_at" ] && [ -n "$refused_at" ] || fail "SIPp's message log had no timestamped 180 and 480 to read"
+awk -v ring="$rang_at" -v refused="$refused_at" 'BEGIN { exit !(refused - ring < 10) }' ||
+  fail "a bot that refused to prepare was waited on anyway: 180 at $rang_at, refusal at $refused_at"
+
+# 3. A bot that takes the notice and never says it is ready: the wait runs out with the caller ringing, then the
+# call is refused, and the bot is told the call is not coming. The block waits five seconds here.
+timeout_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Prepared, and the bot never answers",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550127"]}},
+    {id: "prepare", position: {x: 200, y: 0}, block: {type: "prepare_voice_bot", bot: $bot, max_wait_secs: 5}},
+    {id: "talk", position: {x: 400, y: 0}, block: {type: "voice_bot", bot: $bot,
+      instructions: "Greet the caller.", max_secs: 30}},
+    {id: "done", position: {x: 600, y: 0}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "prepare"},
+    {from: "prepare", port: "ready", to: "talk"},
+    {from: "prepare", port: "unavailable", to: "no-bot"},
+    {from: "talk", port: "completed", to: "done"}
+  ]
+}')")"
+call_id="e2e-prepare-bot-silent-$run@example.invalid"
+serve_prepared_call invite_prepare_bot_timeout_uac.xml +15550127 "$call_id" \
+  "--finish --prepare silent" 2
+told="$(stub_summaries "$call_id" | jq -c 'select(.prepare_post == true and .event == "prepare")')"
+cancelled="$(stub_summaries "$call_id" | jq -c 'select(.prepare_post == true and .event == "cancelled")')"
+session="$(jq -r '.payload.session' <<<"$told")"
+[ -n "$told" ] && [ -n "$cancelled" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the silent bot was not both told about the call and told it was not coming"
+}
+jq -e --arg session "$session" --arg id "$call_id" '.signature_valid == true and .secret_sent == false
+  and .payload.session == $session and .payload.call_id == $id' <<<"$cancelled" >/dev/null ||
+  fail "the notice that the call is not coming was not signed, or named another session: $cancelled"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$timeout_flow" '.flow_id == $flow and .outcome.node == "no-bot"
+  and (.trace | any(.node == "prepare" and .step == "left" and .port == "unavailable"))' \
+  <<<"$record" >/dev/null || fail "the call to a bot that never answered was kept as $record"
+rang_at="$(sipp_logged_epoch "$work/sipp-out/$call_id.log" "SIP/2.0 180")"
+refused_at="$(sipp_logged_epoch "$work/sipp-out/$call_id.log" "SIP/2.0 480")"
+[ -n "$rang_at" ] && [ -n "$refused_at" ] || fail "SIPp's message log had no timestamped 180 and 480 to read"
+awk -v ring="$rang_at" -v refused="$refused_at" 'BEGIN { exit !(refused - ring >= 4) }' ||
+  fail "the wait for a bot that never answers was cut short: 180 at $rang_at, refusal at $refused_at"
+# Once the wait is over the session is dead: the token names nothing, so the bot's late "ready" is the 404 of any
+# stranger's. The same call as a positive control would need a live session, which the first call shows worked.
+late="$(curl --silent --output /dev/null --write-out '%{http_code}' --request POST \
+  --resolve "office.test:$port:$stack_address" \
+  --header "authorization: Bearer $bot_secret" --header 'content-type: application/json' --data '{}' \
+  "http://office.test:$port/voice/sessions/$session/ready")"
+[ "$late" = "404" ] || fail "a ready callback for a call that was given up on answered $late, not 404"
+
+set_stub_bot_prepare "$bot_id" Assistant "$BOT_PORT" "$bot_secret" "" none
+
 step "the bot hands the caller back, and the flow plays and then records on the leg it gets"
 # siphon-rtp 0.10.0's `detach_ws_bridge`, live. Until it, a negotiated takeover could not be handed back at
 # all, so nothing could follow a voice block but another one or the end of the call. Both blocks after the

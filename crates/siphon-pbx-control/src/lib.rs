@@ -24,6 +24,7 @@ pub mod media_intent;
 pub mod originate;
 pub mod overrides;
 pub mod pickup;
+pub mod prepare;
 pub mod presence;
 pub mod prompts;
 pub mod queues;

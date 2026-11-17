@@ -5,6 +5,8 @@ every `403 {reason}` there read as a 403 with no reason, and the reasons are the
 """
 
 import argparse
+import hashlib
+import hmac
 import json
 import socket
 import struct
@@ -178,6 +180,144 @@ class ConsultVerdict(unittest.TestCase):
         self.assertNotIn("reattached", first)
         again = self._serve("consult-4", "silent")
         self.assertTrue(again["reattached"])
+
+
+class _PreparePbx(BaseHTTPRequestHandler):
+    """A PBX holding one preparing session: it serves the brief and takes the ready callback."""
+
+    requests: list = []
+
+    def do_GET(self) -> None:  # noqa: N802 - the name http.server calls
+        _PreparePbx.requests.append(("GET", self.path, self.headers.get("authorization"), None))
+        raw = json.dumps({"kind": "call", "context": {"version": 1, "caller": {"number": "+15550100"}}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("content-length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        _PreparePbx.requests.append(("POST", self.path, self.headers.get("authorization"), body))
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_arguments) -> None:
+        pass
+
+
+def _signed_post(secret: str, body: dict, tamper: bool = False) -> bytes:
+    """A `POST /prepare` as the PBX sends it, signed by an HMAC computed here, independently of the stub."""
+    raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    timestamp = "1788000000"
+    signature = hmac.new(
+        secret.encode("utf-8"), timestamp.encode("ascii") + b"." + raw, hashlib.sha256
+    ).hexdigest()
+    if tamper:
+        signature = "0" * len(signature)
+    head = (
+        "POST /prepare HTTP/1.1\r\nHost: bot\r\ncontent-type: application/json\r\n"
+        f"content-length: {len(raw)}\r\nx-siphon-timestamp: {timestamp}\r\n"
+        f"x-siphon-signature: {signature}\r\n\r\n"
+    )
+    return head.encode("ascii") + raw
+
+
+class PrepareNotices(unittest.TestCase):
+    PAYLOAD = {
+        "event": "prepare",
+        "session": "tok1",
+        "call_id": "c1@example.invalid",
+        "context": {"version": 1},
+        "brief_url": "https://pbx.example.com/voice/sessions/tok1",
+        "ready_url": "https://pbx.example.com/voice/sessions/tok1/ready",
+        "deadline_secs": 10,
+    }
+
+    def setUp(self) -> None:
+        _PreparePbx.requests = []
+        self.server = HTTPServer(("127.0.0.1", 0), _PreparePbx)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _arguments(self, mode: str = "ready", connect: str = "") -> argparse.Namespace:
+        return argparse.Namespace(
+            pbx=self.base, secret="a-long-enough-secret", prepare=mode, prepare_delay_secs=0.1, connect=connect
+        )
+
+    def _post(self, raw: bytes, mode: str = "ready", connect: str = "") -> tuple[dict, bytes]:
+        ours, theirs = socket.socketpair()
+        try:
+            ours.sendall(raw)
+            seen = stub_bot.serve_one_call(theirs, self._arguments(mode, connect))
+            theirs.close()
+            answer = b""
+            while True:
+                chunk = ours.recv(4096)
+                if not chunk:
+                    break
+                answer += chunk
+            return seen, answer
+        finally:
+            theirs.close()
+            ours.close()
+
+    def test_a_signed_prepare_is_verified_then_the_bot_reads_its_brief_and_says_it_is_ready(self) -> None:
+        seen, answer = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD))
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200"), answer)
+        self.assertTrue(seen["signature_valid"])
+        self.assertFalse(seen["secret_sent"])
+        self.assertEqual(seen["payload"]["session"], "tok1")
+        # The brief it read carries the call's context, and its address is the path of the one it was told.
+        self.assertEqual(seen["brief"]["context"]["caller"]["number"], "+15550100")
+        self.assertEqual(seen["ready_status"], 204)
+        self.assertEqual(
+            [(method, path, auth) for method, path, auth, _ in _PreparePbx.requests],
+            [
+                ("GET", "/voice/sessions/tok1", "Bearer a-long-enough-secret"),
+                ("POST", "/voice/sessions/tok1/ready", "Bearer a-long-enough-secret"),
+            ],
+        )
+        self.assertEqual(_PreparePbx.requests[1][3], {})
+
+    def test_a_ready_names_the_instance_when_told_to(self) -> None:
+        seen, _ = self._post(
+            _signed_post("a-long-enough-secret", self.PAYLOAD), connect="wss://a.bots.example.com/stream"
+        )
+        self.assertEqual(seen["ready_said"], {"connect": "wss://a.bots.example.com/stream"})
+        self.assertEqual(_PreparePbx.requests[1][3], {"connect": "wss://a.bots.example.com/stream"})
+
+    def test_a_signature_made_with_another_secret_does_not_verify(self) -> None:
+        # The positive control is the first test: the same body, signed with the right secret, verifies.
+        seen, _ = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD, tamper=True))
+        self.assertFalse(seen["signature_valid"])
+        wrong, _ = self._post(_signed_post("another-secret-entirely", self.PAYLOAD))
+        self.assertFalse(wrong["signature_valid"])
+
+    def test_a_refusing_bot_answers_500_and_says_nothing_more(self) -> None:
+        seen, answer = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD), mode="refuse")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 500"), answer)
+        self.assertEqual(seen["answered"], 500)
+        self.assertEqual(_PreparePbx.requests, [])
+
+    def test_a_silent_bot_takes_the_notice_and_never_says_it_is_ready(self) -> None:
+        seen, answer = self._post(_signed_post("a-long-enough-secret", self.PAYLOAD), mode="silent")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200"), answer)
+        self.assertNotIn("ready_status", seen)
+        self.assertEqual(_PreparePbx.requests, [])
+
+    def test_a_cancelled_notice_is_recorded_and_not_answered_with_a_ready(self) -> None:
+        cancelled = {"event": "cancelled", "session": "tok1", "call_id": "c1@example.invalid"}
+        seen, answer = self._post(_signed_post("a-long-enough-secret", cancelled))
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200"), answer)
+        self.assertEqual(seen["event"], "cancelled")
+        self.assertTrue(seen["signature_valid"])
+        self.assertEqual(_PreparePbx.requests, [])
 
 
 if __name__ == "__main__":

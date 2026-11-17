@@ -514,6 +514,9 @@ impl CallControl for FakeControl {
     fn answer_anchored(&self, _caller: CallerOrigin) -> VerbFuture<'_> {
         self.other("answer_anchored")
     }
+    fn ring(&self) -> VerbFuture<'_> {
+        self.other("ring")
+    }
     fn play(&self, _path: String) -> VerbFuture<'_> {
         self.other("play")
     }

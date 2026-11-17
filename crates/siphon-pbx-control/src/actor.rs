@@ -41,6 +41,7 @@ use crate::incoming::IncomingCall;
 use crate::incoming::SessionCase;
 use crate::mapping::{Action, translate};
 use crate::media_intent::{self, MediaIntents, Workspace};
+use crate::prepare::{BotPreparation, CancelRequest, PrepareRequest, Prepared};
 use crate::prompts::PromptSource;
 use crate::recordings::{self, Recordings};
 use crate::resolve::{FlowResolver, Peer, Resolution, TeamsReach};
@@ -162,6 +163,10 @@ pub enum CallInput {
     /// The bot reported what it made of the conversation. Untrusted: the executor checks it against the
     /// block's declared options before routing anything.
     VoiceReported { report: VoiceReport },
+    /// What came of telling a bot about the call (a Prepare bot block): the bot took the post, needs none,
+    /// or could not be told, with the reason. Carried into the mailbox by the task that made the post, so
+    /// the actor never waits on it.
+    PrepareSettled { outcome: Result<Prepared, String> },
     /// Something happened on the consult a voice bot's warm transfer placed: its leg, or its session's
     /// verdict. Carried here so the consult, like everything else about this call, is decided in this
     /// call's own actor. See [`crate::consult`].
@@ -343,6 +348,9 @@ pub struct Services {
     /// Places a second call on the control connection this call is on: the consult of a voice bot's warm
     /// transfer, which has to be one of this application's own channels for the two to be bridged.
     pub placer: Arc<dyn crate::originate::Placer>,
+    /// Tells a voice bot about a call before it is answered, and that it is not coming. Called from a task
+    /// the actor spawns, never inline: a slow bot must not stall the call's own mailbox.
+    pub preparation: Arc<dyn BotPreparation>,
 }
 
 /// How a call ended.
@@ -434,6 +442,32 @@ struct ActiveVoice {
     destinations: Option<Vec<TransferDestinationName>>,
     /// The transfer the bot asked for and is waiting on, while it is under way.
     transfer: Option<PendingTransfer>,
+}
+
+/// A bot told about this call by a Prepare bot block, while no Voice bot block has taken it yet.
+///
+/// **Its session is open and its token is live**, so the bot can read its brief and say it is ready. It is
+/// either taken over by the Voice bot block that names the same bot (`start_voice_bot`, which makes the
+/// session a live one under the same token) or released ([`Calling::release_prepared`]), and never left:
+/// the call ending releases it too.
+struct PreparedBot {
+    token: SessionToken,
+    forwarding: tokio::task::JoinHandle<()>,
+    bot: VoiceBotId,
+    /// How the bot stands. See [`PreparedState`].
+    state: PreparedState,
+}
+
+/// How a prepared bot stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreparedState {
+    /// Told, or being told, and not yet ready: the block is waiting.
+    Waiting,
+    /// Ready, naming the instance that is to take the media connection when it named one.
+    Ready { connect: Option<String> },
+    /// The post that told the bot failed and the block was told it is not prepared. There is nobody to tell
+    /// the call is not coming, so releasing it sends nothing.
+    Failed,
 }
 
 /// A bot's transfer while it is under way: the request waiting for its verdict, and what the record says
@@ -783,6 +817,7 @@ pub async fn run(
         recording: None,
         media: MediaIntents::default(),
         voice: None,
+        prepared: None,
         bot_attached: false,
         inputs,
         queued: None,
@@ -909,6 +944,21 @@ pub async fn run(
                         Some(event) => event,
                         None => continue,
                     },
+                    // What came of telling a bot about the call, and the bot's own word that it is ready. Read
+                    // here against what this call holds: only the one that finds the block still waiting is
+                    // a flow event, which is what keeps a late answer from reaching a block that has left.
+                    Some(CallInput::PrepareSettled { outcome }) => {
+                        match calling.prepare_settled(outcome) {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect } }) => {
+                        match calling.prepared_ready(connect) {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
                     // A verdict on the caller's own session. The session refuses these before they are
                     // sent; this is the check that does not trust it, and it moves nothing.
                     Some(CallInput::VoiceReported {
@@ -1125,6 +1175,9 @@ pub async fn run(
     // assert the store is empty by the time a call is over.
     calling.release_voice(services);
     calling.discard_remote_audio(services).await;
+    // And a bot a Prepare bot block got ready that nothing took: a caller who hung up while it was ringing,
+    // or a flow that ended there. Told once that the call is not coming, and its token dies with the call.
+    calling.release_prepared(services, &tenant);
     // And the consult of a warm transfer, which the executor hangs up on every ending it sees. Joined to the
     // caller it ends with the caller's call anyway; this is the backstop that leaves no destination on a line
     // to a caller who has gone, and no consult session behind.
@@ -1282,6 +1335,8 @@ struct Calling<'a> {
     /// The voice session open for the block now running, while one is. Closed as soon as the flow leaves
     /// that block, so a late report names nothing.
     voice: Option<ActiveVoice>,
+    /// The bot a Prepare bot block told about the call, until a Voice bot block takes it or it is let go.
+    prepared: Option<PreparedBot>,
     /// Whether a bot is the caller's media far side. **Not the same as holding a session, and it never
     /// goes back to false:** the engine will not hand a negotiated takeover back, so once a bot has the
     /// audio it has it until the call ends, long after the session that named one block's bot is closed.
@@ -4378,6 +4433,7 @@ impl Calling<'_> {
                 options,
                 destinations,
                 timeout_ms,
+                prepared,
             } => {
                 self.start_voice_bot(
                     bot,
@@ -4385,6 +4441,7 @@ impl Calling<'_> {
                     options,
                     destinations,
                     timeout_ms,
+                    prepared,
                     executor,
                     services,
                     directory,
@@ -4402,31 +4459,29 @@ impl Calling<'_> {
                 self.release_voice(services);
                 Step::Next
             }
-            // Live calls cannot prepare a bot yet, so the block is told so at once and takes its
-            // `unavailable` port: the caller is never left ringing on a wait nothing will end. The
-            // rest of this batch (the block's timer) is dropped with it, as for any restarted batch.
-            Action::PrepareVoiceBot { bot, ring } => {
-                tracing::error!(
-                    sip_call_id = self.sip_call_id,
-                    bot = bot.as_str(),
+            // Tell the bot about the call and keep the caller ringing while it gets ready. The post is made
+            // by a task of its own and its answer comes back through the mailbox, so the actor is free to
+            // hear the caller hang up, the wait's timer, and the bot's own ready callback meanwhile.
+            Action::PrepareVoiceBot {
+                bot,
+                ring,
+                max_wait_secs,
+            } => {
+                self.prepare_voice_bot(
+                    bot,
                     ring,
-                    "a flow asked for a voice bot to be prepared, which live calls cannot do yet; the \
-                     block takes its unavailable port"
-                );
-                Step::Restart(executor.handle(
-                    services.clock.now(),
-                    Event::VoiceBotNotPrepared {
-                        reason: "prepare bot is not wired to live calls yet".to_owned(),
-                    },
+                    max_wait_secs,
+                    executor,
+                    services,
                     directory,
-                ))
+                    tenant,
+                )
+                .await
             }
-            // Nothing was ever prepared on a live call, so there is nothing to let go of.
+            // The flow is not going to use what it prepared: close the session so the token is dead and
+            // tell the bot the call is not coming.
             Action::ReleasePreparedVoiceBot => {
-                tracing::debug!(
-                    sip_call_id = self.sip_call_id,
-                    "a flow released a prepared voice bot; none is held on a live call"
-                );
+                self.release_prepared(services, tenant);
                 Step::Next
             }
             Action::StartTranscription { summarise } => {
@@ -4628,11 +4683,31 @@ impl Calling<'_> {
         options: Vec<VoiceOption>,
         destinations: Option<Vec<TransferDestinationName>>,
         timeout_ms: u64,
+        prepared: bool,
         executor: &mut CallExecutor,
         services: &Services,
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
+        // Whether this block takes over what an earlier Prepare bot block got ready. The executor says so
+        // only for the same bot, and this checks it against what is held: a flow that says a bot was
+        // prepared when none is held is an invariant broken, and the call is still served, with a session
+        // of its own, rather than left with nothing driving it.
+        let reuse = prepared
+            && self.prepared.as_ref().is_some_and(|held| {
+                held.bot == bot && matches!(held.state, PreparedState::Ready { .. })
+            });
+        if prepared && !reuse {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %bot,
+                "a voice block expected a prepared bot and none is ready for it; opening a session of its own"
+            );
+        }
+        // Anything held that this block does not take is let go now, so no token outlives its use.
+        if !reuse {
+            self.release_prepared(services, tenant);
+        }
         let reached = match services.resolver.voice_bot(tenant, bot.as_str()).await {
             Ok(Some(reached)) => reached,
             // The executor resolved this bot against the same snapshot the call started on, so an
@@ -4645,6 +4720,7 @@ impl Calling<'_> {
                     %bot,
                     "the voice bot this block names is gone, so the block takes its unavailable port"
                 );
+                self.release_prepared(services, tenant);
                 return self.bot_unavailable(
                     "the voice bot is no longer configured",
                     executor,
@@ -4659,6 +4735,7 @@ impl Calling<'_> {
                     %error,
                     "the voice bot's address could not be read"
                 );
+                self.release_prepared(services, tenant);
                 // The error is carried into the reason rather than dropped, because the two failures here
                 // read very differently to whoever is looking: a bot deleted mid-call, and a bot this
                 // deployment cannot run because the voice runtime is not configured. Both take the
@@ -4671,57 +4748,73 @@ impl Calling<'_> {
                 );
             }
         };
-        let endpoint = reached.endpoint;
-        // Narrowed to the block's own subset, once, so what the bot is told is exactly the destinations the
-        // flow names of the call's own organisation's list.
         let context = match self
-            .call_context_at(
+            .bot_context(
                 reached.context,
-                |transfer| transfer.narrowed(destinations.as_deref()),
+                &bot,
+                destinations.as_deref(),
                 services,
                 tenant,
             )
             .await
         {
             Ok(context) => context,
-            Err(error) => {
+            // Not a brief without it: a bot set to be told whose call it is was built to rely on that, and
+            // handing it a call it cannot place is worse than the unavailable port a flow is drawn to cope
+            // with.
+            Err(reason) => {
+                self.release_prepared(services, tenant);
+                return self.bot_unavailable(&reason, executor, services, directory);
+            }
+        };
+        // The session this hand-over runs on: the one a Prepare bot block opened (same token, so the bot's
+        // brief, its ready callback and a load balancer hashing on `session` all name one thing), or a new
+        // one. A prepared bot may have named the instance that took its preparation, and that is dialled in
+        // place of the configured address.
+        let taken = if reuse { self.prepared.take() } else { None };
+        let endpoint = match taken
+            .as_ref()
+            .and_then(|held| match &held.state {
+                PreparedState::Ready { connect } => connect.as_deref(),
+                PreparedState::Waiting | PreparedState::Failed => None,
+            })
+            .map(siphon_pbx_core::voice_bots::Endpoint::parse)
+        {
+            Some(Ok(named)) => named,
+            // Validated by the ready route before it was stored, so this cannot happen; the configured
+            // address is the honest fallback for a stored value that no longer reads, and it is said.
+            Some(Err(error)) => {
                 tracing::error!(
                     sip_call_id = self.sip_call_id,
                     %bot,
-                    context = reached.context.as_str(),
                     %error,
-                    "what the voice bot is to be told about the call could not be read"
+                    "the instance a prepared bot named no longer reads as an address; dialling the \
+                     bot's configured one"
                 );
-                // Not a brief without it: a bot set to be told whose call it is was built to rely
-                // on that, and handing it a call it cannot place is worse than the unavailable
-                // port a flow is drawn to cope with.
-                return self.bot_unavailable(
-                    &format!(
-                        "what the voice bot is to be told about the call could not be read: {error}"
-                    ),
-                    executor,
-                    services,
-                    directory,
-                );
+                reached.endpoint
             }
+            None => reached.endpoint,
         };
         // Minted by the registry, which names this node in it when other nodes can reach it, so a bot's
         // request that lands on another node is handed back here (`session_forwarding`).
-        let token = match services.voice_sessions.mint() {
-            Ok(token) => token,
-            Err(error) => {
-                tracing::error!(
-                    sip_call_id = self.sip_call_id,
-                    %error,
-                    "a voice session's token could not be created"
-                );
-                return self.bot_unavailable(
-                    "a voice session could not be opened",
-                    executor,
-                    services,
-                    directory,
-                );
-            }
+        let token = match taken.as_ref() {
+            Some(held) => held.token.clone(),
+            None => match services.voice_sessions.mint() {
+                Ok(token) => token,
+                Err(error) => {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        %error,
+                        "a voice session's token could not be created"
+                    );
+                    return self.bot_unavailable(
+                        "a voice session could not be opened",
+                        executor,
+                        services,
+                        directory,
+                    );
+                }
+            },
         };
         let brief = SessionBrief {
             call_id: self.sip_call_id.to_owned(),
@@ -4758,10 +4851,38 @@ impl Calling<'_> {
             tenant: tenant.clone(),
             bot: siphon_pbx_core::VoiceBotId::new(bot.as_str()),
         };
-        let reports = services
-            .voice_sessions
-            .open(token.clone(), &owner, brief.clone());
-        let forwarding = tokio::spawn(forward_reports(reports, self.inputs.clone()));
+        let forwarding = match taken {
+            // The same session and the same reports channel the call's actor is already reading, now
+            // complete: the instructions, options, deadline and destinations this block brings.
+            Some(held) => {
+                if let Err(error) = services
+                    .voice_sessions
+                    .go_live(&token, &owner, brief.clone())
+                {
+                    held.forwarding.abort();
+                    services.voice_sessions.close(&token);
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        %bot,
+                        %error,
+                        "the session a Prepare bot block opened could not be filled in"
+                    );
+                    return self.bot_unavailable(
+                        "the prepared voice session is gone",
+                        executor,
+                        services,
+                        directory,
+                    );
+                }
+                held.forwarding
+            }
+            None => {
+                let reports = services
+                    .voice_sessions
+                    .open(token.clone(), &owner, brief.clone());
+                tokio::spawn(forward_reports(reports, self.inputs.clone()))
+            }
+        };
         self.voice = Some(ActiveVoice {
             token: token.clone(),
             forwarding,
@@ -4832,6 +4953,326 @@ impl Calling<'_> {
                 )
             }
         }
+    }
+
+    /// What a bot set to `level` is told about this call, narrowed to the block's own transfer
+    /// destinations, or the reason it could not be read.
+    ///
+    /// A Prepare bot block and a voice block both ask this, so the context the bot is first told and the one
+    /// its brief holds when the call is handed over cannot be two different things; it is built by
+    /// `call_context_at`, the one place every call context is.
+    async fn bot_context(
+        &self,
+        level: BotContext,
+        bot: &VoiceBotId,
+        destinations: Option<&[TransferDestinationName]>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Result<Option<siphon_pbx_core::call_context::CallContext>, String> {
+        match self
+            .call_context_at(
+                level,
+                |transfer| transfer.narrowed(destinations),
+                services,
+                tenant,
+            )
+            .await
+        {
+            Ok(context) => Ok(context),
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    context = level.as_str(),
+                    %error,
+                    "what the voice bot is to be told about the call could not be read"
+                );
+                Err(format!(
+                    "what the voice bot is to be told about the call could not be read: {error}"
+                ))
+            }
+        }
+    }
+
+    /// Take the block's `unavailable` port because the bot could not be prepared, with `reason` for the trace
+    /// and the call log. Nothing is held for it afterwards: whatever this call had open for the bot is let go.
+    fn bot_not_prepared(
+        &mut self,
+        reason: &str,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        self.release_prepared(services, tenant);
+        Step::Restart(executor.handle(
+            services.clock.now(),
+            Event::VoiceBotNotPrepared {
+                reason: reason.to_owned(),
+            },
+            directory,
+        ))
+    }
+
+    /// A Prepare bot block: ring the caller if it is unanswered, open the bot's session early, and tell the
+    /// bot about the call from a task of its own.
+    ///
+    /// **Nothing here blocks the actor.** The post to the bot's prepare address runs in a spawned task and
+    /// its answer comes back as [`CallInput::PrepareSettled`], and the bot's own "I am ready" arrives as a
+    /// report on the session, so the caller hanging up, the block's timer and both of those are all heard in
+    /// the one mailbox in the order they happen.
+    ///
+    /// **Every failure here leaves by the block's `unavailable` port**, with the reason, and leaves nothing
+    /// open: a call must never be left ringing on a wait that nothing can end. The block's own timer is the
+    /// backstop for a bot that takes the post and then says nothing.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_voice_bot(
+        &mut self,
+        bot: VoiceBotId,
+        ring: bool,
+        max_wait_secs: u16,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        // One bot is held at a time; a second block's bot replaces the first.
+        self.release_prepared(services, tenant);
+        let reached = match services.resolver.voice_bot(tenant, bot.as_str()).await {
+            Ok(Some(reached)) => reached,
+            Ok(None) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    "the voice bot a Prepare bot block names is gone"
+                );
+                return self.bot_not_prepared(
+                    "the voice bot is no longer configured",
+                    executor,
+                    services,
+                    directory,
+                    tenant,
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    %error,
+                    "the voice bot's address could not be read"
+                );
+                return self.bot_not_prepared(
+                    &format!("the voice bot's address could not be read: {error}"),
+                    executor,
+                    services,
+                    directory,
+                    tenant,
+                );
+            }
+        };
+        // The context at the bot's own level, with every transfer destination: the Voice bot block that
+        // takes the call narrows it to its own subset when it brings its brief.
+        let context = match self
+            .bot_context(reached.context, &bot, None, services, tenant)
+            .await
+        {
+            Ok(context) => context,
+            Err(reason) => {
+                return self.bot_not_prepared(&reason, executor, services, directory, tenant);
+            }
+        };
+        let token = match services.voice_sessions.mint() {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "a voice session's token could not be created"
+                );
+                return self.bot_not_prepared(
+                    "a voice session could not be opened",
+                    executor,
+                    services,
+                    directory,
+                    tenant,
+                );
+            }
+        };
+        if ring && let Err(error) = self.control.ring().await {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %bot,
+                %error,
+                "the caller could not be rung while a voice bot is prepared; the block takes its \
+                 unavailable port"
+            );
+            return self.bot_not_prepared(
+                &format!("the caller could not be rung: {error}"),
+                executor,
+                services,
+                directory,
+                tenant,
+            );
+        }
+        let owner = SessionOwner {
+            tenant: tenant.clone(),
+            bot: siphon_pbx_core::VoiceBotId::new(bot.as_str()),
+        };
+        // What the bot can be told now. The instructions, the options and the deadline are the Voice bot
+        // block's, which has not run: it fills them in when it takes the call.
+        let brief = SessionBrief {
+            call_id: self.sip_call_id.to_owned(),
+            instructions: String::new(),
+            options: Vec::new(),
+            deadline_secs: max_wait_secs,
+            media: reached.media,
+            audio: siphon_pbx_core::voice_bot_audio::effective(reached.media, &reached.audio),
+            context: context.clone(),
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            summary: None,
+        };
+        let reports = services
+            .voice_sessions
+            .open_preparing(token.clone(), &owner, brief);
+        self.prepared = Some(PreparedBot {
+            token: token.clone(),
+            forwarding: tokio::spawn(forward_reports(reports, self.inputs.clone())),
+            bot: bot.clone(),
+            state: PreparedState::Waiting,
+        });
+        let request = PrepareRequest {
+            tenant: tenant.clone(),
+            bot: owner.bot,
+            session: token,
+            call_id: self.sip_call_id.to_owned(),
+            context,
+            deadline_secs: max_wait_secs,
+        };
+        let preparation = Arc::clone(&services.preparation);
+        let inputs = self.inputs.clone();
+        tokio::spawn(async move {
+            let outcome = preparation.prepare(request).await;
+            // A mailbox that is gone is a call that is over, and nothing is waiting for this.
+            let _ = inputs.send(CallInput::PrepareSettled { outcome }).await;
+        });
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            %bot,
+            ring,
+            max_wait_secs,
+            "a voice bot is being told about the call before it is answered"
+        );
+        Step::Next
+    }
+
+    /// What came of telling the bot. `Some` is the event the flow is given; `None` is nothing for it to decide.
+    fn prepare_settled(&mut self, outcome: Result<Prepared, String>) -> Option<Event> {
+        let Some(held) = self.prepared.as_mut() else {
+            // Released while the post was in flight: the call moved on, and the answer is of no use.
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                "the answer to a voice bot's prepare post arrived after the call let go of the bot"
+            );
+            return None;
+        };
+        match outcome {
+            Ok(Prepared::Sent) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    bot = %held.bot,
+                    "the voice bot took the call's prepare notice; waiting for it to say it is ready"
+                );
+                None
+            }
+            Ok(Prepared::NotNeeded) if held.state == PreparedState::Waiting => {
+                held.state = PreparedState::Ready { connect: None };
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    bot = %held.bot,
+                    "the voice bot is the deployment's own runtime, which has no prepare step and is given \
+                     everything when the media connection opens; it is ready"
+                );
+                Some(Event::VoiceBotReady)
+            }
+            Ok(Prepared::NotNeeded) => None,
+            Err(reason) if held.state == PreparedState::Waiting => {
+                held.state = PreparedState::Failed;
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    bot = %held.bot,
+                    reason,
+                    "the voice bot could not be told about the call; the block takes its unavailable port"
+                );
+                Some(Event::VoiceBotNotPrepared { reason })
+            }
+            // The bot already said it is ready, so the block has left: a late failure changes nothing.
+            Err(reason) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    bot = %held.bot,
+                    reason,
+                    "a voice bot's prepare post failed after the bot had already said it was ready; ignoring it"
+                );
+                None
+            }
+        }
+    }
+
+    /// The bot says it is ready, naming the instance that took its preparation when it did.
+    fn prepared_ready(&mut self, connect: Option<String>) -> Option<Event> {
+        match self.prepared.as_mut() {
+            Some(held) if held.state == PreparedState::Waiting => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    bot = %held.bot,
+                    connect = connect.as_deref(),
+                    "the voice bot says it is ready for the call"
+                );
+                held.state = PreparedState::Ready { connect };
+                Some(Event::VoiceBotReady)
+            }
+            _ => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    "a voice bot said it was ready for a call that is not waiting for it; ignoring it"
+                );
+                None
+            }
+        }
+    }
+
+    /// Let go of the bot a Prepare bot block got ready, if one is held: close its session, so the token is dead
+    /// and its brief and ready routes answer `404`, and tell the bot the call is not coming, once.
+    ///
+    /// Not called for a bot a voice block took: that session is the live one by then and ends as any does.
+    /// Idempotent, and called on every path a call can leave by.
+    fn release_prepared(&mut self, services: &Services, tenant: &TenantId) {
+        let Some(held) = self.prepared.take() else {
+            return;
+        };
+        services.voice_sessions.close(&held.token);
+        held.forwarding.abort();
+        // A bot whose post failed was never told of the call, so there is nothing to take back.
+        if held.state == PreparedState::Failed {
+            return;
+        }
+        let request = CancelRequest {
+            tenant: tenant.clone(),
+            bot: siphon_pbx_core::VoiceBotId::new(held.bot.as_str()),
+            session: held.token,
+            call_id: self.sip_call_id.to_owned(),
+        };
+        let preparation = Arc::clone(&services.preparation);
+        let sip_call_id = self.sip_call_id.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = preparation.cancel(request).await {
+                tracing::warn!(
+                    sip_call_id,
+                    %error,
+                    "the voice bot could not be told the call is not coming"
+                );
+            }
+        });
     }
 
     /// Start copying this call's audio to the organisation's transcriber.
@@ -6361,6 +6802,11 @@ impl Calling<'_> {
                 VoiceReport::Accept | VoiceReport::Decline { .. } => Event::CommandFailed {
                     reason: "a consult's verdict reached the flow".to_owned(),
                 },
+                // Read on the call's own path, where it arrives: whether the block is still waiting is
+                // that call's own state, not an event.
+                VoiceReport::Ready { .. } => Event::CommandFailed {
+                    reason: "a prepared bot's ready callback reached the flow unread".to_owned(),
+                },
                 // Taken off the call's own path before this, always: a transfer is checked against the
                 // organisation's settings before the flow hears of it, and reaching here would be an
                 // unchecked one. Answered and refused rather than given to the flow.
@@ -6373,6 +6819,9 @@ impl Calling<'_> {
                         reason: "an unchecked transfer request reached the flow".to_owned(),
                     }
                 }
+            },
+            Some(CallInput::PrepareSettled { .. }) => Event::CommandFailed {
+                reason: "the answer to a bot's prepare post reached the flow unread".to_owned(),
             },
             // Read on the call's own path, where it arrives.
             Some(CallInput::Consult(_)) => Event::CommandFailed {
@@ -7002,7 +7451,11 @@ fn command_arguments(command: &Command) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
-        Command::PrepareVoiceBot { bot, ring } => format!("bot={bot} ring={ring}"),
+        Command::PrepareVoiceBot {
+            bot,
+            ring,
+            max_wait_secs,
+        } => format!("bot={bot} ring={ring} max_wait_secs={max_wait_secs}"),
         Command::Hangup { cause } => format!("cause={cause:?}"),
         Command::StartTimer { timer, after_ms } => format!("timer={timer:?} after_ms={after_ms}"),
         Command::CancelTimer { timer } => format!("timer={timer:?}"),
@@ -7291,6 +7744,8 @@ mod tests {
     /// One verb the adapter asked the connected siphon-sip to carry out.
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Verb {
+        /// A bare 180 Ringing to the unanswered caller.
+        Ring,
         Record,
         /// Which recording was stopped. The id is carried because a call's recording has several parts
         /// and stopping the wrong one is the fault that would leave two running at once.
@@ -7430,6 +7885,10 @@ mod tests {
         /// How far the test clock moves on every reading. Zero freezes it.
         clock_step_ms: u64,
         answer: Option<VerbError>,
+        /// How the `ring` verb (a bare 180) answers. `None` accepts it.
+        ring_verb: Option<VerbError>,
+        /// What a voice bot does when a Prepare bot block tells it about the call.
+        prepare: PrepareScript,
         play: Option<VerbError>,
         reject: Option<VerbError>,
         drop_call: Option<VerbError>,
@@ -7553,7 +8012,82 @@ mod tests {
         pickups_refuse: Option<&'static str>,
     }
 
+    /// What a voice bot does when a Prepare bot block tells it about the call.
+    #[derive(Clone, Default)]
+    struct PrepareScript {
+        /// The post to the bot's prepare address fails with this reason (a 500, an unreachable host, no
+        /// address saved).
+        post_fails: Option<&'static str>,
+        /// The bot is the deployment's own runtime, which has no prepare step.
+        hosted: bool,
+        /// The bot says it is ready this many milliseconds after it took the post, naming this instance
+        /// when it gives one. Nothing said is a bot that takes the post and never answers.
+        ready: Option<(u64, Option<&'static str>)>,
+        /// The caller hangs up this many milliseconds after the post was made.
+        caller_hangs_up_after_ms: Option<u64>,
+    }
+
+    /// Tells a bot about a call as the script says, and keeps what it was asked. A ready callback goes through
+    /// the real session store exactly as the route's does, so what reaches the actor is what would.
+    struct FakePreparation {
+        sessions: Arc<VoiceSessions>,
+        script: PrepareScript,
+        inputs: mpsc::Sender<CallInput>,
+        prepares: Mutex<Vec<PrepareRequest>>,
+        cancels: Mutex<Vec<CancelRequest>>,
+    }
+
+    impl BotPreparation for FakePreparation {
+        fn prepare(&self, request: PrepareRequest) -> crate::prepare::PrepareFuture<'_> {
+            self.prepares
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.clone());
+            Box::pin(async move {
+                if let Some(reason) = self.script.post_fails {
+                    return Err(reason.to_owned());
+                }
+                if self.script.hosted {
+                    return Ok(Prepared::NotNeeded);
+                }
+                if let Some((after_ms, connect)) = self.script.ready {
+                    let sessions = Arc::clone(&self.sessions);
+                    let owner = SessionOwner {
+                        tenant: request.tenant.clone(),
+                        bot: request.bot.clone(),
+                    };
+                    let token = request.session.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                        let _ = sessions.ready(&token, &owner, connect.map(str::to_owned));
+                    });
+                }
+                if let Some(after_ms) = self.script.caller_hangs_up_after_ms {
+                    let inputs = self.inputs.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                        let _ = inputs
+                            .send(CallInput::Ended {
+                                reason: "bye".to_owned(),
+                            })
+                            .await;
+                    });
+                }
+                Ok(Prepared::Sent)
+            })
+        }
+
+        fn cancel(&self, request: CancelRequest) -> crate::prepare::CancelFuture<'_> {
+            self.cancels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     struct FakeControl {
+        ring_verb: Result<(), VerbError>,
         record_start: Result<(), VerbError>,
         record_start_again: Option<VerbError>,
         /// How many recordings have been started on this call, so each gets an id of its own. Two parts
@@ -7637,6 +8171,7 @@ mod tests {
 
         fn new(events: mpsc::Sender<CallInput>, plan: &Plan) -> Self {
             Self {
+                ring_verb: plan.ring_verb.clone().map_or(Ok(()), Err),
                 record_start: plan.record_start.clone().map_or(Ok(()), Err),
                 record_start_again: plan.record_start_again.clone(),
                 record_starts: Mutex::new(0),
@@ -7911,6 +8446,11 @@ mod tests {
         fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
             self.record(Verb::Answer(caller));
             self.settle(self.answer.clone())
+        }
+
+        fn ring(&self) -> VerbFuture<'_> {
+            self.record(Verb::Ring);
+            self.settle(self.ring_verb.clone())
         }
 
         /// The verdict follows a REFER that was sent, as the rail reports it: after the reply, as events.
@@ -11651,6 +12191,9 @@ mod tests {
         fn answer_anchored(&self, _caller: CallerOrigin) -> VerbFuture<'_> {
             self.did("answer")
         }
+        fn ring(&self) -> VerbFuture<'_> {
+            self.did("ring")
+        }
         fn play(&self, _path: String) -> VerbFuture<'_> {
             self.did("play")
         }
@@ -11882,6 +12425,10 @@ mod tests {
         pickups_found_at_reject: Vec<bool>,
         /// Every voice bot's transfer written to an audit log, in order.
         audited_transfers: Vec<AuditedTransfer>,
+        /// Every time a bot was told about the call before it was answered.
+        prepares: Vec<PrepareRequest>,
+        /// Every time a bot was told the call is not coming.
+        cancels: Vec<CancelRequest>,
     }
 
     async fn call(lookup: Lookup, handover: Handover) -> Finished {
@@ -12024,6 +12571,13 @@ mod tests {
             sessions: Arc::clone(&voice_sessions),
             briefs: Arc::clone(&consult_briefs),
         });
+        let preparation = Arc::new(FakePreparation {
+            sessions: Arc::clone(&voice_sessions),
+            script: plan.prepare.clone(),
+            inputs: sender.clone(),
+            prepares: Mutex::new(Vec::new()),
+            cancels: Mutex::new(Vec::new()),
+        });
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -12050,9 +12604,15 @@ mod tests {
                 Duration::from_secs(60),
             ),
             placer: Arc::clone(&placer) as Arc<dyn crate::originate::Placer>,
+            preparation: Arc::clone(&preparation) as Arc<dyn BotPreparation>,
         };
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
         drop(sender);
+        // The notice that a call is not coming is sent from a task of its own, so it has had its turn by the
+        // time the call's own record is read.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
         // The calls standing in for other actors go when the test does.
         for task in standing_in {
             task.abort();
@@ -12117,6 +12677,16 @@ mod tests {
                 .clone(),
             hop_legs: history.hop_legs(),
             audited_transfers,
+            prepares: preparation
+                .prepares
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            cancels: preparation
+                .cancels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             pickups_asked: pickups_asked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -15707,17 +16277,289 @@ mod tests {
         }
     }
 
+    /// Inbound, Prepare bot, then a Voice bot block, with a hang-up after each port that matters.
+    /// `greeting` puts an announcement ahead of the Prepare bot block, which answers the call.
+    fn prepare_then_voice_bot_flow(
+        greeting: bool,
+        prepared_bot: &str,
+        voice_bot: &str,
+        max_wait_secs: u16,
+    ) -> Flow {
+        let mut flow = prepare_bot_flow();
+        for node in &mut flow.nodes {
+            if let Block::PrepareVoiceBot(block) = &mut node.block {
+                block.bot = Some(VoiceBotId::from(prepared_bot));
+                block.max_wait_secs = max_wait_secs;
+            }
+        }
+        // The `ready` port leads on to the voice block instead of hanging up.
+        flow.edges.retain(|edge| edge.port != PortId::from("ready"));
+        flow.nodes
+            .retain(|node| node.id != NodeId::from("end-ready"));
+        flow.nodes.push(Node {
+            id: NodeId::from("bot"),
+            position: Position::default(),
+            label: None,
+            block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                bot: Some(VoiceBotId::from(voice_bot)),
+                instructions: "Greet the caller by name.".to_owned(),
+                max_secs: 60,
+                destinations: None,
+            }),
+        });
+        flow.nodes.push(Node {
+            id: NodeId::from("end-completed"),
+            position: Position::default(),
+            label: None,
+            block: Block::HangUp,
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("prepare"),
+            port: PortId::from("ready"),
+            to: NodeId::from("bot"),
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("bot"),
+            port: PortId::from("completed"),
+            to: NodeId::from("end-completed"),
+        });
+        if greeting {
+            flow.nodes.push(Node {
+                id: NodeId::from("greeting"),
+                position: Position::default(),
+                label: None,
+                block: Block::Announcement(Announcement {
+                    prompt: PromptId::from("welcome"),
+                }),
+            });
+            flow.edges
+                .retain(|edge| edge.from != NodeId::from("inbound"));
+            flow.edges.push(Edge {
+                from: NodeId::from("inbound"),
+                port: PortId::from(port::NEXT),
+                to: NodeId::from("greeting"),
+            });
+            flow.edges.push(Edge {
+                from: NodeId::from("greeting"),
+                port: PortId::from(port::NEXT),
+                to: NodeId::from("prepare"),
+            });
+        }
+        flow
+    }
+
+    /// A plan whose bot is configured, takes the post and says it is ready after 200 ms, naming `connect`.
+    fn bot_ready_after_200_ms(connect: Option<&'static str>) -> Plan {
+        Plan {
+            voice_bots: vec![(BOT_ID, BOT), (OTHER_BOT_ID, OTHER_BOT)],
+            prepare: PrepareScript {
+                ready: Some((200, connect)),
+                ..PrepareScript::default()
+            },
+            after_bot: vec![CallInput::VoiceReported {
+                report: VoiceReport::Finished,
+            }],
+            ..Plan::default()
+        }
+    }
+
+    fn ring_verbs(finished: &Finished) -> usize {
+        finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::Ring))
+            .count()
+    }
+
+    /// The call's own trace, as one string, for a test that wants the reason a block gave.
+    fn notes(record: &CallRecord) -> String {
+        format!("{:?}", record.trace)
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_live_call_through_a_prepare_bot_block_takes_unavailable_and_is_not_left_ringing() {
-        // Preparing a bot is not wired to live calls yet. What matters until it is: the block says so
-        // at once and the call takes `unavailable`, rather than sitting unanswered on a wait that
-        // nothing will end. The positive control is the plan's bot being configured and reachable, so
-        // the refusal is the adapter's and not a missing bot.
+    async fn an_unanswered_call_is_rung_and_leaves_the_prepare_block_by_ready_when_the_bot_says_so()
+    {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            bot_ready_after_200_ms(None),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "prepare", "end-ready"]);
+        // Rung once, and before anything else is done to the call.
+        assert_eq!(finished.verbs.first(), Some(&Verb::Ring));
+        assert_eq!(ring_verbs(&finished), 1);
+        // The bot was told once, about this call, on a session of its own.
+        let [told] = finished.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", finished.prepares);
+        };
+        assert_eq!(told.bot.as_str(), BOT_ID);
+        assert_eq!(told.call_id, handover(Some(NUMBER)).sip_call_id);
+        assert_eq!(told.deadline_secs, 10);
+        assert!(!told.session.as_str().is_empty());
+        // Nothing was handed over: the flow left by `ready`, so there is nothing for the bot to be told is
+        // not coming beyond the ending's own release, and the session store has drained.
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AnswerWithBot(..) | Verb::Answer(_))),
+            "preparing a bot does not answer the call: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_already_answered_call_is_prepared_with_no_ring() {
+        // The control for the test above: the same block, the same bot, but the caller was answered by a
+        // greeting first. It is still prepared and still leaves by `ready`; it just has no ringing to give.
+        let finished = run_call(
+            Lookup::Live(prepare_then_voice_bot_flow(true, BOT_ID, BOT_ID, 10)),
+            handover(Some(NUMBER)),
+            bot_ready_after_200_ms(None),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "greeting", "prepare", "bot", "end-completed"]
+        );
+        assert_eq!(ring_verbs(&finished), 0, "{:?}", finished.verbs);
+        assert_eq!(
+            finished.prepares.len(),
+            1,
+            "it was still told about the call"
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_voice_bot_dials_the_prepared_session_at_the_instance_the_bot_named() {
+        let finished = run_call(
+            Lookup::Live(prepare_then_voice_bot_flow(false, BOT_ID, BOT_ID, 10)),
+            handover(Some(NUMBER)),
+            bot_ready_after_200_ms(Some("wss://a.bots.example.com/stream")),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "bot", "end-completed"]
+        );
+        let [told] = finished.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", finished.prepares);
+        };
+        // One dial, at the named instance, carrying the token the bot was told about.
+        assert_eq!(
+            finished.bot_addresses,
+            vec![format!(
+                "wss://a.bots.example.com/stream?call={{call_id}}&session={}",
+                told.session
+            )]
+        );
+        // The brief the bot reads when the engine dials is the complete one: the voice block's own
+        // instructions on the session the bot was prepared on.
+        let [brief] = finished.briefs.as_slice() else {
+            panic!("expected one brief, got {:?}", finished.briefs);
+        };
+        assert_eq!(brief.instructions, "Greet the caller by name.");
+        assert_eq!(brief.deadline_secs, 60);
+        // The session was reused, not cancelled and not opened a second time.
+        assert!(finished.cancels.is_empty(), "{:?}", finished.cancels);
+        assert_eq!(finished.live_voice_sessions, 0);
+        // The caller was rung while the bot got ready, and answered by the bot's own hand-over.
+        assert_eq!(ring_verbs(&finished), 1);
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AnswerWithBot(..)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prepared_bot_that_names_no_instance_is_dialled_at_its_configured_address_on_the_same_token()
+     {
+        let finished = run_call(
+            Lookup::Live(prepare_then_voice_bot_flow(false, BOT_ID, BOT_ID, 10)),
+            handover(Some(NUMBER)),
+            bot_ready_after_200_ms(None),
+            FakeHistory::default(),
+        )
+        .await;
+        let [told] = finished.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", finished.prepares);
+        };
+        assert_eq!(
+            finished.bot_addresses,
+            vec![format!("{BOT}?call={{call_id}}&session={}", told.session)]
+        );
+        assert!(finished.cancels.is_empty());
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_voice_bot_with_nothing_prepared_opens_its_own_session_as_it_always_did() {
+        // The control for the two above: `prepared: false` is today's path unchanged. No Prepare bot block,
+        // no ring, no notice to a bot, and the address carries a token the bot was never told about.
+        let finished = run_call(
+            Lookup::Live(flow(
+                vec![
+                    node(
+                        "bot",
+                        Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                            bot: Some(VoiceBotId::from(BOT_ID)),
+                            instructions: "Greet the caller by name.".to_owned(),
+                            max_secs: 60,
+                            destinations: None,
+                        }),
+                    ),
+                    node("end", Block::HangUp),
+                ],
+                vec![
+                    edge("inbound", port::NEXT, "bot"),
+                    edge("bot", "completed", "end"),
+                ],
+            )),
+            handover(Some(NUMBER)),
+            bot_ready_after_200_ms(None),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.bot_addresses.len(),
+            1,
+            "{:?}",
+            finished.bot_addresses
+        );
+        assert!(finished.prepares.is_empty());
+        assert!(finished.cancels.is_empty());
+        assert_eq!(ring_verbs(&finished), 0);
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_whose_prepare_post_fails_takes_unavailable_and_nothing_is_left_open() {
         let finished = run_call(
             Lookup::Live(prepare_bot_flow()),
             handover(Some(NUMBER)),
             Plan {
                 voice_bots: vec![(BOT_ID, BOT)],
+                prepare: PrepareScript {
+                    post_fails: Some("the voice bot's prepare address answered 500"),
+                    ..PrepareScript::default()
+                },
                 ..Plan::default()
             },
             FakeHistory::default(),
@@ -15730,19 +16572,249 @@ mod tests {
             visited(record),
             vec!["inbound", "prepare", "end-unavailable"]
         );
+        assert!(
+            notes(record).contains("answered 500"),
+            "the reason is in the call's trace: {}",
+            notes(record)
+        );
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        // Nobody was told the call is not coming: the bot never took the notice it would be taking back.
+        assert!(finished.cancels.is_empty(), "{:?}", finished.cancels);
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_with_no_prepare_address_takes_unavailable_with_that_reason() {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                prepare: PrepareScript {
+                    post_fails: Some(
+                        "the voice bot has no prepare address, so it cannot be told about the call before it is answered",
+                    ),
+                    ..PrepareScript::default()
+                },
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
         assert_eq!(
-            finished.rejects,
-            vec![(480, "Temporarily Unavailable")],
-            "the call was ended rather than left unanswered and ringing"
+            visited(record),
+            vec!["inbound", "prepare", "end-unavailable"]
         );
         assert!(
-            !finished
-                .verbs
-                .iter()
-                .any(|verb| matches!(verb, Verb::Answer(_) | Verb::AnswerWithBot(..))),
-            "preparing a bot does not answer the call: {:?}",
-            finished.verbs
+            notes(record).contains("no prepare address"),
+            "{}",
+            notes(record)
         );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ring_the_engine_refuses_takes_unavailable_and_the_call_is_not_left_in_limbo() {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring_verb: Some(VerbError::Refused {
+                    code: "invalid_state".to_owned(),
+                    message: "the call is not parked".to_owned(),
+                }),
+                ..bot_ready_after_200_ms(None)
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "end-unavailable"]
+        );
+        // The caller was ended rather than left unanswered, and the bot was never told about a call that
+        // is not ringing.
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        assert!(finished.prepares.is_empty(), "{:?}", finished.prepares);
+        assert!(finished.cancels.is_empty());
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_that_never_says_it_is_ready_is_given_up_on_and_told_the_call_is_not_coming() {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                // Takes the post, says nothing: the block's own timer is what ends the wait.
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "end-unavailable"]
+        );
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        let [told] = finished.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", finished.prepares);
+        };
+        let [cancelled] = finished.cancels.as_slice() else {
+            panic!("expected one cancel, got {:?}", finished.cancels);
+        };
+        assert_eq!(cancelled.session, told.session);
+        assert_eq!(cancelled.call_id, told.call_id);
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_while_the_bot_prepares_closes_the_session_and_cancels_once() {
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                prepare: PrepareScript {
+                    caller_hangs_up_after_ms: Some(300),
+                    ..PrepareScript::default()
+                },
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "prepare"]);
+        assert!(
+            matches!(record.outcome, Outcome::CallerHungUp { .. }),
+            "{:?}",
+            record.outcome
+        );
+        let [told] = finished.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", finished.prepares);
+        };
+        let [cancelled] = finished.cancels.as_slice() else {
+            panic!("exactly one cancel, got {:?}", finished.cancels);
+        };
+        assert_eq!(cancelled.session, told.session);
+        // The token names nothing any more: the store drained with the call.
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_voice_block_naming_a_different_bot_cancels_the_prepared_one_and_opens_its_own_session()
+     {
+        let finished = run_call(
+            Lookup::Live(prepare_then_voice_bot_flow(false, BOT_ID, OTHER_BOT_ID, 10)),
+            handover(Some(NUMBER)),
+            bot_ready_after_200_ms(None),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "bot", "end-completed"]
+        );
+        let [told] = finished.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", finished.prepares);
+        };
+        // The prepared bot is told the call is not coming...
+        let [cancelled] = finished.cancels.as_slice() else {
+            panic!("expected one cancel, got {:?}", finished.cancels);
+        };
+        assert_eq!(cancelled.session, told.session);
+        assert_eq!(cancelled.bot.as_str(), BOT_ID);
+        // ...and the other bot is dialled at its own address on a session that is not the prepared one.
+        let [address] = finished.bot_addresses.as_slice() else {
+            panic!("expected one dial, got {:?}", finished.bot_addresses);
+        };
+        assert!(address.starts_with(OTHER_BOT), "{address}");
+        assert!(
+            !address.contains(told.session.as_str()),
+            "the other bot was dialled on the prepared bot's session: {address}"
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deployments_own_runtime_has_no_prepare_step_and_is_ready_at_once() {
+        let finished = run_call(
+            Lookup::Live(prepare_then_voice_bot_flow(false, BOT_ID, BOT_ID, 10)),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                prepare: PrepareScript {
+                    hosted: true,
+                    ..PrepareScript::default()
+                },
+                after_bot: vec![CallInput::VoiceReported {
+                    report: VoiceReport::Finished,
+                }],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "bot", "end-completed"]
+        );
+        let [told] = finished.prepares.as_slice() else {
+            panic!("expected one prepare, got {:?}", finished.prepares);
+        };
+        assert_eq!(
+            finished.bot_addresses,
+            vec![format!("{BOT}?call={{call_id}}&session={}", told.session)]
+        );
+        assert!(finished.cancels.is_empty());
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_callback_after_the_wait_ran_out_reaches_nothing_and_the_call_still_ends() {
+        // The bot is slower than the block's wait: it says it is ready after the block gave up. The session
+        // was closed by then, so the callback is a miss and the flow is not given a second event.
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                prepare: PrepareScript {
+                    ready: Some((30_000, None)),
+                    ..PrepareScript::default()
+                },
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "end-unavailable"]
+        );
+        assert_eq!(finished.cancels.len(), 1);
         assert_eq!(finished.live_voice_sessions, 0);
     }
 

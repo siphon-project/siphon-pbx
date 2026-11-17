@@ -8225,7 +8225,7 @@ fn prepare_commands(simulation: &Simulation) -> Vec<(VoiceBotId, bool)> {
     commands_of(simulation)
         .into_iter()
         .filter_map(|command| match command {
-            Command::PrepareVoiceBot { bot, ring } => Some((bot.clone(), *ring)),
+            Command::PrepareVoiceBot { bot, ring, .. } => Some((bot.clone(), *ring)),
             _ => None,
         })
         .collect()

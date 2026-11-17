@@ -157,6 +157,16 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
+    fn ring(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command("ring", ring_verb_arguments(self.caller_contact_host()))
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
     fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -1473,6 +1483,16 @@ fn answer_arguments(
     arguments
 }
 
+/// The `ring` arguments: a bare 180, naming the Contact host the caller is shown when it came through
+/// Teams or is another node's hop, exactly as [`answer_arguments`] does for the answer that follows.
+fn ring_verb_arguments(contact_host: Option<&str>) -> serde_json::Value {
+    let mut arguments = serde_json::json!({});
+    if let Some(host) = contact_host {
+        arguments["contact_host"] = serde_json::json!(host);
+    }
+    arguments
+}
+
 /// Name the Contact host the caller is shown on a dial placed for it, when it came through Teams: the
 /// 18x and 2xx a connecting dial relays to it, and the re-INVITE a bridging one sends it.
 /// `caller_contact_host` rather than `contact_host`, which on a dial's target means the leg it places.
@@ -2608,6 +2628,25 @@ mod tests {
             echo_cancellation: Some(false),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_ring_is_a_bare_180_that_names_the_contact_host_only_where_the_answer_does() {
+        // Compared as text against literals: no body, no content type and no media, since siphon-sip's
+        // `ring` refuses all three and a 180 that carried SDP would be early media.
+        assert_eq!(
+            serde_json::to_string(&ring_verb_arguments(None)).expect("json"),
+            "{}"
+        );
+        assert_eq!(
+            serde_json::to_string(&ring_verb_arguments(Some("sbc.example.com"))).expect("json"),
+            r#"{"contact_host":"sbc.example.com"}"#
+        );
+        // The control: the answer that follows names the same host the same way.
+        assert_eq!(
+            answer_arguments("anchor", None, Some("sbc.example.com"))["contact_host"],
+            ring_verb_arguments(Some("sbc.example.com"))["contact_host"]
+        );
     }
 
     #[test]

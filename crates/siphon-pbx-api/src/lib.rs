@@ -238,6 +238,7 @@ fn voice_router() -> Router<AppState> {
             "/voice/sessions/{token}/report",
             post(routes::voice::report),
         )
+        .route("/voice/sessions/{token}/ready", post(routes::voice::ready))
         .route(
             "/voice/sessions/{token}/transfer",
             post(routes::voice::transfer),

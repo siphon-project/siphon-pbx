@@ -1071,6 +1071,15 @@ async fn serve(
                 placer: Arc::new(siphon_pbx_control::originate::LivePlacer::new(Arc::clone(
                     &slot,
                 ))),
+                // Tells a bot about a call before it is answered. `base_url` is where bots reach this PBX
+                // (the public URL, or where it listens): the same address an operator is given, so no
+                // second setting says it.
+                preparation: Arc::new(siphon_pbx_control::prepare::DatabasePreparation::new(
+                    database.clone(),
+                    master_key.clone(),
+                    Arc::clone(&voice_bot_private_networks),
+                    config.base_url(),
+                )),
             };
             let originator = siphon_pbx_control::originate::Originator::new(
                 siphon_pbx_control::originate::Facilities::from(&services),

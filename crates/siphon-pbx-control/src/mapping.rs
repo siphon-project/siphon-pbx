@@ -123,6 +123,9 @@ pub enum Action {
         /// Which of the organisation's transfer destinations the bot is told about; `None` for every one.
         destinations: Option<Vec<TransferDestinationName>>,
         timeout_ms: u64,
+        /// Whether an earlier Prepare bot block already told this bot about the call, so its session (and
+        /// the instance it named) is taken over rather than a second one opened.
+        prepared: bool,
     },
     /// Let go of the bot's session: the flow has left the block it was serving. The socket stays where it
     /// is; [`Action::DetachVoiceBot`] is the separate decision.
@@ -134,6 +137,8 @@ pub enum Action {
     PrepareVoiceBot {
         bot: VoiceBotId,
         ring: bool,
+        /// How long the block waits, told to the bot.
+        max_wait_secs: u16,
     },
     /// Let go of a bot that was prepared and is not coming to be used.
     ReleasePreparedVoiceBot,
@@ -357,18 +362,23 @@ pub fn translate(command: &Command) -> Action {
             options,
             destinations,
             timeout_ms,
-            // A prepared session is not reused yet; every hand-over opens its own.
-            prepared: _,
+            prepared,
         } => Action::StartVoiceBot {
             bot: bot.clone(),
             instructions: instructions.clone(),
             options: options.clone(),
             destinations: destinations.clone(),
             timeout_ms: *timeout_ms,
+            prepared: *prepared,
         },
-        Command::PrepareVoiceBot { bot, ring } => Action::PrepareVoiceBot {
+        Command::PrepareVoiceBot {
+            bot,
+            ring,
+            max_wait_secs,
+        } => Action::PrepareVoiceBot {
             bot: bot.clone(),
             ring: *ring,
+            max_wait_secs: *max_wait_secs,
         },
         Command::ReleasePreparedVoiceBot => Action::ReleasePreparedVoiceBot,
         Command::StopVoiceBot => Action::StopVoiceBot,
@@ -682,10 +692,12 @@ mod tests {
             translate(&Command::PrepareVoiceBot {
                 bot: VoiceBotId::from("assistant"),
                 ring: true,
+                max_wait_secs: 10,
             }),
             Action::PrepareVoiceBot {
                 bot: VoiceBotId::from("assistant"),
                 ring: true,
+                max_wait_secs: 10,
             }
         );
         assert_eq!(

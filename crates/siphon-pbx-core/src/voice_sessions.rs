@@ -209,6 +209,11 @@ pub enum VoiceReport {
     /// report: the call's actor checks it against the organisation's own destinations before anything
     /// rings.
     Transfer(TransferRequest),
+    /// The bot says it is ready for a call it was told about before the call was answered, naming the
+    /// instance that is to take the media connection when it has one. Only ever made by
+    /// [`VoiceSessions::ready`], which has checked the session is one being prepared and the address is
+    /// one the bot may name; never one a bot can send as a report.
+    Ready { connect: Option<String> },
 }
 
 /// Where a bot asks for the caller to go: one of the organisation's destinations by name, or a number.
@@ -303,6 +308,22 @@ struct Session {
     bot: VoiceBotId,
     brief: SessionBrief,
     reports: tokio::sync::mpsc::Sender<VoiceReport>,
+    phase: Phase,
+}
+
+/// Where a session is in its life.
+///
+/// **A session may exist before a voice block has the call.** A Prepare bot block tells its bot about a call
+/// that is still ringing, and the bot reads its brief and says it is ready while nothing has been handed to
+/// it. Until the Voice bot block that takes the call fills the session in ([`VoiceSessions::go_live`]) it is
+/// preparing: the bot may read its brief and say it is ready, and may report nothing, because there is no
+/// conversation to report on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Serving a conversation, or about to: the only phase every session had before preparing existed.
+    Live,
+    /// Told about a call that is not handed over yet. `ready` is whether the bot has said it is.
+    Preparing { ready: bool },
 }
 
 /// Who a session was minted for: the organisation whose call it is, and which of its bots is serving it.
@@ -310,6 +331,15 @@ struct Session {
 pub struct SessionOwner {
     pub tenant: TenantId,
     pub bot: VoiceBotId,
+}
+
+/// What a bot's ready callback did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readied {
+    /// The first one: the call's actor has been told.
+    First,
+    /// The bot had already said it, so nothing was sent a second time.
+    Again,
 }
 
 /// Why a report was not delivered.
@@ -341,6 +371,8 @@ impl VoiceReport {
             Self::Finished | Self::Failed { .. } => true,
             Self::Accept | Self::Decline { .. } => kind == SessionKind::Consult,
             Self::Chose { .. } | Self::Transfer(_) => kind == SessionKind::Call,
+            // Never a bot's to send: [`VoiceSessions::ready`] makes it.
+            Self::Ready { .. } => false,
         }
     }
 }
@@ -401,6 +433,27 @@ impl VoiceSessions {
         owner: &SessionOwner,
         brief: SessionBrief,
     ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
+        self.insert(token, owner, brief, Phase::Live)
+    }
+
+    /// Open a session for a call that is still ringing: the bot may read its brief and say it is ready, and
+    /// the voice block that takes the call fills it in with [`Self::go_live`].
+    pub fn open_preparing(
+        &self,
+        token: SessionToken,
+        owner: &SessionOwner,
+        brief: SessionBrief,
+    ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
+        self.insert(token, owner, brief, Phase::Preparing { ready: false })
+    }
+
+    fn insert(
+        &self,
+        token: SessionToken,
+        owner: &SessionOwner,
+        brief: SessionBrief,
+        phase: Phase,
+    ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
         let (sender, receiver) = tokio::sync::mpsc::channel(REPORTS);
         let mut sessions = self
             .sessions
@@ -413,9 +466,82 @@ impl VoiceSessions {
                 bot: owner.bot.clone(),
                 brief,
                 reports: sender,
+                phase,
             },
         );
         receiver
+    }
+
+    /// Whether `token` names a session that is being prepared and has not been handed to a voice block.
+    pub fn is_preparing(&self, token: &SessionToken) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(token)
+            .is_some_and(|session| matches!(session.phase, Phase::Preparing { .. }))
+    }
+
+    /// A bot says it is ready for the call a preparing session names. `connect` is the address of the
+    /// instance that is to take the media connection, **already checked by the caller**: this registry does
+    /// not know the bot's instance domain or the deployment's networks, and so cannot check it.
+    ///
+    /// Answered as an unknown token when the session is not being prepared (a live one, or one already
+    /// released), so a late callback after the call moved on is a miss like any other. The first call tells
+    /// the call's actor; a second is [`Readied::Again`] and tells it nothing, so a bot that retries is not
+    /// two events.
+    pub fn ready(
+        &self,
+        token: &SessionToken,
+        owner: &SessionOwner,
+        connect: Option<String>,
+    ) -> Result<Readied, ReportError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = sessions.get_mut(token).ok_or(ReportError::NoSuchSession)?;
+        if !session.belongs_to(owner) {
+            return Err(ReportError::WrongBot);
+        }
+        match session.phase {
+            Phase::Live => return Err(ReportError::NoSuchSession),
+            Phase::Preparing { ready: true } => return Ok(Readied::Again),
+            Phase::Preparing { ready: false } => {}
+        }
+        // Never blocking while the lock is held, as `report` does not. Marked only once the call's actor
+        // has been told, so a callback that could not be delivered can be retried within the wait rather
+        // than being the one that was swallowed.
+        session
+            .reports
+            .try_send(VoiceReport::Ready { connect })
+            .map_err(|_| ReportError::NotWaiting)?;
+        session.phase = Phase::Preparing { ready: true };
+        Ok(Readied::First)
+    }
+
+    /// Fill in a preparing session with what the voice block that takes the call brings, and make it a live
+    /// one: the same token, the same reports channel, a complete brief. Refused for a session that is gone or
+    /// is not one being prepared.
+    pub fn go_live(
+        &self,
+        token: &SessionToken,
+        owner: &SessionOwner,
+        brief: SessionBrief,
+    ) -> Result<(), ReportError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = sessions.get_mut(token).ok_or(ReportError::NoSuchSession)?;
+        if !session.belongs_to(owner) {
+            return Err(ReportError::WrongBot);
+        }
+        if !matches!(session.phase, Phase::Preparing { .. }) {
+            return Err(ReportError::NotWaiting);
+        }
+        session.brief = brief;
+        session.phase = Phase::Live;
+        Ok(())
     }
 
     /// Name the SIP Call-ID of the call a session serves, once it is known.
@@ -493,6 +619,10 @@ impl VoiceSessions {
             let session = sessions.get(token).ok_or(ReportError::NoSuchSession)?;
             if !session.belongs_to(owner) {
                 return Err(ReportError::WrongBot);
+            }
+            // A call that is still ringing has no conversation to report on.
+            if matches!(session.phase, Phase::Preparing { .. }) {
+                return Err(ReportError::NotWaiting);
             }
             // Checked after the owner, so a stranger learns nothing about what a session is for.
             if !report.is_for(session.brief.kind) {
@@ -1199,5 +1329,125 @@ mod tests {
         ] {
             assert_eq!(SessionToken::new(token).node(), None, "{token}");
         }
+    }
+    // ── a session opened before the call is handed over ─────────────────────────────────────────────
+
+    fn preparing(
+        sessions: &VoiceSessions,
+        token: &SessionToken,
+    ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        sessions.open_preparing(token.clone(), &owner(&office, &assistant), brief())
+    }
+
+    #[tokio::test]
+    async fn a_ready_callback_reaches_the_call_once_and_a_repeat_is_not_a_second_event() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let token = SessionToken::new("abc123");
+        let mut reports = preparing(&sessions, &token);
+        assert!(sessions.is_preparing(&token));
+        let first = sessions.ready(
+            &token,
+            &owner(&office, &assistant),
+            Some("wss://a.bots.example.com/stream".to_owned()),
+        );
+        assert_eq!(first, Ok(Readied::First));
+        assert_eq!(
+            reports.recv().await,
+            Some(VoiceReport::Ready {
+                connect: Some("wss://a.bots.example.com/stream".to_owned())
+            })
+        );
+        // The control, in the same test: a repeat is accepted and says nothing more to the call.
+        let again = sessions.ready(&token, &owner(&office, &assistant), None);
+        assert_eq!(again, Ok(Readied::Again));
+        assert!(reports.try_recv().is_err(), "a second event was sent");
+    }
+
+    #[tokio::test]
+    async fn a_ready_callback_is_refused_for_a_live_session_another_bot_and_an_unknown_token() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, after_hours, _) = bots();
+        let token = SessionToken::new("abc123");
+        let _reports = preparing(&sessions, &token);
+        // The control: the bot it was minted for is taken.
+        assert_eq!(
+            sessions.ready(&token, &owner(&office, &after_hours), None),
+            Err(ReportError::WrongBot)
+        );
+        assert_eq!(
+            sessions.ready(
+                &SessionToken::new("nothing"),
+                &owner(&office, &assistant),
+                None
+            ),
+            Err(ReportError::NoSuchSession)
+        );
+        let live = SessionToken::new("live");
+        let _live = sessions.open(live.clone(), &owner(&office, &assistant), brief());
+        assert_eq!(
+            sessions.ready(&live, &owner(&office, &assistant), None),
+            Err(ReportError::NoSuchSession),
+            "a session already serving a conversation is not one being prepared"
+        );
+        assert_eq!(
+            sessions.ready(&token, &owner(&office, &assistant), None),
+            Ok(Readied::First)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_preparing_session_takes_no_report_until_it_goes_live_with_the_same_token() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let who = owner(&office, &assistant);
+        let token = SessionToken::new("abc123");
+        let mut reports = preparing(&sessions, &token);
+        assert_eq!(
+            sessions.report(&token, &who, VoiceReport::Finished),
+            Err(ReportError::NotWaiting)
+        );
+        let filled = SessionBrief {
+            instructions: "Now say hello.".to_owned(),
+            ..brief()
+        };
+        sessions
+            .go_live(&token, &who, filled.clone())
+            .expect("live");
+        assert!(!sessions.is_preparing(&token));
+        assert_eq!(sessions.brief(&token, &who).expect("brief"), filled);
+        // The same channel the call's actor was already reading, so nothing has to be re-wired.
+        sessions
+            .report(&token, &who, VoiceReport::Finished)
+            .expect("a live session takes reports");
+        assert_eq!(reports.recv().await, Some(VoiceReport::Finished));
+        // A second go-live is refused: the session is no longer being prepared.
+        assert_eq!(
+            sessions.go_live(&token, &who, filled),
+            Err(ReportError::NotWaiting)
+        );
+    }
+
+    #[test]
+    fn a_closed_preparing_session_is_gone_for_brief_and_ready() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let who = owner(&office, &assistant);
+        let token = SessionToken::new("abc123");
+        let _reports = preparing(&sessions, &token);
+        assert!(sessions.brief(&token, &who).is_ok());
+        sessions.close(&token);
+        assert!(sessions.brief(&token, &who).is_err());
+        assert_eq!(
+            sessions.ready(&token, &who, None),
+            Err(ReportError::NoSuchSession)
+        );
+        assert_eq!(sessions.live(), 0);
     }
 }

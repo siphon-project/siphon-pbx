@@ -2118,6 +2118,100 @@ pub async fn authentication(
     ))))
 }
 
+/// What a bot is told about a call before it is answered, and how: the address that is posted to, the
+/// secret that signs the post, and the name its instance addresses must be under.
+///
+/// Read from the stored row on every use rather than copied into a call, so a secret removed or an address
+/// changed after a flow was published is what the next call sees.
+#[derive(Debug, Clone)]
+pub struct PrepareSettings {
+    /// Whether the bot is the deployment's own runtime, which is told everything when the media connection
+    /// opens and so has no prepare step.
+    pub hosted: bool,
+    /// Where the call's brief is posted, as stored. Not trusted: checked again by [`check_prepare_url`]
+    /// immediately before every send.
+    pub prepare_url: Option<String>,
+    /// How far a `connect` address the bot names is trusted.
+    pub instance_domain: Option<InstanceDomain>,
+    /// The bot's secret, which signs the post and is never sent.
+    pub secret: Option<BotSecret>,
+}
+
+impl PrepareSettings {
+    /// Settings from the stored columns. An instance domain that no longer parses is corrupt, not absent:
+    /// treating it as none would quietly refuse every `connect` the bot names.
+    pub(crate) fn from_stored(
+        hosted: bool,
+        prepare_url: Option<String>,
+        instance_domain: Option<String>,
+        secret: Option<BotSecret>,
+    ) -> Result<Self> {
+        Ok(Self {
+            hosted,
+            prepare_url,
+            instance_domain: instance_domain
+                .map(|domain| InstanceDomain::parse(&domain))
+                .transpose()
+                .map_err(|error| Error::Corrupt {
+                    what: "voice bot",
+                    reason: format!("its instance domain does not read back: {error}"),
+                })?,
+            secret,
+        })
+    }
+}
+
+/// How one bot is told about a call before it is answered, for the bot a session was minted for.
+///
+/// The organisation's own bot, or the deployment's when the organisation has none of that id, found the way
+/// [`authentication`] finds them. `None` where neither exists. The secret is opened here, so the only
+/// callers are the one that signs a post and the route that checks what the bot says back.
+pub async fn prepare_settings(
+    database: &Database,
+    key: Option<&MasterKey>,
+    tenant: &TenantId,
+    id: &VoiceBotId,
+) -> Result<Option<PrepareSettings>> {
+    let connection = database.get().await?;
+    let Some(row) = connection
+        .query_opt(
+            "SELECT kind, secret, prepare_url, instance_domain FROM voice_bots
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+    else {
+        return crate::deployment_voice_bot::prepare_settings(&*connection, key, id).await;
+    };
+    let hosted = BotKind::from_stored(row.get(0))? == BotKind::Hosted;
+    let secret = match row.get::<_, Option<Vec<u8>>>(1) {
+        Some(sealed) => Some(BotSecret::new(
+            String::from_utf8(
+                seal::open(
+                    sealing_key(key)?,
+                    &Context::new(SEALED_TABLE, SEALED_COLUMN, id.as_str()),
+                    &sealed,
+                )
+                .map_err(|error| Error::Corrupt {
+                    what: "bot secret",
+                    reason: format!("it will not open: {error}"),
+                })?,
+            )
+            .map_err(|_| Error::Corrupt {
+                what: "bot secret",
+                reason: "it is not text".to_owned(),
+            })?,
+        )),
+        None => None,
+    };
+    Ok(Some(PrepareSettings::from_stored(
+        hosted,
+        row.get(2),
+        row.get(3),
+        secret,
+    )?))
+}
+
 /// The columns [`runtime_configuration`] reads, in its order. Every provider's sealed key is in here, so
 /// the only caller is the route that serves a brief to the deployment's own runtime.
 const RUNTIME_COLUMNS: &str = "voice_bots.kind,
