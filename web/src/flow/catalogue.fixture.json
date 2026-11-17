@@ -147,6 +147,19 @@
       "type": "announcement"
     },
     {
+      "description": "Play audio fetched from an announcement endpoint, then carry on.",
+      "family": "prompt",
+      "name": "Remote announcement",
+      "ports": {
+        "ports": [
+          "next",
+          "unavailable"
+        ],
+        "rule": "fixed"
+      },
+      "type": "remote_announcement"
+    },
+    {
       "description": "Play a menu and branch on the key pressed.",
       "family": "prompt",
       "name": "IVR menu",

@@ -114,6 +114,8 @@ pub enum IssueCode {
     NoOptions,
     NoVoiceBot,
     UnknownVoiceBot,
+    /// A remote announcement names an announcement endpoint the organisation does not have.
+    UnknownAnnouncementEndpoint,
     AmbiguousVoiceBot,
     /// The block names one of the organisation's bots, and the operator lets organisations use only the bot
     /// it provides, so a call reaching the block goes to the operator's bot instead. A warning, not an error.
@@ -743,6 +745,16 @@ fn check_block(
             }
         }
         Block::Announcement(block) => check_prompt(node, &block.prompt, directory, validation),
+        Block::RemoteAnnouncement(block) => {
+            if !directory.has_announcement_endpoint(&block.endpoint) {
+                validation.error(
+                    IssueCode::UnknownAnnouncementEndpoint,
+                    here,
+                    None,
+                    format!("announcement endpoint {} does not exist", block.endpoint),
+                );
+            }
+        }
         Block::IvrMenu(menu) => check_menu(node, menu, directory, validation),
         Block::VoiceBot(block) => {
             check_voice_bot(node, block.bot.as_ref(), directory, validation);

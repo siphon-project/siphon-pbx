@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
-    TransferDestinationName, TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId,
+    ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::numbers::NumberForm;
 
@@ -116,6 +116,9 @@ pub enum Block {
     Divert(Divert),
     /// Play a prompt, then continue.
     Announcement(Announcement),
+    /// Ask one of the organisation's announcement endpoints for audio, play what it answers, then
+    /// continue; or take `unavailable` when it cannot be had.
+    RemoteAnnouncement(RemoteAnnouncement),
     /// Play a menu and branch on the key the caller presses.
     IvrMenu(IvrMenu),
     /// Hand the caller's audio to a voice bot and let them talk to it.
@@ -160,6 +163,7 @@ pub enum BlockKind {
     ExtensionStatus,
     Divert,
     Announcement,
+    RemoteAnnouncement,
     IvrMenu,
     VoiceBot,
     VoiceMenu,
@@ -177,7 +181,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 24] = [
+    pub const ALL: [BlockKind; 25] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -189,6 +193,7 @@ impl BlockKind {
         Self::ExtensionStatus,
         Self::Divert,
         Self::Announcement,
+        Self::RemoteAnnouncement,
         Self::IvrMenu,
         Self::PickUp,
         Self::RingExtension,
@@ -218,6 +223,7 @@ impl BlockKind {
             Self::ExtensionStatus => "extension_status",
             Self::Divert => "divert",
             Self::Announcement => "announcement",
+            Self::RemoteAnnouncement => "remote_announcement",
             Self::IvrMenu => "ivr_menu",
             Self::VoiceBot => "voice_bot",
             Self::VoiceMenu => "voice_menu",
@@ -279,6 +285,7 @@ impl BlockKind {
     pub fn needs_the_engines_audio(self) -> bool {
         match self {
             Self::Announcement
+            | Self::RemoteAnnouncement
             | Self::IvrMenu
             | Self::Voicemail
             // Taking over a ringing call answers and anchors this caller and then joins the two
@@ -328,6 +335,7 @@ impl Block {
             Self::ExtensionStatus(_) => BlockKind::ExtensionStatus,
             Self::Divert(_) => BlockKind::Divert,
             Self::Announcement(_) => BlockKind::Announcement,
+            Self::RemoteAnnouncement(_) => BlockKind::RemoteAnnouncement,
             Self::IvrMenu(_) => BlockKind::IvrMenu,
             Self::VoiceBot(_) => BlockKind::VoiceBot,
             Self::VoiceMenu(_) => BlockKind::VoiceMenu,
@@ -399,6 +407,10 @@ impl Block {
                 .map(|option| option.port.clone())
                 .chain([PortId::from(port::NO_INPUT), PortId::from(port::INVALID)])
                 .collect(),
+            // `unavailable` is required rather than optional, as a transcribe step's `failed` is: audio that
+            // cannot be had is a decision the author makes (carry on without it, or say something else), and an
+            // unwired port would leave that decision to the block.
+            Self::RemoteAnnouncement(_) => fixed(&[port::NEXT, port::UNAVAILABLE]),
             Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED]),
             // The declared options and nothing else. What makes this a menu rather than a bot is
             // that a call can only leave it by a port drawn here: the executor matches what the bot
@@ -782,6 +794,17 @@ pub struct ExtensionStatus {
 #[serde(deny_unknown_fields)]
 pub struct Announcement {
     pub prompt: PromptId,
+}
+
+/// Play whatever one of the organisation's announcement endpoints answers for this call.
+///
+/// The endpoint is asked once, when the call reaches the block, and told as much of the call as the
+/// endpoint's own `context` setting allows. What it answers is played as an uploaded prompt is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAnnouncement {
+    /// Which of the organisation's announcement endpoints is asked.
+    pub endpoint: AnnouncementEndpointId,
 }
 
 /// One key (or short key sequence) in a menu, with its own output port.
@@ -1334,6 +1357,8 @@ pub enum Reference<'a> {
     Queue(&'a QueueId),
     Trunk(&'a TrunkId),
     VoiceBot(&'a VoiceBotId),
+    /// One of the organisation's announcement endpoints, which a remote announcement asks for audio.
+    AnnouncementEndpoint(&'a AnnouncementEndpointId),
     /// One of the organisation's transfer destinations, which a voice block narrows its bot to.
     TransferDestination(&'a TransferDestinationName),
 }
@@ -1396,6 +1421,9 @@ impl Block {
                 block.extensions.iter().map(Reference::Extension).collect()
             }
             Self::Announcement(block) => vec![Reference::Prompt(&block.prompt)],
+            Self::RemoteAnnouncement(block) => {
+                vec![Reference::AnnouncementEndpoint(&block.endpoint)]
+            }
             // Only the announcement, and only when one is chosen. A Record step names nothing else:
             // where a recording is kept and for how long are the deployment's settings rather than the
             // flow's, for the same reason a Transcribe step names no recogniser.
@@ -1635,7 +1663,31 @@ mod tests {
         assert!(BlockKind::MatchVariable.is_instant());
         assert!(!BlockKind::IvrMenu.is_instant());
         assert!(!BlockKind::Announcement.is_instant());
+        assert!(!BlockKind::RemoteAnnouncement.is_instant());
         assert!(!BlockKind::HangUp.is_instant());
+    }
+
+    #[test]
+    fn a_remote_announcement_has_next_and_unavailable_and_names_its_endpoint() {
+        let block: Block = serde_json::from_str(
+            r#"{ "type": "remote_announcement", "endpoint": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b" }"#,
+        )
+        .expect("block");
+        assert_eq!(block.kind().as_str(), "remote_announcement");
+        assert_eq!(
+            block.ports(),
+            vec![PortId::from(port::NEXT), PortId::from(port::UNAVAILABLE)]
+        );
+        assert!(block.optional_ports().is_empty());
+        let endpoint = AnnouncementEndpointId::from("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+        assert_eq!(
+            block.references(),
+            vec![Reference::AnnouncementEndpoint(&endpoint)]
+        );
+        assert!(
+            serde_json::from_str::<Block>(r#"{ "type": "remote_announcement" }"#).is_err(),
+            "the endpoint is required"
+        );
     }
 
     #[test]

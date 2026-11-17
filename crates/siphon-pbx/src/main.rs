@@ -1009,6 +1009,16 @@ async fn serve(
                     DatabaseHistory::new(database.clone(), registration.node.clone())
                         .waking(recording_upload_wake.clone()),
                 ),
+                // The same value the API tests an announcement endpoint under, built once above from the
+                // operator's configuration: a test that passes is a call that is allowed to.
+                announcements: Arc::new(
+                    siphon_pbx_control::announcements::DatabaseAnnouncements::new(
+                        database.clone(),
+                        master_key.clone(),
+                        Arc::clone(&announcement_destinations),
+                        prompt_directory.clone(),
+                    ),
+                ),
                 prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
                 clock: Arc::new(SystemClock),
                 unroutable: Arc::new(siphon_pbx_control::unroutable::UnroutableCalls::default()),

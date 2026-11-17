@@ -56,6 +56,8 @@ export function blockTitle(block: Block, directory: Directory): string {
       return block.extensions.length === 1 ? extensionLabel(directory, block.extensions[0] ?? "") : `${block.extensions.length} extensions`;
     case "announcement":
       return promptName(directory, block.prompt);
+    case "remote_announcement":
+      return block.endpoint || "no endpoint";
     case "ivr_menu":
       return promptName(directory, block.prompt);
     case "pick_up":
@@ -138,6 +140,8 @@ export function blockParams(block: Block, directory: Directory): string[] {
       const prompt = directory.prompts.find((candidate) => candidate.id === block.prompt);
       return prompt ? [duration(prompt.duration_ms)] : [];
     }
+    case "remote_announcement":
+      return [];
     case "ivr_menu":
       return [
         `${block.options.length} options · ×${block.attempts}`,

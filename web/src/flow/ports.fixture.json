@@ -209,6 +209,16 @@
   },
   {
     "block": {
+      "endpoint": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+      "type": "remote_announcement"
+    },
+    "ports": [
+      "next",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
       "attempts": 3,
       "digit_timeout_ms": 3000,
       "invalid_prompt": null,

@@ -959,8 +959,8 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
   transition budget so a flow with no wait between steps cannot spin.
 - **Blocks.** Entry points (inbound number, internal extension, feature code); routing (time
   schedule with holiday calendar and a feature-code override, override toggle, **set override**,
-  variable set and switch, extension status, divert, language); media and people (announcement, IVR
-  menu, ring extension, ring group, **pick up**, queue, voicemail, park, conference, record with
+  variable set and switch, extension status, divert, language); media and people (announcement,
+  **remote announcement**, IVR menu, ring extension, ring group, **pick up**, queue, voicemail, park, conference, record with
   consent, dial external); integration (webhook, sub-flow); AI (agent, intent classification); and hang
   up.
 - **A divert carries its own signalling.** Forwarding a call to an extension or to a number outside
@@ -1294,6 +1294,31 @@ saying what the setting sends).
   id and the organisation as context at the endpoint's level, checks the bytes with the prompt WAV
   normaliser, and answers `200 {ok, status_code?, duration_ms?, sample_rate?, channels?, error?}`. `error`
   names the host at most, never the token or the whole address.
+
+#### The remote announcement block
+
+A `remote_announcement` block (`{ endpoint }`, family prompts, not instant) answers the call as an announcement
+does, asks the named endpoint for audio, and plays it. Ports: `next` when the audio played to the end, and
+`unavailable` for anything else, which a flow must wire. The endpoint is named by id and read for the call's own
+organisation when the call reaches the block, so one deleted since the call began takes `unavailable`.
+
+- **What leaves the machine:** one HTTPS POST per call to the endpoint, with a bearer token if it has one:
+  `{call_id, context?}`. `call_id` is the SIP Call-ID. `context` is built exactly as a voice bot's is, at the
+  endpoint's own level (`none` leaves the key out entirely and reads nothing; `organisation` is the
+  organisation alone; `full` adds the number called, the caller and the direction, and a withheld caller stays
+  withheld), but without the organisation's transfer destinations, since an endpoint transfers nobody. No call
+  audio is sent.
+- **What comes back** is checked and converted by the same normaliser an uploaded prompt goes through, then
+  played from a file of its own under `remote/` in the prompt store. The file belongs to the call: it is
+  removed when the next remote announcement is asked for and when the call ends, and files a crashed controller
+  left are swept at start once they are an hour old.
+- **Every failure takes `unavailable`** and logs an error with the SIP Call-ID, the endpoint id and the error,
+  which names the host at most: the endpoint deleted, its token not opening, an address the operator's policy
+  refuses, TLS, the 5 second deadline, a status other than 200, an empty body, something that is not a WAV, audio
+  over the prompt ceiling, the file not writable, the media engine refusing it. A call is never left waiting.
+- **Deleting an endpoint** is refused while a draft or live flow names it, as for a prompt or a voice bot.
+  The simulator takes a scenario's `remote_announcement` (`{answer: "plays", duration_ms}` or
+  `{answer: "unavailable", reason}`; nothing said is an endpoint that does not answer).
 
 ### A voice bot transfers the caller
 

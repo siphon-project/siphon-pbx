@@ -22,16 +22,16 @@ use siphon_pbx_flow::executor::{
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
-    TransferDestinationName, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId,
+    ToggleId, TransferDestinationName, VoiceBotId,
 };
 use siphon_pbx_flow::model::{
     Announcement, Block, BlockKind, CallerId, DialOut, Divert, DivertReason, DivertTarget,
     DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound,
     IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, PickUp, PickUpFrom,
-    Position, QueueBlock, RecordCall, Reject, RejectCause, RingExtension, RingGroup, RingStrategy,
-    SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting, Transcribe, ValueSource,
-    VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
+    Position, QueueBlock, RecordCall, Reject, RejectCause, RemoteAnnouncement, RingExtension,
+    RingGroup, RingStrategy, SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting,
+    Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -39,7 +39,9 @@ use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
     ScheduleOverride, WeeklyRule, ZoneName,
 };
-use siphon_pbx_flow::sim::{AttachmentAnswer, OverrideAnswer, PickUpAnswer};
+use siphon_pbx_flow::sim::{
+    AttachmentAnswer, OverrideAnswer, PickUpAnswer, RemoteAnnouncementAnswer,
+};
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, ConsultAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer,
     Scenario, Simulation, simulate,
@@ -50,6 +52,8 @@ use siphon_pbx_flow::validate::{
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
 
+const WEATHER_ENDPOINT: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+const WEATHER_MS: u64 = 2_500;
 const MENU_MS: u64 = 6_400;
 const CLOSED_MS: u64 = 3_000;
 const INVALID_MS: u64 = 1_500;
@@ -117,6 +121,7 @@ fn directory_without_bots() -> StaticDirectory {
         .with_extension("202", true)
         .with_extension("203", true)
         .with_extension("204", true)
+        .with_announcement_endpoint(WEATHER_ENDPOINT)
         .with_prompt("menu", MENU_MS)
         .with_prompt("closed", CLOSED_MS)
         .with_prompt("invalid", INVALID_MS)
@@ -333,6 +338,7 @@ fn scenario(start: &str) -> Scenario {
         bot: None,
         refer: None,
         consult: None,
+        remote_announcement: None,
         max_call_ms: 3_600_000,
     }
 }
@@ -871,6 +877,230 @@ fn a_second_prompt_in_the_same_call_does_not_wait_out_the_settling_pause_again()
     assert_eq!(
         elapsed_ms(&simulation, &scenario),
         i128::from(MEDIA_SETTLE_MS + CLOSED_MS + INVALID_MS)
+    );
+}
+
+// ── remote announcement ─────────────────────────────────────────────────────────────────────────────
+
+fn remote_announcement_block(endpoint: &str) -> Block {
+    Block::RemoteAnnouncement(RemoteAnnouncement {
+        endpoint: AnnouncementEndpointId::from(endpoint),
+    })
+}
+
+fn remote_announcement_flow() -> Arc<Flow> {
+    Build::new()
+        .node("weather", remote_announcement_block(WEATHER_ENDPOINT))
+        .wire("in", port::NEXT, "weather")
+        .finish()
+}
+
+fn remote_announcement_scenario(answer: Option<RemoteAnnouncementAnswer>) -> Scenario {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.remote_announcement = answer;
+    scenario
+}
+
+#[test]
+fn a_remote_announcement_answers_asks_the_endpoint_plays_and_takes_next() {
+    let scenario = remote_announcement_scenario(Some(RemoteAnnouncementAnswer::Plays {
+        duration_ms: WEATHER_MS,
+    }));
+    let simulation = run(remote_announcement_flow(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:weather:next");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + WEATHER_MS),
+        "the settling pause stands between the answer and the audio, as it does for a prompt"
+    );
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    assert_eq!(commands[0], &Command::Answer);
+    assert_eq!(
+        commands[2],
+        &Command::PlayRemote {
+            endpoint: AnnouncementEndpointId::from(WEATHER_ENDPOINT)
+        }
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Play { .. })),
+        "the audio is the endpoint's, never a prompt of the library"
+    );
+}
+
+#[test]
+fn a_remote_announcement_that_cannot_be_had_takes_unavailable_and_says_why() {
+    let scenario = remote_announcement_scenario(Some(RemoteAnnouncementAnswer::Unavailable {
+        reason: "the endpoint answered 503".to_owned(),
+    }));
+    let simulation = run(remote_announcement_flow(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:weather:unavailable");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS),
+        "nothing is played, so the call leaves as soon as the endpoint has said so"
+    );
+    assert!(
+        simulation.trace.iter().any(|entry| matches!(
+            &entry.step,
+            Step::Note { text } if text.contains("the endpoint answered 503")
+        )),
+        "{:#?}",
+        simulation.trace
+    );
+}
+
+#[test]
+fn an_endpoint_nobody_scripted_does_not_answer_and_the_block_takes_unavailable() {
+    let scenario = remote_announcement_scenario(None);
+    let simulation = run(remote_announcement_flow(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:weather:unavailable");
+}
+
+#[test]
+fn a_remote_announcement_can_lead_into_the_rest_of_the_flow_by_either_port() {
+    let flow = Build::new()
+        .node("weather", remote_announcement_block(WEATHER_ENDPOINT))
+        .node("fallback", announcement_block("closed"))
+        .wire("in", port::NEXT, "weather")
+        .wire("weather", port::UNAVAILABLE, "fallback")
+        .finish();
+    let scenario = remote_announcement_scenario(Some(RemoteAnnouncementAnswer::Unavailable {
+        reason: "timed out".to_owned(),
+    }));
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:fallback:next");
+    assert_eq!(
+        simulation.path(),
+        vec!["in", "weather", "fallback", "end:fallback:next"]
+    );
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS),
+        "the fallback prompt follows at once: the call was answered and settled before the ask"
+    );
+}
+
+#[test]
+fn a_caller_who_hangs_up_while_the_remote_audio_plays_ends_the_call_there() {
+    let mut scenario = remote_announcement_scenario(Some(RemoteAnnouncementAnswer::Plays {
+        duration_ms: 20_000,
+    }));
+    scenario.caller_hangs_up_at_ms = Some(MEDIA_SETTLE_MS + 1_000);
+    let simulation = run(remote_announcement_flow(), &scenario);
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::CallerHungUp { node: Some(node) } if node.as_str() == "weather"
+        ),
+        "{:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_caller_who_hangs_up_before_the_remote_audio_is_asked_for_ends_the_call_in_the_pause() {
+    let mut scenario = remote_announcement_scenario(Some(RemoteAnnouncementAnswer::Plays {
+        duration_ms: WEATHER_MS,
+    }));
+    scenario.caller_hangs_up_at_ms = Some(MEDIA_SETTLE_MS - 500);
+    let simulation = run(remote_announcement_flow(), &scenario);
+    assert!(matches!(
+        &simulation.outcome,
+        Outcome::CallerHungUp { node: Some(node) } if node.as_str() == "weather"
+    ));
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::PlayRemote { .. })),
+        "an endpoint is never asked about a call that has gone"
+    );
+}
+
+#[test]
+fn the_scenario_json_scripts_the_endpoint_either_way() {
+    let plays: Scenario = serde_json::from_value(serde_json::json!({
+        "start": WEDNESDAY_1805, "caller_number": "+15550142", "dialled_number": "+15550100",
+        "remote_announcement": { "answer": "plays", "duration_ms": 1500 }
+    }))
+    .expect("plays");
+    assert_eq!(
+        plays.remote_announcement,
+        Some(RemoteAnnouncementAnswer::Plays { duration_ms: 1500 })
+    );
+    let unavailable: Scenario = serde_json::from_value(serde_json::json!({
+        "start": WEDNESDAY_1805, "caller_number": "+15550142", "dialled_number": "+15550100",
+        "remote_announcement": { "answer": "unavailable", "reason": "refused" }
+    }))
+    .expect("unavailable");
+    assert_eq!(
+        unavailable.remote_announcement,
+        Some(RemoteAnnouncementAnswer::Unavailable {
+            reason: "refused".to_owned()
+        })
+    );
+}
+
+#[test]
+fn a_remote_announcement_naming_an_unknown_endpoint_is_refused_beside_a_known_one_accepted() {
+    let known = remote_announcement_flow();
+    let known_validation = validate(&known, &directory());
+    assert!(
+        known_validation.is_publishable(),
+        "{:#?}",
+        known_validation.issues
+    );
+    let unknown = Build::new()
+        .node(
+            "weather",
+            remote_announcement_block("00000000-0000-4000-8000-000000000000"),
+        )
+        .wire("in", port::NEXT, "weather")
+        .finish_without_validating();
+    let validation = validate(&unknown, &directory());
+    assert!(!validation.is_publishable());
+    assert!(
+        validation
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::UnknownAnnouncementEndpoint
+                && issue.severity == Severity::Error
+                && issue
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.as_str() == "weather")),
+        "{:#?}",
+        validation.issues
+    );
+}
+
+#[test]
+fn a_remote_announcement_must_wire_unavailable() {
+    let mut build = Build::new();
+    build
+        .node("weather", remote_announcement_block(WEATHER_ENDPOINT))
+        .node("done", Block::HangUp)
+        .wire("in", port::NEXT, "weather")
+        .wire("weather", port::NEXT, "done");
+    let flow = Flow {
+        name: "Remote announcement".to_owned(),
+        nodes: build.nodes.clone(),
+        edges: build.edges.clone(),
+    };
+    let validation = validate(&flow, &directory());
+    assert!(
+        validation
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::UnconnectedPort),
+        "{:#?}",
+        validation.issues
     );
 }
 
@@ -3343,6 +3573,54 @@ fn a_failed_answer_before_an_announcement_ends_as_a_flow_error_at_that_block() {
     );
     assert!(executor.is_finished());
     assert!(failed_at(&executor, "welcome"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn a_remote_announcement_the_backend_cannot_play_takes_unavailable_and_not_a_flow_error() {
+    let (mut executor, commands) = start_call(remote_announcement_flow());
+    let timer = settling_timer(&commands);
+    assert_eq!(
+        feed(&mut executor, Event::TimerFired { timer }),
+        vec![Command::PlayRemote {
+            endpoint: AnnouncementEndpointId::from(WEATHER_ENDPOINT)
+        }]
+    );
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![Command::Hangup {
+            cause: HangupCause::Normal
+        }]
+    );
+    assert!(
+        matches!(
+            executor.outcome(),
+            Some(Outcome::HungUp { node }) if node.as_str() == "end:weather:unavailable"
+        ),
+        "{:?}",
+        executor.outcome()
+    );
+}
+
+#[test]
+fn the_endpoint_saying_it_is_unavailable_takes_the_port_once_and_a_late_playback_end_is_ignored() {
+    let (mut executor, commands) = start_call(remote_announcement_flow());
+    let timer = settling_timer(&commands);
+    feed(&mut executor, Event::TimerFired { timer });
+    let commands = feed(
+        &mut executor,
+        Event::RemoteAnnouncementUnavailable {
+            reason: "the endpoint answered 500".to_owned(),
+        },
+    );
+    assert_eq!(
+        commands,
+        vec![Command::Hangup {
+            cause: HangupCause::Normal
+        }]
+    );
+    assert!(feed(&mut executor, Event::PlaybackFinished).is_empty());
+    assert!(executor.is_finished());
 }
 
 #[test]

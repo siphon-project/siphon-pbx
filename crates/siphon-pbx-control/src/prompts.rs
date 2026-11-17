@@ -47,6 +47,17 @@ pub trait PromptSource: Send + Sync + 'static {
 /// whatever the database says. A digest name is 64 hex characters, so the two cannot be confused.
 const BEEP_FILE: &str = "beep.wav";
 
+/// The directory under the prompt store that holds a remote announcement's audio while its call is using
+/// it. Not a prompt: nothing in `prompts` refers to it, so the sweep treats it on its own terms
+/// ([`sweep`]).
+pub const REMOTE_DIRECTORY: &str = "remote";
+
+/// How old a remote announcement's file must be before the sweep takes it. A call that is playing one is
+/// minutes old at most, and a controller starting beside one still serving calls (a rolling upgrade) must
+/// not take a file out from under it; an hour is far past any call's use of it and still bounds the litter
+/// a crash leaves.
+const REMOTE_FILE_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Writes prompt audio from the database onto the volume the media engine reads.
 #[derive(Clone)]
 pub struct DatabasePrompts {
@@ -182,6 +193,9 @@ pub async fn sweep(database: &Database, directory: &Path) -> Result<usize, sipho
         .map_err(|error| io_error("prompt directory", error))?
     {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name == REMOTE_DIRECTORY {
+            continue;
+        }
         if wanted.remove(&name) {
             continue;
         }
@@ -196,7 +210,50 @@ pub async fn sweep(database: &Database, directory: &Path) -> Result<usize, sipho
             ),
         }
     }
-    Ok(removed)
+    Ok(removed + sweep_remote(&directory.join(REMOTE_DIRECTORY), REMOTE_FILE_GRACE).await)
+}
+
+/// Remove the files in `directory` that are older than `grace`: remote audio a crashed controller never got
+/// to remove. Returns how many went. Failures are logged and never stop the start.
+async fn sweep_remote(directory: &Path, grace: std::time::Duration) -> usize {
+    let mut entries = match tokio::fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(error) => {
+            tracing::warn!(%error, "the remote announcement directory could not be read");
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return removed,
+            Err(error) => {
+                tracing::warn!(%error, "the remote announcement directory could not be read");
+                return removed;
+            }
+        };
+        let old = entry
+            .metadata()
+            .await
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= grace);
+        if !old {
+            continue;
+        }
+        match tokio::fs::remove_file(entry.path()).await {
+            Ok(()) => removed += 1,
+            Err(error) => tracing::warn!(
+                file = %entry.file_name().to_string_lossy(),
+                %error,
+                "a remote announcement's audio file could not be removed"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +277,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn the_remote_directory_sweeps_only_files_past_the_grace_and_keeps_the_rest() {
+        let directory = TemporaryDirectory::new("remote-sweep");
+        std::fs::write(directory.0.join("old.wav"), b"audio").expect("write");
+        std::fs::write(directory.0.join("fresh.wav"), b"audio").expect("write");
+        std::fs::create_dir(directory.0.join("nested")).expect("mkdir");
+        // Nothing is old enough with an hour's grace: a call may be playing any of it.
+        assert_eq!(sweep_remote(&directory.0, REMOTE_FILE_GRACE).await, 0);
+        assert!(directory.0.join("old.wav").is_file());
+        // With no grace everything that is a file is old enough, and a directory is not ours to remove.
+        assert_eq!(
+            sweep_remote(&directory.0, std::time::Duration::ZERO).await,
+            2
+        );
+        assert!(!directory.0.join("old.wav").exists());
+        assert!(!directory.0.join("fresh.wav").exists());
+        assert!(directory.0.join("nested").is_dir());
+        // A store that has never held one has nothing to sweep.
+        assert_eq!(
+            sweep_remote(&directory.0.join("absent"), std::time::Duration::ZERO).await,
+            0
+        );
     }
 
     const DIGEST: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

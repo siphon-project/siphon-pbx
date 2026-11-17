@@ -37,6 +37,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "extension_status", name: "Extension status", family: "route", icon: "pulse", description: "Branch on how many people are free." },
   { type: "divert", name: "Divert", family: "route", icon: "divert", description: "Forward the call to an extension or a number outside." },
   { type: "announcement", name: "Announcement", family: "prompt", icon: "speaker", description: "Play a prompt, then carry on." },
+  { type: "remote_announcement", name: "Remote announcement", family: "prompt", icon: "speaker", description: "Play audio fetched from an announcement endpoint, then carry on." },
   { type: "ivr_menu", name: "IVR menu", family: "prompt", icon: "keypad", description: "Play a menu and branch on the key pressed." },
   { type: "pick_up", name: "Pick up", family: "people", icon: "phone", description: "Take over a call ringing somewhere else." },
   { type: "ring_extension", name: "Ring extension", family: "people", icon: "phone", description: "Ring one person." },
@@ -120,6 +121,8 @@ export function newBlock(
       };
     case "announcement":
       return { type, prompt: first.prompt ?? "" };
+    case "remote_announcement":
+      return { type, endpoint: "" };
     case "ivr_menu":
       return {
         type,

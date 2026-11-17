@@ -31496,6 +31496,163 @@ async fn an_announcement_endpoint_is_created_listed_read_changed_and_deleted_wit
     test.finish().await.expect("cleanup");
 }
 
+/// A flow that answers `number` with the audio `endpoint` gives, and hangs up by either port.
+fn remote_announcement_flow(name: &str, number: &str, endpoint: &str) -> Flow {
+    let node = |id: &str, block: Block| Node {
+        id: NodeId::from(id),
+        position: Position::default(),
+        label: None,
+        block,
+    };
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            node(
+                "inbound",
+                Block::Inbound(Inbound {
+                    numbers: vec![number.to_owned()],
+                    ..Inbound::default()
+                }),
+            ),
+            node(
+                "weather",
+                Block::RemoteAnnouncement(siphon_pbx_flow::model::RemoteAnnouncement {
+                    endpoint: siphon_pbx_flow::ids::AnnouncementEndpointId::from(endpoint),
+                }),
+            ),
+            node("played", Block::HangUp),
+            node("sorry", Block::HangUp),
+        ],
+        edges: [
+            ("inbound", port::NEXT, "weather"),
+            ("weather", port::NEXT, "played"),
+            ("weather", port::UNAVAILABLE, "sorry"),
+        ]
+        .into_iter()
+        .map(|(from, port, to)| Edge {
+            from: NodeId::from(from),
+            port: port.into(),
+            to: NodeId::from(to),
+        })
+        .collect(),
+    }
+}
+
+#[tokio::test]
+async fn an_announcement_endpoint_a_flow_names_is_known_to_the_validator_and_cannot_be_deleted_until_none_does()
+ {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let endpoint = endpoints::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &announcement_endpoint("Weather", "https://audio.example.com/announce", None),
+    )
+    .await
+    .expect("created");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
+
+    // The directory carries the organisation's endpoints, so a flow naming one is publishable, and one naming
+    // an endpoint the organisation does not have is refused beside it.
+    let unknown = flows::create(database, by, &tenant, "Broken line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &unknown,
+        1,
+        &remote_announcement_flow(
+            "Broken line",
+            "+15550101",
+            "00000000-0000-4000-8000-000000000000",
+        ),
+    )
+    .await
+    .expect("save");
+    match flows::publish(database, by, &tenant, &unknown, 2, &seen)
+        .await
+        .expect("publish")
+    {
+        PublishOutcome::Refused { validation } => assert!(
+            validation.issues.iter().any(|issue| issue.code
+                == siphon_pbx_flow::validate::IssueCode::UnknownAnnouncementEndpoint),
+            "{validation:?}"
+        ),
+        other => panic!("an unknown endpoint was published: {other:?}"),
+    }
+    let weather = flows::create(
+        database,
+        by,
+        &tenant,
+        "Weather line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &weather,
+        1,
+        &remote_announcement_flow("Weather line", "+15550100", endpoint.id.as_str()),
+    )
+    .await
+    .expect("save");
+
+    // Named by the draft alone, it stays.
+    match endpoints::delete(database, by, &tenant, &endpoint.id).await {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            "the announcement endpoint is still used by the draft of flow \u{201c}Weather line\u{201d}"
+        ),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert!(published(
+        flows::publish(database, by, &tenant, &weather, 2, &seen)
+            .await
+            .expect("publish")
+    ));
+    // Named by the live version as well.
+    match endpoints::delete(database, by, &tenant, &endpoint.id).await {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            "the announcement endpoint is still used by flow \u{201c}Weather line\u{201d}"
+        ),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert_eq!(
+        endpoints::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        1,
+        "a refused delete leaves the endpoint where it was"
+    );
+
+    // Once no flow names it, it goes.
+    flows::delete(database, by, &tenant, &weather)
+        .await
+        .expect("delete");
+    endpoints::delete(database, by, &tenant, &endpoint.id)
+        .await
+        .expect("an unused endpoint goes");
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_announcement_endpoints_token_is_sealed_never_shown_and_opens_only_for_a_call() {
     use siphon_pbx_core::announcement_endpoints as endpoints;

@@ -744,6 +744,13 @@ function Settings({
         />
       );
 
+    case "remote_announcement":
+      return (
+        <Field label="Endpoint" hint="The id of an announcement endpoint. Played once, then the call carries on; unavailable if it cannot be had.">
+          <input className="input mono" value={block.endpoint} onChange={(event) => onChange({ ...block, endpoint: event.target.value })} />
+        </Field>
+      );
+
     case "ivr_menu": {
       const setOption = (index: number, option: IvrOption) =>
         onChange({ ...block, options: block.options.map((candidate, other) => (other === index ? option : candidate)) });

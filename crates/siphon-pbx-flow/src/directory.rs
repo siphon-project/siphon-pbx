@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TransferDestinationName,
-    TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId,
+    TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::numbers::NumberPlan;
 use crate::queue::QueueSettings;
@@ -132,6 +132,13 @@ pub trait Directory {
     /// the rest and forgot this would answer "no such destination" for every name, and every flow narrowing a
     /// bot would be refused although the organisation lists what it names.
     fn has_transfer_destination(&self, name: &TransferDestinationName) -> bool;
+    /// Whether the organisation has this announcement endpoint. A remote announcement naming one it does
+    /// not have is refused at publish.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "no such endpoint" for every id, and every remote announcement
+    /// would be refused although the organisation has what it names.
+    fn has_announcement_endpoint(&self, endpoint: &AnnouncementEndpointId) -> bool;
 }
 
 /// Which bot a voice block hands the caller to, or why it hands them to none.
@@ -241,6 +248,7 @@ pub struct StaticDirectory {
     operator_bot_only: bool,
     teams_lines: BTreeSet<ExtensionId>,
     transfer_destinations: BTreeSet<TransferDestinationName>,
+    announcement_endpoints: BTreeSet<AnnouncementEndpointId>,
 }
 
 impl StaticDirectory {
@@ -371,6 +379,15 @@ impl StaticDirectory {
         self
     }
 
+    /// Add an announcement endpoint the organisation has.
+    pub fn with_announcement_endpoint(
+        mut self,
+        endpoint: impl Into<AnnouncementEndpointId>,
+    ) -> Self {
+        self.announcement_endpoints.insert(endpoint.into());
+        self
+    }
+
     /// List one of the organisation's transfer destinations, by name.
     pub fn with_transfer_destination(mut self, name: impl Into<TransferDestinationName>) -> Self {
         self.transfer_destinations.insert(name.into());
@@ -466,6 +483,10 @@ impl Directory for StaticDirectory {
 
     fn has_transfer_destination(&self, name: &TransferDestinationName) -> bool {
         self.transfer_destinations.contains(name)
+    }
+
+    fn has_announcement_endpoint(&self, endpoint: &AnnouncementEndpointId) -> bool {
+        self.announcement_endpoints.contains(endpoint)
     }
 }
 

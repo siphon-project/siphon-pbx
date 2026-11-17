@@ -164,6 +164,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::NEXT],
             },
         ),
+        BlockKind::RemoteAnnouncement => (
+            "Remote announcement",
+            Family::Prompt,
+            "Play audio fetched from an announcement endpoint, then carry on.",
+            PortRule::Fixed {
+                ports: &[port::NEXT, port::UNAVAILABLE],
+            },
+        ),
         BlockKind::IvrMenu => (
             "IVR menu",
             Family::Prompt,

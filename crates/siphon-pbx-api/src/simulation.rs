@@ -25,8 +25,8 @@ use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
     AttachmentAnswer, BotAnswer, ConsultAnswer, DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer,
-    OverrideAnswer, Phone, PickUpAnswer, ReferAnswer, Scenario, SimulationError,
-    simulate as simulate_call,
+    OverrideAnswer, Phone, PickUpAnswer, ReferAnswer, RemoteAnnouncementAnswer, Scenario,
+    SimulationError, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -103,6 +103,10 @@ pub struct SimulateRequest {
     /// decides, so the consult's deadline does.
     #[serde(default)]
     consult: Option<ConsultAnswer>,
+    /// What an announcement endpoint does when a remote announcement block asks it for audio. Nothing said
+    /// is an endpoint that does not answer, so the block takes its `unavailable` port.
+    #[serde(default)]
+    remote_announcement: Option<RemoteAnnouncementAnswer>,
 }
 
 /// Something that happened, and how long after the call arrived.
@@ -220,6 +224,7 @@ pub(crate) async fn run(
         bot: request.bot,
         refer: request.refer,
         consult: request.consult,
+        remote_announcement: request.remote_announcement,
         max_call_ms: DEFAULT_MAX_CALL_MS,
     };
     let flow = Arc::new(request.flow);

@@ -7,6 +7,7 @@
 //! error rather than leaving it with nothing driving it.
 
 pub mod actor;
+pub mod announcements;
 pub mod bot_transfer;
 pub mod clock;
 pub mod cluster;

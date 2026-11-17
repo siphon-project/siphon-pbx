@@ -10,7 +10,8 @@
 
 use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId, VoiceOption};
 use siphon_pbx_flow::ids::{
-    ExtensionId, MailboxId, PromptId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, MailboxId, PromptId, ToggleId, TransferDestinationName,
+    TrunkId, VoiceBotId,
 };
 use siphon_pbx_flow::model::{CallerId, DivertReason, ToggleSetting};
 
@@ -39,6 +40,12 @@ pub enum Action {
     /// Play a prompt to the answered caller.
     Play {
         prompt: PromptId,
+    },
+    /// Ask one of the organisation's announcement endpoints for audio for this call, and play what it
+    /// answers. The actor reads the endpoint for the call's own organisation, so the endpoint is named
+    /// and never an address.
+    PlayRemote {
+        endpoint: AnnouncementEndpointId,
     },
     /// Stop whatever is playing.
     Stop,
@@ -224,6 +231,9 @@ pub fn translate(command: &Command) -> Action {
         Command::Answer => Action::Answer,
         Command::Play { prompt } => Action::Play {
             prompt: prompt.clone(),
+        },
+        Command::PlayRemote { endpoint } => Action::PlayRemote {
+            endpoint: endpoint.clone(),
         },
         Command::StopPlayback => Action::Stop,
         Command::SetOverride { toggle, state } => Action::SetOverride {
@@ -415,6 +425,18 @@ mod tests {
             }
         );
         assert_eq!(translate(&Command::StopPlayback), Action::Stop);
+    }
+
+    #[test]
+    fn a_remote_announcement_names_its_endpoint_and_never_an_address() {
+        assert_eq!(
+            translate(&Command::PlayRemote {
+                endpoint: AnnouncementEndpointId::from("weather")
+            }),
+            Action::PlayRemote {
+                endpoint: AnnouncementEndpointId::from("weather")
+            }
+        );
     }
 
     #[test]

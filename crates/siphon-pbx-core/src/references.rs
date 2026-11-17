@@ -1,4 +1,5 @@
-//! Who uses what: deleting an extension, prompt, mailbox, schedule, toggle or queue is refused while
+//! Who uses what: deleting an extension, prompt, mailbox, schedule, toggle, queue, voice bot or announcement
+//! endpoint is refused while
 //! a flow (its draft or its live version), a queue, a mailbox, a transfer destination or the transfer
 //! settings' hold prompt still names it, and the refusal says which ones.
 

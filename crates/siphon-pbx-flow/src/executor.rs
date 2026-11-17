@@ -18,8 +18,8 @@ use serde::Serialize;
 
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ToggleId, TransferDestinationName,
-    TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ToggleId,
+    TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::model::{
     Block, BlockKind, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner,
@@ -341,6 +341,14 @@ pub enum Command {
     Answer,
     /// Play a prompt to the caller; [`Event::PlaybackFinished`] follows unless it is stopped.
     Play { prompt: PromptId },
+    /// Ask one of the organisation's announcement endpoints for audio for this call and play what it
+    /// answers. [`Event::PlaybackFinished`] follows when it played to the end, and
+    /// [`Event::RemoteAnnouncementUnavailable`] when it could not be had or could not be played.
+    ///
+    /// **Always answered, one way or the other.** The adapter reads the endpoint for the call's own
+    /// organisation, builds the context the endpoint's setting allows, and makes the request; whatever
+    /// goes wrong on the way is the unavailable event, never silence.
+    PlayRemote { endpoint: AnnouncementEndpointId },
     /// Play a tone to the caller; [`Event::PlaybackFinished`] follows.
     PlayTone { tone: Tone },
     /// Stop whatever is playing. No [`Event::PlaybackFinished`] follows for it.
@@ -584,6 +592,13 @@ impl DivertedTo {
 pub enum Event {
     /// The current prompt or tone finished playing.
     PlaybackFinished,
+    /// The audio a [`Command::PlayRemote`] asked for could not be had or could not be played, and this
+    /// is why: the endpoint is gone, its token will not open, the address is refused, the endpoint did
+    /// not answer in time or answered with something other than playable audio. Nothing was played, or
+    /// not to the end; the call takes the block's `unavailable` port.
+    RemoteAnnouncementUnavailable {
+        reason: String,
+    },
     /// The caller pressed a key (`0`-`9`, `*`, `#`).
     Digit {
         key: char,
@@ -879,6 +894,10 @@ enum Phase {
     /// Answered, holding the first audio back while the media path comes up. See [`MEDIA_SETTLE_MS`].
     Settling(SettlingState),
     Announcement {
+        node: NodeId,
+    },
+    /// Waiting for a remote announcement's audio to be fetched and played to the end.
+    RemoteAnnouncement {
         node: NodeId,
     },
     Menu(MenuState),
@@ -1274,6 +1293,9 @@ impl CallExecutor {
                     Phase::Announcement { node } => {
                         self.announcement_event(node, event, now, directory, out);
                     }
+                    Phase::RemoteAnnouncement { node } => {
+                        self.remote_announcement_event(node, event, now, directory, out);
+                    }
                     Phase::Menu(state) => self.menu_event(state, event, now, directory, out),
                     Phase::Ringing(state) => {
                         self.ring_event(state, event, now, directory, out);
@@ -1610,6 +1632,21 @@ impl CallExecutor {
                             prompt: block.prompt.clone(),
                         },
                         Phase::Announcement {
+                            node: node.id.clone(),
+                        },
+                        now,
+                        out,
+                    );
+                    return;
+                }
+                Block::RemoteAnnouncement(block) => {
+                    self.ensure_answered(out);
+                    self.settle_then(
+                        &node.id,
+                        Command::PlayRemote {
+                            endpoint: block.endpoint.clone(),
+                        },
+                        Phase::RemoteAnnouncement {
                             node: node.id.clone(),
                         },
                         now,
@@ -2064,6 +2101,35 @@ impl CallExecutor {
                 self.exit(&node, port::NEXT, "played".to_owned(), now, directory, out);
             }
             _ => self.phase = Phase::Announcement { node },
+        }
+    }
+
+    /// Waiting for a remote announcement to play. `next` when it played to the end, `unavailable` when
+    /// it could not be had. The reason goes into the trace as a note as well as the port, because the
+    /// port only says that it failed and an operator reading the call afterwards needs to know why.
+    fn remote_announcement_event(
+        &mut self,
+        node: NodeId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::PlaybackFinished => {
+                self.exit(&node, port::NEXT, "played".to_owned(), now, directory, out);
+            }
+            Event::RemoteAnnouncementUnavailable { reason } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the announcement could not be had: {reason}"),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::RemoteAnnouncement { node },
         }
     }
 
@@ -3691,6 +3757,10 @@ impl CallExecutor {
             | Phase::AnnouncingTheRecording { node }
             | Phase::StartingTheRecording { node, .. }
             | Phase::Announcement { node }
+            // The adapter's fetch or playback is already under way and ends with the call: a reply that
+            // arrives for a call that has gone is dropped by the actor, and the play is stopped by the
+            // call's teardown, exactly as an announcement's is.
+            | Phase::RemoteAnnouncement { node }
             | Phase::DiallingOut { node, .. }
             | Phase::Diverting { node, .. } => Outcome::CallerHungUp { node: Some(node) },
             Phase::Menu(state) => Outcome::CallerHungUp {
@@ -3806,6 +3876,19 @@ impl CallExecutor {
                     cause: HangupCause::FlowError,
                 });
                 self.close(now);
+                return;
+            }
+            // Audio that could not be played is the same category as audio that could not be had: the block's
+            // own `unavailable` port, so a flow that wires it says what the caller hears instead.
+            Phase::RemoteAnnouncement { node } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the announcement could not be had: {reason}"),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
                 return;
             }
             Phase::Settling(SettlingState { node, .. })
@@ -3936,6 +4019,7 @@ impl CallExecutor {
                 .timer
                 .or_else(|| state.transfer.as_ref().and_then(|transfer| transfer.timer)),
             Phase::Announcement { .. }
+            | Phase::RemoteAnnouncement { .. }
             // The notice is a playback and is ended by its own PlaybackFinished, not by a timer.
             | Phase::AnnouncingTheRecording { .. }
             | Phase::Ringing(_)

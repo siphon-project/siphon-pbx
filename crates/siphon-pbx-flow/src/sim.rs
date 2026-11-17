@@ -163,12 +163,29 @@ pub struct Scenario {
     /// decides, so the consult's own deadline does.
     #[serde(default)]
     pub consult: Option<ConsultAnswer>,
+    /// What the announcement endpoint a remote announcement block asks does. Nothing said means it does
+    /// not answer, so the block takes its `unavailable` port, the way an extension not in `phones` cannot
+    /// be reached. One behaviour for every endpoint, as for the bot: *which* endpoint a block asks is read
+    /// off the command log, where [`crate::executor::Command::PlayRemote`] names it.
+    #[serde(default)]
+    pub remote_announcement: Option<RemoteAnnouncementAnswer>,
     #[serde(default = "default_max_call_ms")]
     pub max_call_ms: u64,
 }
 
 fn default_max_call_ms() -> u64 {
     DEFAULT_MAX_CALL_MS
+}
+
+/// What an announcement endpoint does when a remote announcement block asks it for audio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum RemoteAnnouncementAnswer {
+    /// It answers with audio that plays for `duration_ms`, and the block takes `next` when it has.
+    Plays { duration_ms: u64 },
+    /// The audio cannot be had, for this reason: the endpoint is gone, its token will not open, it was
+    /// refused, timed out, or answered with something that is not playable audio.
+    Unavailable { reason: String },
 }
 
 /// What the backend does when the flow asks for something to be attached to the call's audio.
@@ -267,6 +284,10 @@ enum Pending {
     Key(char),
     PlaybackFinished {
         generation: u64,
+    },
+    RemoteAnnouncementUnavailable {
+        generation: u64,
+        reason: String,
     },
     RingAnswered {
         by: ExtensionId,
@@ -703,6 +724,30 @@ impl<'scenario> World<'scenario> {
                         offset(now, duration)?,
                         Pending::PlaybackFinished { generation },
                     );
+                }
+                Command::PlayRemote { .. } => {
+                    self.playback += 1;
+                    let generation = self.playback;
+                    match &self.scenario.remote_announcement {
+                        Some(RemoteAnnouncementAnswer::Plays { duration_ms }) => self.schedule(
+                            offset(now, *duration_ms)?,
+                            Pending::PlaybackFinished { generation },
+                        ),
+                        Some(RemoteAnnouncementAnswer::Unavailable { reason }) => {
+                            let reason = reason.clone();
+                            self.schedule(
+                                now,
+                                Pending::RemoteAnnouncementUnavailable { generation, reason },
+                            );
+                        }
+                        None => self.schedule(
+                            now,
+                            Pending::RemoteAnnouncementUnavailable {
+                                generation,
+                                reason: "the endpoint did not answer".to_owned(),
+                            },
+                        ),
+                    }
                 }
                 Command::PlayTone { .. } => {
                     self.playback += 1;
@@ -1156,6 +1201,11 @@ impl<'scenario> World<'scenario> {
                     Pending::Key(key) => call(Event::Digit { key }),
                     Pending::PlaybackFinished { generation } => (generation == self.playback)
                         .then_some(Delivery::Call(Event::PlaybackFinished)),
+                    Pending::RemoteAnnouncementUnavailable { generation, reason } => {
+                        (generation == self.playback).then_some(Delivery::Call(
+                            Event::RemoteAnnouncementUnavailable { reason },
+                        ))
+                    }
                     Pending::RingAnswered { by, generation } => (generation == self.ring)
                         .then_some(Delivery::Call(Event::RingAnswered { by })),
                     Pending::RingBusy { generation } => {
@@ -1335,6 +1385,10 @@ impl Directory for ScenarioDirectory<'_> {
 
     fn has_transfer_destination(&self, name: &crate::ids::TransferDestinationName) -> bool {
         self.inner.has_transfer_destination(name)
+    }
+
+    fn has_announcement_endpoint(&self, endpoint: &crate::ids::AnnouncementEndpointId) -> bool {
+        self.inner.has_announcement_endpoint(endpoint)
     }
 
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {

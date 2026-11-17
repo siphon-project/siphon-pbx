@@ -20,6 +20,7 @@ use std::fmt;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use siphon_pbx_flow::model::Reference;
 use tokio_postgres::{GenericClient, Row};
 
 use crate::audit::{self, Actor};
@@ -28,6 +29,7 @@ use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::https::Destinations;
+use crate::references::ensure_unused;
 use crate::remote_audio::{self, AnnouncementRequest, RemoteAudioError};
 use crate::seal::{self, Context, MasterKey, SealError};
 use crate::{AnnouncementEndpointId, TenantId, clean_name, is_uuid};
@@ -389,7 +391,29 @@ pub async fn update(
     Ok(endpoint)
 }
 
+/// The ids of the organisation's endpoints, for the flow directory: which endpoints exist, never where any
+/// of them is.
+pub async fn ids(
+    database: &Database,
+    tenant: &TenantId,
+) -> Result<Vec<siphon_pbx_flow::ids::AnnouncementEndpointId>> {
+    let connection = database.get().await?;
+    Ok(connection
+        .query(
+            "SELECT id::text FROM announcement_endpoints WHERE tenant_id = $1::text::uuid ORDER BY name",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .iter()
+        .map(|row| siphon_pbx_flow::ids::AnnouncementEndpointId::new(row.get::<_, String>(0)))
+        .collect())
+}
+
 /// Remove an endpoint and its token.
+///
+/// **Refused while a published flow, or a draft, names it** ([`Error::Conflict`] naming the flows): a flow that
+/// asked a deleted endpoint for audio would take its `unavailable` port on every call, with nothing having said
+/// so. Detaching it from those flows is the author's to do.
 pub async fn delete(
     database: &Database,
     by: Actor<'_>,
@@ -399,6 +423,15 @@ pub async fn delete(
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    ensure_unused(
+        &transaction,
+        tenant,
+        Reference::AnnouncementEndpoint(&siphon_pbx_flow::ids::AnnouncementEndpointId::from(
+            id.as_str(),
+        )),
+        "announcement endpoint",
+    )
+    .await?;
     let name: String = transaction
         .query_opt(
             "DELETE FROM announcement_endpoints

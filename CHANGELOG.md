@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A flow can play audio fetched per call: the Remote announcement block.** It asks one of the organisation's
+  announcement endpoints for audio when the call reaches it, tells it the call's id and as much of the call as
+  the endpoint is set to be told, and plays what comes back. The audio is converted as an uploaded prompt is.
+  It leaves by `next` when it played to the end, and by `unavailable` for anything else (endpoint deleted,
+  address refused, no answer within 5 seconds, not a playable WAV), which a flow must wire. An endpoint a flow
+  names cannot be deleted. The simulator takes a scripted outcome for it, and `list_directory` lists the
+  organisation's endpoints.
+
 - **An organisation can keep announcement endpoints.** `/api/v1/announcement-endpoints` stores a name, an
   https address and an optional bearer token (sealed, write-only: the API shows only `has_token`), plus how
   much of the call the endpoint is told (`context`, default `full`). `POST .../{id}/test` asks the endpoint

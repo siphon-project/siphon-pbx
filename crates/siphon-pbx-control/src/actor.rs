@@ -29,6 +29,7 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
+use crate::announcements::AnnouncementSource;
 use crate::control::{
     BotLeg, CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RecordingKind, RingTarget,
     TeamsLeg, VerbError, WhenAnswered,
@@ -306,6 +307,9 @@ pub struct Services {
     pub resolver: Arc<dyn FlowResolver>,
     pub history: Arc<dyn CallHistory>,
     pub prompts: Arc<dyn PromptSource>,
+    /// Where a remote announcement block's audio comes from. Built over the operator's one set of rules about
+    /// where an announcement endpoint may be, the same value the API tests an endpoint under.
+    pub announcements: Arc<dyn AnnouncementSource>,
     pub clock: Arc<dyn Clock>,
     /// Shared across every call's actor, because what it limits is a rate across all of them.
     pub unroutable: Arc<UnroutableCalls>,
@@ -795,6 +799,7 @@ pub async fn run(
         unsupported: Vec::new(),
         transfer_permit: None,
         consult: None,
+        remote_audio: None,
     };
     calling
         .carry_out(
@@ -1119,6 +1124,7 @@ pub async fn run(
     // still present, so "every path" is not a thing to take on trust. Idempotent, and the adapter's tests
     // assert the store is empty by the time a call is over.
     calling.release_voice(services);
+    calling.discard_remote_audio(services).await;
     // And the consult of a warm transfer, which the executor hangs up on every ending it sees. Joined to the
     // caller it ends with the caller's call anyway; this is the backstop that leaves no destination on a line
     // to a caller who has gone, and no consult session behind.
@@ -1319,6 +1325,9 @@ struct Calling<'a> {
     ims: Option<ImsSession>,
     /// What the INVITE and the flow say about this call, for a voice bot whose setting asks to be told.
     call_facts: CallFacts,
+    /// The file a remote announcement's audio was written to, until it is replaced by the next one or the call
+    /// is over. Per call and never shared, so removing it cannot take audio from another caller.
+    remote_audio: Option<String>,
     /// Where the INVITE came from, for telling such a bot which of the organisation's trunks delivered it.
     source_address: Option<std::net::IpAddr>,
     final_code: Option<u16>,
@@ -1707,6 +1716,39 @@ impl Calling<'_> {
     /// Where the INVITE came from, when a carrier could have delivered the call: a call from one of the
     /// organisation's own phones, or one an S-CSCF handed over, came over no trunk, and its source is a phone
     /// or the S-CSCF.
+    /// What something set to be told as much of this call as `level` allows is told: nothing at
+    /// [`BotContext::None`], and otherwise [`call_context::build`] over what the call's own organisation says.
+    ///
+    /// **The one place a call's context is built**, for a voice bot, for the consult of a warm transfer and for
+    /// a remote announcement, so what each level carries cannot come to differ between them. `transfer` says
+    /// which of the organisation's transfer destinations go with it: the voice block's own subset, or none for
+    /// something that cannot transfer anybody.
+    async fn call_context_at(
+        &self,
+        level: BotContext,
+        transfer: impl FnOnce(
+            siphon_pbx_core::transfer_destinations::TransferBrief,
+        ) -> siphon_pbx_core::transfer_destinations::TransferBrief,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Result<Option<call_context::CallContext>, siphon_pbx_core::Error> {
+        if level == BotContext::None {
+            return Ok(None);
+        }
+        // The trunk is asked for only where a carrier could have delivered the call: a call from one of the
+        // organisation's own phones, or one an S-CSCF handed over, came over no trunk, and its source is a
+        // phone or the S-CSCF.
+        let trunk_source = (level == BotContext::Full)
+            .then(|| self.trunk_source())
+            .flatten();
+        let mut sources = services
+            .resolver
+            .context_sources(tenant, trunk_source, services.clock.now())
+            .await?;
+        sources.transfer = transfer(sources.transfer);
+        Ok(call_context::build(level, &self.call_facts, sources))
+    }
+
     fn trunk_source(&self) -> Option<std::net::IpAddr> {
         (self.caller_origin == CallerOrigin::Elsewhere && self.ims.is_none())
             .then_some(self.source_address)
@@ -3702,6 +3744,10 @@ impl Calling<'_> {
                     Err(error) => self.verb_failed(command, error, executor, services, directory),
                 }
             }
+            Action::PlayRemote { endpoint } => {
+                self.play_remote(&endpoint, command, executor, services, directory, tenant)
+                    .await
+            }
             Action::Stop => {
                 // Best effort: whether a prompt was still playing does not change the flow's path,
                 // and a caller who has gone ends the call on its own.
@@ -4599,47 +4645,37 @@ impl Calling<'_> {
             }
         };
         let endpoint = reached.endpoint;
-        let context = match reached.context {
-            BotContext::None => None,
-            level => {
-                // The trunk is asked for only where a carrier could have delivered the call: a call from one
-                // of the organisation's own phones, or one an S-CSCF handed over, came over no trunk, and its
-                // source is a phone or the S-CSCF.
-                let trunk_source = (level == BotContext::Full)
-                    .then(|| self.trunk_source())
-                    .flatten();
-                match services
-                    .resolver
-                    .context_sources(tenant, trunk_source, services.clock.now())
-                    .await
-                {
-                    // Narrowed to the block's own subset here, once, so what the bot is told is exactly the
-                    // destinations the flow names of the call's own organisation's list.
-                    Ok(mut sources) => {
-                        sources.transfer = sources.transfer.narrowed(destinations.as_deref());
-                        call_context::build(level, &self.call_facts, sources)
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            sip_call_id = self.sip_call_id,
-                            %bot,
-                            context = level.as_str(),
-                            %error,
-                            "what the voice bot is to be told about the call could not be read"
-                        );
-                        // Not a brief without it: a bot set to be told whose call it is was built to rely
-                        // on that, and handing it a call it cannot place is worse than the unavailable
-                        // port a flow is drawn to cope with.
-                        return self.bot_unavailable(
-                            &format!(
-                                "what the voice bot is to be told about the call could not be read: {error}"
-                            ),
-                            executor,
-                            services,
-                            directory,
-                        );
-                    }
-                }
+        // Narrowed to the block's own subset, once, so what the bot is told is exactly the destinations the
+        // flow names of the call's own organisation's list.
+        let context = match self
+            .call_context_at(
+                reached.context,
+                |transfer| transfer.narrowed(destinations.as_deref()),
+                services,
+                tenant,
+            )
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %bot,
+                    context = reached.context.as_str(),
+                    %error,
+                    "what the voice bot is to be told about the call could not be read"
+                );
+                // Not a brief without it: a bot set to be told whose call it is was built to rely
+                // on that, and handing it a call it cannot place is worse than the unavailable
+                // port a flow is drawn to cope with.
+                return self.bot_unavailable(
+                    &format!(
+                        "what the voice bot is to be told about the call could not be read: {error}"
+                    ),
+                    executor,
+                    services,
+                    directory,
+                );
             }
         };
         // Minted by the registry, which names this node in it when other nodes can reach it, so a bot's
@@ -4968,6 +5004,183 @@ impl Calling<'_> {
     }
 
     /// Take the block's `unavailable` port, with `reason` for the trace and the call log.
+    /// Ask an announcement endpoint for this call's audio and play what it answers.
+    ///
+    /// **Every way this goes wrong takes the block's `unavailable` port** and none of them ends the call: audio
+    /// that cannot be had is a thing a flow is drawn to cope with, and which of the endpoint being deleted, its
+    /// token not opening, its address being refused, a TLS failure, the deadline, a status other than 200, an
+    /// empty body, something that is not a WAV and audio over the ceiling it was, is for the log and the trace
+    /// and not for the port. The reason is each time an error that names the endpoint's host at most, never its
+    /// whole address or its token.
+    ///
+    /// The caller may hang up while the endpoint is being asked, which is up to the endpoint's deadline: the
+    /// play then finds the call gone and ends this call's work, as any verb on a gone call does.
+    async fn play_remote(
+        &mut self,
+        endpoint: &siphon_pbx_flow::ids::AnnouncementEndpointId,
+        command: &Command,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        let reached = match services.announcements.reach(tenant, endpoint).await {
+            Ok(Some(reached)) => reached,
+            Ok(None) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %endpoint,
+                    "the announcement endpoint this block names is gone, so the block takes its unavailable port"
+                );
+                return self.remote_unavailable(
+                    "the announcement endpoint is no longer configured",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %endpoint,
+                    %error,
+                    "the announcement endpoint could not be read"
+                );
+                return self.remote_unavailable(
+                    &format!("the announcement endpoint could not be read: {error}"),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        // An endpoint can place no call anywhere, so none of the organisation's transfer destinations go with it.
+        let context = match self
+            .call_context_at(reached.context, |_| Default::default(), services, tenant)
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %endpoint,
+                    context = reached.context.as_str(),
+                    %error,
+                    "what the announcement endpoint is to be told about the call could not be read"
+                );
+                return self.remote_unavailable(
+                    &format!(
+                        "what the announcement endpoint is to be told about the call could not be read: {error}"
+                    ),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        let request = siphon_pbx_core::remote_audio::AnnouncementRequest {
+            call_id: self.sip_call_id.to_owned(),
+            context,
+        };
+        let received = match services.announcements.audio(&reached, &request).await {
+            Ok(received) => received,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %endpoint,
+                    %error,
+                    "the announcement endpoint gave no audio"
+                );
+                return self.remote_unavailable(
+                    &format!("the announcement endpoint gave no audio: {error}"),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        let wav = match siphon_pbx_core::wav::normalise(&received) {
+            Ok((wav, _)) if wav.len() <= siphon_pbx_core::prompts::MAX_PROMPT_BYTES => wav,
+            Ok(_) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %endpoint,
+                    "the announcement endpoint's audio is over the size a prompt may be"
+                );
+                return self.remote_unavailable(
+                    "the announcement endpoint's audio is too large to play",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %endpoint,
+                    %error,
+                    "the announcement endpoint's audio is not something that can be played"
+                );
+                return self.remote_unavailable(
+                    &format!("the announcement endpoint's audio cannot be played: {error}"),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        // The previous announcement of this call is finished with once the next is asked for.
+        self.discard_remote_audio(services).await;
+        let path = match services.announcements.store(&wav).await {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %endpoint,
+                    %error,
+                    "cannot put the announcement where the media engine reads it"
+                );
+                return self.remote_unavailable(
+                    &format!("the announcement could not be put where it is played from: {error}"),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        self.remote_audio = Some(path.clone());
+        match self.control.play(path).await {
+            Ok(()) => Step::Next,
+            // A verb that failed on a call that is still there ends this block through the executor, which
+            // takes the block's `unavailable` port for audio that could not be played.
+            Err(error) => self.verb_failed(command, error, executor, services, directory),
+        }
+    }
+
+    /// Tell the flow the remote announcement's audio cannot be had.
+    fn remote_unavailable(
+        &self,
+        reason: &str,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Step {
+        Step::Restart(executor.handle(
+            services.clock.now(),
+            Event::RemoteAnnouncementUnavailable {
+                reason: reason.to_owned(),
+            },
+            directory,
+        ))
+    }
+
+    /// Remove the file this call's last remote announcement was played from, if it has one.
+    async fn discard_remote_audio(&mut self, services: &Services) {
+        if let Some(path) = self.remote_audio.take() {
+            services.announcements.discard(&path).await;
+        }
+    }
+
     fn bot_unavailable(
         &self,
         reason: &str,
@@ -5078,27 +5291,15 @@ impl Calling<'_> {
         };
         // The caller's facts, as the bot's own setting allows, with nothing of where else a call may go: a
         // consult is a question, and its bot may not transfer anyone (the session refuses it as well).
-        let context = match reached.context {
-            BotContext::None => None,
-            level => {
-                let trunk_source = (level == BotContext::Full)
-                    .then(|| self.trunk_source())
-                    .flatten();
-                match services
-                    .resolver
-                    .context_sources(tenant, trunk_source, services.clock.now())
-                    .await
-                {
-                    Ok(mut sources) => {
-                        sources.transfer = Default::default();
-                        call_context::build(level, &self.call_facts, sources)
-                    }
-                    Err(error) => {
-                        return Err(failed(format!(
-                            "what the consult's bot is to be told about the call could not be read: {error}"
-                        )));
-                    }
-                }
+        let context = match self
+            .call_context_at(reached.context, |_| Default::default(), services, tenant)
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                return Err(failed(format!(
+                    "what the consult's bot is to be told about the call could not be read: {error}"
+                )));
             }
         };
         let domain = services.resolver.sip_domain(tenant).await.ok().flatten();
@@ -6628,6 +6829,7 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Answer => "answer",
         Command::Play { .. } => "play",
+        Command::PlayRemote { .. } => "play_remote",
         Command::PlayTone { .. } => "play_tone",
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
@@ -6668,6 +6870,7 @@ fn command_name(command: &Command) -> &'static str {
 fn command_arguments(command: &Command) -> String {
     match command {
         Command::Play { prompt } => format!("prompt={prompt}"),
+        Command::PlayRemote { endpoint } => format!("endpoint={endpoint}"),
         Command::PlayTone { tone } => format!("tone={tone:?}"),
         Command::StartTranscription { summarise } => format!("summarise={summarise}"),
         Command::SetOverride { toggle, state } => format!("toggle={toggle} state={state:?}"),
@@ -7012,6 +7215,7 @@ mod tests {
     use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
     use siphon_pbx_flow::queue::{QueueSettings, QueueStrategy};
 
+    use crate::announcements::AnnouncementSource;
     use crate::control::VerbFuture;
     use crate::history::RecordFuture;
     use crate::prompts::PromptSource;
@@ -7151,6 +7355,15 @@ mod tests {
     /// special": all verbs succeed and each play simply finishes.
     #[derive(Default)]
     struct Plan {
+        /// What the announcement endpoint a remote announcement block asks does. An endpoint nobody scripted
+        /// is one the organisation does not have.
+        remote: RemoteOutcome,
+        /// What that endpoint is set to be told about a call.
+        remote_context: BotContext,
+        /// Writing the audio where the media engine reads it fails.
+        remote_store_fails: bool,
+        /// The caller hangs up while the endpoint is being asked.
+        remote_caller_hangs_up: bool,
         record_start: Option<VerbError>,
         /// What the SECOND and later `record_start` on one call answers.
         ///
@@ -8173,6 +8386,154 @@ mod tests {
 
         fn beep(&self) -> crate::prompts::PromptFileFuture<'_> {
             Box::pin(async { Ok(prompt_file("beep")) })
+        }
+    }
+
+    /// What a fake announcement endpoint does when it is asked.
+    #[derive(Clone, Default)]
+    enum RemoteOutcome {
+        /// The organisation has no such endpoint.
+        #[default]
+        Gone,
+        /// Its token will not open.
+        Unreadable,
+        /// It answers with these bytes, which may or may not be audio.
+        Answers(Vec<u8>),
+        /// It answers with this status rather than audio.
+        Status(u16),
+        /// It answers 200 with nothing in it.
+        Empty,
+        /// It could not be reached: the address is refused, the handshake fails or the deadline passes.
+        Unreachable,
+    }
+
+    /// An announcement source that opens no socket and writes no file, and says what it was asked.
+    #[derive(Default)]
+    struct FakeAnnouncements {
+        outcome: RemoteOutcome,
+        context: BotContext,
+        store_fails: bool,
+        /// Sent an `Ended` while the endpoint is being asked, as a caller hanging up would.
+        hang_up: Option<mpsc::Sender<CallInput>>,
+        reached: Mutex<Vec<String>>,
+        requests: Mutex<Vec<serde_json::Value>>,
+        stored: Mutex<Vec<Vec<u8>>>,
+        discarded: Mutex<Vec<String>>,
+    }
+
+    impl FakeAnnouncements {
+        fn reached(&self) -> Vec<String> {
+            self.reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+        fn stored(&self) -> Vec<Vec<u8>> {
+            self.stored
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+        fn discarded(&self) -> Vec<String> {
+            self.discarded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl AnnouncementSource for FakeAnnouncements {
+        fn reach<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            endpoint: &'a siphon_pbx_flow::ids::AnnouncementEndpointId,
+        ) -> crate::announcements::ReachFuture<'a> {
+            self.reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(endpoint.to_string());
+            let result = match self.outcome {
+                RemoteOutcome::Gone => Ok(None),
+                RemoteOutcome::Unreadable => Err(siphon_pbx_core::Error::Corrupt {
+                    what: "announcement endpoint token",
+                    reason: "it will not open".to_owned(),
+                }),
+                _ => Ok(Some(siphon_pbx_core::announcement_endpoints::Reached {
+                    url: "https://audio.example.com/announce".to_owned(),
+                    token: None,
+                    context: self.context,
+                })),
+            };
+            Box::pin(async move { result })
+        }
+
+        fn audio<'a>(
+            &'a self,
+            _reached: &'a siphon_pbx_core::announcement_endpoints::Reached,
+            request: &'a siphon_pbx_core::remote_audio::AnnouncementRequest,
+        ) -> crate::announcements::AudioFuture<'a> {
+            use siphon_pbx_core::remote_audio::RemoteAudioError;
+            // The request as the endpoint would receive it: the body the real client serialises.
+            self.requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(serde_json::to_value(request).expect("the request is JSON"));
+            let hang_up = self.hang_up.clone();
+            let outcome = self.outcome.clone();
+            Box::pin(async move {
+                if let Some(sender) = hang_up {
+                    let _ = sender
+                        .send(CallInput::Ended {
+                            reason: "cancelled".to_owned(),
+                        })
+                        .await;
+                }
+                match outcome {
+                    RemoteOutcome::Answers(bytes) => Ok(bytes),
+                    RemoteOutcome::Status(status) => Err(RemoteAudioError::Status {
+                        host: "audio.example.com".to_owned(),
+                        status,
+                    }),
+                    RemoteOutcome::Empty => Err(RemoteAudioError::Empty {
+                        host: "audio.example.com".to_owned(),
+                    }),
+                    _ => Err(RemoteAudioError::Http(
+                        siphon_pbx_core::https::HttpError::Timeout {
+                            host: "audio.example.com".to_owned(),
+                            deadline: Duration::from_secs(5),
+                        },
+                    )),
+                }
+            })
+        }
+
+        fn store<'a>(&'a self, wav: &'a [u8]) -> crate::prompts::PromptFileFuture<'a> {
+            if self.store_fails {
+                return Box::pin(async {
+                    Err(siphon_pbx_core::Error::Corrupt {
+                        what: "remote announcement audio",
+                        reason: "the volume is full".to_owned(),
+                    })
+                });
+            }
+            let mut stored = self.stored.lock().unwrap_or_else(PoisonError::into_inner);
+            stored.push(wav.to_vec());
+            let path = format!("/prompts/remote/{}.wav", stored.len() - 1);
+            Box::pin(async move { Ok(path) })
+        }
+
+        fn discard<'a>(&'a self, path: &'a str) -> crate::announcements::DiscardFuture<'a> {
+            self.discarded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(path.to_owned());
+            Box::pin(async {})
         }
     }
 
@@ -11404,6 +11765,14 @@ mod tests {
 
     struct Finished {
         summary: CallSummary,
+        /// The endpoints a call looked up, by id.
+        remote_reached: Vec<String>,
+        /// Every request an announcement endpoint was sent, as the JSON body it would receive.
+        remote_requests: Vec<serde_json::Value>,
+        /// The audio each remote announcement was written to disk as, in order.
+        remote_stored: Vec<Vec<u8>>,
+        /// The files a call removed once it was done with them, in order.
+        remote_discarded: Vec<String>,
         /// Every `record_start` the call's control was asked for: the path named and what it was for.
         record_requests: Vec<(String, RecordingKind)>,
         /// Every consult a warm transfer placed, as it was asked for.
@@ -11502,6 +11871,13 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("mailbox closed: {error}"));
         }
+        let announcements = Arc::new(FakeAnnouncements {
+            outcome: plan.remote.clone(),
+            context: plan.remote_context,
+            store_fails: plan.remote_store_fails,
+            hang_up: plan.remote_caller_hangs_up.then(|| sender.clone()),
+            ..FakeAnnouncements::default()
+        });
         let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
         let ringing = Arc::new(crate::ringing::RingingCalls::new());
         let control = FakeControl {
@@ -11601,6 +11977,7 @@ mod tests {
             resolver: Arc::new(resolver),
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
             prompts: Arc::clone(&prompts) as Arc<dyn PromptSource>,
+            announcements: Arc::clone(&announcements) as Arc<dyn AnnouncementSource>,
             clock: Arc::new(SteppingClock::new(plan.clock_step_ms)),
             unroutable: Arc::new(UnroutableCalls::default()),
             voice_sessions: Arc::clone(&voice_sessions),
@@ -11629,6 +12006,10 @@ mod tests {
         let audited_transfers = history.transfers().await;
         Finished {
             summary,
+            remote_reached: announcements.reached(),
+            remote_requests: announcements.requests(),
+            remote_stored: announcements.stored(),
+            remote_discarded: announcements.discarded(),
             consult_placements: placements
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -13619,6 +14000,376 @@ mod tests {
             }
         );
         assert_eq!(visited(record), vec!["inbound", "welcome", "bye"]);
+    }
+
+    // ── a remote announcement ───────────────────────────────────────────────────────────────────
+
+    const WEATHER: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+
+    /// inbound, then the endpoint's audio, then a hang-up reached by `next` and a different one by
+    /// `unavailable`, so which port a call took is told by where it ended and not by the absence of something.
+    fn remote_announcement_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "weather",
+                    Block::RemoteAnnouncement(siphon_pbx_flow::model::RemoteAnnouncement {
+                        endpoint: siphon_pbx_flow::ids::AnnouncementEndpointId::from(WEATHER),
+                    }),
+                ),
+                node("played", Block::HangUp),
+                node("sorry", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "weather"),
+                edge("weather", port::NEXT, "played"),
+                edge("weather", port::UNAVAILABLE, "sorry"),
+            ],
+        )
+    }
+
+    /// A whole WAV file of `samples` 16-bit mono samples at 8 kHz, which is what normalising leaves unchanged.
+    fn a_wav_file(samples: u32) -> Vec<u8> {
+        let data_length = samples * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_length).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8_000u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_length.to_le_bytes());
+        wav.extend((0..samples).flat_map(|sample| ((sample % 100) as i16).to_le_bytes()));
+        wav
+    }
+
+    async fn a_call_to_the_remote_announcement(plan: Plan) -> Finished {
+        run_call(
+            Lookup::Live(remote_announcement_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_announcement_plays_the_audio_the_endpoint_answers_and_takes_next() {
+        let wav = a_wav_file(800);
+        let finished = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Answers(wav.clone()),
+            ..Plan::default()
+        })
+        .await;
+        // Answered, the endpoint's audio played from the file it was written to, then hung up.
+        assert_eq!(
+            finished.verbs,
+            vec![
+                Verb::Answer(CallerOrigin::RegisteredPhone),
+                Verb::Play("/prompts/remote/0.wav".to_owned()),
+                Verb::Hangup
+            ]
+        );
+        assert_eq!(finished.remote_reached, vec![WEATHER.to_owned()]);
+        assert_eq!(
+            finished.remote_stored,
+            vec![wav],
+            "the bytes the endpoint sent"
+        );
+        assert!(
+            finished.prompts_played.is_empty(),
+            "the audio is the endpoint's, not a prompt of the library"
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "weather", "played"]);
+        // The audio belongs to the call and is gone with it: nothing is left to sweep.
+        assert_eq!(
+            finished.remote_discarded,
+            vec!["/prompts/remote/0.wav".to_owned()]
+        );
+    }
+
+    /// The request names the call by its SIP Call-ID and, at `none`, says nothing else: no `context` key at all.
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_set_to_none_is_told_the_call_id_and_nothing_about_the_call() {
+        let finished = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Answers(a_wav_file(80)),
+            remote_context: BotContext::None,
+            ..Plan::default()
+        })
+        .await;
+        assert_eq!(
+            finished.remote_requests,
+            vec![serde_json::json!({ "call_id": "e2e-1@example.invalid" })]
+        );
+        assert!(
+            finished.context_asks.is_empty(),
+            "an endpoint told nothing costs the call nothing: {:?}",
+            finished.context_asks
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_set_to_full_is_told_who_called_and_what_they_dialled() {
+        let finished = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Answers(a_wav_file(80)),
+            remote_context: BotContext::Full,
+            ..Plan::default()
+        })
+        .await;
+        let [request] = finished.remote_requests.as_slice() else {
+            panic!("expected one request, got {:?}", finished.remote_requests);
+        };
+        assert_eq!(request["call_id"], "e2e-1@example.invalid");
+        assert_eq!(request["context"]["organisation"]["id"], TENANT);
+        assert_eq!(request["context"]["called"]["number"], NUMBER);
+        assert_eq!(request["context"]["caller"]["number"], "+15550142");
+        assert_eq!(request["context"]["direction"], "inbound");
+        // An endpoint places no call anywhere, so it is told none of where a call may go.
+        assert_eq!(request["context"]["destinations"], serde_json::json!([]));
+        assert_eq!(request["context"]["any_number"], false);
+        assert!(!request.to_string().contains("support of"), "{request}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_set_to_organisation_is_told_whose_call_it_is_and_nothing_about_the_call() {
+        let finished = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Answers(a_wav_file(80)),
+            remote_context: BotContext::Organisation,
+            ..Plan::default()
+        })
+        .await;
+        let [request] = finished.remote_requests.as_slice() else {
+            panic!("expected one request");
+        };
+        assert_eq!(request["context"]["organisation"]["id"], TENANT);
+        assert!(request["context"].get("called").is_none(), "{request}");
+        assert!(request["context"].get("caller").is_none(), "{request}");
+        assert_eq!(finished.context_asks, vec![None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_withheld_their_identity_stays_withheld_to_an_endpoint_set_to_full() {
+        let mut withheld = handover(Some(NUMBER));
+        withheld.call.caller_withheld = true;
+        let finished = run_call(
+            Lookup::Live(remote_announcement_flow()),
+            withheld,
+            Plan {
+                remote: RemoteOutcome::Answers(a_wav_file(80)),
+                remote_context: BotContext::Full,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [request] = finished.remote_requests.as_slice() else {
+            panic!("expected one request");
+        };
+        assert_eq!(
+            request["context"]["caller"],
+            serde_json::json!({ "privacy": "id" })
+        );
+        let text = request.to_string();
+        assert!(!text.contains("+15550142"), "{text}");
+        assert!(!text.contains("Test Caller"), "{text}");
+        // Everything that is not the caller is still there: withholding hides who, not where.
+        assert_eq!(request["context"]["called"]["number"], NUMBER);
+    }
+
+    /// Every way the audio cannot be had takes `unavailable` and never ends the call as a flow error. The
+    /// control is the success test above: the same flow, the same call, and the other port.
+    #[tokio::test(start_paused = true)]
+    async fn every_way_the_audio_cannot_be_had_takes_unavailable_and_plays_nothing() {
+        let cases: Vec<(&str, Plan)> = vec![
+            (
+                "deleted",
+                Plan {
+                    remote: RemoteOutcome::Gone,
+                    ..Plan::default()
+                },
+            ),
+            (
+                "token will not open",
+                Plan {
+                    remote: RemoteOutcome::Unreadable,
+                    ..Plan::default()
+                },
+            ),
+            (
+                "not 200",
+                Plan {
+                    remote: RemoteOutcome::Status(503),
+                    ..Plan::default()
+                },
+            ),
+            (
+                "empty",
+                Plan {
+                    remote: RemoteOutcome::Empty,
+                    ..Plan::default()
+                },
+            ),
+            (
+                "unreachable",
+                Plan {
+                    remote: RemoteOutcome::Unreachable,
+                    ..Plan::default()
+                },
+            ),
+            (
+                "not a WAV",
+                Plan {
+                    remote: RemoteOutcome::Answers(b"this is not audio".to_vec()),
+                    ..Plan::default()
+                },
+            ),
+            (
+                "a truncated WAV",
+                Plan {
+                    remote: RemoteOutcome::Answers(a_wav_file(0)[..30].to_vec()),
+                    ..Plan::default()
+                },
+            ),
+            (
+                "the file cannot be written",
+                Plan {
+                    remote: RemoteOutcome::Answers(a_wav_file(80)),
+                    remote_store_fails: true,
+                    ..Plan::default()
+                },
+            ),
+            (
+                "the context cannot be read",
+                Plan {
+                    remote: RemoteOutcome::Answers(a_wav_file(80)),
+                    remote_context: BotContext::Full,
+                    context_sources_fail: true,
+                    ..Plan::default()
+                },
+            ),
+        ];
+        for (name, plan) in cases {
+            let finished = a_call_to_the_remote_announcement(plan).await;
+            assert_eq!(
+                finished.verbs,
+                vec![Verb::Answer(CallerOrigin::RegisteredPhone), Verb::Hangup],
+                "{name}: nothing is played and the call is hung up by the flow"
+            );
+            let [record] = finished.records.as_slice() else {
+                panic!("{name}: expected one record, got {:?}", finished.records);
+            };
+            assert_eq!(
+                visited(record),
+                vec!["inbound", "weather", "sorry"],
+                "{name}"
+            );
+            assert_eq!(
+                record.outcome,
+                Outcome::HungUp {
+                    node: NodeId::from("sorry")
+                },
+                "{name}: a flow error would have ended it elsewhere"
+            );
+            assert_eq!(
+                finished.summary.ending,
+                Ending::Flow(FlowEnding::HungUp),
+                "{name}"
+            );
+            assert!(
+                finished.remote_discarded.is_empty(),
+                "{name}: nothing was written"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audio_the_media_engine_cannot_play_takes_unavailable_and_removes_the_file() {
+        let finished = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Answers(a_wav_file(80)),
+            play: Some(VerbError::Refused {
+                code: "invalid_media".to_owned(),
+                message: "no".to_owned(),
+            }),
+            ..Plan::default()
+        })
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "weather", "sorry"]);
+        assert_eq!(
+            finished.remote_discarded,
+            vec!["/prompts/remote/0.wav".to_owned()],
+            "the file written for a play that failed is not left behind"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_while_the_endpoint_is_being_asked_leaves_nothing_behind() {
+        let finished = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Answers(a_wav_file(80)),
+            remote_caller_hangs_up: true,
+            // The play finds nobody there, as it does on a call that is gone.
+            play: Some(VerbError::Gone),
+            ..Plan::default()
+        })
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::CallerHungUp { node: Some(node) } if node.as_str() == "weather"),
+            "{:?}",
+            record.outcome
+        );
+        assert_eq!(
+            finished.remote_discarded,
+            vec!["/prompts/remote/0.wav".to_owned()]
+        );
+    }
+
+    /// Two remote announcements in one call: the first one's file is removed when the second is asked for, so
+    /// a long call does not gather a file for every announcement it ever heard.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_remote_announcement_in_a_call_removes_the_first_ones_file() {
+        let mut flow = remote_announcement_flow();
+        flow.nodes.push(node(
+            "again",
+            Block::RemoteAnnouncement(siphon_pbx_flow::model::RemoteAnnouncement {
+                endpoint: siphon_pbx_flow::ids::AnnouncementEndpointId::from(WEATHER),
+            }),
+        ));
+        flow.edges
+            .retain(|edge| !(edge.from.as_str() == "weather" && edge.port.as_str() == port::NEXT));
+        flow.edges.push(edge("weather", port::NEXT, "again"));
+        flow.edges.push(edge("again", port::NEXT, "played"));
+        flow.edges.push(edge("again", port::UNAVAILABLE, "sorry"));
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                remote: RemoteOutcome::Answers(a_wav_file(80)),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.remote_stored.len(), 2);
+        assert_eq!(
+            finished.remote_discarded,
+            vec![
+                "/prompts/remote/0.wav".to_owned(),
+                "/prompts/remote/1.wav".to_owned()
+            ]
+        );
     }
 
     /// **The side effect really fires.** A Set override block that answered the flow and wrote nothing

@@ -52,6 +52,7 @@ fn samples() -> Vec<Value> {
                 "caller_id": { "from": "caller" } },
                 "reason": "unconditional", "ring_secs": 30 }),
         json!({ "type": "announcement", "prompt": "closed" }),
+        json!({ "type": "remote_announcement", "endpoint": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b" }),
         json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 3, "response_timeout_ms": 5000,
                 "digit_timeout_ms": 3000, "invalid_prompt": "sorry",
                 "options": [ { "port": "sales", "digits": "1" }, { "port": "support", "digits": "*2#" } ] }),

@@ -1358,7 +1358,14 @@ async fn a_token_reads_its_organisations_flows_through_the_mcp_tools() {
         .map(|extension| extension["number"].as_str().expect("number"))
         .collect();
     assert_eq!(numbers, vec!["201", "202", "203"]);
-    for kind in ["prompts", "mailboxes", "schedules", "toggles", "queues"] {
+    for kind in [
+        "prompts",
+        "mailboxes",
+        "schedules",
+        "toggles",
+        "queues",
+        "announcement_endpoints",
+    ] {
         assert!(content[kind].is_array(), "{kind}");
     }
 

@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use siphon_pbx_core::access::Viewer;
+use siphon_pbx_core::announcement_endpoints;
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
 use siphon_pbx_core::extensions::{self, Extension};
 use siphon_pbx_core::flows::{self, FlowSummary};
@@ -18,7 +19,7 @@ use siphon_pbx_core::queues::{self, QueueRecord};
 use siphon_pbx_core::schedules::{self, ScheduleRecord};
 use siphon_pbx_core::toggles::{self, Toggle};
 use siphon_pbx_core::voice_bots;
-use siphon_pbx_core::{Error, FlowId, TenantId, VoiceBotId};
+use siphon_pbx_core::{AnnouncementEndpointId, Error, FlowId, TenantId, VoiceBotId};
 use siphon_pbx_flow::model::Flow;
 use siphon_pbx_flow::schema::FLOW_SCHEMA;
 use siphon_pbx_flow::validate::Validation;
@@ -176,6 +177,7 @@ enum Content {
         toggles: Vec<Toggle>,
         queues: Vec<QueueRecord>,
         voice_bots: Vec<NamedVoiceBot>,
+        announcement_endpoints: Vec<NamedAnnouncementEndpoint>,
     },
     Validation(Validation),
     Simulation(SimulateResponse),
@@ -190,6 +192,17 @@ enum Content {
 #[derive(Serialize)]
 pub struct NamedVoiceBot {
     id: VoiceBotId,
+    name: String,
+}
+
+/// An announcement endpoint as a flow author needs to name one: which endpoint, and what it is called.
+///
+/// **Its address is deliberately not here**, for the reason a voice bot's is not: where audio is asked for is
+/// no part of writing a flow, and a token holding only `flows:read` would be reading an address the
+/// organisation configured for its own services.
+#[derive(Serialize)]
+pub struct NamedAnnouncementEndpoint {
+    id: AnnouncementEndpointId,
     name: String,
 }
 
@@ -497,6 +510,14 @@ async fn run(
                 .map(|bot| NamedVoiceBot {
                     id: bot.id,
                     name: bot.name,
+                })
+                .collect(),
+            announcement_endpoints: announcement_endpoints::list(database, tenant)
+                .await?
+                .into_iter()
+                .map(|endpoint| NamedAnnouncementEndpoint {
+                    id: endpoint.id,
+                    name: endpoint.name,
                 })
                 .collect(),
         }),

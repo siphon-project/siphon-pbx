@@ -638,6 +638,7 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::UnknownQueue
         | IssueCode::UnknownTrunk
         | IssueCode::UnknownVoiceBot
+        | IssueCode::UnknownAnnouncementEndpoint
         // A transfer destination is the organisation's own list.
         | IssueCode::UnknownTransferDestination
         // The block names no bot and the organisation has several. Which one is a fact about the

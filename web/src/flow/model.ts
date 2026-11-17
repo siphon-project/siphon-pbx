@@ -145,6 +145,7 @@ export type Block =
   | { type: "extension_status"; extensions: string[]; threshold_percent: number }
   | { type: "divert"; target: DivertTarget; reason: DivertReason; ring_secs: number }
   | { type: "announcement"; prompt: string }
+  | { type: "remote_announcement"; endpoint: string }
   | {
       type: "ivr_menu";
       prompt: string;
@@ -211,6 +212,8 @@ export function ports(block: Block): string[] {
     case "set_variable":
     case "announcement":
       return ["next"];
+    case "remote_announcement":
+      return ["next", "unavailable"];
     case "destination":
       return ["emergency", "internal", "national", "international", "premium", "other"];
     case "time_schedule":

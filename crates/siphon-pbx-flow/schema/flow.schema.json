@@ -64,6 +64,7 @@
         { "$ref": "#/$defs/ExtensionStatus" },
         { "$ref": "#/$defs/Divert" },
         { "$ref": "#/$defs/Announcement" },
+        { "$ref": "#/$defs/RemoteAnnouncement" },
         { "$ref": "#/$defs/IvrMenu" },
         { "$ref": "#/$defs/VoiceBot" },
         { "$ref": "#/$defs/VoiceMenu" },
@@ -253,6 +254,16 @@
       "properties": {
         "type": { "const": "announcement" },
         "prompt": { "$ref": "#/$defs/Id", "description": "The id of a prompt." }
+      }
+    },
+    "RemoteAnnouncement": {
+      "type": "object",
+      "description": "Ask one of the organisation's announcement endpoints for audio for this call, play it, then carry on. Output ports: next, unavailable.",
+      "required": ["type", "endpoint"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "remote_announcement" },
+        "endpoint": { "$ref": "#/$defs/Id", "description": "The id of an announcement endpoint." }
       }
     },
     "IvrMenu": {
