@@ -188,7 +188,7 @@ impl Refused {
                 "recorded audio, transcripts and summaries cannot be opened while acting as the organisation from the operator console. Which messages and calls there are is here; what was said in them is not."
             }
             Self::Disclosure => {
-                "what a voice bot is told about the organisation's calls cannot be changed while acting as the organisation from the operator console: who called and on which number is the organisation's to disclose. Ask the organisation to change it."
+                "what a voice bot or an announcement endpoint is told about the organisation's calls cannot be changed while acting as the organisation from the operator console: who called and on which number is the organisation's to disclose. Ask the organisation to change it."
             }
             Self::OwnAccount => {
                 "this changes the signed-in account's own way in, and an operator acting as the organisation has no account in it."

@@ -158,6 +158,18 @@ digits and `/._-` only, or siphon-pbx stops at start. init-proxy, which renders 
 Caddy starts, takes the directory as its argument and reads the stored rules from the database itself.
 - Default: unset; `/proxy` in `tls`. Layers: tls. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
+### Remote announcements (YAML only)
+Where an announcement endpoint's HTTPS address may point. These two keys have no environment variable: set
+them in the YAML file named by `SIPHON_PBX_CONFIG`.
+- `remote_announcements.allow_private_networks`: whether an endpoint may be on a private, loopback or
+  link-local address. Default `false`, so only public addresses are reached and an address an organisation
+  typed cannot reach a service inside your network. Every request is screened against it, including the test
+  of an endpoint in the console.
+- `remote_announcements.trust_anchors_file`: a PEM file of certificate authorities trusted beside the bundled
+  public ones, for an internal endpoint whose certificate a private authority signed. Default unset. An
+  unreadable file stops siphon-pbx at start.
+- On change: siphon-pbx restarts.
+
 ## Capture
 
 ### `SIPHON_PBX_HEP_LISTEN`

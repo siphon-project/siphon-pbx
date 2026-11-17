@@ -94,6 +94,13 @@ string_id!(
     VoiceBotId
 );
 
+string_id!(
+    /// An announcement endpoint of the organisation: the HTTPS address a remote announcement asks for
+    /// its audio. The flow names which endpoint it wants; where it is, and the token it is asked with,
+    /// is the adapter's business.
+    AnnouncementEndpointId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

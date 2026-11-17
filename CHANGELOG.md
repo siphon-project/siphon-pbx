@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An organisation can keep announcement endpoints.** `/api/v1/announcement-endpoints` stores a name, an
+  https address and an optional bearer token (sealed, write-only: the API shows only `has_token`), plus how
+  much of the call the endpoint is told (`context`, default `full`). `POST .../{id}/test` asks the endpoint
+  once and says whether it answered a WAV that plays. An endpoint on a private network needs the operator to
+  set `remote_announcements.allow_private_networks` (and `trust_anchors_file` for a private authority) in the
+  YAML configuration.
+
 - **Each recorded call is sent to the organisation's receiver.** After a call that recorded something ends and
   its audio is imported, one signed `multipart/form-data` POST carries the call's facts (JSON) and every audio
   part to the receiver the organisation names, or the operator's for every organisation. It has a Bearer token

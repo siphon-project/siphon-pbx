@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::hostnames::PublicAddress;
+use crate::https::Destinations;
 use crate::seal::MasterKey;
 use crate::voice_bots::{PrivateNetworks, VoiceRuntime};
 
@@ -285,6 +286,11 @@ pub struct Config {
     /// is named; nothing about a deployment without one changes.
     #[serde(default)]
     pub teams: TeamsConfig,
+    /// Where a remote announcement's endpoint may be, beyond the public internet. Both settings are the
+    /// operator's alone: an organisation types the endpoint's address, so it cannot be the one to say
+    /// which networks that address may reach.
+    #[serde(default)]
+    pub remote_announcements: RemoteAnnouncementsConfig,
     /// The networks of the proxies in front of the HTTP server, whose `X-Forwarded-For` is believed.
     ///
     /// A request is from the address that connected unless that address is in one of these networks;
@@ -601,6 +607,45 @@ pub struct IscConfig {
     pub sip_address: Option<String>,
 }
 
+/// Which destinations a remote announcement's endpoint may be at. See
+/// [`crate::remote_audio`]: every request to one is screened by the [`Destinations`] this builds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteAnnouncementsConfig {
+    /// Whether an endpoint may be on a private network, a loopback or a link-local address. Off, as it is
+    /// by default, only public addresses are reached, which keeps an address an organisation typed from
+    /// reaching a service inside the operator's network. Turn it on for an endpoint that is internal to
+    /// the deployment.
+    #[serde(default)]
+    pub allow_private_networks: bool,
+    /// A PEM file of certificate authorities trusted beside the bundled public ones, for an internal
+    /// endpoint whose certificate a private authority signed. Unset, as it is by default, only the
+    /// bundled roots are trusted.
+    #[serde(default)]
+    pub trust_anchors_file: Option<PathBuf>,
+}
+
+impl RemoteAnnouncementsConfig {
+    /// The policy every request to a remote announcement's endpoint is screened by. An unreadable or
+    /// unparseable trust anchors file is an error naming the file, so the process stops at start rather
+    /// than at the first call that needed it.
+    pub fn destinations(&self) -> Result<Destinations, ConfigError> {
+        Destinations::configured(
+            self.allow_private_networks,
+            self.trust_anchors_file.as_deref(),
+        )
+        .map_err(|error| {
+            ConfigError::Invalid(match &self.trust_anchors_file {
+                Some(path) => format!(
+                    "remote_announcements.trust_anchors_file {}: {error}",
+                    path.display()
+                ),
+                None => format!("remote_announcements: {error}"),
+            })
+        })
+    }
+}
+
 /// What a call for a served user no organisation has an IMS line for becomes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -763,6 +808,7 @@ impl Default for Config {
             cluster_address: None,
             cluster_network: Vec::new(),
             teams: TeamsConfig::default(),
+            remote_announcements: RemoteAnnouncementsConfig::default(),
             trusted_proxies: default_trusted_proxies(),
         }
     }
@@ -2236,6 +2282,75 @@ mod tests {
                 "{value}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn remote_announcements_reach_only_public_addresses_until_the_operator_says_otherwise() {
+        let default = Config::load(None, environment(&[])).expect("config");
+        assert!(!default.remote_announcements.allow_private_networks);
+        assert_eq!(default.remote_announcements.trust_anchors_file, None);
+        let policy = default.remote_announcements.destinations().expect("policy");
+        assert!(!policy.admits("127.0.0.1".parse().expect("address")));
+        assert!(policy.admits("203.0.113.9".parse().expect("address")));
+
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-config-remote-announcements-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        let anchors =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/database-tls/ca-rsa.crt");
+        std::fs::write(
+            &path,
+            format!(
+                "remote_announcements:\n  allow_private_networks: true\n  trust_anchors_file: {}\n",
+                anchors.display()
+            ),
+        )
+        .expect("write");
+        let configured = Config::load(Some(&path), environment(&[])).expect("load");
+        assert!(configured.remote_announcements.allow_private_networks);
+        assert_eq!(
+            configured
+                .remote_announcements
+                .trust_anchors_file
+                .as_deref(),
+            Some(anchors.as_path())
+        );
+        let policy = configured
+            .remote_announcements
+            .destinations()
+            .expect("policy");
+        assert!(policy.admits("127.0.0.1".parse().expect("address")));
+
+        // A key that is not one of the two is refused, as everywhere else in the file.
+        std::fs::write(
+            &path,
+            "remote_announcements:\n  allow_private_network: true\n",
+        )
+        .expect("write");
+        assert!(matches!(
+            Config::load(Some(&path), environment(&[])),
+            Err(ConfigError::Parse { .. })
+        ));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn an_unreadable_trust_anchors_file_stops_the_policy_and_names_the_file() {
+        let missing = RemoteAnnouncementsConfig {
+            allow_private_networks: false,
+            trust_anchors_file: Some(PathBuf::from("/nonexistent/announcement-ca.pem")),
+        };
+        let error = missing.destinations().expect_err("a missing file");
+        assert!(
+            error
+                .to_string()
+                .contains("/nonexistent/announcement-ca.pem"),
+            "{error}"
+        );
+        assert!(matches!(error, ConfigError::Invalid(_)));
     }
 
     #[test]

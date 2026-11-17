@@ -10,6 +10,7 @@ pub mod access;
 pub mod access_rules;
 pub mod accounts;
 pub mod ai;
+pub mod announcement_endpoints;
 pub mod api_tokens;
 pub mod apply_directory;
 pub mod audit;
@@ -185,6 +186,11 @@ uuid_id!(
     /// the one it wants by this rather than by name, so renaming a bot leaves every published flow
     /// pointing at the same bot.
     VoiceBotId
+);
+uuid_id!(
+    /// An announcement endpoint of an organisation: an HTTPS address a remote announcement asks for the
+    /// audio to play, named in a flow by this rather than by name.
+    AnnouncementEndpointId
 );
 uuid_id!(
     /// A voice an organisation has set up on one of its AI providers.

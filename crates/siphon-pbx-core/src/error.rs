@@ -42,7 +42,7 @@ pub enum Error {
     /// organisation's callers. Who called and on which number is the organisation's to disclose, so only its
     /// own administrator may widen or narrow it.
     #[error(
-        "what a voice bot is told about the organisation's calls is the organisation's to decide, so only its own administrator can change it"
+        "what a voice bot or an announcement endpoint is told about the organisation's calls is the organisation's to decide, so only its own administrator can change it"
     )]
     DisclosureInAView,
     /// An organisation tried to add a voice bot of its own while the deployment's operator lets

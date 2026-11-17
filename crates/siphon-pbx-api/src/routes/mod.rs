@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod ai;
+pub mod announcement_endpoints;
 pub mod audit;
 pub mod branding;
 pub mod calls;

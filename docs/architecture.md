@@ -1276,6 +1276,25 @@ caller" below).
   mailbox greeting is) is one of the organisation's own prompts, played to the caller while its bot consults.
   Unset is silence. A prompt it names cannot be deleted under it.
 
+### Announcement endpoints
+
+An organisation's announcement endpoint (`/api/v1/announcement-endpoints`) is an https address a remote
+announcement asks, per call, for the audio to play. It is modelled on a voice bot: a name, the address, an
+optional bearer token and a `context` (`none`, `organisation` or `full`, default `full`, with `context_sends`
+saying what the setting sends).
+
+- **The token is write-only.** It is sealed under the master key to its own row and column, a deployment with
+  no master key refuses to store one, and the API shows only `has_token`. On a change a token left out is kept,
+  `null` removes it and a string replaces it. An operator acting as the organisation can neither set it nor
+  move an endpoint that holds one.
+- **The address is https with no user name or password**, checked on save and again on every request. Where it
+  may point is the operator's: every request is screened against `remote_announcements` in the YAML
+  configuration (`allow_private_networks`, default false, and `trust_anchors_file`), built once at start.
+- **`POST /announcement-endpoints/{id}/test`** sends one real request under that policy, with a `test-` call
+  id and the organisation as context at the endpoint's level, checks the bytes with the prompt WAV
+  normaliser, and answers `200 {ok, status_code?, duration_ms?, sample_rate?, channels?, error?}`. `error`
+  names the host at most, never the token or the whole address.
+
 ### A voice bot transfers the caller
 
 `POST /voice/sessions/{token}/transfer {destination | number, mode, summary}`, authenticated exactly as a

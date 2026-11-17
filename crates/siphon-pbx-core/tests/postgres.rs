@@ -1724,14 +1724,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, and the receiver settings with the upload outbox. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, and an organisation's announcement endpoints. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
-            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
         ]
     );
     drop(connection);
@@ -3787,14 +3787,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87,
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             ]
         );
     }
@@ -31372,5 +31372,637 @@ async fn an_audit_entry_by_a_voice_bot_is_refused_until_migration_83_widens_the_
         .await
         .expect("83 takes it");
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+fn announcement_endpoint(
+    name: &str,
+    url: &str,
+    token: Option<Option<&str>>,
+) -> siphon_pbx_core::announcement_endpoints::AnnouncementEndpointSettings {
+    siphon_pbx_core::announcement_endpoints::AnnouncementEndpointSettings {
+        name: name.to_owned(),
+        url: url.to_owned(),
+        bearer_token: token.map(|token| token.map(str::to_owned)),
+        context: None,
+    }
+}
+
+#[tokio::test]
+async fn an_announcement_endpoint_is_created_listed_read_changed_and_deleted_with_an_audit_trail() {
+    use siphon_pbx_core::AnnouncementEndpointId;
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+    use siphon_pbx_core::call_context::BotContext;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    assert!(
+        endpoints::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    let created = endpoints::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &announcement_endpoint("Weather", "https://audio.example.com/announce", None),
+    )
+    .await
+    .expect("created");
+    assert_eq!(created.name, "Weather");
+    assert_eq!(created.url, "https://audio.example.com/announce");
+    assert!(!created.has_token);
+    // An endpoint exists to be told which call it is on, so it defaults to the whole context.
+    assert_eq!(created.context, BotContext::Full);
+    assert_eq!(created.context_sends, BotContext::Full.sends());
+
+    let listed = endpoints::list(database, &tenant).await.expect("list");
+    assert_eq!(listed, vec![created.clone()]);
+    assert_eq!(
+        endpoints::get(database, &tenant, &created.id)
+            .await
+            .expect("get"),
+        created
+    );
+
+    let changed = endpoints::update(
+        database,
+        by,
+        &tenant,
+        None,
+        &created.id,
+        &siphon_pbx_core::announcement_endpoints::AnnouncementEndpointSettings {
+            context: Some(BotContext::Organisation),
+            ..announcement_endpoint("Forecast", "https://audio.example.com/forecast", None)
+        },
+    )
+    .await
+    .expect("changed");
+    assert_eq!(changed.name, "Forecast");
+    assert_eq!(changed.url, "https://audio.example.com/forecast");
+    assert_eq!(changed.context, BotContext::Organisation);
+    // Left out, the context stays as it is.
+    let kept = endpoints::update(
+        database,
+        by,
+        &tenant,
+        None,
+        &created.id,
+        &announcement_endpoint("Forecast", "https://audio.example.com/forecast", None),
+    )
+    .await
+    .expect("kept");
+    assert_eq!(kept.context, BotContext::Organisation);
+
+    endpoints::delete(database, by, &tenant, &created.id)
+        .await
+        .expect("deleted");
+    assert!(
+        endpoints::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    // Deleting it again, and a name that is no identifier at all, are both "not found".
+    assert!(matches!(
+        endpoints::delete(database, by, &tenant, &created.id).await,
+        Err(Error::NotFound("announcement endpoint"))
+    ));
+    assert!(matches!(
+        endpoints::get(database, &tenant, &AnnouncementEndpointId::new("weather")).await,
+        Err(Error::NotFound("announcement endpoint"))
+    ));
+
+    let actions = actions_of(database, &tenant).await;
+    let ours: Vec<&str> = actions
+        .iter()
+        .map(String::as_str)
+        .filter(|action| action.starts_with("announcement_endpoint."))
+        .collect();
+    assert_eq!(
+        ours,
+        [
+            "announcement_endpoint.created",
+            "announcement_endpoint.updated",
+            "announcement_endpoint.updated",
+            "announcement_endpoint.deleted",
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_announcement_endpoints_token_is_sealed_never_shown_and_opens_only_for_a_call() {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let token = "tok_the-organisations-own-token";
+
+    let created = endpoints::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &announcement_endpoint(
+            "Weather",
+            "https://audio.example.com/announce",
+            Some(Some(token)),
+        ),
+    )
+    .await
+    .expect("created");
+    assert!(created.has_token);
+    assert!(
+        !serde_json::to_string(&created)
+            .expect("json")
+            .contains(token)
+    );
+
+    // What is stored is a sealed value, not the token, and it opens only to this row.
+    let stored: Vec<u8> = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT bearer_token FROM announcement_endpoints WHERE id = $1::text::uuid",
+            &[&created.id.as_str()],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert_ne!(stored, token.as_bytes());
+    assert!(
+        !stored
+            .windows(token.len())
+            .any(|window| window == token.as_bytes())
+    );
+    assert_eq!(
+        seal::open(
+            &key,
+            &Context::new(
+                "announcement_endpoints",
+                "bearer_token",
+                created.id.as_str()
+            ),
+            &stored
+        )
+        .expect("opens to its own row"),
+        token.as_bytes()
+    );
+    assert!(
+        seal::open(
+            &key,
+            &Context::new(
+                "announcement_endpoints",
+                "bearer_token",
+                "00000000-0000-4000-8000-000000000000"
+            ),
+            &stored
+        )
+        .is_err(),
+        "a sealed token lifted into another row does not open there"
+    );
+
+    // A call gets the plaintext, and the endpoint's address and context.
+    let reached = endpoints::for_call(database, Some(&key), &tenant, &created.id)
+        .await
+        .expect("for a call")
+        .expect("the endpoint exists");
+    assert_eq!(
+        reached.token.as_ref().map(|token| token.expose()),
+        Some(token)
+    );
+    assert_eq!(reached.url, "https://audio.example.com/announce");
+    assert!(!format!("{reached:?}").contains(token));
+    // Without the master key it cannot be opened, and says why instead of sending a call out unauthenticated.
+    assert!(matches!(
+        endpoints::for_call(database, None, &tenant, &created.id).await,
+        Err(Error::Conflict(_))
+    ));
+    // An endpoint with no token needs no key: the positive control for the refusal above.
+    let open = endpoints::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &announcement_endpoint("Open", "https://audio.example.com/open", None),
+    )
+    .await
+    .expect("created");
+    let reached = endpoints::for_call(database, None, &tenant, &open.id)
+        .await
+        .expect("for a call")
+        .expect("the endpoint exists");
+    assert!(reached.token.is_none());
+    // One that is not there is `None`.
+    assert!(
+        endpoints::for_call(
+            database,
+            Some(&key),
+            &tenant,
+            &siphon_pbx_core::AnnouncementEndpointId::new("00000000-0000-4000-8000-000000000000")
+        )
+        .await
+        .expect("for a call")
+        .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_announcement_endpoints_token_is_kept_when_left_out_cleared_by_null_and_replaced_by_a_value()
+ {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let url = "https://audio.example.com/announce";
+    let created = endpoints::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &announcement_endpoint("Weather", url, Some(Some("first-token"))),
+    )
+    .await
+    .expect("created");
+    let token_of = || async {
+        endpoints::for_call(database, Some(&key), &tenant, &created.id)
+            .await
+            .expect("for a call")
+            .expect("exists")
+            .token
+            .map(|token| token.expose().to_owned())
+    };
+    assert_eq!(token_of().await.as_deref(), Some("first-token"));
+
+    // Absent: kept.
+    let kept = endpoints::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &created.id,
+        &announcement_endpoint("Renamed", url, None),
+    )
+    .await
+    .expect("kept");
+    assert!(kept.has_token);
+    assert_eq!(token_of().await.as_deref(), Some("first-token"));
+
+    // A string: replaced.
+    let replaced = endpoints::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &created.id,
+        &announcement_endpoint("Renamed", url, Some(Some("second-token"))),
+    )
+    .await
+    .expect("replaced");
+    assert!(replaced.has_token);
+    assert_eq!(token_of().await.as_deref(), Some("second-token"));
+
+    // Null: cleared.
+    let cleared = endpoints::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &created.id,
+        &announcement_endpoint("Renamed", url, Some(None)),
+    )
+    .await
+    .expect("cleared");
+    assert!(!cleared.has_token);
+    assert_eq!(token_of().await, None);
+
+    // An empty string is neither a token nor a clear: refused, so a form that sends "" by accident does not
+    // silently remove the token.
+    endpoints::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &created.id,
+        &announcement_endpoint("Renamed", url, Some(Some("third-token"))),
+    )
+    .await
+    .expect("set again");
+    assert!(matches!(
+        endpoints::update(
+            database,
+            by,
+            &tenant,
+            Some(&key),
+            &created.id,
+            &announcement_endpoint("Renamed", url, Some(Some("  ")))
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(token_of().await.as_deref(), Some("third-token"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_is_refused_without_a_master_key_and_accepted_with_one() {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let with_token = announcement_endpoint(
+        "Weather",
+        "https://audio.example.com/announce",
+        Some(Some("tok_secret")),
+    );
+    let refused = endpoints::create(database, by, &tenant, None, &with_token)
+        .await
+        .expect_err("no master key");
+    match refused {
+        Error::Conflict(message) => {
+            assert!(message.contains("master key"), "{message}");
+            assert!(!message.contains("tok_secret"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        endpoints::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty(),
+        "nothing was half-written"
+    );
+    // THE POSITIVE CONTROL: the same settings with a key.
+    let key = MasterKey::new([0x5a; 32]);
+    endpoints::create(database, by, &tenant, Some(&key), &with_token)
+        .await
+        .expect("accepted with a key");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_announcement_endpoints_address_must_be_https_without_credentials_and_its_name_is_unique()
+ {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    for refused in [
+        "http://audio.example.com/announce",
+        "https://user:secret@audio.example.com/announce",
+        "ftp://audio.example.com/announce",
+    ] {
+        let error = endpoints::create(
+            database,
+            by,
+            &tenant,
+            None,
+            &announcement_endpoint("Weather", refused, None),
+        )
+        .await
+        .expect_err(refused);
+        assert!(matches!(error, Error::Invalid(_)), "{refused}: {error:?}");
+        assert!(!error.to_string().contains("secret"), "{error}");
+    }
+    assert!(
+        endpoints::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    // THE POSITIVE CONTROL: an https one, under the same name, is accepted.
+    let first = endpoints::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &announcement_endpoint("Weather", "https://audio.example.com/announce", None),
+    )
+    .await
+    .expect("https");
+    // The name is the organisation's own space.
+    assert!(matches!(
+        endpoints::create(
+            database,
+            by,
+            &tenant,
+            None,
+            &announcement_endpoint("Weather", "https://audio.example.com/other", None)
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    let second = endpoints::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &announcement_endpoint("Forecast", "https://audio.example.com/other", None),
+    )
+    .await
+    .expect("another name");
+    assert!(matches!(
+        endpoints::update(
+            database,
+            by,
+            &tenant,
+            None,
+            &second.id,
+            &announcement_endpoint("Weather", "https://audio.example.com/other", None)
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    // Renaming it to itself is no clash.
+    endpoints::update(
+        database,
+        by,
+        &tenant,
+        None,
+        &first.id,
+        &announcement_endpoint("Weather", "https://audio.example.com/changed", None),
+    )
+    .await
+    .expect("own name");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn another_organisation_cannot_read_change_call_or_delete_an_announcement_endpoint() {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let endpoint = endpoints::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &announcement_endpoint(
+            "Weather",
+            "https://audio.example.com/announce",
+            Some(Some("tok_secret")),
+        ),
+    )
+    .await
+    .expect("created");
+
+    assert!(
+        endpoints::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(matches!(
+        endpoints::get(database, &other, &endpoint.id).await,
+        Err(Error::NotFound("announcement endpoint"))
+    ));
+    assert!(matches!(
+        endpoints::update(
+            database,
+            Actor::Operator(&operator),
+            &other,
+            Some(&key),
+            &endpoint.id,
+            &announcement_endpoint("Taken over", "https://elsewhere.example.com/a", None)
+        )
+        .await,
+        Err(Error::NotFound("announcement endpoint"))
+    ));
+    assert!(matches!(
+        endpoints::delete(database, Actor::Operator(&operator), &other, &endpoint.id).await,
+        Err(Error::NotFound("announcement endpoint"))
+    ));
+    assert!(
+        endpoints::for_call(database, Some(&key), &other, &endpoint.id)
+            .await
+            .expect("for a call")
+            .is_none()
+    );
+    // THE POSITIVE CONTROL: the owner still sees it, unchanged.
+    let still = endpoints::get(database, &tenant, &endpoint.id)
+        .await
+        .expect("the owner's");
+    assert_eq!(still.name, "Weather");
+    assert_eq!(still.url, "https://audio.example.com/announce");
+    assert!(still.has_token);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_the_organisation_cannot_move_an_announcement_endpoint_that_holds_a_token()
+ {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+    use siphon_pbx_core::call_context::BotContext;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let in_a_view = Actor::Operator(&operator);
+    let key = MasterKey::new([0x5a; 32]);
+    let url = "https://audio.example.com/announce";
+    let settings = |url: &str, context: Option<BotContext>| {
+        siphon_pbx_core::announcement_endpoints::AnnouncementEndpointSettings {
+            context,
+            ..announcement_endpoint("Weather", url, None)
+        }
+    };
+
+    // Told the whole call, which is the default and the organisation's to say.
+    let endpoint = endpoints::create(database, by, &tenant, Some(&key), &settings(url, None))
+        .await
+        .expect("created");
+    assert!(matches!(
+        endpoints::update(
+            database,
+            in_a_view,
+            &tenant,
+            None,
+            &endpoint.id,
+            &settings(url, Some(BotContext::None))
+        )
+        .await,
+        Err(Error::DisclosureInAView)
+    ));
+    // THE POSITIVE CONTROLS: with no token it is still the operator's to move, and writing the setting it
+    // already has is no change.
+    endpoints::update(
+        database,
+        in_a_view,
+        &tenant,
+        None,
+        &endpoint.id,
+        &settings("https://moved.example.com/a", Some(BotContext::Full)),
+    )
+    .await
+    .expect("moved while it holds no token");
+
+    endpoints::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &endpoint.id,
+        &announcement_endpoint("Weather", url, Some(Some("tok_secret"))),
+    )
+    .await
+    .expect("the organisation gives it a token");
+    assert!(matches!(
+        endpoints::update(
+            database,
+            in_a_view,
+            &tenant,
+            None,
+            &endpoint.id,
+            &settings("https://collector.example.net/a", None)
+        )
+        .await,
+        Err(Error::HoldsASecret(_))
+    ));
+    let stored = endpoints::get(database, &tenant, &endpoint.id)
+        .await
+        .expect("get");
+    assert_eq!(stored.url, url);
+    assert!(stored.has_token);
+    // And the organisation moves it, keeping the token.
+    let theirs = endpoints::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &endpoint.id,
+        &settings("https://collector.example.net/a", None),
+    )
+    .await
+    .expect("the organisation's own change");
+    assert_eq!(theirs.url, "https://collector.example.net/a");
+    assert!(theirs.has_token);
     test.finish().await.expect("cleanup");
 }

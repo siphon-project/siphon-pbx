@@ -679,6 +679,20 @@ async fn serve(
             "a voice bot may be reached over plain ws:// at an address written out in these private networks; every caller's voice and the bot's secret cross them in clear text"
         );
     }
+    // Where a remote announcement's endpoint may be. Built once, here, so an unreadable trust anchors file
+    // stops the process now rather than on the first test of an endpoint; the API's test of an announcement
+    // endpoint sends its request under it.
+    let announcement_destinations = Arc::new(
+        config
+            .remote_announcements
+            .destinations()
+            .map_err(|error| format!("cannot use the remote announcement settings: {error}"))?,
+    );
+    if config.remote_announcements.allow_private_networks {
+        tracing::warn!(
+            "a remote announcement's endpoint may be on a private network (remote_announcements.allow_private_networks)"
+        );
+    }
     // How a mailbox that changed reaches the phones watching it: the route siphon-sip's script serves to
     // send a NOTIFY, presenting the same shared token. Without the token there is no telephony stack and
     // nothing can have subscribed, so there is nothing to push either. A URL that is not an address and
@@ -1185,6 +1199,7 @@ async fn serve(
         dialog_presence,
         voice_runtime,
         voice_bot_private_networks,
+        announcement_destinations,
         recording_upload_wake: recording_upload_wake.clone(),
         sip_admin,
         provisioning_refresh,

@@ -23,6 +23,7 @@ use siphon_pbx_api::{
 };
 use siphon_pbx_core::base64url;
 use siphon_pbx_core::cose::Algorithm;
+use siphon_pbx_core::file_server::{FileServer, Route};
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::smtp_sink::{self, SinkBehaviour, SmtpSink};
@@ -124,6 +125,9 @@ impl App {
             voice_runtime: None,
             // No private networks named: a bot is reached over wss:// or loopback, today's rule.
             voice_bot_private_networks: Arc::default(),
+            // The public policy: an endpoint on loopback is refused, as in a deployment that set nothing.
+            // The tests that reach a stub endpoint build the server with `reaching_announcements`.
+            announcement_destinations: Arc::new(siphon_pbx_core::https::Destinations::public()),
             recording_upload_wake: Default::default(),
             // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
             // server configures none of them: every panel then reports "not configured", which is one of
@@ -203,6 +207,21 @@ impl App {
                 siphon_pbx_core::voice_bots::VoiceRuntime::new(endpoint, token)
                     .expect("a voice runtime"),
             )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server whose operator lets an announcement endpoint be on loopback and trusts
+    /// the stub endpoint's certificate authority.
+    fn reaching_announcements(&self) -> Self {
+        let state = AppState {
+            announcement_destinations: Arc::new(FileServer::destinations()),
             ..self.state.clone()
         };
         Self {
@@ -26282,4 +26301,346 @@ async fn an_organisation_sets_its_own_receiver_lists_its_uploads_and_sends_one_a
         app.delete("/api/v1/recording-delivery").await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_comes_back() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let token = "tok_the-organisations-own-token";
+
+    let empty = office.get("/api/v1/announcement-endpoints").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(empty.body, json!([]));
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/announcement-endpoints",
+            json!({
+                "name": "Weather", "url": "https://audio.example.com/announce",
+                "bearer_token": token,
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created.body["name"], "Weather");
+    assert_eq!(created.body["url"], "https://audio.example.com/announce");
+    assert_eq!(created.body["has_token"], true);
+    assert_eq!(created.body["context"], "full");
+    assert_eq!(
+        created.body["context_sends"],
+        siphon_pbx_core::call_context::BotContext::Full.sends()
+    );
+    assert!(created.body.get("bearer_token").is_none());
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/announcement-endpoints/{id}");
+
+    // Nowhere does the token come back out.
+    let read = office.get(&path).await;
+    let listed = office.get("/api/v1/announcement-endpoints").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(listed.body, json!([read.body.clone()]));
+    for reply in [&created, &read, &listed] {
+        assert!(!reply.body.to_string().contains(token), "{}", reply.body);
+    }
+
+    // A change without a token keeps it; null removes it; a string replaces it.
+    let kept = put_succeeds(
+        &mut office,
+        &path,
+        json!({ "name": "Forecast", "url": "https://audio.example.com/forecast" }),
+    )
+    .await;
+    assert_eq!(kept["name"], "Forecast");
+    assert_eq!(kept["has_token"], true);
+    let cleared = put_succeeds(
+        &mut office,
+        &path,
+        json!({ "name": "Forecast", "url": "https://audio.example.com/forecast", "bearer_token": null }),
+    )
+    .await;
+    assert_eq!(cleared["has_token"], false);
+    let replaced = put_succeeds(
+        &mut office,
+        &path,
+        json!({
+            "name": "Forecast", "url": "https://audio.example.com/forecast",
+            "bearer_token": "tok_a-second-token", "context": "organisation",
+        }),
+    )
+    .await;
+    assert_eq!(replaced["has_token"], true);
+    assert_eq!(replaced["context"], "organisation");
+
+    // Refused: an address that is not https, one with credentials in it, a field that is not one, and a
+    // name taken, each beside the accepted writes above.
+    for (body, why) in [
+        (
+            json!({ "name": "A", "url": "http://audio.example.com/a" }),
+            "http",
+        ),
+        (
+            json!({ "name": "A", "url": "https://user:pw@audio.example.com/a" }),
+            "userinfo",
+        ),
+        (
+            json!({ "name": "A", "url": "https://audio.example.com/a", "token": "x" }),
+            "an unknown field",
+        ),
+    ] {
+        let refused = office
+            .json("POST", "/api/v1/announcement-endpoints", body)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{why}: {}",
+            refused.body
+        );
+        assert!(
+            !refused.body.to_string().contains("pw@"),
+            "{}",
+            refused.body
+        );
+    }
+    let taken = office
+        .json(
+            "POST",
+            "/api/v1/announcement-endpoints",
+            json!({ "name": "Forecast", "url": "https://audio.example.com/other" }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+
+    // Another organisation sees none of it, and cannot touch it.
+    let (mut other, _) =
+        onboard_other(&mut operator, "other.test", "admin@other.example.com").await;
+    assert_eq!(
+        other.get("/api/v1/announcement-endpoints").await.body,
+        json!([])
+    );
+    assert_eq!(other.get(&path).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        other
+            .json(
+                "PUT",
+                &path,
+                json!({ "name": "Mine", "url": "https://audio.example.com/mine" })
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(other.delete(&path).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        other
+            .json("POST", &format!("{path}/test"), json!({}))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A member is not let in, and the same request from the administrator is.
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    for (method, target) in [
+        ("GET", "/api/v1/announcement-endpoints".to_owned()),
+        ("GET", path.clone()),
+        ("POST", format!("{path}/test")),
+    ] {
+        let refused = probe(&mut member, method, &target).await;
+        assert_eq!(
+            (refused.status, error_code(&refused)),
+            (StatusCode::FORBIDDEN, "admin_only"),
+            "a member reaching {method} {target}"
+        );
+    }
+    assert_eq!(office.get(&path).await.status, StatusCode::OK);
+
+    let removed = office.delete(&path).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(office.get(&path).await.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_the_organisation_cannot_set_or_move_an_announcement_endpoints_token()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+
+    // Setting a token is the organisation's alone.
+    let refused = inside
+        .json(
+            "POST",
+            "/api/v1/announcement-endpoints",
+            json!({ "name": "Weather", "url": "https://audio.example.com/a", "bearer_token": "tok_x" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "secret_in_a_view");
+    // THE POSITIVE CONTROL: the organisation does.
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/announcement-endpoints",
+            json!({ "name": "Weather", "url": "https://audio.example.com/a", "bearer_token": "tok_x" }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let path = format!(
+        "/api/v1/announcement-endpoints/{}",
+        created.body["id"].as_str().expect("id")
+    );
+    put_is_refused_as_a_secret(
+        &mut inside,
+        &path,
+        json!({ "name": "Weather", "url": "https://collector.example.net/a" }),
+    )
+    .await;
+    let stored = office.get(&path).await;
+    assert_eq!(stored.body["url"], "https://audio.example.com/a");
+    assert_eq!(stored.body["has_token"], true);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn testing_an_announcement_endpoint_sends_one_real_request_and_says_whether_the_audio_plays()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let mut office = office.reaching_announcements();
+    let organisation = organisation_id(&mut operator, "office.test").await;
+    let server = FileServer::start().await;
+    let wav = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../siphon-pbx-core/tests/fixtures/sine-s16-3ch.wav"),
+    )
+    .expect("a WAV fixture");
+    server.set("/good", Route::Audio(wav));
+    server.set("/broken", Route::Status(500));
+    server.set("/text", Route::Audio(b"this is not a wav file".to_vec()));
+    let token = "tok_the-organisations-own-token";
+    let mut ids = Vec::new();
+    for (name, path) in [
+        ("Good", "/good"),
+        ("Broken", "/broken?sig=urlsecret"),
+        ("Text", "/text"),
+    ] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/announcement-endpoints",
+                json!({ "name": name, "url": server.url(path), "bearer_token": token }),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+        ids.push(created.body["id"].as_str().expect("id").to_owned());
+    }
+    let test_path = |id: &str| format!("/api/v1/announcement-endpoints/{id}/test");
+
+    // A WAV: ok, and what it is.
+    let good = office.json("POST", &test_path(&ids[0]), json!({})).await;
+    assert_eq!(good.status, StatusCode::OK, "{}", good.body);
+    assert_eq!(good.body["ok"], true, "{}", good.body);
+    assert_eq!(good.body["status_code"], 200);
+    assert_eq!(good.body["channels"], 3);
+    assert!(
+        good.body["sample_rate"]
+            .as_u64()
+            .is_some_and(|rate| rate > 0)
+    );
+    assert!(good.body["duration_ms"].as_u64().is_some());
+    assert!(good.body.get("error").is_none());
+
+    // The request the endpoint saw carried the token, a test call id and the organisation.
+    let seen = server.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some(format!("Bearer {token}").as_str())
+    );
+    let body: Value = serde_json::from_slice(&seen[0].body).expect("a JSON body");
+    assert!(
+        body["call_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("test-")),
+        "{body}"
+    );
+    assert!(
+        body["context"]["organisation"]["id"]
+            .as_str()
+            .is_some_and(siphon_pbx_core::is_uuid),
+        "{body}"
+    );
+    assert_eq!(body["context"]["organisation"]["id"], organisation);
+    assert!(body["context"].get("called").is_none() && body["context"].get("caller").is_none());
+
+    // A 500 and bytes that are not a WAV: both answered 200 by this route and both not ok, and neither
+    // says the token or the URL's query.
+    let broken = office.json("POST", &test_path(&ids[1]), json!({})).await;
+    assert_eq!(broken.status, StatusCode::OK, "{}", broken.body);
+    assert_eq!(broken.body["ok"], false);
+    assert_eq!(broken.body["status_code"], 500);
+    let text = office.json("POST", &test_path(&ids[2]), json!({})).await;
+    assert_eq!(text.status, StatusCode::OK, "{}", text.body);
+    assert_eq!(text.body["ok"], false);
+    assert_eq!(text.body["status_code"], 200);
+    for reply in [&broken, &text] {
+        assert!(
+            reply.body["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+        let shown = reply.body.to_string();
+        assert!(
+            !shown.contains(token) && !shown.contains("urlsecret"),
+            "{shown}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn testing_an_announcement_endpoint_uses_the_operators_destination_policy() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let server = FileServer::start().await;
+    let wav = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../siphon-pbx-core/tests/fixtures/sine-s16-3ch.wav"),
+    )
+    .expect("a WAV fixture");
+    server.set("/good", Route::Audio(wav));
+
+    // The default policy is public addresses only: a loopback endpoint is refused, and nothing is sent.
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/announcement-endpoints",
+            json!({ "name": "Internal", "url": server.url("/good") }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let path = format!(
+        "/api/v1/announcement-endpoints/{}/test",
+        created.body["id"].as_str().expect("id")
+    );
+    let refused = office.json("POST", &path, json!({})).await;
+    assert_eq!(refused.status, StatusCode::OK, "{}", refused.body);
+    assert_eq!(refused.body["ok"], false, "{}", refused.body);
+    assert!(server.requests().is_empty());
+
+    // THE POSITIVE CONTROL: the same endpoint under a policy the operator widened.
+    let mut open = office.reaching_announcements();
+    let admitted = open.json("POST", &path, json!({})).await;
+    assert_eq!(admitted.status, StatusCode::OK, "{}", admitted.body);
+    assert_eq!(admitted.body["ok"], true, "{}", admitted.body);
+    assert_eq!(server.requests().len(), 1);
+    test.finish().await.expect("cleanup");
 }

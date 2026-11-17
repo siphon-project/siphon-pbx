@@ -184,6 +184,11 @@ pub struct AppState {
     /// or `ws://` to loopback written out, and nothing else. Read by every route that saves a bot's
     /// address, through `voice_bots::check_bot_endpoint`.
     pub voice_bot_private_networks: Arc<siphon_pbx_core::voice_bots::PrivateNetworks>,
+    /// Where a remote announcement's endpoint may be (`remote_announcements` in the configuration): the
+    /// policy every request to one is screened by, which the test of an announcement endpoint sends its
+    /// request under. The default is public addresses only; the operator may widen it for an internal
+    /// endpoint.
+    pub announcement_destinations: Arc<siphon_pbx_core::https::Destinations>,
     /// Wakes the recording upload worker, so a resend is sent now rather than at its next poll.
     pub recording_upload_wake: siphon_pbx_core::outbox::Wake,
     /// siphon-sip's admin API, when this deployment configured one, which is how the operator console's
@@ -924,6 +929,23 @@ pub fn router(state: AppState) -> Router {
         // each preset runs it at. From the same build-wide catalogue, so a console offers what this server
         // checks.
         .route("/voice-bot-audio", get(routes::voice::audio))
+        // The organisation's announcement endpoints: the HTTPS addresses a remote announcement asks for audio.
+        // The token goes in and never comes back out. The test sends one real request under the operator's
+        // destination policy and says whether what came back is a WAV that plays.
+        .route(
+            "/announcement-endpoints",
+            get(routes::announcement_endpoints::list).post(routes::announcement_endpoints::create),
+        )
+        .route(
+            "/announcement-endpoints/{id}",
+            get(routes::announcement_endpoints::get)
+                .put(routes::announcement_endpoints::update)
+                .delete(routes::announcement_endpoints::delete),
+        )
+        .route(
+            "/announcement-endpoints/{id}/test",
+            post(routes::announcement_endpoints::test),
+        )
         // The organisation's transcriber: one per organisation, because a Transcribe step names none.
         // Its secret goes in and never comes back out, and the answer carries the sentences that say
         // what a transcribed call sends to it — so a console cannot show the address without them.
