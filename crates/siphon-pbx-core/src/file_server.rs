@@ -1,9 +1,10 @@
-//! A stub HTTPS file server on loopback, for tests of what fetches a prompt from a URL.
+//! A stub HTTPS endpoint on loopback, for tests of what asks a remote endpoint for audio.
 //!
 //! It serves the fixture leaf `rsa-sha256` (SAN `127.0.0.1`, signed by `ca-rsa`), so a client trusts it
 //! only through [`FileServer::destinations`], which admits private addresses and that CA. Each path is
-//! answered from a [`Route`] the test sets, and every request is recorded with its headers, so a test can
-//! assert what was sent (a conditional header, a bearer token) as well as what came back.
+//! answered from a [`Route`] the test sets, and every request is recorded with its method, headers and
+//! body, so a test can assert what was sent (the call's context, a bearer token) as well as what came
+//! back.
 //!
 //! Compiled only for tests and the `postgres-tests` feature, like [`crate::smtp_sink`].
 
@@ -26,23 +27,23 @@ use crate::https::Destinations;
 /// How a path is answered.
 #[derive(Debug, Clone)]
 pub enum Route {
-    /// 200 with `body`, and the entity tag when there is one. A request whose `If-None-Match` names the
-    /// tag gets 304.
-    File {
-        body: Vec<u8>,
-        entity_tag: Option<String>,
-    },
-    /// A redirect with this status to `location`, written as given (absolute or relative).
+    /// 200 with `body` as `audio/wav`.
+    Audio(Vec<u8>),
+    /// A redirect with this status to `location`.
     Redirect { status: u16, location: String },
     /// This status and no body.
     Status(u16),
+    /// Read the request and never answer, for a deadline.
+    Silent,
 }
 
-/// One request the server read: its path and its headers, names lowercased.
+/// One request the server read: its method, path, headers (names lowercased) and body.
 #[derive(Debug, Clone)]
 pub struct SeenRequest {
+    pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl SeenRequest {
@@ -139,54 +140,80 @@ impl FileServer {
     }
 }
 
-async fn answer<S>(mut stream: S, state: &Mutex<State>)
+/// Read one request whole: the head, then `Content-Length` bytes of body.
+async fn read_request<S>(stream: &mut S) -> Option<SeenRequest>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + Unpin,
 {
     let mut seen = Vec::new();
-    let mut buffer = [0u8; 4096];
-    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+    let mut buffer = [0u8; 8192];
+    let head_end = loop {
+        if let Some(index) = seen.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
         match stream.read(&mut buffer).await {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return None,
             Ok(count) => seen.extend_from_slice(&buffer[..count]),
         }
-    }
-    let request_head = String::from_utf8_lossy(&seen).into_owned();
+    };
+    let request_head = String::from_utf8_lossy(&seen[..head_end]).into_owned();
     let mut lines = request_head.split("\r\n");
-    let path = lines
-        .next()
-        .and_then(|line| line.split(' ').nth(1))
-        .unwrap_or("/")
-        .to_owned();
+    let mut request_line = lines.next().unwrap_or("").split(' ');
+    let method = request_line.next().unwrap_or("").to_owned();
+    let path = request_line.next().unwrap_or("/").to_owned();
     let headers: Vec<(String, String)> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    let request = SeenRequest { path, headers };
+    let length: usize = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
+    while seen.len() < head_end + length {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => seen.extend_from_slice(&buffer[..count]),
+        }
+    }
+    Some(SeenRequest {
+        method,
+        path,
+        headers,
+        body: seen[head_end..head_end + length].to_vec(),
+    })
+}
+
+async fn answer<S>(mut stream: S, state: &Mutex<State>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(request) = read_request(&mut stream).await else {
+        return;
+    };
     let route = {
         let mut state = state.lock().expect("the file server's state");
         state.requests.push(request.clone());
-        state.routes.get(&request.path).cloned()
+        // Routed on the path alone, so a test can add a query string to see whether it leaks.
+        let path = request.path.split('?').next().unwrap_or("");
+        state.routes.get(path).cloned()
     };
     let reply = match route {
-        None => head_only(404, &[]),
-        Some(Route::Status(status)) => head_only(status, &[]),
+        None => head(404, &[], 0),
+        Some(Route::Status(status)) => head(status, &[], 0),
         Some(Route::Redirect { status, location }) => {
-            head_only(status, &[("Location", location.as_str())])
+            head(status, &[("Location", location.as_str())], 0)
         }
-        Some(Route::File { body, entity_tag }) => {
-            match (&entity_tag, request.header("if-none-match")) {
-                (Some(tag), Some(sent)) if tag == sent => head_only(304, &[("ETag", tag.as_str())]),
-                _ => {
-                    let mut extra = vec![("Content-Type", "audio/wav")];
-                    if let Some(tag) = &entity_tag {
-                        extra.push(("ETag", tag.as_str()));
-                    }
-                    let mut bytes = head(200, &extra, body.len());
-                    bytes.extend_from_slice(&body);
-                    bytes
-                }
-            }
+        Some(Route::Audio(body)) => {
+            let mut bytes = head(200, &[("Content-Type", "audio/wav")], body.len());
+            bytes.extend_from_slice(&body);
+            bytes
+        }
+        Some(Route::Silent) => {
+            // Hold the connection open without a word until the client gives up.
+            let mut sink = [0u8; 1];
+            let _ = stream.read(&mut sink).await;
+            return;
         }
     };
     let _ = stream.write_all(&reply).await;
@@ -202,8 +229,4 @@ fn head(status: u16, headers: &[(&str, &str)], length: usize) -> Vec<u8> {
         "Content-Length: {length}\r\nConnection: close\r\n\r\n"
     ));
     text.into_bytes()
-}
-
-fn head_only(status: u16, headers: &[(&str, &str)]) -> Vec<u8> {
-    head(status, headers, 0)
 }
