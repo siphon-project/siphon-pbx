@@ -4402,6 +4402,33 @@ impl Calling<'_> {
                 self.release_voice(services);
                 Step::Next
             }
+            // Live calls cannot prepare a bot yet, so the block is told so at once and takes its
+            // `unavailable` port: the caller is never left ringing on a wait nothing will end. The
+            // rest of this batch (the block's timer) is dropped with it, as for any restarted batch.
+            Action::PrepareVoiceBot { bot, ring } => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    bot = bot.as_str(),
+                    ring,
+                    "a flow asked for a voice bot to be prepared, which live calls cannot do yet; the \
+                     block takes its unavailable port"
+                );
+                Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::VoiceBotNotPrepared {
+                        reason: "prepare bot is not wired to live calls yet".to_owned(),
+                    },
+                    directory,
+                ))
+            }
+            // Nothing was ever prepared on a live call, so there is nothing to let go of.
+            Action::ReleasePreparedVoiceBot => {
+                tracing::debug!(
+                    sip_call_id = self.sip_call_id,
+                    "a flow released a prepared voice bot; none is held on a live call"
+                );
+                Step::Next
+            }
             Action::StartTranscription { summarise } => {
                 self.start_transcription(summarise, executor, services, directory, tenant)
                     .await
@@ -6844,6 +6871,8 @@ fn command_name(command: &Command) -> &'static str {
         Command::StopRecording => "stop_recording",
         Command::JoinQueue { .. } => "join_queue",
         Command::StartVoiceBot { .. } => "start_voice_bot",
+        Command::PrepareVoiceBot { .. } => "prepare_voice_bot",
+        Command::ReleasePreparedVoiceBot => "release_prepared_voice_bot",
         Command::StopVoiceBot => "stop_voice_bot",
         Command::DetachVoiceBot => "detach_voice_bot",
         Command::LeaveQueue => "leave_queue",
@@ -6956,6 +6985,7 @@ fn command_arguments(command: &Command) -> String {
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        Command::PrepareVoiceBot { bot, ring } => format!("bot={bot} ring={ring}"),
         Command::Hangup { cause } => format!("cause={cause:?}"),
         Command::StartTimer { timer, after_ms } => format!("timer={timer:?} after_ms={after_ms}"),
         Command::CancelTimer { timer } => format!("timer={timer:?}"),
@@ -6967,6 +6997,7 @@ fn command_arguments(command: &Command) -> String {
         | Command::StopRecording
         | Command::StopVoiceBot
         | Command::DetachVoiceBot
+        | Command::ReleasePreparedVoiceBot
         | Command::ConnectConsult
         | Command::HangUpConsult
         | Command::ReattachVoiceBot
@@ -15565,6 +15596,92 @@ mod tests {
             }],
             ..Plan::default()
         }
+    }
+
+    /// Inbound, Prepare bot, and a hang-up at the end of each of the block's ports.
+    fn prepare_bot_flow() -> Flow {
+        let mut nodes = vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(Inbound {
+                    numbers: vec![NUMBER.to_owned()],
+                    ..Inbound::default()
+                }),
+            },
+            Node {
+                id: NodeId::from("prepare"),
+                position: Position::default(),
+                label: None,
+                block: Block::PrepareVoiceBot(siphon_pbx_flow::model::PrepareVoiceBot {
+                    bot: Some(VoiceBotId::from(BOT_ID)),
+                    max_wait_secs: 10,
+                }),
+            },
+        ];
+        let mut edges = vec![Edge {
+            from: NodeId::from("inbound"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("prepare"),
+        }];
+        for end in ["ready", "unavailable"] {
+            nodes.push(Node {
+                id: NodeId::from(format!("end-{end}").as_str()),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            });
+            edges.push(Edge {
+                from: NodeId::from("prepare"),
+                port: PortId::from(end),
+                to: NodeId::from(format!("end-{end}").as_str()),
+            });
+        }
+        Flow {
+            name: "Prepare bot".to_owned(),
+            nodes,
+            edges,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_call_through_a_prepare_bot_block_takes_unavailable_and_is_not_left_ringing() {
+        // Preparing a bot is not wired to live calls yet. What matters until it is: the block says so
+        // at once and the call takes `unavailable`, rather than sitting unanswered on a wait that
+        // nothing will end. The positive control is the plan's bot being configured and reachable, so
+        // the refusal is the adapter's and not a missing bot.
+        let finished = run_call(
+            Lookup::Live(prepare_bot_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "prepare", "end-unavailable"]
+        );
+        assert_eq!(
+            finished.rejects,
+            vec![(480, "Temporarily Unavailable")],
+            "the call was ended rather than left unanswered and ringing"
+        );
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Answer(_) | Verb::AnswerWithBot(..))),
+            "preparing a bot does not answer the call: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
     }
 
     /// A greeting, then the spoken menu: the flow shape that could not be drawn at all before

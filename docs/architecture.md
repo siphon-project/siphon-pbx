@@ -1114,6 +1114,10 @@ answer "what happens if" questions exactly.
   naming the call by a per-call session token, and the flow acts on that report. **A session belongs to one
   bot**, so the secret that authorises a report is that bot's, and one bot's secret opens neither a
   sibling's session nor another organisation's.
+- **A Prepare bot block rings the caller while a bot gets ready.** It tells the named bot about the call
+  without answering it, leaves by `ready` once the bot says so and by `unavailable` if the bot refuses, cannot
+  be reached or is not ready within the block's wait (1 to 60 s), and a later voice block naming the same bot
+  reuses what was prepared. Simulator only for now: on a live call the block takes `unavailable` at once.
 - **A spoken menu is policed by the PBX, not by the prompt.** The block declares its options, one output
   port each; the bot is told what they are, and when it answers, the answer is checked against the ports
   the block draws. Anything else takes `no_match`. So an option a model invents, or one a caller talks it

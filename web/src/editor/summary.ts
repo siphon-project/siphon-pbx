@@ -100,6 +100,7 @@ export function blockTitle(block: Block, directory: Directory): string {
     // missing moved down to the lines under it, where it is still said.
     case "voice_bot":
     case "voice_menu":
+    case "prepare_voice_bot":
       return voiceBotLabel(directory, block.bot);
     case "voicemail":
       if (isOwnMailbox(block.mailbox)) return MAILBOX_OWNER_LABELS[block.mailbox.of];
@@ -158,6 +159,8 @@ export function blockParams(block: Block, directory: Directory): string[] {
       ];
     case "voice_bot":
       return voiceLines(block.instructions, [`up to ${block.max_secs} s`]);
+    case "prepare_voice_bot":
+      return [`waits up to ${block.max_wait_secs} s`];
     case "voice_menu":
       return voiceLines(block.instructions, [
         `${block.options.length} spoken options`,

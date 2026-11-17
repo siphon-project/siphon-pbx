@@ -25,8 +25,8 @@ use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
     AttachmentAnswer, BotAnswer, ConsultAnswer, DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer,
-    OverrideAnswer, Phone, PickUpAnswer, ReferAnswer, RemoteAnnouncementAnswer, Scenario,
-    SimulationError, simulate as simulate_call,
+    OverrideAnswer, Phone, PickUpAnswer, PrepareAnswer, ReferAnswer, RemoteAnnouncementAnswer,
+    Scenario, SimulationError, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -96,6 +96,10 @@ pub struct SimulateRequest {
     /// default rather than a happy path nobody asked for.
     #[serde(default)]
     bot: Option<BotAnswer>,
+    /// What the voice bot says when a Prepare bot block tells it about the call: ready after so long,
+    /// refusing, or nothing at all. Nothing said is ready at once, which is the ordinary case.
+    #[serde(default)]
+    prepare: Option<PrepareAnswer>,
     /// What the caller's side does with a REFER a voice bot's transfer sends. Nothing said refuses it.
     #[serde(default)]
     refer: Option<ReferAnswer>,
@@ -222,6 +226,7 @@ pub(crate) async fn run(
         pickups: request.pickups,
         outside: request.outside,
         bot: request.bot,
+        prepare: request.prepare,
         refer: request.refer,
         consult: request.consult,
         remote_announcement: request.remote_announcement,

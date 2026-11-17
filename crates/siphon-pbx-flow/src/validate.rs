@@ -22,6 +22,8 @@ pub const MAX_RING_SECS: u16 = 600;
 /// both are "how long a caller is left with one thing happening", and a conversation that has run for
 /// ten minutes without the bot reporting anything is not going to.
 pub const MAX_VOICE_SECS: u16 = 600;
+/// The longest a Prepare bot block may keep a caller ringing while the bot gets ready.
+pub const MAX_PREPARE_WAIT_SECS: u16 = 60;
 /// The most characters a voice block's instructions may carry. Generous — it is a system prompt, and a
 /// good one for a spoken menu describes the options and how to handle a caller who is unclear — but
 /// bounded, because it is stored in every published version of the flow and sent on every call.
@@ -761,6 +763,19 @@ fn check_block(
             check_transfer_destinations(node, block.destinations.as_deref(), directory, validation);
             check_instructions(node, &block.instructions, validation);
             check_voice_timeout(node, block.max_secs, validation);
+        }
+        Block::PrepareVoiceBot(block) => {
+            check_voice_bot(node, block.bot.as_ref(), directory, validation);
+            if !(1..=MAX_PREPARE_WAIT_SECS).contains(&block.max_wait_secs) {
+                validation.error(
+                    IssueCode::OutOfRange,
+                    Some(node),
+                    None,
+                    format!(
+                        "a prepare bot block waits between 1 and {MAX_PREPARE_WAIT_SECS} seconds"
+                    ),
+                );
+            }
         }
         Block::VoiceMenu(block) => {
             check_voice_bot(node, block.bot.as_ref(), directory, validation);

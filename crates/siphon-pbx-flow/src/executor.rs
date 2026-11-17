@@ -453,7 +453,37 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         destinations: Option<Vec<TransferDestinationName>>,
         timeout_ms: u64,
+        /// Whether `bot` is the one an earlier Prepare bot block already told about this call. The
+        /// adapter then dials that same bot instance with the session it opened then, rather than
+        /// opening a second one. Only ever true for the bot the call was prepared with: a block that
+        /// resolves a different bot gets [`Command::ReleasePreparedVoiceBot`] first and `false` here.
+        prepared: bool,
     },
+    /// Tell one of the organisation's voice bots about this call so it can get ready, and keep the
+    /// call ringing meanwhile.
+    ///
+    /// Answered by [`Event::VoiceBotReady`] once the bot says it is ready, or by
+    /// [`Event::VoiceBotNotPrepared`] with the reason it is not: it refused, it could not be reached.
+    /// A bot that never answers is the executor's own timer, which is why it starts one.
+    ///
+    /// `ring` is whether the caller should hear ringing while it waits, which is exactly whether the
+    /// call is still unanswered: the executor knows, so the adapter never has to ask the call. An
+    /// answered call is still prepared, it simply has no ringing to give.
+    ///
+    /// **Never answers the call.** Answering is the first block after this one that needs the caller
+    /// to be answered, as it is for every other block.
+    PrepareVoiceBot { bot: VoiceBotId, ring: bool },
+    /// The flow no longer wants the bot it prepared: tell the bot the call is not coming and close
+    /// the session that was opened for it.
+    ///
+    /// Issued when the bot refused or the wait ran out, when a later voice block resolves a different
+    /// bot, when a second Prepare bot block replaces the first, and when the caller hangs up while a
+    /// bot is prepared or being prepared. **It is explicit there, and implicit elsewhere:** a call that
+    /// ends by any other route (a ring that is answered, a flow that hangs up) takes the prepared
+    /// session with it, because the adapter closes everything it opened for a call when the call ends.
+    /// The explicit command exists for the cases where the call goes on, or where the bot is mid-wait
+    /// and should learn at once rather than at its own deadline.
+    ReleasePreparedVoiceBot,
     /// Stop a voice bot: the flow has left the block it was serving, so its session is closed and a
     /// report arriving after this names nothing. The socket itself is left where it is; see
     /// [`Command::DetachVoiceBot`] for why that is not the same decision.
@@ -659,6 +689,13 @@ pub enum Event {
     /// [`Self::CommandFailed`]: nothing went wrong, so the block leaves through `nothing_ringing` and
     /// the flow says what the caller hears.
     NothingToPickUp,
+    /// The voice bot a [`Command::PrepareVoiceBot`] named has said it is ready for the call.
+    VoiceBotReady,
+    /// The voice bot a [`Command::PrepareVoiceBot`] named will not be ready: it refused, or it could
+    /// not be reached. The block takes `unavailable`.
+    VoiceBotNotPrepared {
+        reason: String,
+    },
     TranscriptionStarted,
     /// The call is not being transcribed, and this is why: nothing is configured to do it, the media
     /// engine refused, or nothing answered in [`TRANSCRIPTION_START_MS`]. The call is unaffected and
@@ -932,6 +969,12 @@ enum Phase {
         node: NodeId,
         timer: TimerId,
     },
+    /// Waiting for a voice bot to say it is ready, for at most the block's `max_wait_secs`.
+    PreparingABot {
+        node: NodeId,
+        timer: TimerId,
+        bot: VoiceBotId,
+    },
     /// Playing the notice that the call is about to be recorded. The recording is asked for when the
     /// notice has finished, so the recording holds the conversation and not the notice about itself.
     AnnouncingTheRecording {
@@ -1177,6 +1220,39 @@ pub struct CallExecutor {
     outcome: Option<Outcome>,
     /// Every voice bot the call was handed to, with what it reported. See [`VoiceBotVisit`].
     voice_bots: Vec<VoiceBotVisit>,
+    /// The bot a Prepare bot block got ready and no voice block has taken yet. A voice block that
+    /// resolves the same bot takes it (and tells the adapter to reuse the session); one that resolves a
+    /// different bot releases it first.
+    prepared_bot: Option<VoiceBotId>,
+}
+
+/// Which bot a block means, or why none can be had.
+///
+/// The one place the three ways it can fail are spelled out, so a Voice bot, a Spoken menu and a
+/// Prepare bot block cannot disagree about them. They all mean the same thing to the call (there is no
+/// bot to hand it to), so each takes the block's `unavailable` port with the reason it returns.
+fn resolve_voice_bot(
+    named: Option<&VoiceBotId>,
+    directory: &dyn Directory,
+) -> Result<VoiceBotId, String> {
+    match choose_voice_bot(named, directory) {
+        // The operator's bot is handed the caller exactly as one of the organisation's would be: the
+        // command names it by id, and the adapter reaches it and mints its session the same way.
+        VoiceBotChoice::This(bot) | VoiceBotChoice::ProvidedByOperator(bot) => Ok(bot),
+        VoiceBotChoice::NothingConfigured => Err(
+            "no voice bot is configured for this organisation, and the operator provides none"
+                .to_owned(),
+        ),
+        VoiceBotChoice::OperatorBotRequiredButNoneProvided => Err(
+            "the operator lets organisations use only the voice bot it provides, and it provides none"
+                .to_owned(),
+        ),
+        VoiceBotChoice::Gone(bot) => Err(format!("voice bot {bot} is no longer configured")),
+        VoiceBotChoice::Ambiguous(bots) => Err(format!(
+            "this block does not say which voice bot to use and this organisation has {bots}, so \
+             there is nothing to resolve it to"
+        )),
+    }
 }
 
 /// The variables a call starts with.
@@ -1234,6 +1310,7 @@ impl CallExecutor {
             trace: Vec::new(),
             outcome: None,
             voice_bots: Vec::new(),
+            prepared_bot: None,
         };
         let mut commands = Vec::new();
         match entry {
@@ -1321,6 +1398,9 @@ impl CallExecutor {
                     }
                     Phase::PickingUpACall { node, timer } => {
                         self.picking_up_event(node, timer, event, now, directory, out);
+                    }
+                    Phase::PreparingABot { node, timer, bot } => {
+                        self.preparing_event(node, timer, bot, event, now, directory, out);
                     }
                     Phase::AnnouncingTheRecording { node } => {
                         self.recording_notice_event(node, event, now, out);
@@ -1681,6 +1761,19 @@ impl CallExecutor {
                         Vec::new(),
                         block.destinations.clone(),
                         block.max_secs,
+                        now,
+                        directory,
+                        out,
+                    );
+                    return;
+                }
+                // No `ensure_answered`: the point of the block is that the caller hears ringing while
+                // the bot gets ready, so it must leave the call exactly as unanswered as it found it.
+                Block::PrepareVoiceBot(block) => {
+                    self.start_preparing(
+                        node.id.clone(),
+                        block.bot.as_ref(),
+                        block.max_wait_secs,
                         now,
                         directory,
                         out,
@@ -2239,6 +2332,68 @@ impl CallExecutor {
                 self.exit(&node, port::FAILED, reason, now, directory, out);
             }
             _ => self.phase = Phase::PickingUpACall { node, timer },
+        }
+    }
+
+    /// A bot told about the call, and the wait for it to say it is ready.
+    #[allow(clippy::too_many_arguments)]
+    fn preparing_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        bot: VoiceBotId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::VoiceBotReady => {
+                out.push(Command::CancelTimer { timer });
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("voice bot {bot} is ready"),
+                    },
+                );
+                self.prepared_bot = Some(bot);
+                self.exit(
+                    &node,
+                    port::READY,
+                    "the bot is ready".to_owned(),
+                    now,
+                    directory,
+                    out,
+                );
+            }
+            Event::VoiceBotNotPrepared { reason } => {
+                out.push(Command::CancelTimer { timer });
+                out.push(Command::ReleasePreparedVoiceBot);
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("voice bot {bot} could not be prepared: {reason}"),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+            }
+            // The bot never said. The same exit as a refusal, because to the flow a bot that stays
+            // silent and one that says no are the same fact: there is no bot to hand the call to.
+            Event::TimerFired { timer: fired } if fired == timer => {
+                out.push(Command::ReleasePreparedVoiceBot);
+                let reason = format!("voice bot {bot} was not ready in time");
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: reason.clone(),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::PreparingABot { node, timer, bot },
         }
     }
 
@@ -2859,58 +3014,22 @@ impl CallExecutor {
         // The operator's bot is handed the caller exactly as one of the organisation's would be: the command
         // names it by id, and the adapter reaches it and mints its session the same way. Which bot answered a
         // call is the only difference, and the command's id says it.
-        let bot = match choose_voice_bot(named, directory) {
-            VoiceBotChoice::This(bot) | VoiceBotChoice::ProvidedByOperator(bot) => bot,
-            VoiceBotChoice::NothingConfigured => {
-                self.exit(
-                    &node,
-                    port::UNAVAILABLE,
-                    "no voice bot is configured for this organisation, and the operator provides none"
-                        .to_owned(),
-                    now,
-                    directory,
-                    out,
-                );
+        let bot = match resolve_voice_bot(named, directory) {
+            Ok(bot) => bot,
+            Err(reason) => {
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
                 return;
             }
-            VoiceBotChoice::OperatorBotRequiredButNoneProvided => {
-                self.exit(
-                    &node,
-                    port::UNAVAILABLE,
-                    "the operator lets organisations use only the voice bot it provides, and it provides \
-                     none"
-                        .to_owned(),
-                    now,
-                    directory,
-                    out,
-                );
-                return;
+        };
+        // What an earlier Prepare bot block got ready is reused only by the bot it was ready for. A
+        // different bot means the prepared one is not coming, so it is let go before the new one starts.
+        let prepared = match self.prepared_bot.take() {
+            Some(prepared) if prepared == bot => true,
+            Some(_) => {
+                out.push(Command::ReleasePreparedVoiceBot);
+                false
             }
-            VoiceBotChoice::Gone(bot) => {
-                self.exit(
-                    &node,
-                    port::UNAVAILABLE,
-                    format!("voice bot {bot} is no longer configured"),
-                    now,
-                    directory,
-                    out,
-                );
-                return;
-            }
-            VoiceBotChoice::Ambiguous(bots) => {
-                self.exit(
-                    &node,
-                    port::UNAVAILABLE,
-                    format!(
-                        "this block does not say which voice bot to use and this organisation has \
-                         {bots}, so there is nothing to resolve it to"
-                    ),
-                    now,
-                    directory,
-                    out,
-                );
-                return;
-            }
+            None => false,
         };
         let timeout_ms = u64::from(max_secs) * 1000;
         self.voice_bots.push(VoiceBotVisit {
@@ -2923,6 +3042,7 @@ impl CallExecutor {
             options,
             destinations,
             timeout_ms,
+            prepared,
         });
         self.answered = true;
         // Whether the adapter answers the call with the bot or gives it a leg the engine already holds,
@@ -2935,6 +3055,38 @@ impl CallExecutor {
             timeout_ms,
             transfer: None,
         });
+    }
+
+    /// Tell a bot about the call and wait for it to say it is ready, leaving the call as it is.
+    fn start_preparing(
+        &mut self,
+        node: NodeId,
+        named: Option<&VoiceBotId>,
+        max_wait_secs: u16,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        // Resolved by the same function a voice block asks, so the two cannot disagree about which bot
+        // a block means. Nothing is sent and the call is not answered when there is none.
+        let bot = match resolve_voice_bot(named, directory) {
+            Ok(bot) => bot,
+            Err(reason) => {
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+                return;
+            }
+        };
+        // A second Prepare bot block while one bot is already ready: only one session is kept, so the
+        // earlier one is let go first.
+        if self.prepared_bot.take().is_some() {
+            out.push(Command::ReleasePreparedVoiceBot);
+        }
+        out.push(Command::PrepareVoiceBot {
+            bot: bot.clone(),
+            ring: !self.answered,
+        });
+        let timer = self.start_timer(u64::from(max_wait_secs) * 1000, out);
+        self.phase = Phase::PreparingABot { node, timer, bot };
     }
 
     /// Place the transfer a bot asked for, leaving the bot on the caller while it is under way.
@@ -3713,10 +3865,20 @@ impl CallExecutor {
         if let Some(timer) = Self::pending_timer(&phase) {
             out.push(Command::CancelTimer { timer });
         }
+        // A bot that was got ready and never taken: it is told now, not left to find out from a call
+        // that went quiet.
+        if self.prepared_bot.take().is_some() {
+            out.push(Command::ReleasePreparedVoiceBot);
+        }
         let outcome = match phase {
             Phase::Connected => {
                 self.close(now);
                 return;
+            }
+            // The bot has been told about a call that is now not coming, so it is told that too.
+            Phase::PreparingABot { node, .. } => {
+                out.push(Command::ReleasePreparedVoiceBot);
+                Outcome::CallerHungUp { node: Some(node) }
             }
             Phase::Voicemail(VoicemailState {
                 node,
@@ -3870,6 +4032,20 @@ impl CallExecutor {
                 self.exit(&node, port::FAILED, reason, now, directory, out);
                 return;
             }
+            // The backend could not tell the bot, so there is none to wait for. Not the call's
+            // problem: it takes the block's `unavailable` port with the reason, as a refusal does.
+            Phase::PreparingABot { node, bot, .. } => {
+                out.push(Command::ReleasePreparedVoiceBot);
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("voice bot {bot} could not be prepared: {reason}"),
+                    },
+                );
+                self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
+                return;
+            }
             Phase::Connected => {
                 self.record(now, None, Step::Note { text: message });
                 out.push(Command::Hangup {
@@ -4013,6 +4189,7 @@ impl CallExecutor {
             }) => Some(*timer),
             Phase::Transcribing { timer, .. }
             | Phase::PickingUpACall { timer, .. }
+            | Phase::PreparingABot { timer, .. }
             | Phase::SettingAnOverride { timer, .. }
             | Phase::StartingTheRecording { timer, .. } => Some(*timer),
             Phase::Voice(state) => state

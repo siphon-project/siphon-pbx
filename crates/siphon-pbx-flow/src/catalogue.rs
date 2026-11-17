@@ -189,6 +189,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED],
             },
         ),
+        BlockKind::PrepareVoiceBot => (
+            "Prepare bot",
+            Family::VoiceAi,
+            "Ring the caller while a voice bot gets ready, then carry on.",
+            PortRule::Fixed {
+                ports: &[port::READY, port::UNAVAILABLE],
+            },
+        ),
         BlockKind::VoiceMenu => (
             "Spoken menu",
             Family::VoiceAi,

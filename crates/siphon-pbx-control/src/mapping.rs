@@ -129,6 +129,14 @@ pub enum Action {
     StopVoiceBot,
     /// Take the caller back from the bot and put it on the media engine's own pipeline.
     DetachVoiceBot,
+    /// Tell one of the organisation's bots about the call so it can get ready, ringing the caller
+    /// meanwhile when `ring` says it is still unanswered.
+    PrepareVoiceBot {
+        bot: VoiceBotId,
+        ring: bool,
+    },
+    /// Let go of a bot that was prepared and is not coming to be used.
+    ReleasePreparedVoiceBot,
     /// Put one of the organisation's override toggles in a state.
     ///
     /// The one action here that touches no leg and sends no SIP: it is a write to the organisation's own
@@ -349,6 +357,8 @@ pub fn translate(command: &Command) -> Action {
             options,
             destinations,
             timeout_ms,
+            // A prepared session is not reused yet; every hand-over opens its own.
+            prepared: _,
         } => Action::StartVoiceBot {
             bot: bot.clone(),
             instructions: instructions.clone(),
@@ -356,6 +366,11 @@ pub fn translate(command: &Command) -> Action {
             destinations: destinations.clone(),
             timeout_ms: *timeout_ms,
         },
+        Command::PrepareVoiceBot { bot, ring } => Action::PrepareVoiceBot {
+            bot: bot.clone(),
+            ring: *ring,
+        },
+        Command::ReleasePreparedVoiceBot => Action::ReleasePreparedVoiceBot,
         Command::StopVoiceBot => Action::StopVoiceBot,
         Command::DetachVoiceBot => Action::DetachVoiceBot,
         Command::DialOut {
@@ -658,6 +673,24 @@ mod tests {
                 },
                 timeout_ms: 25_000,
             }
+        );
+    }
+
+    #[test]
+    fn preparing_and_releasing_a_voice_bot_are_their_own_actions() {
+        assert_eq!(
+            translate(&Command::PrepareVoiceBot {
+                bot: VoiceBotId::from("assistant"),
+                ring: true,
+            }),
+            Action::PrepareVoiceBot {
+                bot: VoiceBotId::from("assistant"),
+                ring: true,
+            }
+        );
+        assert_eq!(
+            translate(&Command::ReleasePreparedVoiceBot),
+            Action::ReleasePreparedVoiceBot
         );
     }
 

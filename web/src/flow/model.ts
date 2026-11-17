@@ -162,6 +162,9 @@ export type Block =
   // `destinations` narrows the bot to some of the organisation's transfer destinations, by name; absent is every
   // one of them.
   | { type: "voice_bot"; bot: string | null; instructions: string; max_secs: number; destinations?: string[] }
+  // Tells a bot about the call while it still rings, and leaves by `ready` once the bot says it is. `bot`
+  // resolves as a voice block's does. Does not answer the call.
+  | { type: "prepare_voice_bot"; bot: string | null; max_wait_secs: number }
   | {
       type: "voice_menu";
       bot: string | null;
@@ -230,6 +233,8 @@ export function ports(block: Block): string[] {
       return [...block.options.map((option) => option.port), "no_input", "invalid"];
     case "voice_bot":
       return ["completed", "unavailable", "transferred"];
+    case "prepare_voice_bot":
+      return ["ready", "unavailable"];
     // The declared options and nothing else. What makes this a menu rather than a conversation is that a
     // call can only leave it by a port drawn here: the PBX checks what the bot reports against this list
     // and sends anything else out of no_match.

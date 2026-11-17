@@ -29,9 +29,10 @@ use siphon_pbx_flow::model::{
     Announcement, Block, BlockKind, CallerId, DialOut, Divert, DivertReason, DivertTarget,
     DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound,
     IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, PickUp, PickUpFrom,
-    Position, QueueBlock, RecordCall, Reject, RejectCause, RemoteAnnouncement, RingExtension,
-    RingGroup, RingStrategy, SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting,
-    Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
+    Position, PrepareVoiceBot, QueueBlock, RecordCall, Reject, RejectCause, RemoteAnnouncement,
+    RingExtension, RingGroup, RingStrategy, SetOverride, SetVariable, SpokenOption, TimeSchedule,
+    ToggleSetting, Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port,
+    variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -40,7 +41,7 @@ use siphon_pbx_flow::schedule::{
     ScheduleOverride, WeeklyRule, ZoneName,
 };
 use siphon_pbx_flow::sim::{
-    AttachmentAnswer, OverrideAnswer, PickUpAnswer, RemoteAnnouncementAnswer,
+    AttachmentAnswer, OverrideAnswer, PickUpAnswer, PrepareAnswer, RemoteAnnouncementAnswer,
 };
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, ConsultAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer,
@@ -336,6 +337,7 @@ fn scenario(start: &str) -> Scenario {
         pickups: None,
         outside: None,
         bot: None,
+        prepare: None,
         refer: None,
         consult: None,
         remote_announcement: None,
@@ -8177,4 +8179,494 @@ fn a_voice_block_that_finds_no_bot_to_hand_the_call_to_keeps_no_visit() {
     );
     assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
     assert_eq!(simulation.voice_bots, Vec::new());
+}
+
+// ── prepare bot ─────────────────────────────────────────────────────────────────────────────────────
+
+fn prepare_block(bot: Option<&str>, max_wait_secs: u16) -> Block {
+    Block::PrepareVoiceBot(PrepareVoiceBot {
+        bot: bot.map(VoiceBotId::from),
+        max_wait_secs,
+    })
+}
+
+/// A flow that only prepares a bot, so what the call did is read off which end it reached: the
+/// builder gives each unwired port a hang-up named after it.
+fn prepare_only_flow(bot: Option<&str>, max_wait_secs: u16) -> Arc<Flow> {
+    Build::new()
+        .node("prepare", prepare_block(bot, max_wait_secs))
+        .wire("in", port::NEXT, "prepare")
+        .finish_as_stored()
+}
+
+/// Inbound, Prepare bot, Announcement, Voice bot: the shape the block exists for. `unavailable` goes
+/// to the same announcement, so a test can tell that it was taken by the path rather than by a hang-up.
+fn prepare_then_greet_then_bot(prepared: &str, taken_by: &str) -> Arc<Flow> {
+    Build::new()
+        .node("prepare", prepare_block(Some(prepared), 10))
+        .wire("in", port::NEXT, "prepare")
+        .node("greet", announcement_block("closed"))
+        .wire("prepare", port::READY, "greet")
+        .wire("prepare", port::UNAVAILABLE, "greet")
+        .node("bot", voice_bot_of(Some(taken_by), 300))
+        .wire("greet", port::NEXT, "bot")
+        .finish()
+}
+
+fn commands_of(simulation: &Simulation) -> Vec<&Command> {
+    simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect()
+}
+
+fn prepare_commands(simulation: &Simulation) -> Vec<(VoiceBotId, bool)> {
+    commands_of(simulation)
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::PrepareVoiceBot { bot, ring } => Some((bot.clone(), *ring)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn releases(simulation: &Simulation) -> usize {
+    commands_of(simulation)
+        .into_iter()
+        .filter(|command| matches!(command, Command::ReleasePreparedVoiceBot))
+        .count()
+}
+
+fn voice_bots_started(simulation: &Simulation) -> Vec<(VoiceBotId, bool)> {
+    commands_of(simulation)
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::StartVoiceBot { bot, prepared, .. } => Some((bot.clone(), *prepared)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_bot_that_is_ready_takes_the_ready_port_and_the_call_is_still_ringing() {
+    let simulation = run(
+        prepare_only_flow(Some(ASSISTANT), 10),
+        &scenario(WEDNESDAY_1728),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
+    assert_eq!(
+        prepare_commands(&simulation),
+        vec![(VoiceBotId::from(ASSISTANT), true)],
+        "an unanswered call is rung while the bot gets ready"
+    );
+    assert!(
+        !commands_of(&simulation).contains(&&Command::Answer),
+        "preparing a bot must not answer the call: {:#?}",
+        simulation.commands
+    );
+    assert_eq!(releases(&simulation), 0, "a bot that is ready is kept");
+}
+
+#[test]
+fn a_bot_that_is_ready_after_a_delay_holds_the_call_for_exactly_that_long() {
+    // The positive control for the timeout test below: one millisecond inside the wait still gets through.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.prepare = Some(PrepareAnswer::ReadyAfter { after_ms: 9_999 });
+    let simulation = run(prepare_only_flow(Some(ASSISTANT), 10), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 9_999);
+}
+
+#[test]
+fn a_bot_that_refuses_takes_unavailable_and_is_released() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.prepare = Some(PrepareAnswer::Refuses {
+        reason: "the bot has no capacity".to_owned(),
+    });
+    let simulation = run(prepare_only_flow(Some(ASSISTANT), 10), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:prepare:unavailable");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 0);
+    assert_eq!(releases(&simulation), 1);
+    assert_eq!(
+        left_by(&simulation, port::UNAVAILABLE),
+        "the bot has no capacity"
+    );
+    assert!(!commands_of(&simulation).contains(&&Command::Answer));
+}
+
+#[test]
+fn a_bot_that_never_answers_takes_unavailable_at_exactly_the_wait_and_is_released() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.prepare = Some(PrepareAnswer::Silent);
+    let simulation = run(prepare_only_flow(Some(ASSISTANT), 10), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:prepare:unavailable");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 10_000);
+    assert_eq!(releases(&simulation), 1);
+    assert!(!commands_of(&simulation).contains(&&Command::Answer));
+}
+
+#[test]
+fn the_wait_is_the_blocks_own_and_not_a_constant() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.prepare = Some(PrepareAnswer::Silent);
+    let simulation = run(prepare_only_flow(Some(ASSISTANT), 3), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:prepare:unavailable");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 3_000);
+}
+
+#[test]
+fn an_answer_that_comes_after_the_wait_is_ignored() {
+    // The bot answers 1 ms late. The block has left by `unavailable`, taken the announcement and is
+    // on its way to the bot; the late answer must neither move the call nor make the bot that follows
+    // look prepared.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.prepare = Some(PrepareAnswer::ReadyAfter { after_ms: 10_001 });
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
+    let simulation = run(prepare_then_greet_then_bot(ASSISTANT, ASSISTANT), &scenario);
+    assert_eq!(
+        simulation.path(),
+        vec!["in", "prepare", "greet", "bot", "end:bot:completed"]
+    );
+    assert_eq!(releases(&simulation), 1);
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from(ASSISTANT), false)],
+        "a bot that missed its wait is not reused"
+    );
+}
+
+#[test]
+fn a_prepared_bot_is_reused_by_a_voice_block_naming_the_same_bot() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
+    let simulation = run(prepare_then_greet_then_bot(ASSISTANT, ASSISTANT), &scenario);
+    assert_eq!(
+        simulation.path(),
+        vec!["in", "prepare", "greet", "bot", "end:bot:completed"]
+    );
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from(ASSISTANT), true)]
+    );
+    assert_eq!(releases(&simulation), 0);
+    // The prepare happened while the call was unanswered, and the announcement answered it afterwards.
+    let answered_at = commands_of(&simulation)
+        .iter()
+        .position(|command| **command == Command::Answer)
+        .expect("the announcement answers");
+    let prepared_at = commands_of(&simulation)
+        .iter()
+        .position(|command| matches!(command, Command::PrepareVoiceBot { ring: true, .. }))
+        .expect("the bot was prepared with ringing");
+    assert!(prepared_at < answered_at);
+}
+
+#[test]
+fn a_voice_block_naming_a_different_bot_releases_the_prepared_one_and_starts_fresh() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
+    let simulation = run(
+        prepare_then_greet_then_bot(ASSISTANT, AFTER_HOURS),
+        &scenario,
+    );
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![(VoiceBotId::from(AFTER_HOURS), false)]
+    );
+    assert_eq!(releases(&simulation), 1);
+    let release_at = commands_of(&simulation)
+        .iter()
+        .position(|command| **command == Command::ReleasePreparedVoiceBot)
+        .expect("released");
+    let start_at = commands_of(&simulation)
+        .iter()
+        .position(|command| matches!(command, Command::StartVoiceBot { .. }))
+        .expect("started");
+    assert!(release_at < start_at, "the old session is let go first");
+}
+
+#[test]
+fn a_prepared_session_is_reused_once_and_only_once() {
+    // Two voice blocks in a row naming the same bot: the first takes the prepared session, the second
+    // opens its own. A positive control for the reuse, and the guard against a session handed out twice.
+    let flow = Build::new()
+        .node("prepare", prepare_block(Some(ASSISTANT), 10))
+        .wire("in", port::NEXT, "prepare")
+        .node("first", voice_bot_of(Some(ASSISTANT), 300))
+        .wire("prepare", port::READY, "first")
+        .node("second", voice_bot_of(Some(ASSISTANT), 300))
+        .wire("first", port::COMPLETED, "second")
+        .finish();
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
+    let simulation = run(flow, &scenario);
+    assert_eq!(
+        voice_bots_started(&simulation),
+        vec![
+            (VoiceBotId::from(ASSISTANT), true),
+            (VoiceBotId::from(ASSISTANT), false)
+        ]
+    );
+}
+
+#[test]
+fn a_second_prepare_block_releases_the_first_bot_before_preparing_the_next() {
+    let flow = Build::new()
+        .node("first", prepare_block(Some(ASSISTANT), 10))
+        .wire("in", port::NEXT, "first")
+        .node("second", prepare_block(Some(AFTER_HOURS), 10))
+        .wire("first", port::READY, "second")
+        .node("bot", voice_bot_of(Some(AFTER_HOURS), 300))
+        .wire("second", port::READY, "bot")
+        .finish();
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 1_000 });
+    let simulation = run(flow, &scenario);
+    let kinds: Vec<&str> = commands_of(&simulation)
+        .into_iter()
+        .filter_map(|command| match command {
+            Command::PrepareVoiceBot { .. } => Some("prepare"),
+            Command::ReleasePreparedVoiceBot => Some("release"),
+            Command::StartVoiceBot { prepared: true, .. } => Some("start prepared"),
+            Command::StartVoiceBot { .. } => Some("start fresh"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["prepare", "release", "prepare", "start prepared"]
+    );
+}
+
+#[test]
+fn a_prepare_block_naming_no_bot_resolves_like_a_voice_block_and_prepares_the_only_one() {
+    let mut build = Build::new();
+    build.node("prepare", prepare_block(None, 10));
+    build.wire("in", port::NEXT, "prepare");
+    let simulation = run_with(
+        build.finish_as_stored(),
+        &directory_with_bots(&[ASSISTANT]),
+        &scenario(WEDNESDAY_1728),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
+    assert_eq!(
+        prepare_commands(&simulation),
+        vec![(VoiceBotId::from(ASSISTANT), true)]
+    );
+}
+
+#[test]
+fn a_prepare_block_with_no_bot_to_prepare_takes_unavailable_without_answering_or_asking() {
+    let flow = prepare_only_flow(None, 10);
+    for (label, bots) in [
+        ("none configured", Vec::new()),
+        ("two", vec![ASSISTANT, AFTER_HOURS]),
+    ] {
+        let scenario = scenario(WEDNESDAY_1728);
+        let simulation = run_with(flow.clone(), &directory_with_bots(&bots), &scenario);
+        assert_eq!(
+            ended_at_node(&simulation),
+            "end:prepare:unavailable",
+            "{label}"
+        );
+        assert_eq!(elapsed_ms(&simulation, &scenario), 0, "{label}");
+        assert_eq!(prepare_commands(&simulation), Vec::new(), "{label}");
+        assert_eq!(releases(&simulation), 0, "{label}: nothing was prepared");
+        assert!(
+            !commands_of(&simulation).contains(&&Command::Answer),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_prepare_block_naming_a_bot_the_organisation_no_longer_has_takes_unavailable() {
+    let simulation = run(
+        prepare_only_flow(Some("retired"), 10),
+        &scenario(WEDNESDAY_1728),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:prepare:unavailable");
+    assert!(
+        left_by(&simulation, port::UNAVAILABLE).contains("no longer configured"),
+        "{}",
+        left_by(&simulation, port::UNAVAILABLE)
+    );
+    assert_eq!(prepare_commands(&simulation), Vec::new());
+}
+
+#[test]
+fn a_call_that_is_already_answered_is_prepared_without_ringing() {
+    // The positive control for `ring: true` above: the announcement answered the call first.
+    let flow = Build::new()
+        .node("greet", announcement_block("closed"))
+        .wire("in", port::NEXT, "greet")
+        .node("prepare", prepare_block(Some(ASSISTANT), 10))
+        .wire("greet", port::NEXT, "prepare")
+        .finish();
+    let simulation = run(flow, &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:prepare:ready");
+    assert_eq!(
+        prepare_commands(&simulation),
+        vec![(VoiceBotId::from(ASSISTANT), false)],
+        "still prepared, just not rung"
+    );
+}
+
+#[test]
+fn a_caller_who_hangs_up_while_the_bot_is_preparing_cancels_the_wait_and_releases_the_bot() {
+    let (mut executor, started) = start_call(prepare_only_flow(Some(ASSISTANT), 10));
+    let timer = match started.as_slice() {
+        [
+            Command::PrepareVoiceBot { ring: true, .. },
+            Command::StartTimer {
+                timer,
+                after_ms: 10_000,
+            },
+        ] => *timer,
+        other => panic!("expected a prepare and its wait, got {other:?}"),
+    };
+    let commands = feed(&mut executor, Event::CallerHungUp);
+    assert_eq!(
+        commands,
+        vec![
+            Command::CancelTimer { timer },
+            Command::ReleasePreparedVoiceBot
+        ]
+    );
+    assert!(executor.is_finished());
+    assert!(matches!(
+        executor.outcome(),
+        Some(Outcome::CallerHungUp { node: Some(node) }) if *node == NodeId::from("prepare")
+    ));
+    // Nothing is left pending: the timer that was cancelled firing anyway, or the bot answering, is
+    // ignored by a finished call.
+    assert_eq!(feed(&mut executor, Event::TimerFired { timer }), Vec::new());
+    assert_eq!(feed(&mut executor, Event::VoiceBotReady), Vec::new());
+}
+
+#[test]
+fn a_caller_who_hangs_up_in_the_simulator_while_the_bot_is_preparing_ends_the_call_there() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.prepare = Some(PrepareAnswer::Silent);
+    scenario.caller_hangs_up_at_ms = Some(4_000);
+    let simulation = run(prepare_only_flow(Some(ASSISTANT), 10), &scenario);
+    assert!(matches!(
+        simulation.outcome,
+        Outcome::CallerHungUp { node: Some(ref node) } if *node == NodeId::from("prepare")
+    ));
+    assert_eq!(elapsed_ms(&simulation, &scenario), 4_000);
+    assert_eq!(releases(&simulation), 1);
+}
+
+#[test]
+fn a_caller_who_hangs_up_with_a_bot_prepared_and_unused_releases_it() {
+    // Ready, then an announcement, and the caller leaves during it: the bot was told about the call
+    // and has to be told it is not coming.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.caller_hangs_up_at_ms = Some(1_000);
+    let simulation = run(prepare_then_greet_then_bot(ASSISTANT, ASSISTANT), &scenario);
+    assert!(matches!(
+        simulation.outcome,
+        Outcome::CallerHungUp { node: Some(ref node) } if *node == NodeId::from("greet")
+    ));
+    assert_eq!(releases(&simulation), 1);
+}
+
+#[test]
+fn a_backend_that_cannot_tell_the_bot_takes_unavailable_and_keeps_the_call() {
+    let flow = Build::new()
+        .node("prepare", prepare_block(Some(ASSISTANT), 10))
+        .wire("in", port::NEXT, "prepare")
+        .node("sorry", announcement_block("invalid"))
+        .wire("prepare", port::UNAVAILABLE, "sorry")
+        .finish();
+    let (mut executor, _) = start_call(flow);
+    let commands = fail_command(&mut executor);
+    assert!(commands.contains(&Command::ReleasePreparedVoiceBot));
+    assert!(
+        commands.contains(&Command::Answer),
+        "the flow went on to its announcement"
+    );
+    assert!(!executor.is_finished());
+}
+
+// ── prepare bot: the validator ──────────────────────────────────────────────────────────────────────
+
+fn prepare_flow_validated(block: Block) -> Vec<IssueCode> {
+    let flow = Build::new()
+        .node("prepare", block)
+        .wire("in", port::NEXT, "prepare")
+        .finish_without_validating();
+    validate(&flow, &directory())
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .map(|issue| issue.code)
+        .collect()
+}
+
+#[test]
+fn the_wait_of_a_prepare_block_must_be_between_one_and_sixty_seconds() {
+    // Positive control at both ends first: the edges are allowed.
+    for good in [1u16, 10, 60] {
+        assert_eq!(
+            prepare_flow_validated(prepare_block(Some(ASSISTANT), good)),
+            Vec::new(),
+            "{good} s should be accepted"
+        );
+    }
+    for bad in [0u16, 61, 600] {
+        assert_eq!(
+            prepare_flow_validated(prepare_block(Some(ASSISTANT), bad)),
+            vec![IssueCode::OutOfRange],
+            "{bad} s should be refused"
+        );
+    }
+}
+
+#[test]
+fn a_prepare_block_naming_an_unknown_bot_is_refused_and_one_naming_a_known_bot_is_not() {
+    assert_eq!(
+        prepare_flow_validated(prepare_block(Some(ASSISTANT), 10)),
+        Vec::new()
+    );
+    assert_eq!(
+        prepare_flow_validated(prepare_block(Some("retired"), 10)),
+        vec![IssueCode::UnknownVoiceBot]
+    );
+}
+
+#[test]
+fn a_prepare_block_naming_no_bot_is_refused_when_there_are_several_and_the_rule_is_the_voice_blocks()
+ {
+    // Same directory, same answer as a Voice bot block naming none: one rule, not two.
+    assert_eq!(
+        prepare_flow_validated(prepare_block(None, 10)),
+        vec![IssueCode::AmbiguousVoiceBot]
+    );
+    let flow = Build::new()
+        .node("bot", voice_bot_of(None, 300))
+        .wire("in", port::NEXT, "bot")
+        .finish_without_validating();
+    let voice: Vec<IssueCode> = validate(&flow, &directory())
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Error)
+        .map(|issue| issue.code)
+        .collect();
+    assert_eq!(voice, vec![IssueCode::AmbiguousVoiceBot]);
+}
+
+#[test]
+fn a_prepare_block_has_the_ports_ready_and_unavailable_and_names_its_bot() {
+    let block = prepare_block(Some(ASSISTANT), 10);
+    assert_eq!(
+        block.ports(),
+        vec![PortId::from(port::READY), PortId::from(port::UNAVAILABLE)]
+    );
+    assert_eq!(block.kind(), BlockKind::PrepareVoiceBot);
+    assert!(!block.kind().needs_the_engines_audio());
+    assert_eq!(block.references().len(), 1);
+    assert_eq!(prepare_block(None, 10).references().len(), 0);
 }

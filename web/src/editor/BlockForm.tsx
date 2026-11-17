@@ -1442,6 +1442,33 @@ function Settings({
           </p>
         </>
       );
+    case "prepare_voice_bot":
+      return (
+        <>
+          <VoiceBotPicker
+            bots={directory.voiceBots}
+            provided={directory.providedVoiceBot[0]?.name ?? null}
+            value={block.bot}
+            onChange={(bot) => onChange({ ...block, bot })}
+          />
+          <Field
+            label="Wait for the bot"
+            hint="The caller hears ringing while the bot gets ready. If it has not said it is ready by then, the call takes the unavailable output."
+          >
+            <NumberInput
+              value={block.max_wait_secs}
+              min={1}
+              max={60}
+              suffix="s"
+              onChange={(value) => onChange({ ...block, max_wait_secs: value ?? 10 })}
+            />
+          </Field>
+          <p className="faint" style={{ fontSize: 12, margin: 0 }}>
+            Tells the bot about the call without answering it, so put this before the first announcement. A
+            Voice bot or Spoken menu later in the flow that names the same bot picks up what was prepared.
+          </p>
+        </>
+      );
     case "voice_menu": {
       const setOption = (index: number, option: SpokenOption) =>
         onChange({

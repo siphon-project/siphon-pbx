@@ -67,6 +67,7 @@
         { "$ref": "#/$defs/RemoteAnnouncement" },
         { "$ref": "#/$defs/IvrMenu" },
         { "$ref": "#/$defs/VoiceBot" },
+        { "$ref": "#/$defs/PrepareVoiceBot" },
         { "$ref": "#/$defs/VoiceMenu" },
         { "$ref": "#/$defs/PickUp" },
         { "$ref": "#/$defs/RingExtension" },
@@ -338,6 +339,26 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
           "description": "Which of the organisation's transfer destinations the bot is told about, by name. Omitted is every one of them; an empty list is none. A name the organisation does not list, or one named twice, is refused at publish."
+        }
+      }
+    },
+    "PrepareVoiceBot": {
+      "type": "object",
+      "description": "Tell a voice bot about the call while it is still ringing, so it is ready when the caller is put through to it, and carry on once it says it is. The call is not answered here: the caller hears ringing while the bot gets ready. A later voice block that names the same bot reuses what was prepared. Output ports: ready, unavailable (the bot refused, could not be reached, or was not ready in time).",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "prepare_voice_bot" },
+        "bot": {
+          "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
+          "description": "Which of the organisation's voice bots is prepared. Omitted or null resolves exactly as a voice bot block's does: to the organisation's bot while it has exactly one, otherwise to none and the call takes unavailable, so name one."
+        },
+        "max_wait_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 10,
+          "description": "How long to wait for the bot to say it is ready before taking unavailable. The caller hears ringing the whole time."
         }
       }
     },

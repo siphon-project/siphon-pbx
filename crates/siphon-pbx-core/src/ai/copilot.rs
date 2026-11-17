@@ -405,7 +405,7 @@ impl Context {
                 .iter()
                 .map(|(id, name)| format!("{id} \u{2014} {name}"))
                 .collect(),
-            "There are none, so do not use a voice bot or a spoken menu.",
+            "There are none, so do not use a voice bot, a prepare bot or a spoken menu.",
         );
         section(
             &mut text,

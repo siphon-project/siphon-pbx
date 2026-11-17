@@ -47,6 +47,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
   { type: "record_call", name: "Record", family: "message", icon: "record", description: "Record the call, and tell the parties first if you like." },
   { type: "transcribe", name: "Transcribe", family: "voice_ai", icon: "transcript", description: "Transcribe the call, and optionally summarise it." },
+  { type: "prepare_voice_bot", name: "Prepare bot", family: "voice_ai", icon: "prepare_bot", description: "Ring the caller while a voice bot gets ready, then carry on." },
   { type: "voice_bot", name: "Voice bot", family: "voice_ai", icon: "bot", description: "Let the caller talk to a voice bot." },
   {
     type: "voice_menu",
@@ -165,6 +166,10 @@ export function newBlock(
     // would send calls to whichever was created first, and nothing on the canvas would have said so.
     case "voice_bot":
       return { type, bot: null, instructions: "", max_secs: 300 };
+    // No bot named, for the same reason a voice block names none; ten seconds is how long a caller will
+    // listen to ringing before wondering whether the call went through.
+    case "prepare_voice_bot":
+      return { type, bot: null, max_wait_secs: 10 };
     // One option out of the box, as a fresh IVR menu gets one: a menu with none can only ever take its
     // no-match port, and a new block ought to have somewhere to go.
     case "voice_menu":

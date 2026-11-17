@@ -39,6 +39,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   The instance domain is a bare DNS suffix, such as `bots.example.com`, under which the bot may ask the media
   connection to go. Left out of a change they keep what they were; an empty string clears them. They are
   stored and shown, and nothing reads them yet. An operator acting as an organisation cannot set a prepare URL.
+- **A Prepare bot flow block.** It keeps the call unanswered and ringing while a voice bot gets ready, then
+  leaves by `ready`, or by `unavailable` if the bot refuses, cannot be reached or is not ready within the wait
+  (1 to 60 s). A later Voice bot or Spoken menu naming the same bot reuses what was prepared. In the editor, the
+  simulator and `simulate_flow` (new `prepare` scenario field) only for now: on a live call the block takes
+  `unavailable` at once.
 
 - **Each recorded call is sent to the organisation's receiver.** After a call that recorded something ends and
   its audio is imported, one signed `multipart/form-data` POST carries the call's facts (JSON) and every audio

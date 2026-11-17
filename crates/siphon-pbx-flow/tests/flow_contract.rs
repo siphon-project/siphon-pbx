@@ -58,6 +58,9 @@ fn samples() -> Vec<Value> {
                 "options": [ { "port": "sales", "digits": "1" }, { "port": "support", "digits": "*2#" } ] }),
         json!({ "type": "voice_bot", "instructions": "Answer questions about opening hours.",
                 "max_secs": 300, "destinations": ["support", "sales"] }),
+        json!({ "type": "prepare_voice_bot", "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "max_wait_secs": 10 }),
+        // No `bot` and no wait: both fall back, the bot to the organisation's only one and the wait to ten.
+        json!({ "type": "prepare_voice_bot" }),
         json!({ "type": "voice_menu", "instructions": "Ask what the caller is calling about.",
                 "max_secs": 60, "destinations": [],
                 "options": [ { "port": "sales", "description": "buying something new" },

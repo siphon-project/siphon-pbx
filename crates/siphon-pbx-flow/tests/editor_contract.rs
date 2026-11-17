@@ -55,6 +55,9 @@ fn samples() -> Vec<Value> {
         // Narrowed to some of the organisation's transfer destinations, which changes no port.
         json!({ "type": "voice_bot", "instructions": "Answer questions about opening hours.",
                 "max_secs": 300, "destinations": ["support"] }),
+        json!({ "type": "prepare_voice_bot", "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "max_wait_secs": 10 }),
+        // No `bot` and no wait: both fall back, the bot to the organisation's only one and the wait to ten.
+        json!({ "type": "prepare_voice_bot" }),
         json!({ "type": "voice_menu", "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
                 "instructions": "Ask what the caller is calling about.",
                 "max_secs": 120,

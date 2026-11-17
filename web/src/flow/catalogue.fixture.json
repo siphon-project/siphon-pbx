@@ -280,6 +280,19 @@
       "type": "transcribe"
     },
     {
+      "description": "Ring the caller while a voice bot gets ready, then carry on.",
+      "family": "voice_ai",
+      "name": "Prepare bot",
+      "ports": {
+        "ports": [
+          "ready",
+          "unavailable"
+        ],
+        "rule": "fixed"
+      },
+      "type": "prepare_voice_bot"
+    },
+    {
       "description": "Let the caller talk to a voice bot.",
       "family": "voice_ai",
       "name": "Voice bot",

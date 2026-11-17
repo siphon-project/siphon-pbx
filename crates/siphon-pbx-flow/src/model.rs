@@ -28,6 +28,7 @@ pub mod port {
     pub const NO_ANSWER: &str = "no_answer";
     pub const BUSY: &str = "busy";
     pub const UNAVAILABLE: &str = "unavailable";
+    pub const READY: &str = "ready";
     pub const COMPLETED: &str = "completed";
     pub const FAILOVER: &str = "failover";
     pub const BREAKOUT: &str = "breakout";
@@ -123,6 +124,9 @@ pub enum Block {
     IvrMenu(IvrMenu),
     /// Hand the caller's audio to a voice bot and let them talk to it.
     VoiceBot(VoiceBot),
+    /// Tell a voice bot about the call while it is still ringing, and carry on once the bot says it is
+    /// ready. The call is not answered here.
+    PrepareVoiceBot(PrepareVoiceBot),
     /// Ask the caller what they want in their own words, and branch on which of a declared set of
     /// options they asked for.
     VoiceMenu(VoiceMenu),
@@ -166,6 +170,7 @@ pub enum BlockKind {
     RemoteAnnouncement,
     IvrMenu,
     VoiceBot,
+    PrepareVoiceBot,
     VoiceMenu,
     PickUp,
     RingExtension,
@@ -181,7 +186,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 25] = [
+    pub const ALL: [BlockKind; 26] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -203,6 +208,7 @@ impl BlockKind {
         Self::Voicemail,
         Self::RecordCall,
         Self::Transcribe,
+        Self::PrepareVoiceBot,
         Self::VoiceBot,
         Self::VoiceMenu,
         Self::Reject,
@@ -226,6 +232,7 @@ impl BlockKind {
             Self::RemoteAnnouncement => "remote_announcement",
             Self::IvrMenu => "ivr_menu",
             Self::VoiceBot => "voice_bot",
+            Self::PrepareVoiceBot => "prepare_voice_bot",
             Self::VoiceMenu => "voice_menu",
             Self::PickUp => "pick_up",
             Self::RingExtension => "ring_extension",
@@ -301,7 +308,10 @@ impl BlockKind {
             // started before the bot needs nothing of the sort: siphon-rtp 0.15.4 carries it across
             // the takeover, so a Record step may precede a voice block.
             | Self::RecordCall => true,
+            // Preparing a bot is a webhook and a wait: it neither plays to nor listens to the caller,
+            // and it runs while the call is still ringing, before any media is anchored.
             Self::VoiceBot
+            | Self::PrepareVoiceBot
             | Self::VoiceMenu
             | Self::HangUp
             | Self::Reject
@@ -338,6 +348,7 @@ impl Block {
             Self::RemoteAnnouncement(_) => BlockKind::RemoteAnnouncement,
             Self::IvrMenu(_) => BlockKind::IvrMenu,
             Self::VoiceBot(_) => BlockKind::VoiceBot,
+            Self::PrepareVoiceBot(_) => BlockKind::PrepareVoiceBot,
             Self::VoiceMenu(_) => BlockKind::VoiceMenu,
             Self::PickUp(_) => BlockKind::PickUp,
             Self::RingExtension(_) => BlockKind::RingExtension,
@@ -412,6 +423,9 @@ impl Block {
             // unwired port would leave that decision to the block.
             Self::RemoteAnnouncement(_) => fixed(&[port::NEXT, port::UNAVAILABLE]),
             Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED]),
+            // `unavailable` covers all three ways a bot fails to get ready (it refused, it could not be
+            // reached, the wait ran out): the flow's answer to each is the same, to carry on without it.
+            Self::PrepareVoiceBot(_) => fixed(&[port::READY, port::UNAVAILABLE]),
             // The declared options and nothing else. What makes this a menu rather than a bot is
             // that a call can only leave it by a port drawn here: the executor matches what the bot
             // reports against this list and sends anything else out of `no_match`, so an option the
@@ -858,6 +872,36 @@ pub struct VoiceBot {
     /// refused at publish, and removing a destination a block names is refused while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destinations: Option<Vec<TransferDestinationName>>,
+}
+
+/// Tell a voice bot about the call while it is still ringing, so it is ready when the caller is put
+/// through to it.
+///
+/// **Why it is a block of its own.** The Voice bot block answers the call and attaches the bot in the
+/// same moment, so the bot only learns who is calling once the caller is already connected and waiting
+/// in silence for it to warm up. Placed ahead of the first answer, this block lets the caller hear
+/// ringing while the bot looks the caller up and opens its model session, and leaves by `ready` only
+/// once the bot has said it is. A later Voice bot or Spoken menu block that names the same bot reuses
+/// what was prepared rather than starting over.
+///
+/// It never answers the call. On a call that is already answered it still prepares the bot, it just has
+/// no ringing to give the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareVoiceBot {
+    /// Which of the organisation's bots is prepared. `None` resolves exactly as it does for a Voice
+    /// bot block; see [`VoiceBot::bot`].
+    #[serde(default)]
+    pub bot: Option<VoiceBotId>,
+    /// How long to wait for the bot to say it is ready before taking `unavailable`. 1..=60. A caller
+    /// hears ringing the whole time, so this is how long a bot may keep a phone ringing.
+    #[serde(default = "default_prepare_wait_secs")]
+    pub max_wait_secs: u16,
+}
+
+/// The wait a Prepare bot block gets when a flow does not say.
+fn default_prepare_wait_secs() -> u16 {
+    10
 }
 
 /// One thing a caller may ask for, with an output port of its own.
@@ -1400,6 +1444,12 @@ impl Block {
                         .flatten()
                         .map(Reference::TransferDestination),
                 )
+                .collect(),
+            Self::PrepareVoiceBot(block) => block
+                .bot
+                .as_ref()
+                .map(Reference::VoiceBot)
+                .into_iter()
                 .collect(),
             Self::VoiceMenu(block) => block
                 .bot

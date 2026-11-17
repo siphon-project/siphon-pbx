@@ -288,6 +288,28 @@
   {
     "block": {
       "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+      "max_wait_secs": 10,
+      "type": "prepare_voice_bot"
+    },
+    "ports": [
+      "ready",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
+      "bot": null,
+      "max_wait_secs": 10,
+      "type": "prepare_voice_bot"
+    },
+    "ports": [
+      "ready",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
+      "bot": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
       "instructions": "Ask what the caller is calling about.",
       "max_secs": 120,
       "options": [

@@ -229,3 +229,28 @@ describe("a voice block on the canvas", () => {
     expect(blockParams(spokenMenu(ASSISTANT.id), directory)).toEqual(["1 spoken options", "up to 120 s"]);
   });
 });
+
+describe("a prepare bot block", () => {
+  const prepare = (chosen: string | null): Extract<Block, { type: "prepare_voice_bot" }> => ({
+    type: "prepare_voice_bot",
+    bot: chosen,
+    max_wait_secs: 10,
+  });
+
+  it("starts naming no bot and waiting ten seconds", () => {
+    expect(newBlock("prepare_voice_bot", {})).toEqual({ type: "prepare_voice_bot", bot: null, max_wait_secs: 10 });
+  });
+
+  it("offers the same bot picker a voice bot does, and a wait", () => {
+    const form = inspector(prepare(null), [ASSISTANT, AFTER_HOURS]);
+    expect(form).toContain("Assistant");
+    expect(form).toContain("After hours");
+    expect(form).toContain("Wait for the bot");
+  });
+
+  it("is titled with the bot it names and summarised by how long it waits", () => {
+    const directory = directoryWith([ASSISTANT, AFTER_HOURS]);
+    expect(blockTitle(prepare(ASSISTANT.id), directory)).toBe("Assistant");
+    expect(blockParams(prepare(ASSISTANT.id), directory)).toEqual(["waits up to 10 s"]);
+  });
+});

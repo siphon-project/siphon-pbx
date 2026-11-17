@@ -55,6 +55,17 @@ const paths = {
       <path d="M8 2v2.5" />
     </>
   ),
+  // A bot with ringing arcs beside it: the bot is being rung up, the caller is still ringing.
+  prepare_bot: (
+    <>
+      <rect x="2" y="6.5" width="9" height="7" rx="2.5" />
+      <circle cx="5.2" cy="10" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="7.8" cy="10" r="0.9" fill="currentColor" stroke="none" />
+      <path d="M6.5 4.2v2.3" />
+      <path d="M11.6 3.9a2.8 2.8 0 0 1 1.9 1.9" />
+      <path d="M10.7 1.6a5.2 5.2 0 0 1 3.7 3.7" />
+    </>
+  ),
   speech: (
     <>
       <path d="M13.5 9.3a2 2 0 0 1-2 2H6.2L2.5 13.8V4.7a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2z" />

@@ -153,6 +153,15 @@ pub struct Scenario {
     /// [`crate::executor::Command::StartVoiceBot`] names it.
     #[serde(default)]
     pub bot: Option<BotAnswer>,
+    /// What the voice bot does when a Prepare bot block tells it about the call. `None` is the ordinary
+    /// case: it is ready at once. The other cases take the block's `unavailable` port, by refusing and by
+    /// never saying anything.
+    ///
+    /// Separate from [`Scenario::bot`] because a bot is asked two different questions on one call, are
+    /// you ready and then take this caller, and a world where it is quick to say yes to the first and
+    /// silent to the second is one worth being able to describe.
+    #[serde(default)]
+    pub prepare: Option<PrepareAnswer>,
     /// What the caller's own side does with a REFER a voice bot's transfer sends it. Nothing said means it
     /// refuses at once, which is what most of them do: carrying out a REFER is something a far side
     /// offers, not something every one does.
@@ -216,6 +225,22 @@ pub enum OverrideAnswer {
     /// exactly what [`crate::executor::OVERRIDE_SET_MS`] is for, and a scenario that only ever tested a
     /// refusal would leave that deadline unproven.
     Never,
+}
+
+/// What the voice bot says when it is told about a call so it can get ready.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "does", rename_all = "snake_case")]
+pub enum PrepareAnswer {
+    /// Says it is ready this long after it was told. Later than the block's wait reads as silence: the
+    /// block has already left by `unavailable` and the late answer finds nobody waiting for it.
+    ReadyAfter { after_ms: u64 },
+    /// Will not take the call, or could not be reached, with the reason the flow shows.
+    Refuses {
+        #[serde(default)]
+        reason: String,
+    },
+    /// Never says anything, so the block's own wait decides.
+    Silent,
 }
 
 /// What the backend does when the flow tries to take a ringing call over.
@@ -336,6 +361,12 @@ enum Pending {
     /// The backend's answer to a request to take a ringing call over: taken, nothing ringing, or
     /// refused. One slot for all three, carrying the event already built.
     PickUpSettled {
+        event: Event,
+    },
+    /// The bot's answer to being told about the call, carrying the event already built. Delivered
+    /// whether or not the block is still waiting, because a bot that answers late is exactly what the
+    /// executor has to ignore, and a simulator that quietly dropped it would not test that.
+    PrepareSettled {
         event: Event,
     },
     CallerHangsUp,
@@ -812,6 +843,36 @@ impl<'scenario> World<'scenario> {
                         Pending::DivertSettled { generation, event },
                     );
                 }
+                Command::PrepareVoiceBot { .. } => match &self.scenario.prepare {
+                    None => self.schedule(
+                        now,
+                        Pending::PrepareSettled {
+                            event: Event::VoiceBotReady,
+                        },
+                    ),
+                    Some(PrepareAnswer::ReadyAfter { after_ms }) => self.schedule(
+                        offset(now, *after_ms)?,
+                        Pending::PrepareSettled {
+                            event: Event::VoiceBotReady,
+                        },
+                    ),
+                    Some(PrepareAnswer::Refuses { reason }) => self.schedule(
+                        now,
+                        Pending::PrepareSettled {
+                            event: Event::VoiceBotNotPrepared {
+                                reason: if reason.is_empty() {
+                                    "the bot refused the call".to_owned()
+                                } else {
+                                    reason.clone()
+                                },
+                            },
+                        },
+                    ),
+                    Some(PrepareAnswer::Silent) => {}
+                },
+                // The prepared session is closed. Nothing in the simulated world holds one open, so
+                // there is nothing to undo; the command log is where a test reads that it was issued.
+                Command::ReleasePreparedVoiceBot => {}
                 Command::StartVoiceBot { timeout_ms, .. } => {
                     self.bot += 1;
                     self.bot_timeout_ms = *timeout_ms;
@@ -1232,9 +1293,9 @@ impl<'scenario> World<'scenario> {
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
                     Pending::AttachmentSettled { event } => Some(Delivery::Call(event)),
-                    Pending::OverrideSettled { event } | Pending::PickUpSettled { event } => {
-                        Some(Delivery::Call(event))
-                    }
+                    Pending::OverrideSettled { event }
+                    | Pending::PickUpSettled { event }
+                    | Pending::PrepareSettled { event } => Some(Delivery::Call(event)),
                     Pending::RecordingFinished {
                         generation,
                         started,

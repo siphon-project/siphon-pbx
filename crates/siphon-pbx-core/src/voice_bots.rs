@@ -1799,6 +1799,9 @@ fn voice_block_naming_no_bot(block: &siphon_pbx_flow::model::Block) -> bool {
     match block {
         Block::VoiceBot(block) => block.bot.is_none(),
         Block::VoiceMenu(block) => block.bot.is_none(),
+        // A Prepare bot block resolves its bot by the same rule, so it too stops meaning anything once
+        // there are two.
+        Block::PrepareVoiceBot(block) => block.bot.is_none(),
         _ => false,
     }
 }
@@ -3218,5 +3221,21 @@ mod tests {
         let message = invalid_message(checked(&at, true, &PrivateNetworks::none()));
         assert!(message.contains("clear text"), "{message}");
         assert!(checked(&at, true, &networks(&["10.20.0.0/16"])).is_ok());
+    }
+
+    #[test]
+    fn a_prepare_block_naming_no_bot_counts_as_a_voice_block_naming_none() {
+        use siphon_pbx_flow::ids::VoiceBotId;
+        use siphon_pbx_flow::model::{Block, PrepareVoiceBot};
+        let prepare = |bot: Option<&str>| {
+            Block::PrepareVoiceBot(PrepareVoiceBot {
+                bot: bot.map(VoiceBotId::from),
+                max_wait_secs: 10,
+            })
+        };
+        assert!(voice_block_naming_no_bot(&prepare(None)));
+        // The positive control: naming one is not the thing refused.
+        assert!(!voice_block_naming_no_bot(&prepare(Some("assistant"))));
+        assert!(!voice_block_naming_no_bot(&Block::HangUp));
     }
 }
