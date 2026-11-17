@@ -26377,18 +26377,23 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
 
     // Refused: an address that is not https, one with credentials in it, a field that is not one, and a
     // name taken, each beside the accepted writes above.
-    for (body, why) in [
+    // A refused setting is 422 `invalid`, as everywhere in the API; a body that does not deserialize is the
+    // JSON extractor's 422 `bad_request`.
+    for (body, why, code) in [
         (
             json!({ "name": "A", "url": "http://audio.example.com/a" }),
             "http",
+            "invalid",
         ),
         (
             json!({ "name": "A", "url": "https://user:pw@audio.example.com/a" }),
             "userinfo",
+            "invalid",
         ),
         (
             json!({ "name": "A", "url": "https://audio.example.com/a", "token": "x" }),
             "an unknown field",
+            "bad_request",
         ),
     ] {
         let refused = office
@@ -26396,10 +26401,11 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
             .await;
         assert_eq!(
             refused.status,
-            StatusCode::BAD_REQUEST,
+            StatusCode::UNPROCESSABLE_ENTITY,
             "{why}: {}",
             refused.body
         );
+        assert_eq!(refused.body["error"]["code"], code, "{why}");
         assert!(
             !refused.body.to_string().contains("pw@"),
             "{}",
