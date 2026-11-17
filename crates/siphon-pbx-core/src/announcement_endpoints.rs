@@ -869,4 +869,57 @@ mod tests {
         .await;
         assert!(admitted.ok, "{admitted:?}");
     }
+
+    /// The JSON the routes emit for an endpoint and for a test, pinned to
+    /// `web/src/api/announcement-endpoints.fixture.json`: the console's tests read that same file, so its
+    /// types are held to what these serialisers write rather than to a hand-written copy. Regenerate with
+    /// SIPHON_PBX_WRITE_FIXTURES=1.
+    #[test]
+    fn the_json_the_console_reads_is_pinned_to_a_fixture_the_server_wrote() {
+        let created: jiff::Timestamp = "2026-01-02T03:04:05Z".parse().expect("timestamp");
+        let endpoint =
+            |id: &str, name: &str, has_token: bool, context: BotContext| AnnouncementEndpoint {
+                id: AnnouncementEndpointId::new(id.to_owned()),
+                name: name.to_owned(),
+                url: "https://announcements.example.com/audio".to_owned(),
+                has_token,
+                context,
+                context_sends: context.sends(),
+                created_at: created,
+                updated_at: created,
+            };
+        let served = serde_json::json!({
+            "endpoints": [
+                endpoint("00000000-0000-4000-8000-0000000000a1", "Weather", true, BotContext::Full),
+                endpoint("00000000-0000-4000-8000-0000000000a2", "Opening hours", false, BotContext::None),
+            ],
+            "plays": TestOutcome {
+                ok: true,
+                status_code: Some(200),
+                duration_ms: Some(1500),
+                sample_rate: Some(8000),
+                channels: Some(1),
+                error: None,
+            },
+            "fails": TestOutcome::failed(
+                Some(500),
+                "the endpoint answered 500".to_owned(),
+            ),
+            "unreachable": TestOutcome::failed(
+                None,
+                "could not reach announcements.example.com".to_owned(),
+            ),
+        });
+        let expected = format!("{}\n", serde_json::to_string_pretty(&served).expect("json"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/api/announcement-endpoints.fixture.json");
+        if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &expected).expect("write fixture");
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            actual == expected,
+            "web/src/api/announcement-endpoints.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+        );
+    }
 }

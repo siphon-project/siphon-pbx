@@ -1333,6 +1333,46 @@ export interface VoiceBotSettings {
 }
 
 /**
+ * One of an organisation's announcement endpoints: where a remote announcement block asks for the audio to
+ * play, once per call, with a POST that carries the call's context.
+ *
+ * A block picks one out by `id`, so renaming it changes no flow. The bearer token is write-only: only
+ * `has_token` comes back. `context` is the same setting a voice bot has, and `context_sends` is the
+ * server's sentence for it.
+ */
+export interface AnnouncementEndpoint {
+  id: string;
+  name: string;
+  url: string;
+  has_token: boolean;
+  context: VoiceBotContext;
+  context_sends: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** An endpoint as created or changed. */
+export interface AnnouncementEndpointSettings {
+  name: string;
+  url: string;
+  /** Write-only. Left out keeps the stored token, `null` removes it, a string replaces it. */
+  bearer_token?: string | null;
+  /** Left out keeps the stored setting; `full` for a new endpoint. */
+  context?: VoiceBotContext;
+}
+
+/** What a test of an endpoint found. `ok` is whether it answered 200 with audio the PBX can play. */
+export interface AnnouncementEndpointTest {
+  ok: boolean;
+  status_code?: number;
+  duration_ms?: number;
+  sample_rate?: number;
+  channels?: number;
+  /** Why it was not ok. Names the host at most, never the token or the whole URL. */
+  error?: string;
+}
+
+/**
  * The voice bot the deployment's operator provides, as an organisation sees it: its name, and whether the
  * organisation may use bots of its own beside it.
  *

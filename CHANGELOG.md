@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
+  Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
+  with a write-only token and the same "what it is told about a call" setting a voice bot has, shows the
+  API's refusal when a flow still names one, and has a Test button that says what played or why not. The
+  block's inspector is a picker over the organisation's endpoints instead of a field for an id, and its card
+  shows the endpoint's name. The planning copilot is told the endpoints (id and name only) so it can draft a
+  flow naming one.
+
 - **A flow can play audio fetched per call: the Remote announcement block.** It asks one of the organisation's
   announcement endpoints for audio when the call reaches it, tells it the call's id and as much of the call as
   the endpoint is set to be told, and plays what comes back. The audio is converted as an uploaded prompt is.

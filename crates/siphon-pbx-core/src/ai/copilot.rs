@@ -213,6 +213,9 @@ pub struct Context {
     pub trunks: Vec<(String, String)>,
     /// Voice bot id and name. Never an endpoint: where a bot is reached is no part of writing a flow.
     pub voice_bots: Vec<(String, String)>,
+    /// Announcement endpoint id and name. Never the address or the token: where an endpoint is asked,
+    /// and how it is let in, is no part of writing a flow.
+    pub announcement_endpoints: Vec<(String, String)>,
     /// The organisation's time zone, so a schedule reads the way an administrator means it.
     pub time_zone: String,
 }
@@ -241,6 +244,7 @@ impl Context {
         let queues = crate::queues::list(database, tenant).await?;
         let trunks = crate::trunks::list(database, tenant).await?;
         let voice_bots = crate::voice_bots::list(database, tenant).await?;
+        let announcement_endpoints = crate::announcement_endpoints::list(database, tenant).await?;
         let organisation = crate::organisation::get(database, tenant).await?;
         Ok(Self {
             extensions: extensions
@@ -294,6 +298,10 @@ impl Context {
             voice_bots: voice_bots
                 .into_iter()
                 .map(|bot| (bot.id.as_str().to_owned(), bot.name))
+                .collect(),
+            announcement_endpoints: announcement_endpoints
+                .into_iter()
+                .map(|endpoint| (endpoint.id.as_str().to_owned(), endpoint.name))
                 .collect(),
             time_zone: organisation.time_zone.as_str().to_owned(),
         })
@@ -398,6 +406,15 @@ impl Context {
                 .map(|(id, name)| format!("{id} \u{2014} {name}"))
                 .collect(),
             "There are none, so do not use a voice bot or a spoken menu.",
+        );
+        section(
+            &mut text,
+            "Announcement endpoints (a remote announcement block names the id)",
+            self.announcement_endpoints
+                .iter()
+                .map(|(id, name)| format!("{id} \u{2014} {name}"))
+                .collect(),
+            "There are none, so do not use a remote announcement block.",
         );
         text
     }
@@ -903,7 +920,7 @@ fn instructions(sharing: Sharing, context: Option<&Context>) -> String {
                 text,
                 "# This organisation\n\n\
                  You have NOT been told this organisation's extensions, prompts, voicemail boxes, \
-                 schedules, toggles, queues, trunks or voice bots, and you must not guess at them. \
+                 schedules, toggles, queues, trunks, voice bots or announcement endpoints, and you must not guess at them. \
                  Where a block needs one, write a placeholder beginning \"REPLACE-ME-\" that says what \
                  it is for: \"REPLACE-ME-the-extension-for-reception\", \
                  \"REPLACE-ME-the-greeting-to-play\", \"REPLACE-ME-the-office-hours-schedule\". The \
@@ -1167,6 +1184,10 @@ mod tests {
             queues: Vec::new(),
             trunks: vec![("trunk-carrier".to_owned(), "Carrier".to_owned())],
             voice_bots: Vec::new(),
+            announcement_endpoints: vec![(
+                "endpoint-weather".to_owned(),
+                "Weather report".to_owned(),
+            )],
             time_zone: "Europe/Amsterdam".to_owned(),
         }
     }
@@ -1419,6 +1440,8 @@ mod tests {
             "vm-general",
             "schedule-office",
             "trunk-carrier",
+            "endpoint-weather",
+            "Weather report",
             "Europe/Amsterdam",
         ] {
             assert!(
@@ -1710,6 +1733,38 @@ mod tests {
             matches!(error, CopilotError::NotConfigured { .. }),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn announcement_endpoints_are_listed_by_id_and_name_and_nothing_else_is_there_to_list() {
+        let context = context();
+        let wide = Drafting::new("Play the weather.", Sharing::TheDirectory, Some(&context))
+            .expect("a drafting");
+        let shared = wide.conversation().instructions();
+        // The positive control: the section is there, with the endpoint as `id - name`.
+        assert!(shared.contains("## Announcement endpoints"), "{shared}");
+        assert!(
+            shared.contains("endpoint-weather \u{2014} Weather report"),
+            "{shared}"
+        );
+        // An organisation with none is told so, which is what stops a block being drawn at nothing.
+        let none = Context {
+            announcement_endpoints: Vec::new(),
+            ..context.clone()
+        };
+        let rendered = none.as_prompt();
+        assert!(
+            rendered.contains("There are none, so do not use a remote announcement block."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("endpoint-weather"));
+        // The narrower disclosure names the kind among the things it was not told, and none of them.
+        let narrower = Drafting::new("Play the weather.", Sharing::TheFlowLanguageOnly, None)
+            .expect("a drafting");
+        let narrow = narrower.conversation().instructions();
+        assert!(narrow.contains("announcement endpoints"), "{narrow}");
+        assert!(!narrow.contains("Weather report"));
+        assert!(!narrow.contains("## Announcement endpoints"));
     }
 
     #[test]

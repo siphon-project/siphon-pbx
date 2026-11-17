@@ -20,6 +20,7 @@ const directory: Directory = {
   queues: [],
   trunks: [],
   voiceBots: [],
+  announcementEndpoints: [],
   providedVoiceBot: [],
   transferDestinations: [],
 };

@@ -8,6 +8,7 @@ import type {
   FeatureCode,
   Mailbox,
   Prompt,
+  AnnouncementEndpoint,
   ProvidedVoiceBot,
   QueueRecord,
   ScheduleRecord,
@@ -29,6 +30,8 @@ export interface Directory {
   queues: QueueRecord[];
   trunks: Trunk[];
   voiceBots: VoiceBot[];
+  /** The organisation's announcement endpoints, which a remote announcement block picks one of. */
+  announcementEndpoints: AnnouncementEndpoint[];
   /** The bot the operator provides, when there is one: none or one entry. A list, so it is loaded, emptied on
    *  sign-out and refreshed by the same machinery as every other part. */
   providedVoiceBot: ProvidedVoiceBot[];
@@ -51,6 +54,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
   queues: api.queues.list,
   trunks: api.trunks.list,
   voiceBots: api.voiceBots.list,
+  announcementEndpoints: api.announcementEndpoints.list,
   providedVoiceBot: async () => {
     const provided = await api.providedVoiceBot.get();
     return provided ? [provided] : [];

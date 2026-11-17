@@ -27,6 +27,15 @@ function voiceBotLabel(directory: Directory, bot: string | null): string {
   return directory.voiceBots.find((candidate) => candidate.id === bot)?.name ?? "a bot that is gone";
 }
 
+/**
+ * Which endpoint a remote announcement block asks for audio, as a line on its card. Never the id: an
+ * endpoint the organisation no longer has is said as that, and a block naming none says so.
+ */
+function endpointLabel(directory: Directory, endpoint: string): string {
+  if (!endpoint) return "no endpoint";
+  return directory.announcementEndpoints.find((candidate) => candidate.id === endpoint)?.name ?? "an endpoint that is gone";
+}
+
 /** A voice block's lines, with the missing instructions said first when there are none: the title names
  *  the bot now, so this is the only place left that says it. */
 function voiceLines(instructions: string, lines: string[]): string[] {
@@ -57,7 +66,7 @@ export function blockTitle(block: Block, directory: Directory): string {
     case "announcement":
       return promptName(directory, block.prompt);
     case "remote_announcement":
-      return block.endpoint || "no endpoint";
+      return endpointLabel(directory, block.endpoint);
     case "ivr_menu":
       return promptName(directory, block.prompt);
     case "pick_up":

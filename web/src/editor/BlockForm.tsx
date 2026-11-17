@@ -3,7 +3,7 @@
 
 import { useId, useState } from "react";
 import { api } from "../api/client";
-import type { Toggle, VoiceBot } from "../api/types";
+import type { AnnouncementEndpoint, Toggle, VoiceBot } from "../api/types";
 import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { OverrideState, stateName } from "../components/OverrideState";
@@ -178,6 +178,52 @@ function VoiceBotPicker({
       <span className="hint">
         The bot this block hands the caller to. It is stored as the bot itself rather than its name, so
         renaming one on the Voice bots page leaves every flow that names it running unchanged.
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Which of the organisation's announcement endpoints a remote announcement block asks for audio.
+ *
+ * The names are offered and the id is stored, so renaming an endpoint leaves the block pointing at the
+ * same one. A block that names none (just added) shows the empty option chosen rather than a preselected
+ * endpoint the author never chose, and an endpoint the organisation no longer has stays chosen and says so
+ * rather than being quietly repointed.
+ */
+function EndpointPicker({
+  endpoints,
+  value,
+  onChange,
+}: {
+  endpoints: AnnouncementEndpoint[];
+  value: string;
+  onChange: (endpoint: string) => void;
+}) {
+  const select = useId();
+  const known = value === "" || endpoints.some((endpoint) => endpoint.id === value);
+  return (
+    <div className="field">
+      <label className="label" htmlFor={select}>
+        Endpoint
+      </label>
+      {endpoints.length || !known ? (
+        <select id={select} className="select" value={value} onChange={(event) => onChange(event.target.value)}>
+          <option value="">Not set — choose an endpoint</option>
+          {endpoints.map((endpoint) => (
+            <option key={endpoint.id} value={endpoint.id}>
+              {endpoint.name}
+            </option>
+          ))}
+          {known ? null : <option value={value}>an endpoint this organisation no longer has</option>}
+        </select>
+      ) : (
+        <Missing what="announcement endpoints" to="/announcement-endpoints" />
+      )}
+      <span className="hint">
+        Asked for audio once, with the call's context, when the call reaches this block; played to the end,
+        then the call carries on. If it cannot be had, the call takes the unavailable output. It is stored as
+        the endpoint itself rather than its name, so renaming one leaves every flow that names it unchanged.
       </span>
     </div>
   );
@@ -746,9 +792,11 @@ function Settings({
 
     case "remote_announcement":
       return (
-        <Field label="Endpoint" hint="The id of an announcement endpoint. Played once, then the call carries on; unavailable if it cannot be had.">
-          <input className="input mono" value={block.endpoint} onChange={(event) => onChange({ ...block, endpoint: event.target.value })} />
-        </Field>
+        <EndpointPicker
+          endpoints={directory.announcementEndpoints}
+          value={block.endpoint}
+          onChange={(endpoint) => onChange({ ...block, endpoint })}
+        />
       );
 
     case "ivr_menu": {

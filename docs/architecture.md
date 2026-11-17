@@ -1320,6 +1320,25 @@ organisation when the call reaches the block, so one deleted since the call bega
   The simulator takes a scenario's `remote_announcement` (`{answer: "plays", duration_ms}` or
   `{answer: "unavailable", reason}`; nothing said is an endpoint that does not answer).
 
+#### In the console and the flow designer
+
+- **Announcement endpoints** is an administrator's page in the System section, beside Voice bots, built from the
+  same parts: a table (name, host, token set or not, what the endpoint is told), an add/change dialog with the
+  write-only token field (blank keeps it, a tick removes it, typing replaces it) and the shared context picker
+  that prints the server's `context_sends` sentence, and a Remove that shows the API's refusal when a flow
+  still names the endpoint. **Test** calls `/test` and prints the outcome: what plays (length, rate,
+  channels) or why it does not. It uses the public API only, and a write refreshes the directory so the
+  designer's picker sees it at once. Its context catalogue is the voice bots' (`/voice-bot-contexts`).
+- **The block's inspector** is a picker over the organisation's endpoints, naming each by name and storing the
+  id. A block naming none shows the empty option chosen, one naming an endpoint that is gone stays chosen and
+  says so, and an organisation with none is sent to the page. The card shows the endpoint's name. The block
+  sits in the prompts family with the announcement's icon and tint.
+- **The planning copilot** is told the endpoints by id and name beside the voice bots, so it can draft a flow
+  naming one. Never the address or the token. Without the directory it is told it was not given them and writes
+  a placeholder.
+- **The console's types are held to the server's JSON**: `web/src/api/announcement-endpoints.fixture.json` is
+  written by a Rust test over the same serialisers the routes use, and the console's tests read that file.
+
 ### A voice bot transfers the caller
 
 `POST /voice/sessions/{token}/transfer {destination | number, mode, summary}`, authenticated exactly as a

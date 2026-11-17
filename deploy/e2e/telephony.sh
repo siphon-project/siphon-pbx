@@ -134,6 +134,17 @@
 #   a brief read without the         404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
+#   a remote announcement            200 and a BYE for both calls, told apart by what the flow and the engine
+#     over HTTPS                       did: the operator's YAML (remote_announcements, read from the file
+#                                      SIPHON_PBX_CONFIG names) lets the PBX reach an HTTPS endpoint on this
+#                                      run's address and trust the throwaway authority that signed it, and the
+#                                      console's test of the endpoint is refused before that and plays after.
+#                                      A call to a flow whose block names an endpoint that serves a WAV POSTs
+#                                      the call id, the bearer token and the context (the organisation and the
+#                                      number called at `full`, none at `none`), the engine sends the caller
+#                                      the audio, and the block is left by `next`. The same block on an
+#                                      endpoint that answers 500 is left by `unavailable` and the caller is
+#                                      sent no audio. Deleting an endpoint a flow names is refused 409
 #   a SUBSCRIBE for its own mailbox  the counts of the mailbox its extension owns, then a fresh NOTIFY
 #                                      when a message is left in it and another when that message is
 #                                      played back, then Expires: 0 and the terminating NOTIFY
@@ -2280,6 +2291,248 @@ fi
 configure_stub_bots
 with_private_networks ""
 unset SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS
+
+step "a remote announcement: the PBX POSTs the call's context over HTTPS, plays the WAV that comes back, and takes unavailable when the endpoint fails"
+# **What this proves that no unit test can:** the whole path of a remote announcement block on the real
+# stack. The operator's YAML (`remote_announcements`, read from the file SIPHON_PBX_CONFIG names) lets the PBX
+# reach an endpoint on this run's own address and trust the throwaway authority that signed its certificate;
+# a flow's block names an endpoint created through the API; a call reaches it, the PBX POSTs the call id and
+# the context over TLS with the bearer token, the endpoint answers a WAV, the engine plays it to the caller,
+# and only then does the flow leave by `next`. A second endpoint answers 500 and the same block leaves by
+# `unavailable`.
+#
+# **What tells the two calls apart.** Both are answered first (the block answers the call, as an announcement
+# does), so both end `200` then a BYE from the PBX, and the wire's status line cannot tell them apart. What can
+# is what the flow did and what the engine sent the caller: the hang-up the call ended at, the port the block
+# was left by, and the packets the engine transmitted to the caller, which are the audio the WAV carries.
+announcement_dir="$work/announcement-endpoint"
+announcement_config="$work/remote-announcements"
+announcement_token="e2e-announcement-token-$run"
+announcement_port=9400
+mkdir "$announcement_dir" "$announcement_config"
+chmod 0755 "$announcement_dir" "$announcement_config"
+cp "$here/remote_announcement_endpoint.py" "$work/scenarios/remote_announcement_endpoint.py"
+cp "$here/invite_answered_media_uac.xml" "$work/scenarios/invite_answered_media_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+# A throwaway authority and an endpoint certificate for this run's address, which the URL below names. The key
+# is readable by anyone: it secures nothing outside this run.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Announcement e2e authority" \
+  -keyout "$announcement_dir/ca.key" -out "$announcement_config/ca.pem" >/dev/null 2>&1 ||
+  fail "could not make the throwaway authority for the announcement endpoint"
+openssl req -newkey rsa:2048 -nodes -subj "/CN=announcement-endpoint" \
+  -keyout "$announcement_dir/endpoint.key" -out "$announcement_dir/endpoint.csr" >/dev/null 2>&1 ||
+  fail "could not make the announcement endpoint's key"
+printf 'subjectAltName=IP:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$stack_address" \
+  >"$announcement_dir/endpoint.ext"
+openssl x509 -req -in "$announcement_dir/endpoint.csr" -CA "$announcement_config/ca.pem" \
+  -CAkey "$announcement_dir/ca.key" -CAcreateserial -out "$announcement_dir/endpoint.pem" -days 2 \
+  -extfile "$announcement_dir/endpoint.ext" >/dev/null 2>&1 ||
+  fail "could not sign the announcement endpoint's certificate"
+chmod 0644 "$announcement_dir/"* "$announcement_config/"*
+# Two seconds of 8 kHz mono audio, which is 100 packets of 20 ms: far more than anything the engine sends a
+# caller who is played nothing.
+wav_file "$announcement_dir/announcement.wav" 2000 8000 1
+printf 'remote_announcements:\n  allow_private_networks: true\n  trust_anchors_file: /remote-announcements/ca.pem\n' \
+  >"$announcement_config/config.yaml"
+chmod 0644 "$announcement_config/config.yaml"
+
+announcement_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$announcement_dir:/out" "$python_image" \
+  python /scenarios/remote_announcement_endpoint.py --host "$stack_address" --port "$announcement_port" \
+  --cert /out/endpoint.pem --key /out/endpoint.key --wav /out/announcement.wav \
+  --token "$announcement_token" --out /out)"
+announcement_listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$announcement_container" "is listening on")" -ge 1 ]; then
+    announcement_listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$announcement_listening" ] || {
+  docker logs "$announcement_container" >&2 || true
+  fail "the announcement endpoint did not start listening"
+}
+announcement_requests() { # <jq filter over one logged request>: how many requests the endpoint logged that satisfy it
+  [ -f "$announcement_dir/requests.jsonl" ] || { echo 0; return 0; }
+  jq -s "[.[] | select($1)] | length" "$announcement_dir/requests.jsonl"
+}
+
+weather_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/audio" \
+  --arg token "$announcement_token" '{name: "E2E weather", url: $url, bearer_token: $token, context: "full"}')")"
+weather_id="$(jq -r .id <<<"$weather_endpoint")"
+[ -n "$weather_id" ] && [ "$weather_id" != null ] || fail "the announcement endpoint was not created: $weather_endpoint"
+jq -e '.has_token == true and .context == "full" and (.context_sends | length > 0)' <<<"$weather_endpoint" >/dev/null ||
+  fail "the endpoint did not read back with its token set and its context: $weather_endpoint"
+grep -q -F "$announcement_token" <<<"$weather_endpoint" && fail "the endpoint's token came back out in the API: $weather_endpoint"
+broken_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/broken" \
+  '{name: "E2E broken", url: $url, context: "none"}')")"
+broken_id="$(jq -r .id <<<"$broken_endpoint")"
+[ -n "$broken_id" ] && [ "$broken_id" != null ] || fail "the second announcement endpoint was not created: $broken_endpoint"
+api_call GET /announcement-endpoints | jq -e --arg weather "$weather_id" --arg broken "$broken_id" \
+  'map(.id) | (index($weather) != null) and (index($broken) != null)' >/dev/null ||
+  fail "the announcement endpoints are not listed"
+
+# The refusal first, with nothing allowed: the endpoint is on this run's own address, which is not a public one,
+# so the console's test of it is refused by the operator's policy and nothing reaches the endpoint. The
+# acceptance after the YAML is applied is then the setting and not a policy that lets everything through.
+tried="$(api_call POST "/announcement-endpoints/$weather_id/test")"
+jq -e '.ok == false and (.error | type == "string")' <<<"$tried" >/dev/null ||
+  fail "an endpoint on a private address was not refused while the operator allowed none: $tried"
+[ "$(announcement_requests true)" = 0 ] ||
+  fail "a request reached the endpoint although the operator's policy refuses private addresses"
+
+# Apply the operator's YAML: a layer of this run's own that mounts it and names it, then recreate siphon-pbx.
+printf 'services:\n  siphon-pbx:\n    environment:\n      SIPHON_PBX_CONFIG: /remote-announcements/config.yaml\n    volumes:\n      - %s:/remote-announcements:ro\n' \
+  "$announcement_config" >"$work/remote-announcements.yml"
+layers+=(-f "$work/remote-announcements.yml")
+compose up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 ||
+  fail "siphon-pbx could not be recreated with the remote announcement settings"
+wait_until_connected
+[ "$(logged siphon-pbx "remote_announcements.allow_private_networks")" -ge 1 ] ||
+  fail "siphon-pbx did not read remote_announcements from the file SIPHON_PBX_CONFIG names"
+
+# The console's own test of an endpoint: the same request a call makes, now reaching it and verified against
+# the authority the YAML named. The broken one answers 500, which is a status and not a play.
+tried="$(api_call POST "/announcement-endpoints/$weather_id/test")"
+jq -e '.ok == true and .status_code == 200 and .sample_rate == 8000 and .channels == 1
+  and .duration_ms >= 1900 and .duration_ms <= 2100' <<<"$tried" >/dev/null ||
+  fail "the test of the endpoint that serves a WAV did not say it plays: $tried"
+[ "$(announcement_requests '.path == "/audio" and .bearer_ok == true and .status == 200')" -ge 1 ] ||
+  fail "the endpoint was not sent its bearer token by the console's test"
+tried="$(api_call POST "/announcement-endpoints/$broken_id/test")"
+jq -e '.ok == false and .status_code == 500 and (.error | type == "string")' <<<"$tried" >/dev/null ||
+  fail "the test of the endpoint that answers 500 did not say so: $tried"
+
+# Two flows that differ in the endpoint they name and in nothing else: `next` and `unavailable` each lead to a
+# hang-up of its own, so the node a call ends at says which port the block was left by.
+remote_flow() { # <name> <number> <endpoint id>
+  publish_flow "$(jq -cn --arg name "$1" --arg number "$2" --arg endpoint "$3" '{
+    name: $name,
+    nodes: [
+      {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+      {id: "remote", position: {x: 200, y: 0}, block: {type: "remote_announcement", endpoint: $endpoint}},
+      {id: "played", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+      {id: "unavailable", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+    ],
+    edges: [
+      {from: "inbound", port: "next", to: "remote"},
+      {from: "remote", port: "next", to: "played"},
+      {from: "remote", port: "unavailable", to: "unavailable"}
+    ]
+  }')"
+}
+weather_flow="$(remote_flow "Remote weather line" +15550123 "$weather_id")"
+broken_flow="$(remote_flow "Remote broken line" +15550124 "$broken_id")"
+
+# remote_call <number> <call id> <SIPp port> <media port>: a call that sends RTP and is hung up by the PBX,
+# and the engine's count of the packets it sent the caller, which is left in `remote_packets_out`.
+remote_call() {
+  local number="$1" call_id="$2" signalling_port="$3" media_port="$4" lines_before legs=""
+  lines_before="$(engine_log | wc -l)"
+  local statistics="sipp-remote-$signalling_port.csv"
+  rm -f "$work/$statistics"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$sipp_image" \
+    -sf /scenarios/invite_answered_media_uac.xml -i "$stack_address" -p "$signalling_port" \
+    -mi "$stack_address" -mp "$media_port" -s "$number" -cid_str "$call_id" \
+    -trace_stat -stf "/out/$statistics" \
+    -m 1 -timeout 40s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    fail "the call to $number did not complete: a 200 and then a BYE from the PBX"
+  fi
+  # No failed call and no retransmission, from SIPp's statistics file: semicolon-separated, a header row
+  # naming the cumulative columns, the last row the run's totals. A column that is missing fails the step
+  # rather than passing it, so a change in SIPp's output cannot turn this check into nothing.
+  [ -s "$work/$statistics" ] || fail "SIPp wrote no statistics for the call to $number"
+  for counter in "FailedCall(C)" "Retransmissions(C)"; do
+    counted="$(awk -F';' -v column="$counter" '
+      NR == 1 { for (i = 1; i <= NF; i++) if ($i == column) index_of = i; next }
+      index_of { last = $index_of }
+      END { if (index_of && last != "") print last }
+    ' "$work/$statistics")"
+    [ -n "$counted" ] || fail "SIPp's statistics for the call to $number have no $counter column"
+    echo "call to $number: $counter = $counted"
+    if [ "$counted" != 0 ]; then
+      tail -n 40 "$work/sipp-$call_id.log" >&2
+      fail "SIPp counted $counted for $counter on the call to $number"
+    fi
+  done
+  # The engine writes a leg's counters when the call is deleted, which is after the PBX's BYE.
+  for _ in $(seq 30); do
+    legs="$(engine_log | tail -n +"$((lines_before + 1))" | grep 'leg="near"' || true)"
+    [ -n "$legs" ] && break
+    sleep 1
+  done
+  [ -n "$legs" ] || fail "siphon-rtp reported no leg for the call to $number"
+  remote_packets_out="$(printf '%s\n' "$legs" | grep -o 'packets_out=[0-9]\+' | cut -d= -f2 | tail -n 1)"
+  [ -n "$remote_packets_out" ] || fail "siphon-rtp's summary of the call to $number has no packets_out: $legs"
+}
+
+call_id="e2e-remote-announcement-$run@example.invalid"
+remote_call +15550123 "$call_id" 5108 6196
+played_packets="$remote_packets_out"
+record="$(call_record "$call_id")"
+# Left by `next`, which the executor takes only when the engine reports the playback finished, so the audio
+# played to its end; and the hang-up it reached is the played one.
+jq -e --arg flow "$weather_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "played"
+  and (.trace | any(.node == "remote" and .step == "left" and .port == "next"))' \
+  <<<"$record" >/dev/null || fail "the call to the endpoint that serves audio was kept as $record"
+[ "$played_packets" -ge 50 ] ||
+  fail "the engine sent the caller $played_packets packets, which is not two seconds of the endpoint's audio"
+# What the PBX really sent: the call's own id, the bearer token, and the context at the endpoint's level, which
+# is `full`, so the organisation and the number called are in it.
+[ "$(announcement_requests '.body.call_id == "'"$call_id"'" and .path == "/audio"')" = 1 ] ||
+  fail "the endpoint was not asked for audio exactly once for the call $call_id"
+asked="$(jq -c --arg call "$call_id" 'select(.body.call_id == $call)' "$announcement_dir/requests.jsonl")"
+jq -e --arg organisation "$organisation" '.path == "/audio" and .bearer_ok == true and .json_ok == true and .status == 200
+  and .body.context.version == 1 and .body.context.organisation.id == $organisation
+  and .body.context.called != null and (.body.context.called.uri | length > 0)
+  and (.body.context.called.number == "+15550123" or .body.context.called.number == "15550123")' \
+  <<<"$asked" >/dev/null || fail "the PBX's request to the endpoint was not as promised: $asked"
+
+# The endpoint that fails: answered, the block leaves by unavailable, and the caller is played nothing.
+broken_call_id="e2e-remote-announcement-broken-$run@example.invalid"
+remote_call +15550124 "$broken_call_id" 5109 6200
+unplayed_packets="$remote_packets_out"
+record="$(call_record "$broken_call_id")"
+jq -e --arg flow "$broken_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "unavailable"
+  and (.trace | any(.node == "remote" and .step == "left" and .port == "unavailable"))
+  and (.trace | any(.node == "remote" and .step == "left" and .port == "next") | not)' \
+  <<<"$record" >/dev/null || fail "the call to the endpoint that answers 500 was kept as $record"
+[ "$unplayed_packets" -lt "$((played_packets / 2))" ] ||
+  fail "the engine sent the caller $unplayed_packets packets although the endpoint failed, against $played_packets \
+when it played: the two calls cannot be told apart by what the caller was sent"
+[ "$(announcement_requests '.body.call_id == "'"$broken_call_id"'" and .path == "/broken" and .status == 500')" = 1 ] ||
+  fail "the endpoint that fails was not asked exactly once for the call $broken_call_id"
+# A `none` endpoint is told nothing about the call: the context is left out of the body altogether, beside the
+# `full` request above that carries it.
+[ "$(announcement_requests '.body.call_id == "'"$broken_call_id"'" and (.body | has("context") | not)')" = 1 ] ||
+  fail "the request to the endpoint whose context is none carried a context"
+printf '   (the caller was sent %s packets when the endpoint played and %s when it failed)\n' \
+  "$played_packets" "$unplayed_packets"
+
+# Deleting an endpoint a flow still names is refused and says so; once the flow is gone it goes.
+response="$(office_response DELETE "/announcement-endpoints/$weather_id" "")"
+[ "$(tail -n 1 <<<"$response")" = 409 ] ||
+  fail "an endpoint a published flow names was removed: $response"
+api_call DELETE "/flows/$weather_flow" >/dev/null
+api_call DELETE "/flows/$broken_flow" >/dev/null
+api_call DELETE "/announcement-endpoints/$weather_id" >/dev/null
+api_call DELETE "/announcement-endpoints/$broken_id" >/dev/null
+api_call GET /announcement-endpoints | jq -e 'length == 0' >/dev/null ||
+  fail "the announcement endpoints were not removed once no flow named them"
+
+# Put the stack back as it was: the endpoint stopped and siphon-pbx without the operator's file, so every later
+# step runs under the default policy.
+docker rm --force "$announcement_container" >/dev/null 2>&1 || true
+layers=("${layers[@]:0:$((${#layers[@]} - 2))}")
+compose up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 ||
+  fail "siphon-pbx could not be recreated without the remote announcement settings"
+wait_until_connected
 
 step "a flow naming one of two configured bots reaches that bot and not the other"
 # **The assertion that routing is by name rather than by luck.** Both bots listen at once, at ports of their

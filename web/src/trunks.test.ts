@@ -465,6 +465,7 @@ describe("the directory with nothing loaded", () => {
     expect(empty.loaded).toBe(false);
     expect(Object.keys(empty).sort()).toEqual(
       [
+        "announcementEndpoints",
         "extensions",
         "featureCodes",
         "loaded",

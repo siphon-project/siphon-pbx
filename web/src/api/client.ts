@@ -126,6 +126,9 @@ import type {
   UserInviteDetails,
   Validation,
   ViewLink,
+  AnnouncementEndpoint,
+  AnnouncementEndpointSettings,
+  AnnouncementEndpointTest,
   VoiceBot,
   VoiceBotContextDescription,
   VoiceBotMediaDescription,
@@ -685,6 +688,19 @@ export const api = {
     create: (settings: VoiceBotSettings) => post<VoiceBot>("/voice-bots", settings),
     update: (id: string, settings: VoiceBotSettings) => put<VoiceBot>(`/voice-bots/${segment(id)}`, settings),
     remove: (id: string) => remove(`/voice-bots/${segment(id)}`),
+  },
+
+  /** The organisation's announcement endpoints, by name. A bearer token goes in and never comes back out,
+   *  and `create` answers 200 with the endpoint rather than 201. `test` asks the endpoint for audio once and
+   *  always answers 200 for one that exists: whether it played is in the answer. */
+  announcementEndpoints: {
+    list: () => get<AnnouncementEndpoint[]>("/announcement-endpoints"),
+    get: (id: string) => get<AnnouncementEndpoint>(`/announcement-endpoints/${segment(id)}`),
+    create: (settings: AnnouncementEndpointSettings) => post<AnnouncementEndpoint>("/announcement-endpoints", settings),
+    update: (id: string, settings: AnnouncementEndpointSettings) =>
+      put<AnnouncementEndpoint>(`/announcement-endpoints/${segment(id)}`, settings),
+    remove: (id: string) => remove(`/announcement-endpoints/${segment(id)}`),
+    test: (id: string) => post<AnnouncementEndpointTest>(`/announcement-endpoints/${segment(id)}/test`),
   },
 
   /** The voice bot the operator provides, as this organisation sees it: its name, or null while none is

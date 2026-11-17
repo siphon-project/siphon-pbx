@@ -67,6 +67,7 @@ const ADMINISTRATOR: NavSection[] = [
       { to: "/teams", label: "Microsoft Teams", icon: "speech" },
       { to: "/ai-providers", label: "AI providers", icon: "braces" },
       { to: "/voice-bots", label: "Voice bots", icon: "bot" },
+      { to: "/announcement-endpoints", label: "Announcement endpoints", icon: "speaker" },
       { to: "/transcription", label: "Transcription", icon: "speaker" },
       { to: "/recording-delivery", label: "Recording delivery", icon: "record" },
       { to: "/tokens", label: "API tokens", icon: "shield" },
