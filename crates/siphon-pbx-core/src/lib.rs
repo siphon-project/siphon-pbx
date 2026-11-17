@@ -36,6 +36,8 @@ pub mod directory;
 pub mod error;
 pub mod extensions;
 pub mod feature_codes;
+#[cfg(any(test, feature = "postgres-tests"))]
+pub mod file_server;
 pub mod flows;
 pub mod geo;
 pub mod hostnames;
@@ -63,6 +65,7 @@ pub mod originate;
 pub mod outbox;
 pub mod passkeys;
 pub mod password;
+pub mod prompt_sources;
 pub mod prompts;
 pub mod provisioning;
 pub mod proxy_rules;

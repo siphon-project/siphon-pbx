@@ -28,9 +28,16 @@
 //!   * **A credential never leaves this module except onto the wire.** Secret headers are kept apart
 //!     from the rest, `Debug` prints their names and not their values, and no error message is built
 //!     from them. A secret is refused over plain HTTP to anything but a loopback address.
+//!
+//! A URL an organisation typed, rather than one the operator configured, is sent **screened** against
+//! [`Destinations`]: the name is resolved here, every address it resolves to that is not on the public
+//! internet ([`is_public`]) is dropped, and the connection goes to an address that survived. Connecting
+//! to the checked address, rather than handing the name to the socket to resolve again, is what keeps a
+//! name that answers differently the second time (DNS rebinding) from reaching inside the network.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -80,6 +87,128 @@ pub enum HttpError {
     /// A header could not be built. Its value is never named, since it may be the credential.
     #[error("the {0} header cannot be sent: it holds characters a header cannot carry")]
     Header(String),
+    /// A screened request's host is, or resolves only to, addresses that are not on the public internet.
+    #[error(
+        "{host} is not on the public internet ({address}), so nothing is fetched from it: a private, loopback or link-local address can reach services inside this network"
+    )]
+    NotPublic { host: String, address: IpAddr },
+    /// The trust anchors the operator named could not be loaded.
+    #[error("{0}")]
+    TrustAnchors(String),
+}
+
+/// Whether `address` is a unicast address on the public internet, which is the only place a screened
+/// request goes.
+///
+/// Refused: unspecified, loopback, RFC 1918 private, RFC 6598 shared (carrier-grade NAT), link-local
+/// (`169.254.169.254` is where a cloud machine serves its credentials), RFC 2544 benchmarking, the IETF
+/// protocol block, multicast, the reserved `240.0.0.0/4` and broadcast; for IPv6, everything outside
+/// global unicast `2000::/3` (loopback, ULA `fc00::/7`, link-local `fe80::/10`, multicast), plus Teredo
+/// and the benchmarking block inside it. An IPv6 address that embeds an IPv4 one (mapped, NAT64, 6to4) is
+/// judged by the address it embeds, so `::ffff:127.0.0.1` is loopback.
+///
+/// The documentation ranges (RFC 5737, `2001:db8::/32`) are **not** refused. Nothing routes them, so they
+/// reach nothing inside the network, and screening is about what a request could reach.
+pub fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_v4(address),
+        IpAddr::V6(address) => is_public_v6(address),
+    }
+}
+
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    let [first, second, third, _] = address.octets();
+    let refused = first == 0
+        || first == 10
+        || first == 127
+        || (first == 100 && (64..128).contains(&second))
+        || (first == 169 && second == 254)
+        || (first == 172 && (16..32).contains(&second))
+        || (first == 192 && second == 168)
+        || (first == 192 && second == 0 && third == 0)
+        || (first == 198 && (second == 18 || second == 19))
+        || first >= 224;
+    !refused
+}
+
+fn is_public_v6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    let embedded = |high: u16, low: u16| {
+        let [a, b] = high.to_be_bytes();
+        let [c, d] = low.to_be_bytes();
+        Ipv4Addr::new(a, b, c, d)
+    };
+    // ::ffff:a.b.c.d (mapped) and 64:ff9b::a.b.c.d (NAT64) carry the IPv4 address in the low 32 bits.
+    if let Some(mapped) = address.to_ipv4_mapped() {
+        return is_public_v4(mapped);
+    }
+    if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return is_public_v4(embedded(segments[6], segments[7]));
+    }
+    // 6to4 carries it in bits 16 to 47.
+    if segments[0] == 0x2002 {
+        return is_public_v4(embedded(segments[1], segments[2]));
+    }
+    let global_unicast = segments[0] & 0xe000 == 0x2000;
+    let teredo = segments[0] == 0x2001 && segments[1] == 0;
+    let benchmarking = segments[0] == 0x2001 && segments[1] == 2 && segments[2] == 0;
+    global_unicast && !teredo && !benchmarking
+}
+
+/// Where a screened request may go, and which certificates it trusts on the way.
+///
+/// [`Destinations::public`] is the policy for any URL an organisation types. The operator may widen it
+/// for a deployment whose files sit on an intranet ([`Destinations::configured`]): private addresses
+/// allowed, and a CA file trusted beside the bundled roots.
+#[derive(Clone)]
+pub struct Destinations {
+    allow_private_networks: bool,
+    tls: Arc<ClientConfig>,
+}
+
+impl fmt::Debug for Destinations {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Destinations")
+            .field("allow_private_networks", &self.allow_private_networks)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Destinations {
+    /// Public addresses only, verified against the bundled roots.
+    pub fn public() -> Self {
+        Self {
+            allow_private_networks: false,
+            tls: Arc::clone(tls_settings()),
+        }
+    }
+
+    /// The operator's policy: whether private addresses may be reached, and a PEM file of CA certificates
+    /// trusted in addition to the bundled roots.
+    pub fn configured(
+        allow_private_networks: bool,
+        extra_trust_anchors: Option<&Path>,
+    ) -> Result<Self, HttpError> {
+        let tls = match extra_trust_anchors {
+            None => Arc::clone(tls_settings()),
+            Some(path) => {
+                let mut roots = crate::db::tls::roots(Some(path))
+                    .map_err(|error| HttpError::TrustAnchors(error.to_string()))?;
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                Arc::new(settings_trusting(roots))
+            }
+        };
+        Ok(Self {
+            allow_private_networks,
+            tls,
+        })
+    }
+
+    /// Whether this policy lets a request reach `address`.
+    pub fn admits(&self, address: IpAddr) -> bool {
+        self.allow_private_networks || is_public(address)
+    }
 }
 
 /// How long a request may take in total, and how much of an answer is read.
@@ -105,6 +234,9 @@ pub struct Request {
     /// networks the operator named for plain-HTTP receivers (`crate::voice_bots::PrivateNetworks`), the other
     /// non-loopback place a secret may go over plain HTTP.
     on_a_private_network: bool,
+    /// The policy the host's addresses are checked against, for a URL nobody on the operator's side
+    /// configured. `None` connects wherever the name resolves.
+    screen: Option<Destinations>,
 }
 
 /// A request's `Debug` names its secret headers without their values, so a request can be logged whole.
@@ -133,6 +265,7 @@ impl fmt::Debug for Request {
             .field("body_bytes", &self.body.len())
             .field("on_the_cluster_network", &self.on_the_cluster_network)
             .field("on_a_private_network", &self.on_a_private_network)
+            .field("screen", &self.screen)
             .finish()
     }
 }
@@ -194,7 +327,15 @@ impl Request {
             body: Vec::new(),
             on_the_cluster_network: false,
             on_a_private_network: false,
+            screen: None,
         })
+    }
+
+    /// Check the host's addresses against `destinations` before connecting, and connect only to one it
+    /// admits. For a URL an organisation typed.
+    pub fn screened(mut self, destinations: &Destinations) -> Self {
+        self.screen = Some(destinations.clone());
+        self
     }
 
     /// The method this request will be sent with, for a message that says what was attempted.
@@ -286,6 +427,7 @@ pub struct Response {
     pub status: u16,
     /// As the answer declared it, lowercased, without parameters.
     pub content_type: Option<String>,
+    pub headers: hyper::HeaderMap,
     pub body: Vec<u8>,
 }
 
@@ -293,6 +435,11 @@ impl Response {
     /// Whether the status is a 2xx.
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// The first value of the header `name` (lowercase), when it is there and is visible ASCII.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
     }
 }
 
@@ -306,19 +453,22 @@ impl Response {
 fn tls_settings() -> &'static Arc<ClientConfig> {
     static SETTINGS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     SETTINGS.get_or_init(|| {
-        let roots = RootCertStore {
+        Arc::new(settings_trusting(RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap_or_else(|_| ClientConfig::builder())
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-        )
+        }))
     })
+}
+
+/// TLS settings that verify a server against `roots`, with the one cryptography provider this binary
+/// holds.
+fn settings_trusting(roots: RootCertStore) -> ClientConfig {
+    ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap_or_else(|_| ClientConfig::builder())
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
 
 /// Send `request` and read its answer, within `limits`.
@@ -353,12 +503,17 @@ async fn exchange(request: Request, max_response_bytes: usize) -> Result<Respons
     });
     // A bracketed IPv6 literal is bracketed in the URL and bare in a socket address.
     let target = host.trim_start_matches('[').trim_end_matches(']');
-    let stream = TcpStream::connect((target, port))
-        .await
-        .map_err(|error| HttpError::Connect {
-            host: host.clone(),
-            reason: error.to_string(),
-        })?;
+    let stream = match &request.screen {
+        None => TcpStream::connect((target, port)).await,
+        Some(destinations) => {
+            let addresses = admitted_addresses(&host, target, port, destinations).await?;
+            TcpStream::connect(addresses.as_slice()).await
+        }
+    }
+    .map_err(|error| HttpError::Connect {
+        host: host.clone(),
+        reason: error.to_string(),
+    })?;
     // Provider endpoints answer one small request; Nagle would only delay the request's last segment.
     let _ = stream.set_nodelay(true);
     if secure {
@@ -366,7 +521,11 @@ async fn exchange(request: Request, max_response_bytes: usize) -> Result<Respons
             host: host.clone(),
             reason: "the host is not a name a certificate can be checked against".to_owned(),
         })?;
-        let stream = TlsConnector::from(Arc::clone(tls_settings()))
+        let settings = request.screen.as_ref().map_or_else(
+            || Arc::clone(tls_settings()),
+            |screen| Arc::clone(&screen.tls),
+        );
+        let stream = TlsConnector::from(settings)
             .connect(name, stream)
             .await
             .map_err(|error| HttpError::Tls {
@@ -377,6 +536,45 @@ async fn exchange(request: Request, max_response_bytes: usize) -> Result<Respons
     } else {
         over(stream, request, max_response_bytes).await
     }
+}
+
+/// The addresses `target` resolves to that `destinations` admits, in the resolver's order.
+///
+/// Refused outright when any address it resolves to is not admitted, not only when all are: a name that
+/// answers with one public and one private address is a name whose owner can choose, per connection,
+/// where it points.
+async fn admitted_addresses(
+    host: &str,
+    target: &str,
+    port: u16,
+    destinations: &Destinations,
+) -> Result<Vec<SocketAddr>, HttpError> {
+    let resolved: Vec<SocketAddr> = match target.parse::<IpAddr>() {
+        Ok(address) => vec![SocketAddr::new(address, port)],
+        Err(_) => tokio::net::lookup_host((target, port))
+            .await
+            .map_err(|error| HttpError::Connect {
+                host: host.to_owned(),
+                reason: error.to_string(),
+            })?
+            .collect(),
+    };
+    if let Some(refused) = resolved
+        .iter()
+        .find(|address| !destinations.admits(address.ip()))
+    {
+        return Err(HttpError::NotPublic {
+            host: host.to_owned(),
+            address: refused.ip(),
+        });
+    }
+    if resolved.is_empty() {
+        return Err(HttpError::Connect {
+            host: host.to_owned(),
+            reason: "the name resolves to no address".to_owned(),
+        });
+    }
+    Ok(resolved)
 }
 
 /// Send `request` over the unix socket at `socket` instead of a TCP connection to the URL's host, and
@@ -473,6 +671,7 @@ where
             .await
             .map_err(|error| failed(error.to_string()))?;
         let status = response.status().as_u16();
+        let headers = response.headers().clone();
         let content_type = response
             .headers()
             .get(hyper::header::CONTENT_TYPE)
@@ -499,6 +698,7 @@ where
         Ok(Response {
             status,
             content_type,
+            headers,
             body,
         })
     }
@@ -913,5 +1113,247 @@ mod tests {
         let second = tls_settings();
         assert!(Arc::ptr_eq(first, second));
         assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
+    }
+
+    fn address(text: &str) -> IpAddr {
+        text.parse().expect("an address")
+    }
+
+    #[test]
+    fn only_unicast_addresses_on_the_public_internet_are_public() {
+        let refused = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "10.255.255.255",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "127.3.2.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.8",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.251",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.1.2.3",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::1",
+            "2001::1",
+            "2001:2::1",
+        ];
+        for text in refused {
+            assert!(!is_public(address(text)), "{text} must not be public");
+        }
+        // The positive controls sit right beside each refused range's edge, so a range written one too
+        // wide fails here rather than refusing real addresses.
+        let admitted = [
+            "192.0.2.7",
+            "198.51.100.20",
+            "203.0.113.9",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "169.253.0.1",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.254",
+            "2001:db8::1",
+            "2001:db8:ffff::7",
+            "::ffff:192.0.2.7",
+            "64:ff9b::c000:207",
+            "2002:c000:207::1",
+            "2001:1::1",
+            "2001:3::1",
+        ];
+        for text in admitted {
+            assert!(is_public(address(text)), "{text} must be public");
+        }
+    }
+
+    #[test]
+    fn the_public_policy_refuses_a_private_address_and_the_operators_may_admit_it() {
+        assert!(!Destinations::public().admits(address("10.0.0.1")));
+        assert!(Destinations::public().admits(address("192.0.2.7")));
+        let widened = Destinations::configured(true, None).expect("a policy");
+        assert!(widened.admits(address("10.0.0.1")));
+    }
+
+    #[test]
+    fn a_trust_anchor_file_that_cannot_be_read_is_an_error_rather_than_an_empty_store() {
+        let error = Destinations::configured(false, Some(Path::new("/nonexistent/ca.crt")))
+            .expect_err("an unreadable file");
+        assert!(matches!(error, HttpError::TrustAnchors(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_screened_request_to_a_loopback_address_is_refused_before_it_connects() {
+        let (address, request) = serving(answer("200 OK", "audio/wav", b"RIFF")).await;
+        let error = send(
+            Request::get(&format!("http://{address}/a.wav"))
+                .expect("a request")
+                .screened(&Destinations::public()),
+            limits(),
+        )
+        .await
+        .expect_err("a loopback address");
+        assert!(
+            matches!(error, HttpError::NotPublic { address, .. } if address.is_loopback()),
+            "{error}"
+        );
+        // The stub never saw a request: it was refused before any connection.
+        drop(request);
+        // Positive control: the same request under a policy that admits private addresses gets through.
+        let (address, request) = serving(answer("200 OK", "audio/wav", b"RIFF")).await;
+        let response = send(
+            Request::get(&format!("http://{address}/a.wav"))
+                .expect("a request")
+                .screened(&Destinations::configured(true, None).expect("a policy")),
+            limits(),
+        )
+        .await
+        .expect("an answer");
+        assert_eq!(response.status, 200);
+        assert!(
+            request
+                .await
+                .expect("the stub's request")
+                .starts_with("GET /a.wav")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_screened_name_is_resolved_here_and_refused_when_it_points_inside() {
+        let (address, _request) = serving(answer("200 OK", "audio/wav", b"RIFF")).await;
+        let port = address.rsplit(':').next().expect("a port");
+        let error = send(
+            Request::get(&format!("http://localhost:{port}/a.wav"))
+                .expect("a request")
+                .screened(&Destinations::public()),
+            limits(),
+        )
+        .await
+        .expect_err("localhost resolves to loopback");
+        assert!(matches!(error, HttpError::NotPublic { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_answers_headers_come_back_with_it() {
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v7\"\r\nLast-Modified: Tue, 17 Nov 2026 08:00:00 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\nRIFF".to_vec();
+        let (address, _request) = serving(reply).await;
+        let response = send(
+            Request::get(&format!("http://{address}/a.wav")).expect("a request"),
+            limits(),
+        )
+        .await
+        .expect("an answer");
+        assert_eq!(response.header("etag"), Some("\"v7\""));
+        assert_eq!(
+            response.header("last-modified"),
+            Some("Tue, 17 Nov 2026 08:00:00 GMT")
+        );
+        assert_eq!(response.header("location"), None);
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/database-tls")
+            .join(name)
+    }
+
+    /// A TLS stub on loopback serving the fixture leaf `rsa-sha256` (signed by `ca-rsa`, SAN
+    /// `127.0.0.1`) and answering one request with `answer`.
+    async fn serving_tls(answer: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::pem::PemObject;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let certificates = CertificateDer::pem_file_iter(fixture("rsa-sha256.crt"))
+            .expect("the leaf")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the leaf");
+        let key = PrivateKeyDer::from_pem_file(fixture("rsa-sha256.key")).expect("the key");
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stub");
+        let address = listener.local_addr().expect("an address").to_string();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer).await;
+            let _ = stream.write_all(&answer).await;
+            let _ = stream.shutdown().await;
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn the_operators_trust_anchors_verify_a_server_the_bundled_roots_do_not() {
+        let trusting =
+            Destinations::configured(true, Some(&fixture("ca-rsa.crt"))).expect("a policy");
+        let address = serving_tls(answer("200 OK", "audio/wav", b"RIFF")).await;
+        let response = send(
+            Request::get(&format!("https://{address}/a.wav"))
+                .expect("a request")
+                .screened(&trusting),
+            limits(),
+        )
+        .await
+        .expect("an answer over TLS");
+        assert_eq!(response.body, b"RIFF");
+        // Without the CA file the same server is refused at the handshake.
+        let address = serving_tls(answer("200 OK", "audio/wav", b"RIFF")).await;
+        let error = send(
+            Request::get(&format!("https://{address}/a.wav"))
+                .expect("a request")
+                .screened(&Destinations::configured(true, None).expect("a policy")),
+            limits(),
+        )
+        .await
+        .expect_err("an untrusted certificate");
+        assert!(matches!(error, HttpError::Tls { .. }), "{error}");
+        // And a CA that did not sign it does not help.
+        let address = serving_tls(answer("200 OK", "audio/wav", b"RIFF")).await;
+        let other =
+            Destinations::configured(true, Some(&fixture("other-ca.crt"))).expect("a policy");
+        let error = send(
+            Request::get(&format!("https://{address}/a.wav"))
+                .expect("a request")
+                .screened(&other),
+            limits(),
+        )
+        .await
+        .expect_err("a CA that did not sign the leaf");
+        assert!(matches!(error, HttpError::Tls { .. }), "{error}");
     }
 }
