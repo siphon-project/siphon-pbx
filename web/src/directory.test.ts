@@ -88,3 +88,27 @@ describe("the directory for somebody who may not load it", () => {
     expect(built.providedAnnouncementEndpoint.map((endpoint) => endpoint.id)).toEqual(["e2"]);
   });
 });
+
+describe("the directory for a member who holds sections beside flows", () => {
+  afterEach(() => {
+    allowDirectory("lists");
+    vi.unstubAllGlobals();
+  });
+
+  it("reads the parts they hold from their own lists, so a page of that section shows real records", async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify([]), { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    allowDirectory("lists", ["prompts", "queues"]);
+    await refresh();
+    const requested = (fetch.mock.calls as unknown as [string][]).map(([url]) => String(url)).sort();
+    expect(requested).toEqual(["/api/v1/prompts", "/api/v1/queues"]);
+  });
+
+  it("asks the read-only route only for the parts left, and not at all when they hold every one", async () => {
+    const fetch = vi.fn(async () => new Response("[]", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    allowDirectory("choices", ["prompts"]);
+    await refresh("prompts");
+    expect((fetch.mock.calls as unknown as [string][]).map(([url]) => String(url))).toEqual(["/api/v1/prompts"]);
+  });
+});

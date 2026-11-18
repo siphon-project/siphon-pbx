@@ -2,6 +2,7 @@
 // is changed, without leaving the flow: which drawer a block field opens, and how what it made is picked
 // in the block it was opened from.
 
+import type { Section } from "../api/types";
 import type { Block, Flow } from "../flow/model";
 import { replaceBlock } from "./cables";
 
@@ -26,6 +27,19 @@ export function resourceKind(field: ResourceField): ResourceKind {
     case "invalid_prompt":
     case "announcement":
       return "prompt";
+  }
+}
+
+/** The section a member needs to make or change what `kind` names from inside the editor. The editor is the
+ *  flows section's; the drawer writes to the schedule, queue or prompt library, which are not. */
+export function sectionOf(kind: ResourceKind): Section {
+  switch (kind) {
+    case "schedule":
+      return "schedules";
+    case "queue":
+      return "queues";
+    case "prompt":
+      return "prompts";
   }
 }
 

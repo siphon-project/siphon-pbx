@@ -1,7 +1,7 @@
 // Reading and writing the organisation's dialling plan in a form: the lists are typed as text, and
 // the comparison decides whether Save has anything to do. Kept apart from the panel so both are tested.
 
-import type { CountryPlan, NumberPlan, Role } from "./api/types";
+import type { CountryPlan, NumberPlan } from "./api/types";
 
 /** An empty plan, as the form starts when the organisation has none. */
 export const NO_PLAN: NumberPlan = {
@@ -132,9 +132,9 @@ export function editPlan(state: CreatePlan, form: PlanForm): CreatePlan {
   return { ...state, form, chosen: true };
 }
 
-/** Whether the organisation's console warns that it has no dialling plan: to an administrator (or an operator
- *  acting as one), once the plan has been read and is missing, on every page but the settings page, which
- *  says so itself beside the fields that fix it. */
-export function warnsOfMissingPlan(role: Role, path: string, plan: NumberPlan | null | undefined): boolean {
-  return role === "admin" && plan === null && !path.startsWith("/settings");
+/** Whether the organisation's console warns that it has no dialling plan: to whoever may read and set it (an
+ *  administrator, an operator acting as one, a member granted the settings section), once the plan has been
+ *  read and is missing, on every page but the settings page, which says so itself beside the fields that fix it. */
+export function warnsOfMissingPlan(mayRead: boolean, path: string, plan: NumberPlan | null | undefined): boolean {
+  return mayRead && plan === null && !path.startsWith("/settings");
 }

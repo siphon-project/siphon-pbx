@@ -41,6 +41,7 @@ import { newBlock } from "../flow/catalogue";
 import { type BlockType, claimed, type Flow, type Position, ports } from "../flow/model";
 import { ago } from "../format";
 import { makeOverride } from "../overrides";
+import { currentAccess, holds } from "../sections";
 import { Link, navigate } from "../router";
 import { createAutosave, leave, warnWhileUnsaved } from "./autosave";
 import { BlockForm } from "./BlockForm";
@@ -314,7 +315,8 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
       }
       // An override block makes its own override first; if that fails, no block is added without one.
       let toggle: string | undefined;
-      if (type === "override") {
+      // Making one is the schedules section's: a member without it adds the block and picks an existing one.
+      if (type === "override" && holds(currentAccess(), "schedules")) {
         if (makingOverride.current) return;
         makingOverride.current = true;
         try {

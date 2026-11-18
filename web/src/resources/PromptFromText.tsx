@@ -14,6 +14,7 @@ import { toast } from "../components/Toasts";
 import { MAX_PROMPT_TEXT_CHARS, textProblems } from "../aiProviders";
 import { refresh, remember } from "../directory";
 import { duration } from "../format";
+import { holds, missing, useAccess } from "../sections";
 import type { Frame } from "./frame";
 
 /** What speaking with this voice sends, and where.
@@ -202,6 +203,15 @@ export function PromptFromText({
 /** Rewriting a prompt's audio from text, as a field beside "Replace audio" in the prompt editor. */
 export function PromptFromTextField({ prompt, dialog }: { prompt: Prompt; dialog: Frame }): ReactNode {
   const [writing, setWriting] = useState(false);
+  // Speaking text goes through an AI voice, which is the data sharing section's, not the prompts section's.
+  if (!holds(useAccess(), "data_sharing")) {
+    return (
+      <div className="field">
+        <span className="label">Written audio</span>
+        <span className="hint">Rewriting from text needs the data sharing section: {missing("data_sharing")}</span>
+      </div>
+    );
+  }
   return (
     <div className="field">
       <span className="label">Written audio</span>

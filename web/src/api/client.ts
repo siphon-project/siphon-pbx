@@ -2,6 +2,7 @@
 
 import type { Flow } from "../flow/model";
 import type { Locale } from "../i18n";
+import { sectionRefusalMessage } from "../sections";
 import type {
   AccessRule,
   TransferPolicy,
@@ -226,10 +227,13 @@ async function request<T>(method: string, path: string, options: RequestOptions 
   const detail = (parsed as { error?: { code?: string; message?: string } } | null)?.error;
   // Signing in and asking whether anyone is signed in answer 401 as a normal outcome.
   if (response.status === 401 && path !== "/session" && path !== "/operator/session") onUnauthorized?.();
+  const code = detail?.code ?? "http";
+  const message = detail?.message ?? `the request failed (${response.status})`;
   throw new ApiError(
     response.status,
-    detail?.code ?? "http",
-    detail?.message ?? `the request failed (${response.status})`,
+    code,
+    // A member whose groups do not grant a section is told which to ask for, not left with a generic refusal.
+    sectionRefusalMessage(code, message) ?? message,
     parsed,
     retryAfterSeconds(response),
   );

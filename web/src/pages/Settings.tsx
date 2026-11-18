@@ -13,6 +13,7 @@ import { toast, toastError } from "../components/Toasts";
 import { TransferDestinationsCard } from "../components/TransferDestinationsCard";
 import { type Locale, LOCALES, isLocale, t } from "../i18n";
 import { describeInstanceDefault } from "../mail";
+import { holds, useAccess } from "../sections";
 import { timeZones } from "../timezones";
 import { unavailable, useViewing, whyReadOnly } from "../view";
 
@@ -22,6 +23,7 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
   const [system, setSystem] = useState<OrganisationSystem | null>(null);
   const [busy, setBusy] = useState(false);
   const brand = useBrand();
+  const access = useAccess();
 
   useEffect(() => {
     api.system().then(setSystem, toastError);
@@ -78,9 +80,11 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
 
             <MailCard />
 
-            <AccessCard />
+            {/* The access rules are an administrator's, and transfer destinations the integrations section's:
+                this page is the settings section's, which holds neither. */}
+            {access.administrator ? <AccessCard /> : null}
 
-            <TransferDestinationsCard />
+            {holds(access, "integrations") ? <TransferDestinationsCard /> : null}
 
             <div className="card panel stack">
               <div className="panel-head">

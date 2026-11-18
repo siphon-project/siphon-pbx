@@ -96,10 +96,15 @@ let loading: Promise<void> | null = null;
 /** Whether whoever is signed in may load it. Every list in it is an administrator's, so for a member each
  *  would answer admin_only; the app says which before it renders anything that reads the directory. */
 let allowed: "lists" | "choices" | "none" = "lists";
+/** The parts whose own lists this user may read; the others are refused to them. Every part unless said. */
+let listed: ReadonlySet<Part> | null = null;
 
-/** Say how the directory may be loaded, before the pages that read it render (see `directorySource`). */
-export function allowDirectory(source: "lists" | "choices" | "none"): void {
+/** Say how the directory may be loaded, before the pages that read it render (see `directorySource`), and
+ *  which parts may come from their own lists (`listedParts`): a member holds only some, an administrator all. */
+export function allowDirectory(source: "lists" | "choices" | "none", parts?: readonly Part[]): void {
   allowed = source;
+  // No parts named: every list for the lists, none for the read-only route (which carries them all).
+  listed = parts ? new Set(parts) : source === "choices" ? new Set() : null;
 }
 
 /**
@@ -183,20 +188,23 @@ function set(update: Partial<Directory>): void {
 /** Reload some parts of the directory, or all of it. */
 export async function refresh(...parts: Part[]): Promise<void> {
   if (allowed === "none") return;
-  const wanted = parts.length ? parts : (Object.keys(loaders) as Part[]);
+  const asked = parts.length ? parts : (Object.keys(loaders) as Part[]);
+  // The parts this user may list themselves, then (for a flows holder) the rest from the read-only route.
+  const own = asked.filter((part) => listed === null || listed.has(part));
+  const rest = allowed === "choices" ? asked.filter((part) => !own.includes(part)) : [];
   try {
-    if (allowed === "choices") {
-      const loaded = fromChoices(await api.directory());
-      const update: Partial<Directory> = { loaded: true };
-      for (const part of wanted) (update as Record<Part, unknown>)[part] = loaded[part];
-      set(update);
-      return;
-    }
-    const values = await Promise.all(wanted.map((part) => loaders[part]()));
+    const [values, choices] = await Promise.all([
+      Promise.all(own.map((part) => loaders[part]())),
+      rest.length ? api.directory() : Promise.resolve(null),
+    ]);
     const update: Partial<Directory> = { loaded: true };
-    wanted.forEach((part, index) => {
+    own.forEach((part, index) => {
       (update as Record<Part, unknown>)[part] = values[index];
     });
+    if (choices) {
+      const fromRoute = fromChoices(choices);
+      for (const part of rest) (update as Record<Part, unknown>)[part] = fromRoute[part];
+    }
     set(update);
   } catch (error) {
     toastError(error);
@@ -243,7 +251,7 @@ export function useDirectory(): Directory {
     () => state,
   );
   useEffect(() => {
-    if (allowed && !state.loaded && !loading) {
+    if (allowed !== "none" && !state.loaded && !loading) {
       loading = refresh().finally(() => {
         loading = null;
       });

@@ -9,16 +9,19 @@ import { toast, toastError } from "../components/Toasts";
 import { claimed } from "../flow/model";
 import { ago } from "../format";
 import { navigate } from "../router";
+import { holds, missing, useAccess } from "../sections";
 
 export function Flows() {
   const [flows, setFlows] = useState<FlowSummary[] | null>(null);
   const [creating, setCreating] = useState(false);
   const [outbound, setOutbound] = useState<string | null>(null);
+  // Which flow calls go out through is the organisation's setting, the settings section's.
+  const mayChooseOutbound = holds(useAccess(), "settings");
 
   useEffect(() => {
     api.flows.list().then(setFlows, toastError);
-    api.organisation.outboundFlow().then((state) => setOutbound(state.flow_id), toastError);
-  }, []);
+    if (mayChooseOutbound) api.organisation.outboundFlow().then((state) => setOutbound(state.flow_id), toastError);
+  }, [mayChooseOutbound]);
 
   /** Choose the flow this organisation's outbound calls run, or take it away. */
   const chooseOutbound = async (id: string | null) => {
@@ -78,7 +81,11 @@ export function Flows() {
                       {claimed(flow).length ? claimed(flow).join(", ") : <span className="faint">no numbers</span>}
                     </td>
                     <td onClick={(event) => event.stopPropagation()}>
-                      {flow.direction === "outbound" ? (
+                      {flow.direction === "outbound" && !mayChooseOutbound ? (
+                        <span className="faint" title={missing("settings")}>
+                          —
+                        </span>
+                      ) : flow.direction === "outbound" ? (
                         <Switch
                           on={outbound === flow.id}
                           onChange={(on) => void chooseOutbound(on ? flow.id : null)}

@@ -173,15 +173,15 @@ describe("the plan a new organisation is created with", () => {
 
 describe("the warning an organisation with no dialling plan sees", () => {
   it("is shown to an administrator on every page but the one that fixes it", () => {
-    expect(warnsOfMissingPlan("admin", "/flows", null)).toBe(true);
-    expect(warnsOfMissingPlan("admin", "/extensions/201", null)).toBe(true);
+    expect(warnsOfMissingPlan(true, "/flows", null)).toBe(true);
+    expect(warnsOfMissingPlan(true, "/extensions/201", null)).toBe(true);
     // The control: the same administrator, the same page, once there is a plan, sees nothing.
-    expect(warnsOfMissingPlan("admin", "/flows", netherlands.plan)).toBe(false);
+    expect(warnsOfMissingPlan(true, "/flows", netherlands.plan)).toBe(false);
     // Not before the plan has been read, so it does not flash up for an organisation that has one.
-    expect(warnsOfMissingPlan("admin", "/flows", undefined)).toBe(false);
+    expect(warnsOfMissingPlan(true, "/flows", undefined)).toBe(false);
     // The settings page says so itself, beside the fields.
-    expect(warnsOfMissingPlan("admin", "/settings", null)).toBe(false);
+    expect(warnsOfMissingPlan(true, "/settings", null)).toBe(false);
     // A member can do nothing about it.
-    expect(warnsOfMissingPlan("member", "/calls", null)).toBe(false);
+    expect(warnsOfMissingPlan(false, "/calls", null)).toBe(false);
   });
 });

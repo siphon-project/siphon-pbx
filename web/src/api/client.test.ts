@@ -79,6 +79,48 @@ describe("an error answer", () => {
   });
 });
 
+describe("a refusal for want of a section", () => {
+  // The message exactly as the server words it (crates/siphon-pbx-api/src/session.rs).
+  const sent = "this needs an administrator of the organisation, or a permission group that grants trunks";
+  const refuse = (code: string, message: string) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { code, message } }), { status: 403 })));
+
+  it("tells the member which section to ask an administrator for", async () => {
+    refuse("section_required", sent);
+    expect(await failure(api.trunks.list())).toMatchObject({ status: 403, code: "section_required", message: "Ask an administrator for trunks." });
+  });
+
+  it("leaves an admin_only refusal as the server worded it, since no group grants it", async () => {
+    refuse("admin_only", "this needs an administrator of the organisation");
+    expect(await failure(api.users.list())).toMatchObject({ status: 403, code: "admin_only", message: "this needs an administrator of the organisation" });
+  });
+
+  it("signs nobody out over it", async () => {
+    const signedOut = vi.fn();
+    whenUnauthorized(signedOut);
+    refuse("section_required", sent);
+    await failure(api.trunks.list());
+    expect(signedOut).not.toHaveBeenCalled();
+  });
+});
+
+describe("the permission groups API", () => {
+  it("reads and writes the routes the server serves", async () => {
+    const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => new Response("[]", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    await api.permissionGroups.sections();
+    await api.permissionGroups.setMembers("g1", ["u1"]);
+    await api.permissionGroups.update("g1", { name: "Reception", sections: ["queues"] });
+    const calls = fetch.mock.calls.map(([url, init]) => `${init.method} ${url}`);
+    expect(calls).toEqual([
+      "GET /api/v1/permission-groups/sections",
+      "PUT /api/v1/permission-groups/g1/members",
+      "PUT /api/v1/permission-groups/g1",
+    ]);
+    expect(fetch.mock.calls[1]?.[1].body).toBe(JSON.stringify({ members: ["u1"] }));
+  });
+});
+
 describe("the Teams API", () => {
   it("reads the connection the server emits and binds with the number as the body", async () => {
     // What the Rust server answered in its own test (crates/siphon-pbx-api/tests/api.rs), byte for byte.

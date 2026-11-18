@@ -9,6 +9,7 @@ import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { type Account, AccountActions } from "../components/SignedIn";
 import { avatarTint, initials } from "../format";
+import { sectionDescription, sectionLabel } from "../sections";
 
 export function You({ me, account }: { me: Me; account: Account }) {
   const user = me.user;
@@ -37,6 +38,25 @@ export function You({ me, account }: { me: Me; account: Account }) {
               ? "You set this organisation up: its phones, numbers, call flows and people."
               : "You hear the voicemail of the extensions you hold. An administrator decides which those are."}
           </p>
+          {user.role === "member" ? (
+            <div>
+              <div className="nav-label" style={{ padding: 0, marginBottom: 6 }}>
+                Granted to you
+              </div>
+              {user.sections.length ? (
+                <ul className="stack-tight" style={{ margin: 0, paddingLeft: 18 }}>
+                  {user.sections.map((section) => (
+                    <li key={section}>
+                      <span style={{ fontWeight: 500 }}>{sectionLabel(section)}</span>
+                      {sectionDescription(section) ? <span className="faint"> {sectionDescription(section)}</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <span className="faint">Nothing beyond your own extensions, voicemail and calls. Ask an administrator for more.</span>
+              )}
+            </div>
+          ) : null}
           <div>
             <div className="nav-label" style={{ padding: 0, marginBottom: 6 }}>
               Your extensions

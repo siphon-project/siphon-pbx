@@ -14,6 +14,7 @@ import { toast, toastError } from "../components/Toasts";
 import { refresh, remember } from "../directory";
 import { weekdayTime } from "../format";
 import { isDate, normaliseHolidays, rangeProblem, withFrom } from "../holidays";
+import { holds, useAccess } from "../sections";
 import { timeZones } from "../timezones";
 import type { Frame } from "./frame";
 
@@ -62,7 +63,14 @@ function newSchedule(zone: string): Schedule {
 /** The organisation's time zone, which a new schedule starts in: null until it is read, UTC if it cannot be. */
 export function useOrganisationZone(): string | null {
   const [zone, setZone] = useState<string | null>(null);
+  const access = useAccess();
+  const mayRead = holds(access, "settings");
   useEffect(() => {
+    // The organisation's settings are the settings section's; the session carries the zone for everyone else.
+    if (!mayRead) {
+      setZone(access.zone ?? "UTC");
+      return;
+    }
     api.organisation.get().then(
       (organisation) => setZone(organisation.time_zone),
       (error) => {
@@ -70,7 +78,7 @@ export function useOrganisationZone(): string | null {
         setZone("UTC");
       },
     );
-  }, []);
+  }, [mayRead, access.zone]);
   return zone;
 }
 

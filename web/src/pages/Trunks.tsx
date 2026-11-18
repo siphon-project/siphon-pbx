@@ -34,6 +34,7 @@ import {
   trunkProblems,
   trunkSettings,
 } from "../trunks";
+import { useAccess } from "../sections";
 import { useViewing, whyReadOnly } from "../view";
 
 export function Trunks() {
@@ -200,6 +201,8 @@ function TrunkDetail({
   registration: TrunkRegistration | undefined;
   onClose: () => void;
 }) {
+  // The capture is an administrator's: no section grants it.
+  const mayReadCapture = useAccess().administrator;
   const transport = TRANSPORTS.find((entry) => entry.value === trunk.transport)?.label ?? trunk.transport;
   const direction = DIRECTIONS.find((entry) => entry.value === trunk.direction)?.label ?? trunk.direction;
   return (
@@ -347,16 +350,18 @@ function TrunkDetail({
           )}
         </div>
 
-        <div className="stack-tight">
-          <span className="section-title">Recent SIP</span>
-          <span className="hint">
-            What named this carrier: its own registration and the calls that crossed it. Keepalives are not kept
-            — a ping that was answered says only that the carrier is up, which the status above reports. A
-            carrier known only by a DNS name is recognised here by the networks declared above, so declaring
-            them is what fills this in for an inbound call.
-          </span>
-          <TrunkTrace id={trunk.id} />
-        </div>
+        {mayReadCapture ? (
+          <div className="stack-tight">
+            <span className="section-title">Recent SIP</span>
+            <span className="hint">
+              What named this carrier: its own registration and the calls that crossed it. Keepalives are not kept
+              — a ping that was answered says only that the carrier is up, which the status above reports. A
+              carrier known only by a DNS name is recognised here by the networks declared above, so declaring
+              them is what fills this in for an inbound call.
+            </span>
+            <TrunkTrace id={trunk.id} />
+          </div>
+        ) : null}
 
         <div className="row" style={{ gap: 8, alignItems: "baseline" }}>
           <span className="faint" style={{ fontSize: 12.5 }}>

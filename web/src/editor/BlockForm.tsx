@@ -38,9 +38,11 @@ import { flipOverride, makeOverride } from "../overrides";
 import { describeSubset, withSubset } from "../transferDestinations";
 import { directionOf, flowChoices, flowTarget } from "../goToFlow";
 import { Link } from "../router";
+import { offers } from "../nav";
+import { holds, missing, useAccess } from "../sections";
 import { noBotNamedLabel } from "../voiceBot";
 import { providedEndpointLabel } from "../announcementEndpoint";
-import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
+import { type OpenedResource, type ResourceField, resourceKind, sectionOf } from "./drawer";
 import { ResourceDrawer } from "./ResourceDrawer";
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"];
@@ -136,9 +138,11 @@ export function BlockForm({
 }
 
 function Missing({ what, to }: { what: string; to: string }) {
+  // A page this user is not offered would only send them back: say who can make one instead.
+  const offered = offers(useAccess(), to);
   return (
     <span className="hint">
-      No {what} yet. <Link to={to}>Make one</Link> and it appears here.
+      No {what} yet. {offered ? <Link to={to}>Make one</Link> : "Ask an administrator to make one"} and it appears here.
     </span>
   );
 }
@@ -498,6 +502,8 @@ function OverrideSettings({
   const toggle = directory.toggles.find((candidate) => candidate.id === block.toggle);
   const others = directory.toggles.filter((candidate) => candidate.id !== block.toggle);
   const [making, setMaking] = useState(false);
+  // Overrides are the schedules section's: a flows member picks one that exists but may not make one.
+  const mayMake = holds(useAccess(), "schedules");
 
   const makeNew = async () => {
     setMaking(true);
@@ -521,10 +527,11 @@ function OverrideSettings({
             <Icon name="warning" />
             <span>{block.toggle ? "The override this block branched on no longer exists." : "This block has no override yet."}</span>
           </div>
-          <button className="btn small" type="button" disabled={making} onClick={() => void makeNew()}>
+          <button className="btn small" type="button" disabled={making || !mayMake} title={mayMake ? undefined : missing("schedules")} onClick={() => void makeNew()}>
             <Icon name="plus" size={13} strokeWidth={1.8} />
             Make a new override
           </button>
+          {mayMake ? null : <span className="hint">Making an override needs the schedules section: ask an administrator for it.</span>}
         </div>
       )}
       {others.length ? (
@@ -663,6 +670,8 @@ function SetOverrideSettings({
   onChange: (block: Block) => void;
 }) {
   const [making, setMaking] = useState(false);
+  // Overrides are the schedules section's: a flows member picks one that exists but may not make one.
+  const mayMake = holds(useAccess(), "schedules");
 
   const makeNew = async () => {
     setMaking(true);
@@ -704,10 +713,11 @@ function SetOverrideSettings({
               <Icon name="toggle" />
               <span>There are no overrides yet.</span>
             </div>
-            <button className="btn small" type="button" disabled={making} onClick={() => void makeNew()}>
+            <button className="btn small" type="button" disabled={making || !mayMake} title={mayMake ? undefined : missing("schedules")} onClick={() => void makeNew()}>
               <Icon name="plus" size={13} strokeWidth={1.8} />
               Make a new override
             </button>
+            {mayMake ? null : <span className="hint">Making an override needs the schedules section: ask an administrator for it.</span>}
           </div>
         )}
       </Field>
@@ -740,6 +750,8 @@ function SetOverrideSettings({
 function OverrideControls({ toggle }: { toggle: Toggle }) {
   const [name, setName] = useState(toggle.name);
   const [flipping, setFlipping] = useState(false);
+  // Naming and flipping an override change it for every flow: the schedules section's, not the flow editor's.
+  const mayChange = holds(useAccess(), "schedules");
 
   const rename = async () => {
     const wanted = name.trim();
@@ -774,6 +786,8 @@ function OverrideControls({ toggle }: { toggle: Toggle }) {
         <input
           className="input"
           value={name}
+          readOnly={!mayChange}
+          title={mayChange ? undefined : missing("schedules")}
           onChange={(event) => setName(event.target.value)}
           onBlur={() => void rename()}
           onKeyDown={(event) => {
@@ -788,12 +802,14 @@ function OverrideControls({ toggle }: { toggle: Toggle }) {
           <OverrideState on={toggle.on} />
           <span className="row">
             <span className={toggle.on ? "faint" : undefined}>Normal</span>
-            <Switch on={toggle.on} label={`Set ${toggle.name} to override`} disabled={flipping} onChange={(on) => void flip(on)} />
+            <Switch on={toggle.on} label={`Set ${toggle.name} to override`} disabled={flipping || !mayChange} onChange={(on) => void flip(on)} />
             <span className={toggle.on ? undefined : "faint"}>Override</span>
           </span>
         </div>
         <span className="hint">
-          Flipping it applies at once, without publishing, to every flow that uses this override.
+          {mayChange
+            ? "Flipping it applies at once, without publishing, to every flow that uses this override."
+            : "Naming and flipping an override needs the schedules section: ask an administrator for it."}
         </span>
       </div>
     </>
@@ -1952,6 +1968,10 @@ function ResourcePicker({
 }) {
   const select = useId();
   const picked = value !== "" && choices.some((choice) => choice.id === value);
+  // The drawer writes to another section (the block's flow is the flows section's): without it the schedule,
+  // queue or prompt can be picked but not made or changed here.
+  const section = sectionOf(resourceKind(field));
+  const mayChange = holds(useAccess(), section);
   // Not a Field: while there is no list, a label around the buttons would press one on a click anywhere in it.
   return (
     <div className="field">
@@ -1971,15 +1991,22 @@ function ResourcePicker({
       {/* Every slot stays put, so the new button is the same element after the first one is made and focus returns to it. */}
       <div className="resource-actions">
         {choices.length ? null : <span className="hint">{empty}</span>}
-        {picked ? (
+        {!mayChange ? (
+          <span className="hint">
+            Making and changing {resourceKind(field)}s needs the {section} section: ask an administrator for it.
+          </span>
+        ) : null}
+        {picked && mayChange ? (
           <button className="btn small" type="button" onClick={() => onOpen(field, value)}>
             {edit}
           </button>
         ) : null}
-        <button className="btn small" type="button" onClick={() => onOpen(field, null)}>
-          <Icon name={resourceKind(field) === "prompt" ? "upload" : "plus"} size={13} strokeWidth={1.8} />
-          {make}
-        </button>
+        {mayChange ? (
+          <button className="btn small" type="button" onClick={() => onOpen(field, null)}>
+            <Icon name={resourceKind(field) === "prompt" ? "upload" : "plus"} size={13} strokeWidth={1.8} />
+            {make}
+          </button>
+        ) : null}
       </div>
       <span className="hint">{hint}</span>
     </div>

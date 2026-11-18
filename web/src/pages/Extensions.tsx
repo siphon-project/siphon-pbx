@@ -28,11 +28,13 @@ import { ago, avatarTint, initials, until } from "../format";
 import { callHandlingLabels } from "../callHandling";
 import { registrationOff } from "../extensionRegistration";
 import { accessLabel, deviceLabel, registeredDevices } from "../imsRegistration";
+import { holds, missing, useAccess } from "../sections";
 import { unavailable, useViewing } from "../view";
 
 export function Extensions() {
   const directory = useDirectory();
   const viewing = useViewing();
+  const access = useAccess();
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Extension | null>(null);
   const [removing, setRemoving] = useState<Extension | null>(null);
@@ -50,9 +52,11 @@ export function Extensions() {
   const [users, setUsers] = useState<OrganisationUser[]>([]);
 
   // Who can hold an extension: the organisation's users. A member hears the voicemail of what they hold.
+  // The users are an administrator's alone, so for a member holding this section the holder is shown, not picked.
+  const mayPickHolder = access.administrator;
   useEffect(() => {
-    api.users.list().then((people) => setUsers(people.users), toastError);
-  }, []);
+    if (mayPickHolder) api.users.list().then((people) => setUsers(people.users), toastError);
+  }, [mayPickHolder]);
 
   const setHolder = async (extension: Extension, holder: string | null) => {
     try {
@@ -160,12 +164,15 @@ export function Extensions() {
 
   // Which extensions ring a Teams user instead of a phone. Bound on the Teams page; an organisation not
   // connected to Teams has none, so a failed read is ignored rather than toasted on every visit.
+  // Teams is the integrations section's: without it the page does not ask.
+  const mayReadTeams = holds(access, "integrations");
   useEffect(() => {
+    if (!mayReadTeams) return;
     api.teams.get().then(
       (connection) => setTeamsNumbers(new Map(connection.lines.map((line) => [line.extension, line.number]))),
       () => {},
     );
-  }, []);
+  }, [mayReadTeams]);
 
   const shown = directory.extensions.filter((extension) => {
     const needle = filter.trim().toLowerCase();
@@ -330,20 +337,26 @@ export function Extensions() {
                         {extension.mailbox ? "own mailbox" : <span className="faint">none</span>}
                       </td>
                       <td>
-                        <select
-                          className="select"
-                          aria-label={`Who holds extension ${extension.number}`}
-                          title="A member hears this extension's voicemail. An administrator hears every mailbox anyway."
-                          value={extension.holder ?? ""}
-                          onChange={(event) => void setHolder(extension, event.target.value || null)}
-                        >
-                          <option value="">Nobody</option>
-                          {users.map((user) => (
-                            <option key={user.id} value={user.id}>
-                              {user.name}
-                            </option>
-                          ))}
-                        </select>
+                        {mayPickHolder ? (
+                          <select
+                            className="select"
+                            aria-label={`Who holds extension ${extension.number}`}
+                            title="A member hears this extension's voicemail. An administrator hears every mailbox anyway."
+                            value={extension.holder ?? ""}
+                            onChange={(event) => void setHolder(extension, event.target.value || null)}
+                          >
+                            <option value="">Nobody</option>
+                            {users.map((user) => (
+                              <option key={user.id} value={user.id}>
+                                {user.name}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="faint" title="Administrators choose who holds an extension.">
+                            {extension.holder ? "held" : "nobody"}
+                          </span>
+                        )}
                       </td>
                       <td className="actions">
                         <button
@@ -495,6 +508,7 @@ function ExtensionDetail({
   onClose: () => void;
 }) {
   const viewing = useViewing();
+  const access = useAccess();
   const contacts = registration?.contacts ?? [];
   const registered = contacts.length > 0 || ims?.registered === true;
   const realm = credential?.realm;
@@ -625,9 +639,15 @@ function ExtensionDetail({
               <Link className="link" to="/voicemail">
                 Messages
               </Link>
-              <button className="link danger" type="button" onClick={onRemoveMailbox}>
-                Take it away
-              </button>
+              {holds(access, "mailboxes") ? (
+                <button className="link danger" type="button" onClick={onRemoveMailbox}>
+                  Take it away
+                </button>
+              ) : (
+                <span className="faint" title={missing("mailboxes")}>
+                  Taking it away needs the mailboxes section.
+                </span>
+              )}
             </span>
           ) : (
             <span className="row" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
@@ -679,15 +699,18 @@ function ExtensionDetail({
           )}
         </div>
 
-        <div className="stack-tight">
-          <span className="section-title">Recent SIP</span>
-          <span className="hint">
-            What this extension's address-of-record was named in: its registrations, the subscriptions its phone
-            holds and the calls addressed to it. Every message is kept, so a registration this PBX turned down is
-            here too.
-          </span>
-          <ExtensionTrace number={extension.number} />
-        </div>
+        {/* The capture is an administrator's: no section grants it. */}
+        {access.administrator ? (
+          <div className="stack-tight">
+            <span className="section-title">Recent SIP</span>
+            <span className="hint">
+              What this extension's address-of-record was named in: its registrations, the subscriptions its phone
+              holds and the calls addressed to it. Every message is kept, so a registration this PBX turned down is
+              here too.
+            </span>
+            <ExtensionTrace number={extension.number} />
+          </div>
+        ) : null}
       </div>
     </Modal>
   );

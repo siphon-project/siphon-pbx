@@ -3,16 +3,17 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { NumberPlan, Role } from "../api/types";
+import type { NumberPlan } from "../api/types";
 import { warnsOfMissingPlan } from "../dialling";
 import { Link } from "../router";
 import { Icon } from "./Icon";
 
-export function MissingDiallingPlan({ role, path }: { role: Role; path: string }) {
+/** `reads`: whether this user may read the organisation's dialling plan, which is the settings section's. */
+export function MissingDiallingPlan({ reads, path }: { reads: boolean; path: string }) {
   // Undefined until read. Read again on each page, so saving a plan on the settings page clears it.
   const [plan, setPlan] = useState<NumberPlan | null | undefined>(undefined);
   useEffect(() => {
-    if (role !== "admin") return;
+    if (!reads) return;
     let active = true;
     api.organisation.diallingPlan().then(
       (state) => {
@@ -24,8 +25,8 @@ export function MissingDiallingPlan({ role, path }: { role: Role; path: string }
     return () => {
       active = false;
     };
-  }, [role, path]);
-  if (!warnsOfMissingPlan(role, path, plan)) return null;
+  }, [reads, path]);
+  if (!warnsOfMissingPlan(reads, path, plan)) return null;
   return (
     <div className="notice warn" role="status" style={{ margin: "12px 22px 0" }}>
       <Icon name="warning" />

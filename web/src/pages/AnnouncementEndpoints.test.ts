@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mayAddEndpoints } from "../announcementEndpoint";
 import { AnnouncementEndpoints, NOT_ALLOWED, ProvidedEndpoint } from "./AnnouncementEndpoints";
 import { navFor, offers } from "../nav";
+import { EVERYTHING, NO_SECTIONS } from "../sections";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -40,10 +41,12 @@ describe("the announcement endpoints page", () => {
   });
 
   it("is offered to an administrator next to the voice bots, and never to a member", () => {
-    const admin = navFor("admin").flatMap((section) => section.entries.map((entry) => entry.to));
+    const admin = navFor(EVERYTHING).flatMap((section) => section.entries.map((entry) => entry.to));
     expect(admin.indexOf("/announcement-endpoints")).toBe(admin.indexOf("/voice-bots") + 1);
-    expect(offers("admin", "/announcement-endpoints")).toBe(true);
-    expect(offers("member", "/announcement-endpoints")).toBe(false);
+    expect(offers(EVERYTHING, "/announcement-endpoints")).toBe(true);
+    expect(offers(NO_SECTIONS, "/announcement-endpoints")).toBe(false);
+    // The positive control: the section that owns it is what offers it to a member.
+    expect(offers({ ...NO_SECTIONS, sections: ["data_sharing"] }, "/announcement-endpoints")).toBe(true);
   });
 });
 

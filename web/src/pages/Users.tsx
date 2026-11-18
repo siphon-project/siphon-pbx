@@ -3,14 +3,16 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Me, OrganisationUser, People, Role, UserInvitation } from "../api/types";
+import type { Me, OrganisationUser, People, PermissionGroup, Role, Section, UserInvitation } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
+import { PermissionGroups } from "../components/PermissionGroups";
 import { Confirm, Modal } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { avatarTint, day, initials } from "../format";
 import { inviteNotice } from "../invites";
+import { groupsOf } from "../permissionGroups";
 import { unavailable, useViewing } from "../view";
 
 const EMAIL = /^[^@\s]+@[^@\s]+$/;
@@ -23,10 +25,18 @@ export function Users({ me }: { me: Me }) {
   const [inviting, setInviting] = useState(false);
   const [removing, setRemoving] = useState<OrganisationUser | null>(null);
 
+  const [groups, setGroups] = useState<PermissionGroup[] | null>(null);
+  const [offered, setOffered] = useState<Section[]>([]);
+
   const load = useCallback(() => {
     api.users.list().then(setPeople, toastError);
+    api.permissionGroups.list().then(setGroups, toastError);
   }, []);
   useEffect(load, [load]);
+  // The sections on offer are the server's, read once: a group's form lists exactly these.
+  useEffect(() => {
+    api.permissionGroups.sections().then(setOffered, toastError);
+  }, []);
 
   const setRole = async (user: OrganisationUser, role: Role) => {
     try {
@@ -83,6 +93,7 @@ export function Users({ me }: { me: Me }) {
                   <th>Person</th>
                   <th style={{ width: 170 }}>Role</th>
                   <th style={{ width: 180 }}>Extensions</th>
+                  <th style={{ width: 200 }}>Groups</th>
                   <th style={{ width: 120 }}>Since</th>
                   <th style={{ width: 100 }} />
                 </tr>
@@ -122,6 +133,19 @@ export function Users({ me }: { me: Me }) {
                       </td>
                       <td className="mono muted">
                         {user.extensions.length ? user.extensions.join(", ") : <span className="faint">none</span>}
+                      </td>
+                      <td className="muted">
+                        {user.role === "admin" ? (
+                          <span className="faint">every section</span>
+                        ) : groups === null ? (
+                          <span className="faint">…</span>
+                        ) : groupsOf(groups, user.id).length ? (
+                          groupsOf(groups, user.id)
+                            .map((group) => group.name)
+                            .join(", ")
+                        ) : (
+                          <span className="faint">none</span>
+                        )}
                       </td>
                       <td className="mono muted">{day(user.created_at)}</td>
                       <td className="actions">
@@ -181,9 +205,11 @@ export function Users({ me }: { me: Me }) {
             </table>
           </div>
         ) : null}
+        <PermissionGroups groups={groups} offered={offered} users={people?.users ?? []} onChanged={load} />
         <p className="faint" style={{ fontSize: 12.5, margin: 0 }}>
           An administrator sets the organisation up. A member signs in to hear the voicemail of the extensions they
-          hold, and nothing else; give them an extension on the Extensions page.
+          hold and see their own calls; give them an extension on the Extensions page, and a permission group to let
+          them manage more.
         </p>
       </div>
       {inviting ? (

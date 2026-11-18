@@ -119,7 +119,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   one cannot skip the question. Data sharing (AI providers, the transcriber, recording delivery, announcement
   endpoints, voice bots) is its own section, and `flows` also opens a read-only `GET /api/v1/directory` of
   names and ids so the designer works without the lists behind other sections; the flow designer loads it for
-  such a member. The console page for groups follows.
+  such a member. The console follows the sections: its navigation is one list in which each page names the
+  section it needs, so a member sees their own voicemail, calls and recordings plus the pages of the sections
+  they hold, and it never calls a route their groups do not grant (settings reads, the live-call status,
+  captures and the users list among them). Inside the flow designer a member without the schedules, queues
+  or prompts section can pick what exists but not make or change it, with the reason shown. The Users page
+  gains a Permission groups card (create, rename, delete, choose sections and members, with what each
+  section lets a member do, data sharing decides where caller audio and data go) and each member's groups; a
+  member's You page lists what they were granted; and a refusal for want of a section reads "Ask an
+  administrator for <section>".
 
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints

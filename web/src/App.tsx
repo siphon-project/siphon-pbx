@@ -31,7 +31,8 @@ import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
 import { Join } from "./pages/Join";
 import { Mailboxes, MemberVoicemail } from "./pages/Mailboxes";
-import { directorySource, landingFor, navFor, offers, roleOf } from "./nav";
+import { directorySource, landingFor, listedParts, navFor, offers, showsCount } from "./nav";
+import { EVERYTHING, accessOf, holds, setAccess } from "./sections";
 import { Prompts } from "./pages/Prompts";
 import { Queues } from "./pages/Queues";
 import { Schedules } from "./pages/Schedules";
@@ -107,7 +108,9 @@ export function App() {
   /** Into the organisation's app as `me`. Whether the directory may load is settled here, before any page
    *  that reads it renders: a member's would only be refused. */
   const enter = useCallback((me: Me) => {
-    allowDirectory(directorySource(me));
+    const access = accessOf(me);
+    setAccess(access);
+    allowDirectory(directorySource(me), listedParts(access));
     setBoot({ state: "signed-in", me });
   }, []);
 
@@ -179,6 +182,7 @@ export function App() {
   useEffect(() => {
     whenUnauthorized(() => {
       clearDirectory();
+      setAccess(EVERYTHING);
       setBoot((current): Boot => (current.state === "operator" ? { state: "operator-signed-out" } : { state: "signed-out" }));
     });
     void start();
@@ -188,7 +192,7 @@ export function App() {
     enter(me);
     const { pathname } = window.location;
     if (pathname === "/setup" || pathname === "/sign-in" || pathname === "/join") {
-      navigate(landingFor(roleOf(me)), { replace: true });
+      navigate(landingFor(accessOf(me)), { replace: true });
     }
   };
 
@@ -326,6 +330,7 @@ export function App() {
           onLanguages={languagesChanged}
           onSignedOut={() => {
             clearDirectory();
+            setAccess(EVERYTHING);
             setBoot({ state: "signed-out" });
           }}
         />
@@ -359,14 +364,15 @@ function Shell({
   const [menuOpen, setMenuOpen] = useState(false);
   const brand = useBrand();
   const viewing = me.view ?? null;
-  // An operator acting as the organisation reads as an administrator does (roleOf).
-  const role = roleOf(me);
+  // An operator acting as the organisation reads as an administrator does (accessOf).
+  const access = accessOf(me);
 
-  // A page the role is not offered, by its address or a stale link, goes to where the role opens: the API
+  // A page the user is not offered, by its address or a stale link, goes to where they open: the API
   // would refuse everything on it anyway.
   useEffect(() => {
-    if (path === "/" || !offers(role, path)) navigate(landingFor(role), { replace: true });
-  }, [path, role]);
+    if (path === "/" || !offers(access, path)) navigate(landingFor(access), { replace: true });
+    // `access` is rebuilt on each render from `me`, which is what changes.
+  }, [path, me]);
   // Tell every page who is acting as this organisation, so a carved-out control shows as unavailable
   // rather than failing when it is pressed. The API refuses either way; this is what makes it legible.
   useEffect(() => {
@@ -399,23 +405,24 @@ function Shell({
 
   // Full screen, without the sidebar, so the editor carries the account in its own top bar.
   const editor = match("/flows/:id", path);
-  if (editor?.id) return <FlowEditor id={editor.id} key={editor.id} account={account} banner={banner} />;
+  if (editor?.id && holds(access, "flows")) return <FlowEditor id={editor.id} key={editor.id} account={account} banner={banner} />;
 
-  const sections = navFor(role);
+  const sections = navFor(access);
 
   let page: ReactNode;
-  if (path.startsWith("/you") && account) page = <You me={me} account={account} />;
-  else if (role === "member")
-    page = path.startsWith("/calls") ? <Calls member /> : path.startsWith("/recordings") ? <Recordings /> : <MemberVoicemail />;
-  else if (path.startsWith("/calls")) page = <Calls />;
+  // A page this user is not offered renders nothing while the redirect above moves them: its first effects
+  // would call routes the API refuses.
+  if (path !== "/" && !offers(access, path)) page = null;
+  else if (path.startsWith("/you") && account) page = <You me={me} account={account} />;
+  else if (path.startsWith("/calls")) page = <Calls member={!access.administrator} />;
   else if (path.startsWith("/recordings")) page = <Recordings />;
+  else if (path.startsWith("/voicemail")) page = holds(access, "mailboxes") ? <Mailboxes /> : <MemberVoicemail />;
   else if (path.startsWith("/flows")) page = <Flows />;
   else if (path.startsWith("/schedules")) page = <Schedules />;
   else if (path.startsWith("/overrides")) page = <Toggles />;
   else if (path.startsWith("/feature-codes")) page = <FeatureCodes />;
   else if (path.startsWith("/extensions")) page = <Extensions />;
   else if (path.startsWith("/queues")) page = <Queues />;
-  else if (path.startsWith("/voicemail")) page = <Mailboxes />;
   else if (path.startsWith("/users")) page = <Users me={me} />;
   else if (path.startsWith("/prompts")) page = <Prompts />;
   else if (path.startsWith("/trunks")) page = <Trunks />;
@@ -428,7 +435,7 @@ function Shell({
   else if (path.startsWith("/tokens")) page = <Tokens />;
   else if (path.startsWith("/settings"))
     page = <Settings me={me} onDefaultLocale={(default_locale) => onLanguages({ default_locale })} />;
-  else page = <Flows />;
+  else page = holds(access, "flows") ? <Flows /> : <MemberVoicemail />;
 
   return (
     <div className={menuOpen ? "shell menu-open" : "shell"}>
@@ -458,7 +465,7 @@ function Shell({
                 <Link key={entry.to} to={entry.to} className={path.startsWith(entry.to) ? "nav-item on" : "nav-item"}>
                   <Icon name={entry.icon} size={17} strokeWidth={1.5} />
                   {entry.label}
-                  {entry.count !== undefined && directory.loaded ? <span className="count">{directory[entry.count].length}</span> : null}
+                  {entry.count !== undefined && directory.loaded && showsCount(access, entry) ? <span className="count">{directory[entry.count].length}</span> : null}
                 </Link>
               ))}
             </div>
@@ -466,7 +473,7 @@ function Shell({
         </nav>
         <div className="sidebar-foot">
           <HelpLinks />
-          <LiveStatus />
+          {holds(access, "settings") ? <LiveStatus /> : null}
           {brand.show_release ? (
             <span>
               {brand.product_name} {release}
@@ -476,7 +483,7 @@ function Shell({
       </aside>
       <div className="content">
         {banner}
-        <MissingDiallingPlan role={role} path={path} />
+        <MissingDiallingPlan reads={holds(access, "settings")} path={path} />
         <AccountContext.Provider value={account}>{page}</AccountContext.Provider>
       </div>
     </div>

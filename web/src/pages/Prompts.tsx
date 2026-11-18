@@ -9,9 +9,12 @@ import { refresh, useDirectory } from "../directory";
 import { duration } from "../format";
 import { PromptEditor } from "../resources/PromptEditor";
 import { PromptFromText } from "../resources/PromptFromText";
+import { holds, useAccess } from "../sections";
 import { AUDIO_FILES, PromptUpload, ReplaceAudio, replacePromptAudio } from "../resources/PromptUpload";
 
 export function Prompts() {
+  // Writing a prompt from text speaks it through an AI voice, which is the data sharing section's.
+  const maySpeak = holds(useAccess(), "data_sharing");
   const directory = useDirectory();
   const [uploading, setUploading] = useState<File | null>(null);
   /** Writing a prompt from text: a prompt to rewrite, or null for a new one. */
@@ -94,10 +97,12 @@ export function Prompts() {
               onChange={pickedReplacement}
               className="sr-only"
             />
-            <button className="btn" type="button" onClick={() => setWriting({ prompt: null })}>
-              <Icon name="braces" size={14} strokeWidth={1.8} />
-              Write a prompt
-            </button>
+            {maySpeak ? (
+              <button className="btn" type="button" onClick={() => setWriting({ prompt: null })}>
+                <Icon name="braces" size={14} strokeWidth={1.8} />
+                Write a prompt
+              </button>
+            ) : null}
             <button className="btn primary" type="button" onClick={() => picker.current?.click()}>
               <Icon name="upload" size={14} strokeWidth={1.8} />
               Upload audio
@@ -153,14 +158,16 @@ export function Prompts() {
                       <button className="link" style={{ marginLeft: 14 }} type="button" onClick={() => pickReplacement(prompt)}>
                         Replace audio
                       </button>
-                      <button
-                        className="link"
-                        style={{ marginLeft: 14 }}
-                        type="button"
-                        onClick={() => setWriting({ prompt })}
-                      >
-                        Rewrite from text
-                      </button>
+                      {maySpeak ? (
+                        <button
+                          className="link"
+                          style={{ marginLeft: 14 }}
+                          type="button"
+                          onClick={() => setWriting({ prompt })}
+                        >
+                          Rewrite from text
+                        </button>
+                      ) : null}
                       <button className="link danger" style={{ marginLeft: 14 }} type="button" onClick={() => setRemoving(prompt)}>
                         Delete
                       </button>

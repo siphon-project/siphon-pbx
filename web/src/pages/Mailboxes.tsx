@@ -8,6 +8,7 @@ import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { duration } from "../format";
+import { holds, useAccess } from "../sections";
 import { unavailable, useViewing, whyUnavailable } from "../view";
 
 const DEFAULT_MAX_SECS = 180;
@@ -276,6 +277,11 @@ const DELIVERY_HINTS: Record<EmailDelivery, string> = {
 
 export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => void }) {
   const directory = useDirectory();
+  const access = useAccess();
+  // The users are an administrator's alone, and the mail server is the settings section's: a member holding
+  // only the mailboxes section is not asked for either.
+  const mayListUsers = access.administrator;
+  const mayReadMail = holds(access, "settings");
   const [name, setName] = useState(mailbox?.name ?? "");
   const [greeting, setGreeting] = useState(mailbox?.greeting ?? "");
   const [limit, setLimit] = useState(mailbox?.max_message_secs ?? null);
@@ -288,16 +294,20 @@ export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: 
   const shared = !mailbox?.extension;
   useEffect(() => {
     let active = true;
-    api.users.list().then((people) => {
-      if (active) setUsers(people.users);
-    }, toastError);
-    api.mail.get().then((settings) => {
-      if (active) setMail(settings);
-    }, toastError);
+    if (mayListUsers) {
+      api.users.list().then((people) => {
+        if (active) setUsers(people.users);
+      }, toastError);
+    }
+    if (mayReadMail) {
+      api.mail.get().then((settings) => {
+        if (active) setMail(settings);
+      }, toastError);
+    }
     return () => {
       active = false;
     };
-  }, []);
+  }, [mayListUsers, mayReadMail]);
   const recipients = emailRecipients(mailbox?.extension ?? null, members, directory.extensions, users);
 
   const submit = async (event: FormEvent) => {
@@ -348,7 +358,8 @@ export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: 
             onChange={(event) => setLimit(event.target.value === "" ? null : Number(event.target.value))}
           />
         </Field>
-        {shared ? <MembersPicker users={users} members={members} onChange={setMembers} /> : null}
+        {shared && mayListUsers ? <MembersPicker users={users} members={members} onChange={setMembers} /> : null}
+        {shared && !mayListUsers ? <span className="hint">An administrator chooses who this mailbox is shared with.</span> : null}
         <Field label="Email new messages" hint={DELIVERY_HINTS[delivery]}>
           <select className="select" value={delivery} onChange={(event) => setDelivery(event.target.value as EmailDelivery)}>
             <option value="off">Off</option>
@@ -356,7 +367,7 @@ export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: 
             <option value="attach">Attach the recording</option>
           </select>
         </Field>
-        {delivery === "off" ? null : (
+        {delivery === "off" || !mayListUsers ? null : (
           <EmailNotices extension={mailbox?.extension ?? null} recipients={recipients} mail={mail} />
         )}
         <div className="panel-foot" style={{ marginTop: 4 }}>
