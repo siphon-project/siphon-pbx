@@ -279,10 +279,12 @@ pub async fn update(
     let has_signing_secret: bool = stored.get(0);
     let stored_context = BotContext::from_stored(stored.get(1))?;
     let context = settings.context.unwrap_or(stored_context);
+    // What a call discloses is asked first: a change of the context is refused as a disclosure, whatever
+    // else the endpoint holds, so the refusal names the rule the change actually breaks.
+    by.may_change_a_disclosure(context != stored_context)?;
     // The address decides where the signed request goes next, so an endpoint that holds a secret is the
     // organisation's alone to change, as a voice bot holding a secret is. Decided against the locked row.
     by.may_change_what_holds_a_secret("the announcement endpoint", has_signing_secret)?;
-    by.may_change_a_disclosure(context != stored_context)?;
     transaction
         .execute(
             "UPDATE announcement_endpoints SET name = $3, url = $4, context = $5, updated_at = now()
