@@ -174,14 +174,15 @@ variable wins when it is set and not blank.
 
 ### `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS`
 `true` or `false` (nothing else), overriding `remote_announcements.allow_private_networks`. Blank is unset.
-- Default: unset (the file's value, which is `false`). Layers: base. Read by: siphon-pbx. On change:
-  siphon-pbx restarts.
+- Default: unset (the file's value, which is `false`). Layers: base. Read by: siphon-pbx and
+  announcement-endpoint-apply, the same value for both. On change: siphon-pbx restarts.
 
 ### `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE`
 The path of a PEM file of certificate authorities, overriding `remote_announcements.trust_anchors_file`. Blank
-is unset. An unreadable file stops siphon-pbx at start.
-- Default: unset (the file's value, which is none). Layers: base. Read by: siphon-pbx. On change: siphon-pbx
-  restarts.
+is unset. An unreadable file stops siphon-pbx at start. announcement-endpoint-apply checks the address only and
+needs no CA file.
+- Default: unset (the file's value, which is none). Layers: base. Read by: siphon-pbx. On change:
+  siphon-pbx restarts.
 
 ## Capture
 
@@ -634,6 +635,16 @@ the bot's secret cross that network in clear text. See docs/architecture.md (A b
 ### `SIPHON_PBX_VOICE_BOT_OPERATOR`
 The email of the operator the voice-bot change is recorded against. Must already exist.
 - Default: none, required. Layers: base. Read by: voice-bot-apply.
+
+### `SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_DIR`
+The host directory holding `announcement-endpoint.yaml` and the signing-secret file it names, mounted read-only
+into announcement-endpoint-apply.
+- Default: `./announcement-endpoint` beside the compose files. Layers: base. Read by: Docker Compose
+  (announcement-endpoint-apply).
+
+### `SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR`
+The email of the operator the announcement-endpoint change is recorded against. Must already exist.
+- Default: none, required. Layers: base. Read by: announcement-endpoint-apply.
 
 ### `SIPHON_PBX_RECORDING_DELIVERY_DIR`
 The host directory holding `recording-delivery.yaml` and the token and signing-secret files it names, mounted

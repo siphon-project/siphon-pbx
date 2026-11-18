@@ -111,13 +111,20 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
-fn read_secret(directory: &Path, key: &str, relative: &str) -> Result<String, Refusal> {
+/// Read the secret file `relative` from `directory` (called `label` in a refusal): inside the directory,
+/// small, text, trimmed and not empty. A refusal names the file and why, never what is in it. Shared with
+/// `announcement-endpoint apply`, so every such command reads a secret the same way.
+pub(crate) fn read_secret(
+    directory: &Path,
+    label: &str,
+    key: &str,
+    relative: &str,
+) -> Result<String, Refusal> {
     let refuse = |reason: String| Refusal {
         what: key.to_owned(),
         reason,
     };
-    let bytes =
-        read_inside(directory, DIRECTORY, relative, MAX_SECRET_FILE_BYTES).map_err(refuse)?;
+    let bytes = read_inside(directory, label, relative, MAX_SECRET_FILE_BYTES).map_err(refuse)?;
     if bytes.len() > MAX_SECRET_FILE_BYTES {
         return Err(refuse(format!(
             "{relative:?} is larger than {} KiB, so it is not a secret",
@@ -167,7 +174,7 @@ pub fn prepare(
             None
         }
     };
-    let token = match read_secret(&directory, "token_file", &file.token_file) {
+    let token = match read_secret(&directory, DIRECTORY, "token_file", &file.token_file) {
         Ok(token) => match recording_delivery::check_token(&token) {
             Ok(token) => Some(token),
             Err(error) => {
@@ -185,6 +192,7 @@ pub fn prepare(
     };
     let signing_secret = match read_secret(
         &directory,
+        DIRECTORY,
         "signing_secret_file",
         &file.signing_secret_file,
     ) {

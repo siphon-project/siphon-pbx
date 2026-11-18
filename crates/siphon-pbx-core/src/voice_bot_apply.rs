@@ -141,7 +141,7 @@ pub fn parse(text: &str) -> Result<VoiceBotFile, ApplyError> {
 
 /// The first line of a parser message, with each double-quoted value replaced by `"…"`. Field names, which
 /// the parser quotes with backticks, are kept: they are what the reader needs.
-fn without_values(message: &str) -> String {
+pub(crate) fn without_values(message: &str) -> String {
     let first = message.lines().next().unwrap_or_default();
     let mut kept = String::with_capacity(first.len());
     let mut quoted = false;

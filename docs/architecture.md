@@ -2333,6 +2333,26 @@ beside the organisation's own endpoints.
 - **What an organisation sees.** `GET /api/v1/provided-announcement-endpoint`: its id, name and the switch, or
   `null`. An organisation tests it with `POST /api/v1/announcement-endpoints/{id}/test`, asked with that
   organisation's own context.
+- **`announcement-endpoint.yaml`**, applied with `siphon-pbx announcement-endpoint apply <dir> --as <operator> [--check]`
+  (compose: `announcement-endpoint-apply`, profile `announcement-endpoint`, the directory
+  `SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_DIR`, the operator `SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR`), sets the
+  deployment endpoint from code, as `voice-bot.yaml` does the bot:
+
+  ```yaml
+  name: Weather
+  url: https://audio.example.com/announce
+  signing_secret_file: signing-secret    # required: at least 32 visible characters, e.g. `openssl rand -hex 32`
+  context: organisation                  # optional: none, organisation or full; left out keeps the stored value
+  organisations_may_add_endpoints: true  # optional; left out keeps the stored value
+  ```
+
+  The secret is a file inside the directory, never a value and never an argument, and is **required**: a
+  deployment configured from files holds the secret in its own store and gives the receiver the same one, so
+  nothing is made and shown once. Every refusal is named at once, by the console's own checks plus the address
+  policy; the comparison opens the stored secret, so an unchanged file writes and records nothing. The last line
+  is `announcement-endpoint: unchanged`, `changed (<keys>)` or, with `--check`, `would change (...)`. The apply
+  reads `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS` as the server does and checks the address only
+  (resolved and admitted); it never connects, so it needs no CA file and reads none.
 
 ## First start
 

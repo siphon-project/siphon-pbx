@@ -264,6 +264,47 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # One-shot, and never part of `up` (its profile is never activated): sets the announcement endpoint the
+  # deployment provides for every organisation, from a directory, for configuration management. Run it by name:
+  #
+  #   SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR=operator@example.com docker compose --profile announcement-endpoint run --rm announcement-endpoint-apply
+  #
+  # The directory (SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_DIR, default ./announcement-endpoint beside this file) holds
+  # announcement-endpoint.yaml and the file holding the endpoint's signing secret, which the YAML names; it is
+  # mounted read-only. The secret is never a value in the YAML and never an argument. It runs as root, like
+  # voice-bot-apply, so the secret file can be 0600 to whoever wrote it and it can read the master key the secret
+  # is sealed under. The change is recorded against the operator named, who must already exist. The last line it
+  # prints is `announcement-endpoint: unchanged` or `announcement-endpoint: changed (...)`. To see what would
+  # change without writing anything:
+  #
+  #   docker compose --profile announcement-endpoint run --rm announcement-endpoint-apply announcement-endpoint apply /announcement-endpoint --as operator@example.com --check
+  #
+  # The address is held to the same allow-private-networks setting siphon-pbx reads. It is checked only
+  # (resolved and admitted), never connected to, so this service needs no CA file.
+  #
+  # docs/architecture.md (The announcement endpoint the operator provides) has the announcement-endpoint.yaml format.
+  announcement-endpoint-apply:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    profiles: ["announcement-endpoint"]
+    command: ["announcement-endpoint", "apply", "/announcement-endpoint", "--as", "${SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR:-}"]
+    environment:
+      <<: *database
+      SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
+      # The same setting siphon-pbx reads, so this checks an endpoint's address exactly as the console.
+      SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS: ${SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS:-}
+    volumes:
+      - secrets:/secrets:ro
+      - ${SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_DIR:-./announcement-endpoint}:/announcement-endpoint:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   # One-shot, and never part of `up` (its profile is never activated): sets the receiver every organisation's
   # recorded calls are sent to, from a directory, for configuration management. Run it by name:
   #

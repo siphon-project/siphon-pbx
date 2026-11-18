@@ -22,6 +22,9 @@
 //! siphon-pbx voice-bot apply <dir> --as <operator email> [--check]
 //!                                            set the voice bot the deployment provides from
 //!                                            <dir>/voice-bot.yaml
+//! siphon-pbx announcement-endpoint apply <dir> --as <operator email> [--check]
+//!                                            set the announcement endpoint the deployment provides
+//!                                            from <dir>/announcement-endpoint.yaml
 //! siphon-pbx recording-delivery apply <dir> --as <operator email> [--check]
 //!                                            set the receiver of every organisation's recorded
 //!                                            calls from <dir>/recording-delivery.yaml
@@ -37,6 +40,7 @@
 //! it prints a one-time link to create one, at the operator address. When siphon-sip's control plane
 //! is configured it also takes the calls siphon-sip hands over.
 
+mod announcement_endpoint;
 mod brand;
 mod capture;
 mod geo;
@@ -143,6 +147,12 @@ usage:
                                              from the file that names, recorded against that
                                              operator; --check writes nothing and says what would
                                              change; reads the server's configuration and master key
+  siphon-pbx announcement-endpoint apply <dir> --as <operator email> [--check]
+                                             set the announcement endpoint the deployment provides for
+                                             every organisation from <dir>/announcement-endpoint.yaml,
+                                             its signing secret read from the file that names, recorded
+                                             against that operator; --check writes nothing and says what
+                                             would change; reads the server's configuration and master key
   siphon-pbx recording-delivery apply <dir> --as <operator email> [--check]
                                              set the receiver every organisation's recorded calls are
                                              sent to from <dir>/recording-delivery.yaml, its token and
@@ -184,6 +194,7 @@ enum Command {
     ResetPassword(reset::Account),
     BrandApply(brand::Apply),
     VoiceBotApply(voice_bot::Apply),
+    AnnouncementEndpointApply(announcement_endpoint::Apply),
     RecordingDeliveryApply(recording_delivery::Apply),
     OperatorTokenIssue(operator_token::Issue),
     GeoClear { operator: String },
@@ -281,6 +292,13 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         }
         [command, subcommand, rest @ ..] if command == "voice-bot" && subcommand == "apply" => {
             Ok(Command::VoiceBotApply(voice_bot::parse_apply(rest)?))
+        }
+        [command, subcommand, rest @ ..]
+            if command == "announcement-endpoint" && subcommand == "apply" =>
+        {
+            Ok(Command::AnnouncementEndpointApply(
+                announcement_endpoint::parse_apply(rest)?,
+            ))
         }
         [command, subcommand, rest @ ..]
             if command == "recording-delivery" && subcommand == "apply" =>
@@ -562,6 +580,9 @@ fn main() -> ExitCode {
         }
         Command::BrandApply(apply) => print_lines(brand::run(&apply)),
         Command::VoiceBotApply(apply) => print_lines(voice_bot::run(&apply)),
+        Command::AnnouncementEndpointApply(apply) => {
+            print_lines(announcement_endpoint::run(&apply))
+        }
         Command::RecordingDeliveryApply(apply) => print_lines(recording_delivery::run(&apply)),
         Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
         Command::GeoClear { operator } => print_lines(geo::run_clear(&operator)),
@@ -1744,6 +1765,43 @@ mod tests {
             "{without_operator:?}"
         );
         for refused in [&["brand"][..], &["brand", "show", "/brand"]] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn announcement_endpoint_apply_is_its_own_command_and_needs_an_operator() {
+        match parse(&arguments(&[
+            "announcement-endpoint",
+            "apply",
+            "/announcement-endpoint",
+            "--check",
+            "--as",
+            "operator@example.com",
+        ])) {
+            Ok(Command::AnnouncementEndpointApply(apply)) => {
+                assert_eq!(apply.directory, PathBuf::from("/announcement-endpoint"));
+                assert_eq!(apply.operator, "operator@example.com");
+                assert_eq!(
+                    apply.mode,
+                    siphon_pbx_core::announcement_endpoint_apply::Mode::Check
+                );
+            }
+            other => panic!("expected announcement-endpoint apply, got {other:?}"),
+        }
+        let without_operator = parse(&arguments(&[
+            "announcement-endpoint",
+            "apply",
+            "/announcement-endpoint",
+        ]));
+        assert!(
+            matches!(&without_operator, Err(message) if message.contains("--as")),
+            "{without_operator:?}"
+        );
+        for refused in [
+            &["announcement-endpoint"][..],
+            &["announcement-endpoint", "show", "/announcement-endpoint"],
+        ] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

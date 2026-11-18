@@ -10,6 +10,7 @@ pub mod access;
 pub mod access_rules;
 pub mod accounts;
 pub mod ai;
+pub mod announcement_endpoint_apply;
 pub mod announcement_endpoints;
 pub mod api_tokens;
 pub mod apply_directory;

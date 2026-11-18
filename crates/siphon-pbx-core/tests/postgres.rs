@@ -24714,6 +24714,262 @@ async fn a_voice_bot_applied_from_a_directory_is_written_once_and_then_unchanged
     test.finish().await.expect("cleanup");
 }
 
+// ── applying the operator's announcement endpoint from a directory ───────────────────────────────────
+
+const ANNOUNCEMENT_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+/// An announcement-endpoint directory of its own: `announcement-endpoint.yaml` with `extra` lines after the
+/// three required keys, and a secret file holding `secret`.
+fn announcement_endpoint_directory(
+    name: &str,
+    url: &str,
+    secret: &str,
+    extra: &str,
+) -> std::path::PathBuf {
+    let directory = std::env::temp_dir().join(format!(
+        "siphon-pbx-announcement-endpoint-directory-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("directory");
+    std::fs::write(
+        directory.join(siphon_pbx_core::announcement_endpoint_apply::ANNOUNCEMENT_ENDPOINT_FILE),
+        format!("name: Weather\nurl: {url}\nsigning_secret_file: secret\n{extra}"),
+    )
+    .expect("announcement-endpoint.yaml");
+    std::fs::write(directory.join("secret"), format!("{secret}\n")).expect("secret");
+    directory
+}
+
+#[tokio::test]
+async fn an_announcement_endpoint_applied_from_a_directory_is_written_once_then_unchanged_and_check_writes_nothing()
+ {
+    use siphon_pbx_core::announcement_endpoint_apply::{self, Mode};
+    use siphon_pbx_core::deployment_announcement_endpoint;
+    use siphon_pbx_core::https::Destinations;
+
+    let (test, _tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = operators::by_email(database, "operator@example.com")
+        .await
+        .expect("lookup")
+        .expect("the operator");
+    let key = MasterKey::new([0x5a; 32]);
+    // The address is a loopback literal, which the default policy refuses and one that allows private
+    // networks admits: the only thing that differs between the two applies below.
+    let url = "https://127.0.0.1:9443/announce";
+    let directory = announcement_endpoint_directory("twice", url, ANNOUNCEMENT_SECRET, "");
+    let prepared = announcement_endpoint_apply::prepare(&directory).expect("prepared");
+    let entries = |action: &'static str| async move {
+        audit_entries(database)
+            .await
+            .into_iter()
+            .filter(|entry| entry.action == action)
+            .count()
+    };
+
+    let refused = announcement_endpoint_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &Destinations::public(),
+        &prepared,
+        Mode::Write,
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(announcement_endpoint_apply::ApplyError::Refused(refusals)) if refusals[0].what == "url"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        deployment_announcement_endpoint::get(database)
+            .await
+            .expect("read"),
+        None
+    );
+
+    let private = Destinations::configured(true, None).expect("a policy allowing private networks");
+    let checked = announcement_endpoint_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &private,
+        &prepared,
+        Mode::Check,
+    )
+    .await
+    .expect("checked");
+    assert_eq!(checked.changed, ["name", "url", "secret"]);
+    assert!(!checked.written);
+    assert_eq!(
+        deployment_announcement_endpoint::get(database)
+            .await
+            .expect("read"),
+        None
+    );
+    assert_eq!(entries("deployment_announcement_endpoint.set").await, 0);
+
+    let first = announcement_endpoint_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &private,
+        &prepared,
+        Mode::Write,
+    )
+    .await
+    .expect("applied");
+    assert_eq!(first.changed, ["name", "url", "secret"]);
+    assert!(first.written);
+    let stored = deployment_announcement_endpoint::get(database)
+        .await
+        .expect("read")
+        .expect("set");
+    assert_eq!(stored.url, url);
+    assert_eq!(entries("deployment_announcement_endpoint.set").await, 1);
+
+    let again = announcement_endpoint_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &private,
+        &prepared,
+        Mode::Write,
+    )
+    .await
+    .expect("applied");
+    assert!(again.changed.is_empty(), "{:?}", again.changed);
+    assert!(!again.written);
+    assert_eq!(entries("deployment_announcement_endpoint.set").await, 1);
+    let unchanged = deployment_announcement_endpoint::get(database)
+        .await
+        .expect("read")
+        .expect("set");
+    assert_eq!(unchanged.updated_at, stored.updated_at);
+
+    // --check with a change reports it and leaves the row as it was.
+    let renamed = announcement_endpoint_directory(
+        "twice",
+        "https://127.0.0.1:9443/other",
+        ANNOUNCEMENT_SECRET,
+        "context: none\n",
+    );
+    let prepared = announcement_endpoint_apply::prepare(&renamed).expect("prepared");
+    let would = announcement_endpoint_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &private,
+        &prepared,
+        Mode::Check,
+    )
+    .await
+    .expect("checked");
+    assert_eq!(would.changed, ["url", "context"]);
+    assert!(!would.written);
+    let after = deployment_announcement_endpoint::get(database)
+        .await
+        .expect("read")
+        .expect("set");
+    assert_eq!(after, stored);
+
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_applied_announcement_endpoint_rotates_on_a_new_secret_and_audits_the_switch() {
+    use siphon_pbx_core::announcement_endpoint_apply::{self, Mode};
+    use siphon_pbx_core::https::Destinations;
+
+    let (test, _tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = operators::by_email(database, "operator@example.com")
+        .await
+        .expect("lookup")
+        .expect("the operator");
+    let key = MasterKey::new([0x5a; 32]);
+    let private = Destinations::configured(true, None).expect("a policy allowing private networks");
+    let url = "https://127.0.0.1:9443/announce";
+    let count = |action: &'static str| async move {
+        audit_entries(database)
+            .await
+            .into_iter()
+            .filter(|entry| entry.action == action)
+            .count()
+    };
+    let apply = |directory: std::path::PathBuf| {
+        let (key, private) = (&key, &private);
+        let operator = &operator;
+        async move {
+            let prepared = announcement_endpoint_apply::prepare(&directory).expect("prepared");
+            announcement_endpoint_apply::apply(
+                database,
+                operator,
+                Some(key),
+                private,
+                &prepared,
+                Mode::Write,
+            )
+            .await
+            .expect("applied")
+        }
+    };
+    apply(announcement_endpoint_directory(
+        "rotate",
+        url,
+        ANNOUNCEMENT_SECRET,
+        "",
+    ))
+    .await;
+    assert_eq!(
+        count("deployment_announcement_endpoint.rotate_signing_secret").await,
+        0
+    );
+
+    // Only the secret differs: one change, named, and audited as a rotation.
+    let rotated = apply(announcement_endpoint_directory(
+        "rotate",
+        url,
+        "fedcba9876543210fedcba9876543210",
+        "",
+    ))
+    .await;
+    assert_eq!(rotated.changed, ["secret"]);
+    assert_eq!(
+        count("deployment_announcement_endpoint.rotate_signing_secret").await,
+        1
+    );
+
+    // Turning the switch off is its own change and its own audit entry.
+    let switched = apply(announcement_endpoint_directory(
+        "rotate",
+        url,
+        "fedcba9876543210fedcba9876543210",
+        "organisations_may_add_endpoints: false\n",
+    ))
+    .await;
+    assert_eq!(switched.changed, ["organisations_may_add_endpoints"]);
+    assert_eq!(
+        count("deployment_announcement_endpoint.organisations_may_add_endpoints").await,
+        1
+    );
+    // The positive control: the same file again changes nothing, so the entry above came from the switch.
+    let same = apply(announcement_endpoint_directory(
+        "rotate",
+        url,
+        "fedcba9876543210fedcba9876543210",
+        "organisations_may_add_endpoints: false\n",
+    ))
+    .await;
+    assert!(same.changed.is_empty());
+    assert_eq!(
+        count("deployment_announcement_endpoint.organisations_may_add_endpoints").await,
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
 // ── whether organisations may add voice bots of their own ────────────────────────────────────────────
 
 /// The operator's bot with `organisations_may_add_bots` as given (`None` keeps what is stored).
