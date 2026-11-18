@@ -15,6 +15,7 @@ import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
+import { OutboundFlowSelect } from "../components/OutboundFlowSelect";
 import { OwnNumberSelect } from "../components/OwnNumberSelect";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
@@ -55,6 +56,20 @@ export function Extensions() {
       await refresh("extensions");
       const who = users.find((user) => user.id === holder);
       toast(who ? `${who.name} holds extension ${extension.number}` : `Nobody holds extension ${extension.number}`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  const setOutboundFlow = async (extension: Extension, flowId: string) => {
+    try {
+      await api.extensions.setOutboundFlow(extension.number, flowId || null);
+      await refresh("extensions");
+      toast(
+        flowId
+          ? `Calls from extension ${extension.number} run their own outbound flow`
+          : `Calls from extension ${extension.number} run the organisation's outbound flow`,
+      );
     } catch (error) {
       toastError(error);
     }
@@ -333,6 +348,7 @@ export function Extensions() {
         <ExtensionDetail
           extension={directory.extensions.find((extension) => extension.number === detail.number) ?? detail}
           onOutboundCallerId={(number) => void setOutboundCallerId(detail, number)}
+          onOutboundFlow={(flowId) => void setOutboundFlow(detail, flowId)}
           credential={credentials.get(detail.number)}
           registration={registrations.get(detail.number)}
           ims={imsLines.get(detail.number)}
@@ -404,11 +420,14 @@ function ExtensionDetail({
   onAddMailbox,
   onRemoveMailbox,
   onOutboundCallerId,
+  onOutboundFlow,
   onClose,
 }: {
   extension: Extension;
   /** Choose the number its calls out show; empty for the trunk's own. */
   onOutboundCallerId: (number: string) => void;
+  /** Choose the outbound flow its calls out run; empty for the organisation's own. */
+  onOutboundFlow: (flowId: string) => void;
   credential: CredentialState | undefined;
   registration: ExtensionRegistration | undefined;
   ims: ImsLineRegistrations | undefined;
@@ -452,6 +471,19 @@ function ExtensionDetail({
               />
               <span className="hint">
                 One of the organisation's own numbers, shown to whoever is called where a call out presents the caller.
+              </span>
+            </dd>
+            <dt>Outbound flow</dt>
+            <dd>
+              <OutboundFlowSelect
+                label={`Outbound flow for calls from extension ${extension.number}`}
+                value={extension.outbound_flow_id ?? ""}
+                none="The organisation's outbound flow"
+                onChange={onOutboundFlow}
+              />
+              <span className="hint">
+                A flow that refuses a destination, abroad for one, keeps this extension from calling it. Emergency
+                numbers always go through the organisation's own.
               </span>
             </dd>
           </dl>

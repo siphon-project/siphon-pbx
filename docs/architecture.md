@@ -1669,6 +1669,17 @@ and its own hostnames.
   presenting the original caller. The number reaches the call through the directory snapshot the call runs
   against, which holds it only while a flow still claims it, so a number given up, or handed to another
   organisation, is not presented from then on.
+- **An extension's own outbound flow.** An extension may name an outbound flow of its organisation
+  (`PUT /extensions/{number}/outbound-flow`, a composite key so never another organisation's, an inbound flow
+  refused) that runs for its calls out in place of `tenants.outbound_flow_id`; a restricted flow (a
+  Destination block sending international to Reject) is how "no international for this extension" is said, so
+  there is no second rules engine. `organisation::outbound_flow_for` picks the extension's flow, else the
+  organisation's, for a registered phone, a bound Teams user, an IMS line, a call the API places from an
+  extension, and a transfer out that an extension asked for; a flow-initiated or voice-bot transfer has no
+  extension and keeps the organisation's. A named flow that was never published refuses the call, never
+  falls back, since that would lift the restriction. An emergency number takes the organisation's flow
+  whoever dials it, so a restriction cannot stand between a caller and the emergency services. Deleting the
+  flow nulls the column (`ON DELETE SET NULL`), as it does for the organisation's own setting.
 - **Default-deny, by type.** Who reaches a handler is decided by the extractor it takes
   (`crates/siphon-pbx-api/src/session.rs`). Every organisation extractor refuses a member with 403
   `admin_only`, so a handler, including one added later, is an administrator's unless its extractor is

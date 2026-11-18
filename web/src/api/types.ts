@@ -770,6 +770,9 @@ export interface Extension {
   /** The number a call placed from it shows the called party: one of the organisation's own, or null for the
    *  trunk's own. */
   outbound_caller_id: string | null;
+  /** The outbound flow a call placed from it runs, or null for the organisation's own. A flow that refuses what
+   *  the extension may not call is how it is kept from calling abroad. */
+  outbound_flow_id: string | null;
 }
 
 /** An extension as created. It gets a mailbox of its own unless `voicemail` says otherwise. */

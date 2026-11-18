@@ -842,6 +842,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 90,
         sql: include_str!("../migrations/0093_extension_outbound_caller_id.sql"),
     },
+    // Expanding: it only adds a nullable column, which a release that does not know it never reads or
+    // writes. `compatible_from` stays at 90.
+    Migration {
+        version: 94,
+        name: "extension outbound flow",
+        compatible_from: 90,
+        sql: include_str!("../migrations/0094_extension_outbound_flow.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

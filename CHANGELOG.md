@@ -44,6 +44,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   it only over trunks that carry extensions, and takes its "no route" port when it names none. Creating an
   extension longer than the dialling plan's longest extension number is now refused, naming the limit.
 
+- **An extension can run its own outbound flow.** Chosen in the extension's details (or
+  `PUT /api/v1/extensions/{number}/outbound-flow`) from the organisation's outbound flows, in place of the
+  organisation's own: a flow that sends international numbers to a Reject block keeps that extension from
+  calling abroad, with no second set of rules. It applies to the extension's phone, its Teams user, its IMS
+  line, a call placed for it through the API and a transfer to an outside number it asks for. A flow never
+  published refuses the extension's calls rather than falling back to the organisation's, and deleting the
+  flow returns the extension to the organisation's. Emergency numbers always take the organisation's flow.
+
 - **An extension can have an outbound caller ID.** One of the organisation's own numbers, set in the
   extension's details (or `PUT /api/v1/extensions/{number}/outbound-caller-id`) and refused unless a live flow
   claims it. A dial-out block that shows "whoever is calling" now presents it for a call from that extension,

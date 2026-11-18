@@ -4093,7 +4093,7 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     );
     assert!(
         resolver
-            .outbound_flow(&tenant, now())
+            .outbound_flow(&tenant, None, now())
             .await
             .expect("read")
             .is_some(),
@@ -4125,7 +4125,7 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     );
     assert!(
         resolver
-            .outbound_flow(&tenant, now())
+            .outbound_flow(&tenant, None, now())
             .await
             .expect("read")
             .is_none(),
@@ -5490,5 +5490,287 @@ async fn a_teams_user_dialling_their_organisations_emergency_number_goes_out_eve
     assert_eq!(placed_by(&emergency), Some("201"));
     read_as_emergency(&emergency, "112");
     enters_flow(&resolve("+15550180").await, &other, &ordinary);
+    test.finish().await.expect("cleanup");
+}
+
+// ── an extension's own outbound flow ─────────────────────────────────────────────────────────────────────
+
+/// Publish an outbound flow named `name` for `tenant` without choosing it for anything; its id.
+async fn publish_an_outbound_flow(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    name: &str,
+) -> siphon_pbx_core::FlowId {
+    let by = Actor::Operator(operator);
+    let outbound = flows::create(database, by, tenant, name, FlowDirection::Outbound)
+        .await
+        .expect("flow");
+    let seen = directory::load(database, tenant, now())
+        .await
+        .expect("directory");
+    flows::publish(
+        database,
+        by,
+        tenant,
+        &outbound.summary.id,
+        outbound.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish");
+    outbound.summary.id
+}
+
+/// **A phone dials out through its extension's own outbound flow when it has one, and the organisation's when
+/// it has none.** 202 and 203 dial the same number from the same organisation: the control is 203, which keeps
+/// the organisation's flow throughout, so the difference is the setting and nothing else. A flow that was never
+/// published refuses the call instead of handing it to the organisation's flow, and clearing the setting returns
+/// the extension to the organisation's. An emergency number always takes the organisation's flow.
+#[tokio::test]
+async fn a_phone_dials_out_through_its_extensions_own_outbound_flow_and_another_through_the_organisations()
+ {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let by = Actor::Operator(&operator);
+    let organisation_flow = give_an_outbound_flow(database, &operator, &tenant).await;
+    let own_flow = publish_an_outbound_flow(database, &operator, &tenant, "Own").await;
+    extensions::create(
+        database,
+        by,
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("203"),
+            name: "Jo Park".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("second extension");
+    let desks = [
+        ("202", "sip:198.51.100.7:47811;transport=tls"),
+        ("203", "sip:198.51.100.8:47812;transport=tls"),
+    ];
+    for (number, source) in desks {
+        registrations::record_extension(
+            database,
+            &instances::NodeId::default(),
+            &AorBindings {
+                aor: format!("sip:{number}@office.test:5061"),
+                bindings: vec![Binding {
+                    contact: format!(
+                        "sip:{number}@{};transport=tls",
+                        source
+                            .trim_start_matches("sip:")
+                            .trim_end_matches(";transport=tls")
+                    ),
+                    source: Some(source.to_owned()),
+                    expires_secs: 120,
+                }],
+            },
+        )
+        .await
+        .expect("record");
+    }
+    let (first, second) = (desks[0].1, desks[1].1);
+    let resolver = resolver_for(database);
+    let resolve = |number: &'static str, binding: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(
+                    number,
+                    Some("office.test"),
+                    arriving_from(binding),
+                    None,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+    let set = |flow: Option<siphon_pbx_core::FlowId>| {
+        let operator = &operator;
+        let tenant = &tenant;
+        async move {
+            extensions::set_outbound_flow(
+                database,
+                Actor::Operator(operator),
+                tenant,
+                &ExtensionId::from("202"),
+                flow.as_ref(),
+            )
+            .await
+            .expect("set the extension's flow");
+        }
+    };
+
+    // Positive control: with nothing set, both go through the organisation's flow.
+    enters_flow(
+        &resolve("+15550199", first).await,
+        &tenant,
+        &organisation_flow,
+    );
+    enters_flow(
+        &resolve("+15550199", second).await,
+        &tenant,
+        &organisation_flow,
+    );
+
+    // 202 names its own: it runs that, still as 202's call, and 203 is untouched.
+    set(Some(own_flow.clone())).await;
+    let own = resolve("+15550199", first).await;
+    enters_flow(&own, &tenant, &own_flow);
+    assert_eq!(placed_by(&own), Some("202"));
+    let other = resolve("+15550199", second).await;
+    enters_flow(&other, &tenant, &organisation_flow);
+    assert_eq!(placed_by(&other), Some("203"));
+
+    // A transfer out reads the same: the referring extension's flow, nobody's gets the organisation's.
+    let transfer = |extension: Option<&'static str>| {
+        let resolver = &resolver;
+        let tenant = &tenant;
+        async move {
+            let extension = extension.map(ExtensionId::from);
+            resolver
+                .outbound_flow(tenant, extension.as_ref(), now())
+                .await
+                .expect("read")
+                .map(|flow| flow.flow_id)
+        }
+    };
+    assert_eq!(transfer(Some("202")).await, Some(own_flow.clone()));
+    assert_eq!(transfer(Some("203")).await, Some(organisation_flow.clone()));
+    assert_eq!(transfer(None).await, Some(organisation_flow.clone()));
+
+    // An emergency number is never held back by an extension's own flow.
+    let emergency = resolve("112", first).await;
+    enters_flow(&emergency, &tenant, &organisation_flow);
+    read_as_emergency(&emergency, "112");
+
+    // A flow that exists but was never published: the call is refused, not sent through the organisation's.
+    let unpublished = flows::create(database, by, &tenant, "Draft only", FlowDirection::Outbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    set(Some(unpublished)).await;
+    unknown_to_a_peer(&resolve("+15550199", first).await);
+    assert_eq!(
+        transfer(Some("202")).await,
+        None,
+        "a transfer out from it is refused too"
+    );
+    enters_flow(
+        &resolve("+15550199", second).await,
+        &tenant,
+        &organisation_flow,
+    );
+
+    // Cleared: back to the organisation's.
+    set(None).await;
+    enters_flow(
+        &resolve("+15550199", first).await,
+        &tenant,
+        &organisation_flow,
+    );
+    // Deleting the flow an extension names returns it to the organisation's too.
+    set(Some(own_flow.clone())).await;
+    flows::delete(database, by, &tenant, &own_flow)
+        .await
+        .expect("delete");
+    enters_flow(
+        &resolve("+15550199", first).await,
+        &tenant,
+        &organisation_flow,
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **A Teams user calls out through their bound extension's own outbound flow**, since the extension is the
+/// caller there.
+#[tokio::test]
+async fn a_teams_user_dials_out_through_the_bound_extensions_own_outbound_flow() {
+    let (test, tenant, operator) = set_up_teams().await;
+    let database = &test.database;
+    let organisation_flow = organisation::outbound_flow(database, &tenant)
+        .await
+        .expect("read")
+        .expect("set_up_teams chose one");
+    let own_flow = publish_an_outbound_flow(database, &operator, &tenant, "Own").await;
+    let resolver = teams_resolver(database);
+    let resolve = || {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(
+                    "+15550199",
+                    Some(DERIVED_TRUNK),
+                    from_microsoft(),
+                    None,
+                    Some("+15550101"),
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+    enters_flow(&resolve().await, &tenant, &organisation_flow);
+    extensions::set_outbound_flow(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &ExtensionId::from("201"),
+        Some(&own_flow),
+    )
+    .await
+    .expect("set");
+    let own = resolve().await;
+    enters_flow(&own, &tenant, &own_flow);
+    assert_eq!(placed_by(&own), Some("201"));
+    test.finish().await.expect("cleanup");
+}
+
+/// **An IMS line calls out through its extension's own outbound flow**, since the extension is the caller on the
+/// originating ISC path.
+#[tokio::test]
+async fn an_ims_line_dials_out_through_its_extensions_own_outbound_flow() {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    bind_202(database, &operator, &tenant).await;
+    let organisation_flow = give_an_outbound_flow(database, &operator, &tenant).await;
+    let own_flow = publish_an_outbound_flow(database, &operator, &tenant, "Own").await;
+    let resolver = isc_resolver(database, Default::default());
+    let request = isc_request("sip:+15550102@ims.example.test", SessionCase::Originating);
+    let resolve = || {
+        let resolver = &resolver;
+        let request = &request;
+        async move {
+            resolver
+                .resolve(
+                    "+15550199",
+                    None,
+                    from_the_s_cscf(),
+                    Some(request),
+                    None,
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+    enters_flow(&resolve().await, &tenant, &organisation_flow);
+    extensions::set_outbound_flow(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &ExtensionId::from("202"),
+        Some(&own_flow),
+    )
+    .await
+    .expect("set");
+    enters_flow(&resolve().await, &tenant, &own_flow);
     test.finish().await.expect("cleanup");
 }

@@ -5,13 +5,13 @@ use axum::extract::{Path, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use siphon_pbx_core::UserId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate, NewExtension};
 use siphon_pbx_core::ims_registrations::{self, LineRegistrations};
 use siphon_pbx_core::mailboxes::{self, Mailbox};
 use siphon_pbx_core::registrations::{self, ExtensionRegistration};
 use siphon_pbx_core::sip_credentials::{self, CredentialState};
+use siphon_pbx_core::{FlowId, UserId};
 use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::AppState;
@@ -226,6 +226,34 @@ pub async fn set_outbound_caller_id(
             acting.organisation(),
             &ExtensionId::from(number),
             body.outbound_caller_id.as_deref(),
+        )
+        .await?,
+    ))
+}
+
+/// The outbound flow an extension's calls out run, as set: one of the organisation's own outbound flows, or
+/// null for the organisation's.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundFlowBody {
+    outbound_flow_id: Option<FlowId>,
+}
+
+/// Say which outbound flow calls placed from the extension run, or with null that they run the
+/// organisation's. Another organisation's flow is not found, and an inbound flow is refused.
+pub async fn set_outbound_flow(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<OutboundFlowBody>,
+) -> ApiResult<Json<Extension>> {
+    Ok(Json(
+        extensions::set_outbound_flow(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &ExtensionId::from(number),
+            body.outbound_flow_id.as_ref(),
         )
         .await?,
     ))

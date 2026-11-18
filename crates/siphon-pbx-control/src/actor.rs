@@ -2322,7 +2322,10 @@ impl Calling<'_> {
             })
         };
         let now = services.clock.now();
-        let flow = match services.resolver.outbound_flow(tenant, now).await {
+        // A phone transferring a call to an outside number is an extension placing a call on its own
+        // authority, so its own outbound flow decides, as it would for the call it dialled itself: an
+        // extension kept from calling abroad cannot hand a call abroad either.
+        let flow = match services.resolver.outbound_flow(tenant, asking, now).await {
             Ok(Some(flow)) => flow,
             Ok(None) => {
                 tracing::info!(
@@ -6341,7 +6344,8 @@ impl Calling<'_> {
                 // trunk, what is shown and whether the number is called at all are the flow's to decide,
                 // and a flow that refuses it refuses the transfer.
                 let now = services.clock.now();
-                let flow = match services.resolver.outbound_flow(tenant, now).await {
+                // A voice bot's transfer is nobody's extension placing a call: the organisation's flow.
+                let flow = match services.resolver.outbound_flow(tenant, None, now).await {
                     Ok(Some(flow)) => flow,
                     Ok(None) => {
                         return refused(
@@ -9360,6 +9364,8 @@ mod tests {
         transfer_settings: Option<siphon_pbx_core::transfer_destinations::ForATransfer>,
         /// The outbound caller ID each extension has been given, in the directory the call runs against.
         outbound_caller_ids: Vec<(&'static str, &'static str)>,
+        /// The extension each read of the outbound flow was made for, in order.
+        flow_asks: Arc<Mutex<Vec<Option<String>>>>,
     }
 
     impl FakeResolver {
@@ -9393,6 +9399,7 @@ mod tests {
                 context_asks: Arc::default(),
                 transfer_settings: Some(Default::default()),
                 outbound_caller_ids: Vec::new(),
+                flow_asks: Arc::default(),
             }
         }
 
@@ -9541,8 +9548,13 @@ mod tests {
         fn outbound_flow<'a>(
             &'a self,
             _tenant: &'a TenantId,
+            extension: Option<&'a ExtensionId>,
             _now: jiff::Timestamp,
         ) -> crate::resolve::OutboundFlowFuture<'a> {
+            self.flow_asks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(extension.map(|extension| extension.as_str().to_owned()));
             Box::pin(async move {
                 Ok(self
                     .outbound_flow
@@ -16024,14 +16036,24 @@ mod tests {
     #[tokio::test]
     async fn a_transfer_out_leaves_by_the_trunk_the_outbound_flow_chose_and_is_refused_without_one()
     {
+        let resolver = FakeResolver::new(Lookup::Live(ring_flow()))
+            .placed_by("201")
+            .placing_calls_out_through(dial_out_flow(CallerId::Trunk));
+        let flow_asks = resolver.flow_asks.clone();
         let routed = transferred_by(
-            FakeResolver::new(Lookup::Live(ring_flow()))
-                .placed_by("201")
-                .placing_calls_out_through(dial_out_flow(CallerId::Trunk)),
+            resolver,
             pressed_transfer("sip:+15550199@office.test"),
             Plan::default(),
         )
         .await;
+        assert_eq!(
+            flow_asks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            vec![Some("201".to_owned())],
+            "the outbound flow is read for the extension that asked to transfer, so its own flow applies"
+        );
         let placed = transfers_out(&routed);
         let [(leg, survivor)] = placed.as_slice() else {
             panic!("expected one transfer out, got {:?}", routed.verbs);

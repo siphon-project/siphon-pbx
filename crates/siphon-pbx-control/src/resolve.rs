@@ -728,7 +728,17 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// `now` is the call's own instant, for the directory snapshot the flow runs against — the same
     /// reason [`Self::resolve`] takes one, and what keeps a schedule in an outbound flow reading the
     /// clock the call carries rather than one this layer reads for itself.
-    fn outbound_flow<'a>(&'a self, tenant: &'a TenantId, now: Timestamp) -> OutboundFlowFuture<'a>;
+    ///
+    /// **`extension` is the extension whose call this is, when one is placing its own**, and its own outbound
+    /// flow is read in place of the organisation's when it names one (how an extension is kept from calling
+    /// abroad). A flow-initiated transfer, a voice bot's transfer and anything else with no extension placing
+    /// it passes `None` and gets the organisation's flow.
+    fn outbound_flow<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        extension: Option<&'a ExtensionId>,
+        now: Timestamp,
+    ) -> OutboundFlowFuture<'a>;
     /// Where one named bot of the organisation is, for a voice block to hand the caller's audio to.
     ///
     /// **Which bot is settled before this is asked**, by `siphon_pbx_flow::directory::choose_voice_bot`,
@@ -1026,11 +1036,16 @@ impl DatabaseResolver {
             let flow = auto_ring_flow(number, &directory);
             return Ok(live(None, 0, flow, directory, tenant, Some(extension)));
         }
-        let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
+        // A Teams user is bound to an extension and is that extension's caller, so a call out runs the
+        // extension's own outbound flow when it names one, as its desk phone's call would.
+        let Some(flow_id) =
+            organisation::outbound_flow_for(&self.database, &tenant, &extension).await?
+        else {
             tracing::info!(
                 organisation = %tenant,
                 extension = extension.as_str(),
-                "a Teams user dialled out, but the organisation has no outbound flow"
+                "a Teams user dialled out, but neither their extension nor the organisation has an \
+                 outbound flow"
             );
             return Ok(Resolution::Unknown { peer: Peer::Known });
         };
@@ -1229,12 +1244,16 @@ impl DatabaseResolver {
                         return Ok(live(None, 0, flow, directory));
                     }
                 }
-                let outbound = match organisation::outbound_flow(&self.database, &tenant).await? {
-                    Some(flow_id) => flows::live_by_id(&self.database, &tenant, &flow_id)
+                // The line's extension is the caller: its own outbound flow when it names one.
+                let outbound =
+                    match organisation::outbound_flow_for(&self.database, &tenant, &extension)
                         .await?
-                        .map(|published| (flow_id, published)),
-                    None => None,
-                };
+                    {
+                        Some(flow_id) => flows::live_by_id(&self.database, &tenant, &flow_id)
+                            .await?
+                            .map(|published| (flow_id, published)),
+                        None => None,
+                    };
                 match outbound {
                     Some((flow_id, published)) => Ok(live(
                         Some(flow_id),
@@ -1285,6 +1304,9 @@ impl DatabaseResolver {
         if !dials_an_emergency_number(&plan, number) {
             return Ok(None);
         }
+        // **Always the organisation's flow, never an extension's own**: an extension's flow is there to
+        // restrict it, and a restriction must never be able to stand between a caller and the emergency
+        // services. The organisation's flow is the one whose `emergency` port is vetted at publish.
         let Some(flow_id) = organisation::outbound_flow(&self.database, tenant).await? else {
             tracing::warn!(
                 organisation = %tenant,
@@ -1580,11 +1602,14 @@ impl DatabaseResolver {
             );
             return Ok(Resolution::Unknown { peer: Peer::Known });
         }
-        let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
+        // The extension's own outbound flow when it names one, else the organisation's.
+        let Some(flow_id) =
+            organisation::outbound_flow_for(&self.database, &tenant, &extension).await?
+        else {
             tracing::info!(
                 organisation = %tenant,
                 extension = extension.as_str(),
-                "an extension dialled out, but the organisation has no outbound flow"
+                "an extension dialled out, but neither it nor the organisation has an outbound flow"
             );
             // One of our own phones: its user hears nothing unless the call is answered.
             return Ok(Resolution::Unknown { peer: Peer::Known });
@@ -1592,8 +1617,9 @@ impl DatabaseResolver {
         let Some(live) = flows::live_by_id(&self.database, &tenant, &flow_id).await? else {
             tracing::warn!(
                 organisation = %tenant,
+                extension = extension.as_str(),
                 flow = flow_id.as_str(),
-                "the organisation's outbound flow has never been published"
+                "the outbound flow this extension's calls run has never been published"
             );
             return Ok(Resolution::Unknown { peer: Peer::Known });
         };
@@ -1911,7 +1937,12 @@ impl FlowResolver for DatabaseResolver {
         })
     }
 
-    fn outbound_flow<'a>(&'a self, tenant: &'a TenantId, now: Timestamp) -> OutboundFlowFuture<'a> {
+    fn outbound_flow<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        extension: Option<&'a ExtensionId>,
+        now: Timestamp,
+    ) -> OutboundFlowFuture<'a> {
         Box::pin(async move {
             // A transfer out of a call already up when the organisation was disabled: the call itself goes on,
             // but nothing new leaves through its trunks, which is what placing this leg would be.
@@ -1919,7 +1950,13 @@ impl FlowResolver for DatabaseResolver {
                 tracing::info!(organisation = %tenant, "a transfer out of a disabled organisation's call is refused");
                 return Ok(None);
             }
-            let Some(flow_id) = organisation::outbound_flow(&self.database, tenant).await? else {
+            let flow_id = match extension {
+                Some(extension) => {
+                    organisation::outbound_flow_for(&self.database, tenant, extension).await?
+                }
+                None => organisation::outbound_flow(&self.database, tenant).await?,
+            };
+            let Some(flow_id) = flow_id else {
                 return Ok(None);
             };
             let Some(live) = flows::live_by_id(&self.database, tenant, &flow_id).await? else {

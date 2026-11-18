@@ -130,6 +130,8 @@ struct FakeResolver {
     /// The audio settings the bot changes from its preset. None unless a test says.
     bot_audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
     context_asks: Mutex<Vec<TenantId>>,
+    /// The extension each read of the outbound flow was made for, in order: `None` for a call placed from none.
+    flow_asks: Mutex<Vec<Option<String>>>,
 }
 
 impl FakeResolver {
@@ -139,6 +141,7 @@ impl FakeResolver {
             bot: Some(BotContext::None),
             bot_audio: siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
             context_asks: Mutex::new(Vec::new()),
+            flow_asks: Mutex::new(Vec::new()),
         }
     }
 }
@@ -243,8 +246,13 @@ impl FlowResolver for FakeResolver {
     fn outbound_flow<'a>(
         &'a self,
         _tenant: &'a TenantId,
+        extension: Option<&'a ExtensionId>,
         _now: jiff::Timestamp,
     ) -> OutboundFlowFuture<'a> {
+        self.flow_asks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(extension.map(|extension| extension.as_str().to_owned()));
         let flow = self.outbound.clone().map(|flow| OutboundFlow {
             flow_id: FlowId::new("ffffffff-0000-4000-8000-000000000001"),
             version: 4,
@@ -815,6 +823,16 @@ async fn a_call_to_a_bot_leaves_through_the_outbound_flows_trunk_and_ends_when_t
         }],
     );
     let (record, origination) = harness.run(to_the_bot()).await;
+    assert_eq!(
+        harness
+            .resolver
+            .flow_asks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+        vec![None],
+        "a call placed from no extension is asked for none, and runs the organisation's flow"
+    );
 
     let placements = harness.placer.placements();
     assert_eq!(placements.len(), 1, "answered on the first trunk");
@@ -1357,6 +1375,16 @@ async fn an_extension_is_rung_first_and_the_number_is_dialled_onto_it_once_it_an
     );
     assert_eq!(record.caller_extension, Some(ExtensionId::from("201")));
     assert_eq!(record.caller_number, "201");
+    assert_eq!(
+        harness
+            .resolver
+            .flow_asks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+        vec![Some("201".to_owned())],
+        "the outbound flow is asked for the extension the call is placed from, so its own flow can apply"
+    );
     assert_eq!(origination.trunk.as_deref(), Some(FIRST_TRUNK));
     let legs: Vec<(Option<String>, Option<LegOutcome>)> = record
         .legs

@@ -618,6 +618,10 @@ export const api = {
     /** The number calls from the extension show, one of the organisation's own, or null for the trunk's own. */
     setOutboundCallerId: (number: string, outboundCallerId: string | null) =>
       put<Extension>(`/extensions/${segment(number)}/outbound-caller-id`, { outbound_caller_id: outboundCallerId }),
+    /** The outbound flow calls from the extension run: one of the organisation's outbound flows, or null for
+     *  the organisation's own. */
+    setOutboundFlow: (number: string, outboundFlowId: string | null) =>
+      put<Extension>(`/extensions/${segment(number)}/outbound-flow`, { outbound_flow_id: outboundFlowId }),
   },
 
   /** The organisation's Microsoft Teams connection and the extensions that ring a Teams user. Binding is

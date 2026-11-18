@@ -1,6 +1,7 @@
 //! The organisation (tenant) itself: its name and its time zone.
 
 use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::schedule::ZoneName;
 
@@ -77,6 +78,31 @@ pub async fn outbound_flow(database: &Database, tenant: &TenantId) -> Result<Opt
         .query_opt(
             "SELECT outbound_flow_id::text FROM tenants WHERE id = $1::text::uuid",
             &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    Ok(row.get::<_, Option<String>>(0).map(FlowId::new))
+}
+
+/// The flow a call placed from `extension` runs: the extension's own when it names one, else the
+/// organisation's ([`outbound_flow`]); `None` when neither is set.
+///
+/// An extension that names a flow never falls back to the organisation's when its own cannot run (never
+/// published): the caller finds the flow named here and refuses the call, because falling back would lift the
+/// restriction the flow exists to express.
+pub async fn outbound_flow_for(
+    database: &Database,
+    tenant: &TenantId,
+    extension: &ExtensionId,
+) -> Result<Option<FlowId>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT COALESCE(extensions.outbound_flow_id, tenants.outbound_flow_id)::text
+             FROM tenants
+             LEFT JOIN extensions ON extensions.tenant_id = tenants.id AND extensions.number = $2
+             WHERE tenants.id = $1::text::uuid",
+            &[&tenant.as_str(), &extension.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("organisation"))?;

@@ -310,6 +310,16 @@ async fn fetch(client: &impl GenericClient, tenant: &TenantId, id: &FlowId) -> R
     record_from_row(&row)
 }
 
+/// One flow's summary (its name and which way its calls go), on a connection or inside a transaction.
+pub(crate) async fn summary(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &FlowId,
+) -> Result<FlowSummary> {
+    check_id(id)?;
+    Ok(fetch(client, tenant, id).await?.summary)
+}
+
 /// All flows, by name.
 pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<FlowSummary>> {
     let connection = database.get().await?;

@@ -74,6 +74,11 @@
 #                                      extension; with one of the organisation's own numbers set it carries
 #                                      that number in the From and the P-Asserted-Identity, and a number the
 #                                      organisation does not own is refused when it is set
+#   an extension's own outbound      the same international call out from one extension: it reaches the
+#     flow                             carrier with no flow of its own, is refused 403 and never reaches the
+#                                      carrier once the extension names a flow that rejects international
+#                                      numbers, while the extension's national call and another extension's
+#                                      international call still reach it, and it reaches it again once cleared
 #   a block of consecutive numbers    480 from the flow that claims the block, for a number inside it that
 #                                      no row names, delivered with the + and without it. The numbers
 #                                      either side of the block get 404, which is what stops a block from
@@ -6099,47 +6104,54 @@ api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$showing_caller_flow" '{flow_id: $flow}')" >/dev/null
 cp "$here/invite_out_nat_uac.xml" "$work/scenarios/invite_out_nat_uac.xml"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
-# call_out_from_201 <name>: 201's phone dials an external number through the carrier, which logs the INVITE it
-# receives; that INVITE is left in `invite`. The phone registers from the port it calls out from, so the call is
-# tied to it. Not a command substitution: a `fail` inside one would end only the subshell, and the caller would
-# then be asserting the absence of a number from an empty INVITE, which is always true.
-call_out_from_201() {
-  local name="$1"
-  register_phone office.test 201 "$password_201" 30s 5079 || {
-    tail -n 40 "$work/sipp-register-201-5079.log" >&2
-    fail "extension 201 did not register from the port it calls out from"
+# call_out_from <extension> <password> <port> <name> <number>: the extension's phone dials an external number through
+# the carrier, which logs the INVITE it receives; that INVITE is left in `invite`. The phone registers from the
+# port it calls out from, so the call is tied to it. Not a command substitution: a `fail` inside one would end only
+# the subshell, and the caller would then be asserting the absence of a number from an empty INVITE, which is
+# always true.
+call_out_from() {
+  local extension="$1" password="$2" port_phone="$3" name="$4" number="$5"
+  register_phone office.test "$extension" "$password" 30s "$port_phone" || {
+    tail -n 40 "$work/sipp-register-$extension-$port_phone.log" >&2
+    fail "extension $extension did not register from the port it calls out from"
   }
-  local source=""
-  for _ in $(seq 40); do
-    source="$(api_call GET /extensions/registrations |
-      jq -r '[.[] | select(.number == "201") | .contacts[] | .source // empty |
-        select(test(":5079;"))] | first // empty')"
-    if [ -n "$source" ]; then
-      break
-    fi
-    sleep 0.5
-  done
-  [ -n "$source" ] || fail "extension 201's binding from port 5079 never reached siphon-pbx with a source"
+  wait_for_binding_from "$extension" "$port_phone"
   rm -f "$work"/carrier/carrier_uas_*_messages.log
   carrier_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
     "$sipp_image" -sf /carrier/carrier_uas.xml \
     -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
-  call_id="e2e-caller-id-$name-$run@example.invalid"
+  call_id="e2e-caller-id-$extension-$name-$run@example.invalid"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/invite_out_nat_uac.xml \
-    -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
-    -s +15550188 -cid_str "$call_id" -key caller_extension 201 \
+    -i "$stack_address" -p "$port_phone" -mi "$stack_address" -mp "6${port_phone:1}" \
+    -s "$number" -cid_str "$call_id" -key caller_extension "$extension" \
     -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
     tail -n 40 "$work/sipp-$call_id.log" >&2
-    fail "the call out from 201 ($name) did not complete"
+    fail "the call out from $extension ($name) did not complete"
   fi
   invite="$(diverted_invite)"
   docker rm --force "$carrier_container" >/dev/null 2>&1 || true
-  grep -qE '^INVITE sip:\+15550188@' <<<"$invite" && grep -qE '^From: ' <<<"$invite" ||
-    fail "the carrier's log holds no INVITE for the call out from 201 ($name): ${invite:-nothing}"
+  grep -qF "INVITE sip:$number@" <<<"$invite" && grep -qE '^From: ' <<<"$invite" ||
+    fail "the carrier's log holds no INVITE for $number from $extension ($name): ${invite:-nothing}"
 }
+# wait_for_binding_from <extension> <port>: until the extension's binding from that port has reached siphon-pbx
+# with a source, which is what ties a call from that port to the extension.
+wait_for_binding_from() {
+  local source=""
+  for _ in $(seq 40); do
+    source="$(api_call GET /extensions/registrations |
+      jq -r --arg number "$1" --arg port ":$2;" '[.[] | select(.number == $number) | .contacts[] |
+        .source // empty | select(contains($port))] | first // empty')"
+    if [ -n "$source" ]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "extension $1's binding from port $2 never reached siphon-pbx with a source"
+}
+call_out_from_201() { call_out_from 201 "$password_201" 5079 "$1" +15550188; }
 # Neither the extension's own number nor a number of the organisation's may be taken for granted on the first
 # call: 201 has no outbound caller ID yet, and the number the second call will show is not on this INVITE.
 call_out_from_201 without
@@ -6170,6 +6182,87 @@ api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":null}' |
   jq -e '.outbound_caller_id == null' >/dev/null || fail "201's outbound caller ID would not clear"
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+
+step "an extension's own outbound flow keeps that extension from calling abroad, and no other"
+# The same international call from two extensions of one organisation, and the same extension before and after
+# it names a flow. A refusal on its own proves nothing (a carrier that was never listening, or a number nothing
+# can route, is refused too), so the carrier is up for every call, each refused call is paired with an
+# identical call that reaches it, and the refused one is shown to leave the carrier's log without an INVITE.
+international=+442079460123
+free_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$free_extension" ] || fail "no numeric extension to derive a free one from"
+api_call POST /extensions "$(jq -cn --arg number "$free_extension" \
+  '{number: $number, name: "Unrestricted desk", voicemail: false}')" >/dev/null
+free_password="$(api_call POST "/extensions/$free_extension/credential" | jq -r .password)"
+[ -n "$free_password" ] && [ "$free_password" != null ] ||
+  fail "no credential was issued for extension $free_extension"
+# A flow whose Destination block refuses international numbers and sends every other number through the carrier.
+no_abroad_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Calls going out, none abroad",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "where", position: {x: 200, y: 0}, block: {type: "destination"}},
+    {id: "carrier", position: {x: 400, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}},
+    {id: "no", position: {x: 400, y: 200}, block: {type: "reject", cause: "not_allowed"}}
+  ],
+  edges: [
+    {from: "start", port: "next", to: "where"},
+    {from: "where", port: "emergency", to: "carrier"},
+    {from: "where", port: "internal", to: "carrier"},
+    {from: "where", port: "national", to: "carrier"},
+    {from: "where", port: "premium", to: "carrier"},
+    {from: "where", port: "other", to: "carrier"},
+    {from: "where", port: "international", to: "no"}
+  ]
+}')")"
+# Positive control, same caller and number as the refusal below: with no flow of its own, 201 calls abroad.
+call_out_from_201 abroad-before
+# The refused call: the carrier is up and 201 is registered, as for the call above.
+refused_call_out_from_201() {
+  register_phone office.test 201 "$password_201" 30s 5079 || fail "extension 201 did not register"
+  wait_for_binding_from 201 5079
+  rm -f "$work"/carrier/carrier_uas_*_messages.log
+  carrier_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+    "$sipp_image" -sf /carrier/carrier_uas.xml \
+    -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+  sed "s/EXPECTED_STATUS/403/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_403_uac.xml"
+  call_id="e2e-own-flow-refused-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_out_403_uac.xml \
+    -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
+    -s "$international" -cid_str "$call_id" -key caller_extension 201 \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+    fail "201's international call was not refused 403 by its own outbound flow"
+  fi
+  # Give a call that was wrongly placed the time it would have taken to arrive before reading the log.
+  sleep 2
+  if cat "$work"/carrier/carrier_uas_*_messages.log 2>/dev/null | grep -q '^INVITE sip:'; then
+    docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+    fail "the carrier received an INVITE for a call 201's own outbound flow refused"
+  fi
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+}
+cp "$here/invite_out_final_uac.xml" "$work/scenarios/invite_out_final_uac.xml"
+[ "$(api_call PUT /extensions/201/outbound-flow "$(jq -cn --arg flow "$no_abroad_flow" '{outbound_flow_id: $flow}')" |
+  jq -r .outbound_flow_id)" = "$no_abroad_flow" ] || fail "extension 201 was not given its own outbound flow"
+refused_call_out_from_201
+printf '   (201 was refused 403 and the carrier saw nothing)\n'
+# The restriction is the flow's, so it is narrow: 201's national call still goes out, and another extension's
+# international call, through the organisation's flow, still reaches the carrier.
+call_out_from_201 national-after
+grep -qE '^INVITE sip:\+15550188@' <<<"$invite" || fail "201's national call did not reach the carrier: $invite"
+call_out_from "$free_extension" "$free_password" 5108 abroad-other "$international"
+printf '   (201 still calls nationally; extension %s still calls abroad)\n' "$free_extension"
+# Cleared: 201 is back on the organisation's flow, and the same international call reaches the carrier again.
+api_call PUT /extensions/201/outbound-flow '{"outbound_flow_id":null}' |
+  jq -e '.outbound_flow_id == null' >/dev/null || fail "201's outbound flow would not clear"
+call_out_from 201 "$password_201" 5079 abroad-after "$international"
 
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain

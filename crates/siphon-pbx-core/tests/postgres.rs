@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93,
+            89, 90, 91, 92, 93, 94,
         ]
     );
     drop(connection);
@@ -3790,7 +3790,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3798,7 +3798,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93,
+                90, 91, 92, 93, 94,
             ]
         );
     }
@@ -19385,6 +19385,166 @@ async fn an_organisation_with_only_a_catch_all_has_no_number_of_its_own_to_show(
         .await,
         Err(Error::Invalid(_))
     ));
+    test.finish().await.expect("cleanup");
+}
+
+/// **An extension names an outbound flow of its own organisation, and nothing else.** The positive control is
+/// the organisation's own outbound flow, accepted; each refusal leaves the stored choice alone. Clearing and
+/// deleting the flow both return the extension to the organisation's.
+#[tokio::test]
+async fn an_extension_names_an_outbound_flow_of_its_own_organisation_and_no_other() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let operator = the_operator(&test).await;
+    let ours = ExtensionId::from("201");
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let restricted = flows::create(database, by, &tenant, "No abroad", FlowDirection::Outbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    let inbound = flows::create(database, by, &tenant, "Reception", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    let theirs = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "Theirs",
+        FlowDirection::Outbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    let read = || async {
+        extensions::list(database, &tenant)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|extension| extension.number == ours)
+            .expect("201")
+            .outbound_flow_id
+    };
+    assert_eq!(read().await, None, "a new extension names none");
+
+    // Accepted, though never published: like the organisation's own setting, and a call refuses until it is.
+    let set = extensions::set_outbound_flow(database, by, &tenant, &ours, Some(&restricted))
+        .await
+        .expect("an outbound flow of the organisation's own");
+    assert_eq!(set.outbound_flow_id, Some(restricted.clone()));
+    assert_eq!(read().await, Some(restricted.clone()));
+    assert_eq!(
+        organisation::outbound_flow_for(database, &tenant, &ours)
+            .await
+            .expect("read"),
+        Some(restricted.clone())
+    );
+    // The caller id the extension already had survives a change of flow.
+    assert_eq!(set.outbound_caller_id, None);
+
+    // Refused: an inbound flow, another organisation's flow, and a flow that is not there.
+    assert!(
+        matches!(
+            extensions::set_outbound_flow(database, by, &tenant, &ours, Some(&inbound)).await,
+            Err(Error::Invalid(message)) if message.contains("inbound")
+        ),
+        "an inbound flow cannot take a call out"
+    );
+    assert!(matches!(
+        extensions::set_outbound_flow(database, by, &tenant, &ours, Some(&theirs)).await,
+        Err(Error::NotFound("flow"))
+    ));
+    assert!(matches!(
+        extensions::set_outbound_flow(
+            database,
+            by,
+            &tenant,
+            &ours,
+            Some(&FlowId::new("00000000-0000-4000-8000-000000000000"))
+        )
+        .await,
+        Err(Error::NotFound("flow"))
+    ));
+    assert!(matches!(
+        extensions::set_outbound_flow(
+            database,
+            by,
+            &tenant,
+            &ours,
+            Some(&FlowId::new("not-a-uuid"))
+        )
+        .await,
+        Err(Error::NotFound("flow"))
+    ));
+    assert!(matches!(
+        extensions::set_outbound_flow(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from("299"),
+            Some(&restricted)
+        )
+        .await,
+        Err(Error::NotFound("extension"))
+    ));
+    assert_eq!(
+        read().await,
+        Some(restricted.clone()),
+        "the refusals left the choice alone"
+    );
+    // The database refuses it as well, whatever the code above did: another organisation's flow cannot be
+    // written into this organisation's extension.
+    let connection = database.get().await.expect("connection");
+    assert!(
+        connection
+            .execute(
+                "UPDATE extensions SET outbound_flow_id = $2::text::uuid
+                 WHERE tenant_id = $1::text::uuid AND number = '201'",
+                &[&tenant.as_str(), &theirs.as_str()],
+            )
+            .await
+            .is_err(),
+        "a composite key keeps an extension to its own organisation's flows"
+    );
+    drop(connection);
+
+    // Cleared, then set and the flow deleted: either way the organisation's own flow is the one that runs.
+    let cleared = extensions::set_outbound_flow(database, by, &tenant, &ours, None)
+        .await
+        .expect("clear");
+    assert_eq!(cleared.outbound_flow_id, None);
+    assert_eq!(read().await, None);
+    extensions::set_outbound_flow(database, by, &tenant, &ours, Some(&restricted))
+        .await
+        .expect("set");
+    flows::delete(database, by, &tenant, &restricted)
+        .await
+        .expect("delete the flow");
+    assert_eq!(
+        read().await,
+        None,
+        "deleting the flow clears the choice, as it does the organisation's"
+    );
+    let listed = extensions::list(database, &tenant).await.expect("list");
+    assert!(
+        listed.iter().any(|extension| extension.number == ours),
+        "the extension itself is kept"
+    );
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit");
+    assert!(
+        log.iter()
+            .any(|entry| entry.action == "extension.outbound_flow_set"),
+        "{log:?}"
+    );
     test.finish().await.expect("cleanup");
 }
 

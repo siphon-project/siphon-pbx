@@ -15095,6 +15095,97 @@ async fn an_extension_is_given_an_outbound_caller_id_from_the_organisations_own_
     test.finish().await.expect("cleanup");
 }
 
+/// Create an empty flow going `direction` ("inbound" or "outbound"); its id.
+async fn create_flow(app: &mut App, name: &str, direction: &str) -> String {
+    let created = app
+        .json(
+            "POST",
+            "/api/v1/flows",
+            json!({ "name": name, "direction": direction }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    created.body["id"].as_str().expect("id").to_owned()
+}
+
+#[tokio::test]
+async fn an_extension_is_given_an_outbound_flow_of_the_organisations_own_and_no_other() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let restricted = create_flow(&mut office, "No abroad", "outbound").await;
+    let reception = create_flow(&mut office, "Reception", "inbound").await;
+    let theirs = create_flow(&mut other, "Theirs", "outbound").await;
+
+    let path = "/api/v1/extensions/201/outbound-flow";
+    let set = office
+        .json("PUT", path, json!({ "outbound_flow_id": restricted }))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["outbound_flow_id"], restricted);
+    let listed = office.get("/api/v1/extensions").await.body;
+    let extension = listed
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .find(|extension| extension["number"] == "201")
+        .expect("201");
+    assert_eq!(extension["outbound_flow_id"], restricted);
+
+    // An inbound flow is unprocessable and another organisation's is not found; the choice stays.
+    let inbound = office
+        .json("PUT", path, json!({ "outbound_flow_id": reception }))
+        .await;
+    assert_eq!(
+        inbound.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        inbound.body
+    );
+    let foreign = office
+        .json("PUT", path, json!({ "outbound_flow_id": theirs }))
+        .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    assert_eq!(
+        office
+            .get("/api/v1/extensions")
+            .await
+            .body
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .find(|extension| extension["number"] == "201")
+            .expect("201")["outbound_flow_id"],
+        restricted
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/extensions/299/outbound-flow",
+                json!({ "outbound_flow_id": restricted })
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .json("PUT", path, json!({ "outbound_flow_id": null, "extra": 1 }))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let cleared = office
+        .json("PUT", path, json!({ "outbound_flow_id": null }))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["outbound_flow_id"], Value::Null);
+    let log = office.get("/api/v1/audit").await.body.to_string();
+    assert!(log.contains("extension.outbound_flow_set"), "{log}");
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_member_reads_the_voicemail_of_the_extensions_they_hold_and_nobody_elses() {
     use siphon_pbx_core::voicemail;

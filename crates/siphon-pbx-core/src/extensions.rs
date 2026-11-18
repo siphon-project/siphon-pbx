@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId};
-use siphon_pbx_flow::model::Reference;
+use siphon_pbx_flow::model::{FlowDirection, Reference};
 use siphon_pbx_flow::numbers::NumberPlan;
 use tokio_postgres::GenericClient;
 
@@ -15,7 +15,7 @@ use crate::error::{Error, Result, conflict_on_duplicate, parse_stored};
 use crate::flows;
 use crate::mailboxes;
 use crate::references::ensure_unused;
-use crate::{TenantId, UserId, clean_name, is_uuid};
+use crate::{FlowId, TenantId, UserId, clean_name, is_uuid};
 
 /// The shortest and longest extension numbers.
 pub const NUMBER_DIGITS: std::ops::RangeInclusive<usize> = 2..=6;
@@ -38,6 +38,11 @@ pub struct Extension {
     /// numbers, or `None` for the trunk's own. Never the bare extension, which a carrier cannot place.
     #[serde(default)]
     pub outbound_caller_id: Option<String>,
+    /// The outbound flow a call placed from this extension runs, or `None` for the organisation's own. A
+    /// flow that refuses what the extension may not call (abroad, premium numbers) is how that is said: there
+    /// is no second set of rules beside the flows.
+    #[serde(default)]
+    pub outbound_flow_id: Option<FlowId>,
 }
 
 /// An extension as created.
@@ -170,7 +175,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
     let rows = connection
         .query(
             "SELECT extensions.number, extensions.name, mailboxes.id::text, extensions.user_id::text,
-                    extensions.outbound_caller_id
+                    extensions.outbound_caller_id, extensions.outbound_flow_id::text
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -187,6 +192,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
             mailbox: row.get::<_, Option<String>>(2).map(MailboxId::from),
             holder: row.get::<_, Option<String>>(3).map(UserId::new),
             outbound_caller_id: row.get(4),
+            outbound_flow_id: row.get::<_, Option<String>>(5).map(FlowId::new),
         })
         .collect())
 }
@@ -235,6 +241,7 @@ pub async fn create(
         mailbox,
         holder: None,
         outbound_caller_id: None,
+        outbound_flow_id: None,
     })
 }
 
@@ -268,7 +275,7 @@ pub async fn update(
     let updated = transaction
         .query_opt(
             "UPDATE extensions SET name = $3 WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING user_id::text, outbound_caller_id",
+             RETURNING user_id::text, outbound_caller_id, outbound_flow_id::text",
             &[&tenant.as_str(), &number.as_str(), &name],
         )
         .await?
@@ -291,6 +298,7 @@ pub async fn update(
         mailbox,
         holder,
         outbound_caller_id: updated.get(1),
+        outbound_flow_id: updated.get::<_, Option<String>>(2).map(FlowId::new),
     })
 }
 
@@ -332,7 +340,7 @@ pub async fn set_holder(
         .query_opt(
             "UPDATE extensions SET user_id = $3::text::uuid
              WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING name, outbound_caller_id",
+             RETURNING name, outbound_caller_id, outbound_flow_id::text",
             &[
                 &tenant.as_str(),
                 &number.as_str(),
@@ -360,6 +368,7 @@ pub async fn set_holder(
         mailbox,
         holder: holder.cloned(),
         outbound_caller_id: row.get(1),
+        outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
     })
 }
 
@@ -405,7 +414,7 @@ pub async fn set_outbound_caller_id(
         .query_opt(
             "UPDATE extensions SET outbound_caller_id = $3
              WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING name, user_id::text",
+             RETURNING name, user_id::text, outbound_flow_id::text",
             &[&tenant.as_str(), &number.as_str(), &caller_id],
         )
         .await?
@@ -426,6 +435,74 @@ pub async fn set_outbound_caller_id(
         mailbox,
         holder: row.get::<_, Option<String>>(1).map(UserId::new),
         outbound_caller_id: caller_id.map(str::to_owned),
+        outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
+    })
+}
+
+/// Say which outbound flow a call placed from `number` runs, or with `None` that it runs the organisation's.
+///
+/// **Only an outbound flow of the organisation's own.** Another organisation's flow is [`Error::NotFound`],
+/// as it is for the organisation's own setting, because it would place these calls through their trunks; an
+/// inbound flow (one with no outbound entry block) is [`Error::Invalid`], because a call out cannot enter it.
+///
+/// **A flow never published is accepted, as the organisation's own setting accepts one**, and until it is
+/// published the extension places no call out: the call is refused, not sent through the organisation's flow
+/// instead, because falling back would quietly lift the restriction the flow is there to express.
+pub async fn set_outbound_flow(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    flow: Option<&FlowId>,
+) -> Result<Extension> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let flow_name = match flow {
+        Some(id) => {
+            let record = flows::summary(&transaction, tenant, id).await?;
+            if record.direction != FlowDirection::Outbound {
+                return Err(Error::Invalid(format!(
+                    "{:?} is an inbound flow: choose a flow that starts at an Outbound block",
+                    record.name
+                )));
+            }
+            Some(record.name)
+        }
+        None => None,
+    };
+    let row = transaction
+        .query_opt(
+            "UPDATE extensions SET outbound_flow_id = $3::text::uuid
+             WHERE tenant_id = $1::text::uuid AND number = $2
+             RETURNING name, user_id::text, outbound_caller_id",
+            &[
+                &tenant.as_str(),
+                &number.as_str(),
+                &flow.map(FlowId::as_str),
+            ],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?;
+    let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.outbound_flow_set",
+        &format!(
+            "{number} to {}",
+            flow_name.as_deref().unwrap_or("the organisation's own")
+        ),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(Extension {
+        number: number.clone(),
+        name: row.get(0),
+        mailbox,
+        holder: row.get::<_, Option<String>>(1).map(UserId::new),
+        outbound_caller_id: row.get(2),
+        outbound_flow_id: flow.cloned(),
     })
 }
 

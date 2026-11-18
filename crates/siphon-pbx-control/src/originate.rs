@@ -685,7 +685,13 @@ impl Run<'_> {
     async fn route(&mut self, caller_number: &str) -> Result<Routing, Ending> {
         let services = &self.context.services;
         let now = self.now();
-        let flow = match services.resolver.outbound_flow(self.tenant(), now).await {
+        // A call placed from an extension runs that extension's own outbound flow when it names one, as the
+        // call its phone dials out itself would; a call placed from nothing runs the organisation's.
+        let flow = match services
+            .resolver
+            .outbound_flow(self.tenant(), self.caller_extension.as_ref(), now)
+            .await
+        {
             Ok(Some(flow)) => flow,
             Ok(None) => {
                 return Err(Ending::failed(
