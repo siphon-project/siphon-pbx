@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98,
         ]
     );
     drop(connection);
@@ -3795,7 +3795,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3803,7 +3803,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97,
+                90, 91, 92, 93, 94, 95, 96, 97, 98,
             ]
         );
     }
@@ -35624,5 +35624,382 @@ async fn a_flow_another_flow_hands_calls_to_is_in_the_directory_and_cannot_be_de
     flows::delete(database, by, &tenant, &department)
         .await
         .expect("deleted once nothing hands calls to it");
+    test.finish().await.expect("cleanup");
+}
+
+/// A group of an organisation, its members and the sections they hold through it: the union over their
+/// groups, a deleted group or a removed user taking its part away, another organisation's groups and users
+/// untouched, and a group that is refused what no group may grant, whichever way it is written.
+#[tokio::test]
+async fn permission_groups_grant_the_union_of_their_sections_and_stay_in_their_organisation() {
+    use siphon_pbx_core::PermissionGroupId;
+    use siphon_pbx_core::permissions::{self, GroupSettings, Section};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = other_organisation(&test, &operator).await;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let kim = joined(
+        &test,
+        &tenant,
+        &alex,
+        "kim@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let settings = |name: &str, sections: &[Section]| GroupSettings {
+        name: name.to_owned(),
+        sections: sections.to_vec(),
+    };
+
+    // Nothing held in no group.
+    assert_eq!(
+        permissions::sections_of(database, &tenant, &sam.user_id)
+            .await
+            .expect("sections"),
+        permissions::Sections::none()
+    );
+
+    let editors = permissions::create(
+        database,
+        by,
+        &tenant,
+        &settings(
+            "Editors",
+            &[Section::Prompts, Section::Flows, Section::Flows],
+        ),
+    )
+    .await
+    .expect("create");
+    assert_eq!(editors.sections, vec![Section::Flows, Section::Prompts]);
+    assert!(editors.members.is_empty());
+    let desk = permissions::create(
+        database,
+        by,
+        &tenant,
+        &settings("Desk", &[Section::Prompts, Section::Queues]),
+    )
+    .await
+    .expect("create");
+    for (group, members) in [
+        (&editors, vec![sam.user_id.clone()]),
+        (&desk, vec![sam.user_id.clone(), kim.user_id.clone()]),
+    ] {
+        permissions::set_members(database, by, &tenant, &group.id, &members)
+            .await
+            .expect("members");
+    }
+    let held = |user: &sessions::SessionUser| {
+        let user = user.user_id.clone();
+        let tenant = tenant.clone();
+        async move {
+            permissions::sections_of(database, &tenant, &user)
+                .await
+                .expect("sections")
+                .iter()
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        held(&sam).await,
+        vec![Section::Flows, Section::Prompts, Section::Queues],
+        "the union, each section once"
+    );
+    assert_eq!(held(&kim).await, vec![Section::Prompts, Section::Queues]);
+    assert_eq!(
+        permissions::groups_of(database, &tenant, &sam.user_id)
+            .await
+            .expect("names"),
+        vec!["Desk".to_owned(), "Editors".to_owned()]
+    );
+
+    // A duplicate name in the same organisation is refused; the same name elsewhere is not.
+    assert!(matches!(
+        permissions::create(database, by, &tenant, &settings("Desk", &[])).await,
+        Err(Error::Conflict(_))
+    ));
+    let their_admin = {
+        let session = sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .map(session_of)
+            .expect("signed in");
+        sessions::user(database, &other, &session.token)
+            .await
+            .expect("session")
+            .expect("a user")
+    };
+    let theirs = permissions::create(
+        database,
+        Actor::User(&their_admin),
+        &other,
+        &settings("Desk", &[Section::Trunks]),
+    )
+    .await
+    .expect("THE POSITIVE CONTROL: the same name in another organisation");
+
+    // Isolation: neither lists, reads, changes, fills nor deletes the other's group; a user of the other
+    // organisation cannot be put into this one's.
+    assert_eq!(
+        permissions::list(database, &other)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    assert!(matches!(
+        permissions::get(database, &other, &desk.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        permissions::update(database, by, &other, &desk.id, &settings("X", &[])).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        permissions::delete(database, by, &other, &desk.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        permissions::set_members(
+            database,
+            by,
+            &tenant,
+            &desk.id,
+            std::slice::from_ref(&their_admin.user_id)
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        permissions::set_members(
+            database,
+            by,
+            &other,
+            &theirs.id,
+            std::slice::from_ref(&sam.user_id)
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        permissions::get(database, &tenant, &PermissionGroupId::new("not-a-uuid")).await,
+        Err(Error::NotFound(_))
+    ));
+    // The sections a group grants are read per organisation too.
+    assert!(
+        permissions::sections_of(database, &other, &sam.user_id)
+            .await
+            .expect("sections")
+            .iter()
+            .next()
+            .is_none()
+    );
+
+    // The database refuses a section no group may grant, whichever way the row got there.
+    let connection = database.get().await.expect("connection");
+    for escalating in ["users", "tokens", "admin", "audit", "access", "captures"] {
+        let refused = connection
+            .execute(
+                "UPDATE permission_groups SET sections = ARRAY[$2]::text[] WHERE id = $1::text::uuid",
+                &[&desk.id.as_str(), &escalating],
+            )
+            .await;
+        assert!(refused.is_err(), "{escalating} was accepted");
+    }
+    // And its list of names is the code's: every section is accepted, so a name added to one and not the
+    // other fails here.
+    let every: Vec<&str> = Section::ALL
+        .iter()
+        .map(|section| section.as_str())
+        .collect();
+    connection
+        .execute(
+            "UPDATE permission_groups SET sections = $2::text[] WHERE id = $1::text::uuid",
+            &[&desk.id.as_str(), &every],
+        )
+        .await
+        .expect("every section the code names is one the database accepts");
+    drop(connection);
+    assert_eq!(
+        permissions::get(database, &tenant, &desk.id)
+            .await
+            .expect("get")
+            .sections
+            .len(),
+        Section::ALL.len()
+    );
+
+    // Updating replaces the sections; deleting a group takes its part of a user's union away.
+    permissions::update(
+        database,
+        by,
+        &tenant,
+        &desk.id,
+        &settings("Front desk", &[Section::Queues]),
+    )
+    .await
+    .expect("update");
+    assert_eq!(held(&kim).await, vec![Section::Queues]);
+    permissions::delete(database, by, &tenant, &editors.id)
+        .await
+        .expect("delete");
+    assert_eq!(held(&sam).await, vec![Section::Queues]);
+    // Removing a user takes their memberships with them, and the group stays.
+    users::remove(database, &alex, &tenant, &kim.user_id)
+        .await
+        .expect("remove");
+    let remaining = permissions::get(database, &tenant, &desk.id)
+        .await
+        .expect("get");
+    assert_eq!(remaining.members, vec![sam.user_id.clone()]);
+    // Deleting the organisation's group removes its member rows (the cascade), not the user.
+    permissions::delete(database, by, &tenant, &desk.id)
+        .await
+        .expect("delete");
+    assert!(held(&sam).await.is_empty());
+    let left: i64 = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT count(*) FROM permission_group_members WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(left, 0);
+
+    // Every change is in the organisation's audit log.
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 100)
+        .await
+        .expect("audit");
+    for action in [
+        "permission_group.created",
+        "permission_group.updated",
+        "permission_group.members_changed",
+        "permission_group.deleted",
+    ] {
+        assert!(
+            log.iter().any(|entry| entry.action == action),
+            "{action} is not in the log"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// A member in a group that grants `calls` or `mailboxes` reads every call or every mailbox through the
+/// store itself, not only their own, and a group of another section changes nothing.
+#[tokio::test]
+async fn a_granted_member_reads_everything_of_that_section_through_the_store() {
+    use siphon_pbx_core::permissions::{self, GroupSettings, Section};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    hold(&test, &tenant, &alex, "201", &sam.user_id).await;
+    let at: jiff::Timestamp = "2026-10-20T09:00:00Z".parse().expect("timestamp");
+    a_recorded_call(
+        database,
+        &tenant,
+        "sams@example.invalid",
+        at,
+        Some("201"),
+        Some(None),
+        500,
+    )
+    .await;
+    a_recorded_call(
+        database,
+        &tenant,
+        "others@example.invalid",
+        at,
+        None,
+        None,
+        500,
+    )
+    .await;
+
+    let group = permissions::create(
+        database,
+        by,
+        &tenant,
+        &GroupSettings {
+            name: "Supervisors".to_owned(),
+            sections: vec![Section::Mailboxes],
+        },
+    )
+    .await
+    .expect("create");
+    permissions::set_members(
+        database,
+        by,
+        &tenant,
+        &group.id,
+        std::slice::from_ref(&sam.user_id),
+    )
+    .await
+    .expect("members");
+    let held = permissions::sections_of(database, &tenant, &sam.user_id)
+        .await
+        .expect("sections");
+    let calls_of = |viewer: Viewer| async move {
+        calls::list(
+            database,
+            &viewer,
+            at - jiff::SignedDuration::from_hours(1),
+            100,
+        )
+        .await
+        .expect("calls")
+        .len()
+    };
+    // A group of mailboxes does not widen calls.
+    assert_eq!(
+        calls_of(Viewer::for_user_in(&sam, &held, Section::Calls)).await,
+        1
+    );
+    permissions::update(
+        database,
+        by,
+        &tenant,
+        &group.id,
+        &GroupSettings {
+            name: "Supervisors".to_owned(),
+            sections: vec![Section::Calls],
+        },
+    )
+    .await
+    .expect("update");
+    let held = permissions::sections_of(database, &tenant, &sam.user_id)
+        .await
+        .expect("sections");
+    assert_eq!(
+        calls_of(Viewer::for_user_in(&sam, &held, Section::Calls)).await,
+        2,
+        "THE POSITIVE CONTROL: the granted section shows every call"
+    );
+    assert_eq!(
+        calls_of(Viewer::for_user_in(&sam, &held, Section::Mailboxes)).await,
+        1
+    );
     test.finish().await.expect("cleanup");
 }

@@ -56,6 +56,7 @@ use siphon_pbx_core::voice_sessions::{
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
 
 /// The longest option a bot may report, in characters.
@@ -111,7 +112,10 @@ pub struct Hosting {
 ///
 /// A route rather than a field of `/status`, because it is about one feature and because an organisation's
 /// user reads it: `/status` is the operator console's.
-pub async fn hosting(State(state): State<AppState>, _acting: Acting) -> ApiResult<Json<Hosting>> {
+pub async fn hosting(
+    State(state): State<AppState>,
+    _acting: Acting<section::DataSharing>,
+) -> ApiResult<Json<Hosting>> {
     Ok(Json(Hosting {
         runs_bots: state.voice_runtime.is_some(),
         plain_ws_on_private_networks: !state.voice_bot_private_networks.is_empty(),
@@ -128,7 +132,10 @@ pub async fn hosting(State(state): State<AppState>, _acting: Acting) -> ApiResul
 }
 
 /// The organisation's bots, by name.
-pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+pub async fn list(
+    State(state): State<AppState>,
+    acting: Acting<section::DataSharing>,
+) -> ApiResult<impl IntoResponse> {
     let bots = voice_bots::list(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json::<Vec<VoiceBot>>(bots)))
 }
@@ -136,7 +143,7 @@ pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<im
 /// One of the organisation's bots.
 pub async fn get(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let bot = voice_bots::get(&state.database, acting.organisation(), &VoiceBotId::new(id)).await?;
@@ -147,7 +154,7 @@ pub async fn get(
 /// such a block resolves to the organisation's bot only while there is exactly one to mean.
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     ApiJson(body): ApiJson<VoiceBotSettings>,
 ) -> ApiResult<impl IntoResponse> {
     // As for a provider's key: an operator may not set the secret.
@@ -170,7 +177,7 @@ pub async fn create(
 /// Change a bot. Sent without a secret, or with an empty one, it keeps the secret it has.
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<VoiceBotSettings>,
 ) -> ApiResult<impl IntoResponse> {
@@ -198,7 +205,7 @@ pub async fn update(
 /// port, which is what having no bot has always meant.
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::DataSharing>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     voice_bots::delete(
@@ -220,14 +227,16 @@ pub async fn delete(
 /// operator's, and the same for every organisation.
 pub async fn provided(
     State(state): State<AppState>,
-    _acting: Acting,
+    _acting: Acting<section::DataSharing>,
 ) -> ApiResult<impl IntoResponse> {
     let provided = deployment_voice_bot::provided(&state.database).await?;
     Ok((no_store(), Json::<Option<ProvidedVoiceBot>>(provided)))
 }
 
 /// What each setting of a bot's `context` sends, in the order a picker lists them.
-pub async fn contexts(_acting: Acting) -> ApiResult<Json<Vec<ContextDescription>>> {
+pub async fn contexts(
+    _acting: Acting<section::DataSharing>,
+) -> ApiResult<Json<Vec<ContextDescription>>> {
     Ok(Json(call_context::descriptions()))
 }
 
@@ -239,7 +248,9 @@ pub async fn operator_contexts(
 }
 
 /// What each setting of a bot's `media` does, in the order a picker lists them.
-pub async fn media(_acting: Acting) -> ApiResult<Json<Vec<MediaDescription>>> {
+pub async fn media(
+    _acting: Acting<section::DataSharing>,
+) -> ApiResult<Json<Vec<MediaDescription>>> {
     Ok(Json(voice_bot_media::descriptions()))
 }
 
@@ -249,7 +260,9 @@ pub async fn operator_media(_operator: CurrentOperator) -> ApiResult<Json<Vec<Me
 }
 
 /// Each audio setting a bot may change from its `media` preset, in the order a console lists them.
-pub async fn audio(_acting: Acting) -> ApiResult<Json<Vec<SettingDescription>>> {
+pub async fn audio(
+    _acting: Acting<section::DataSharing>,
+) -> ApiResult<Json<Vec<SettingDescription>>> {
     Ok(Json(voice_bot_audio::catalogue()))
 }
 

@@ -14965,6 +14965,73 @@ fn member_route(method: &str, path: &str) -> bool {
     }
 }
 
+/// Which part of the console a route belongs to: a grantable section's name, or `"admin"` for what no
+/// group can grant. Kept here by hand and independent of `src/section.rs`, so the sweep below checks the
+/// handlers against a second statement of the mapping rather than against themselves. A route this cannot
+/// place fails the test, so a route added later has to be put in a section here too.
+fn route_section(path: &str) -> &'static str {
+    let path = path.trim_start_matches("/api/v1");
+    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
+    let table: [(&[&str], &str); 13] = [
+        (
+            &[
+                "/permission-groups",
+                "/users",
+                "/tokens",
+                "/settings/access",
+                "/audit",
+                "/captures",
+            ],
+            "admin",
+        ),
+        (&["/flows", "/validate", "/simulate", "/directory"], "flows"),
+        (&["/schedules", "/toggles"], "schedules"),
+        (&["/prompts"], "prompts"),
+        (&["/queues"], "queues"),
+        (&["/extensions", "/credentials"], "extensions"),
+        (&["/mailboxes"], "mailboxes"),
+        (&["/calls", "/recordings"], "calls"),
+        (&["/feature-codes"], "feature_codes"),
+        (&["/trunks"], "trunks"),
+        (&["/organisation", "/system", "/mail"], "settings"),
+        (
+            &["/teams", "/settings/transfer-destinations"],
+            "integrations",
+        ),
+        (
+            &[
+                "/ai",
+                "/voice-bots",
+                "/voice-runtime",
+                "/voice-bot-contexts",
+                "/voice-bot-media",
+                "/voice-bot-audio",
+                "/provided-voice-bot",
+                "/announcement-endpoints",
+                "/transcriber",
+                "/recording-delivery",
+                "/recording-deliveries",
+            ],
+            "data_sharing",
+        ),
+    ];
+    for (prefixes, section) in table {
+        if prefixes.iter().any(|prefix| under(prefix)) {
+            return section;
+        }
+    }
+    panic!("{path} is in no section in route_section: place it, in the handler and here");
+}
+
+/// The code a member is refused with on a route of `section`.
+fn refusal_code(section: &str) -> &'static str {
+    if section == "admin" {
+        "admin_only"
+    } else {
+        "section_required"
+    }
+}
+
 /// The routes a program holding an API token uses, which take no session at all.
 fn token_route(method: &str, path: &str) -> bool {
     matches!(
@@ -15032,7 +15099,7 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
         let as_member = probe(&mut member, method, &path).await;
         assert_eq!(
             (as_member.status, error_code(&as_member)),
-            (StatusCode::FORBIDDEN, "admin_only"),
+            (StatusCode::FORBIDDEN, refusal_code(route_section(&path))),
             "a member reaching {method} {path}: {}",
             as_member.body
         );
@@ -15071,6 +15138,553 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
     assert_eq!(me.status, StatusCode::OK, "{}", me.body);
     assert_eq!(me.body["user"]["role"], "member");
     assert_eq!(me.body["user"]["extensions"], json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+// ── permission groups ────────────────────────────────────────────────────────────────────────────────
+
+/// The names of the sections a group can grant, as the API says them.
+const GRANTABLE_SECTIONS: [&str; 12] = [
+    "flows",
+    "schedules",
+    "prompts",
+    "queues",
+    "extensions",
+    "mailboxes",
+    "calls",
+    "feature_codes",
+    "trunks",
+    "settings",
+    "integrations",
+    "data_sharing",
+];
+
+/// Create a group with `sections` and `members` as the administrator, returning its id.
+async fn permission_group(
+    administrator: &mut App,
+    name: &str,
+    sections: &[&str],
+    members: &[&str],
+) -> String {
+    let created = administrator
+        .json(
+            "POST",
+            "/api/v1/permission-groups",
+            json!({ "name": name, "sections": sections }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("an id").to_owned();
+    let filled = administrator
+        .json(
+            "PUT",
+            &format!("/api/v1/permission-groups/{id}/members"),
+            json!({ "members": members }),
+        )
+        .await;
+    assert_eq!(filled.status, StatusCode::OK, "{}", filled.body);
+    id
+}
+
+/// Replace the sections a group grants.
+async fn grant_sections(administrator: &mut App, id: &str, name: &str, sections: &[&str]) {
+    let changed = administrator
+        .json(
+            "PUT",
+            &format!("/api/v1/permission-groups/{id}"),
+            json!({ "name": name, "sections": sections }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+}
+
+/// How many mailboxes `app` is listed.
+async fn count_mailboxes(app: &mut App) -> usize {
+    let reply = app.get("/api/v1/mailboxes").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    reply.body.as_array().expect("mailboxes").len()
+}
+
+/// The sections the session of `app` says it holds.
+async fn session_sections(app: &mut App) -> Vec<String> {
+    let session = app.get("/api/v1/session").await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    session.body["user"]["sections"]
+        .as_array()
+        .expect("sections")
+        .iter()
+        .map(|section| section.as_str().expect("a name").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_group_lets_a_member_into_exactly_its_sections_routes_and_no_others() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+    let group = permission_group(&mut office, "Helpers", &[], &[&sam]).await;
+
+    // The sections the API offers are the ones this test knows, so a new one cannot be added without
+    // somebody deciding which routes it opens.
+    let offered = office.get("/api/v1/permission-groups/sections").await;
+    assert_eq!(offered.body, json!(GRANTABLE_SECTIONS), "{}", offered.body);
+
+    let routes: Vec<(&str, String)> = organisation_routes()
+        .into_iter()
+        .map(|(method, path)| (method, format!("/api/v1{path}")))
+        .filter(|(method, path)| {
+            !(about_signing_in(path.trim_start_matches("/api/v1"))
+                || member_route(method, path)
+                || token_route(method, path))
+        })
+        .collect();
+    assert!(routes.len() > 90, "{} routes", routes.len());
+
+    // In no group's sections, a member is refused every one of them with the code of its kind, while the
+    // administrator is not: the refusal is about the member and not about the route being unreachable.
+    for (method, path) in &routes {
+        let reply = probe(&mut member, method, path).await;
+        assert_eq!(
+            (reply.status, error_code(&reply)),
+            (StatusCode::FORBIDDEN, refusal_code(route_section(path))),
+            "a member of a group that grants nothing reaching {method} {path}: {}",
+            reply.body
+        );
+    }
+
+    // Granted one section at a time, the member gets through on that section's routes and is refused on
+    // every other, each with the code of its own kind.
+    for section in GRANTABLE_SECTIONS {
+        grant_sections(&mut office, &group, "Helpers", &[section]).await;
+        assert_eq!(session_sections(&mut member).await, vec![section]);
+        let mut through = 0;
+        for (method, path) in &routes {
+            let reply = probe(&mut member, method, path).await;
+            let belongs = route_section(path);
+            if belongs == section {
+                assert!(
+                    reply.status != StatusCode::FORBIDDEN
+                        && reply.status != StatusCode::UNAUTHORIZED,
+                    "a member granted {section} reaching {method} {path}: {} {}",
+                    reply.status,
+                    reply.body
+                );
+                through += 1;
+            } else {
+                assert_eq!(
+                    (reply.status, error_code(&reply)),
+                    (StatusCode::FORBIDDEN, refusal_code(belongs)),
+                    "a member granted {section} reaching {method} {path}: {}",
+                    reply.body
+                );
+            }
+        }
+        // The positive control that makes the refusals above mean something: the section opened routes.
+        // `calls` opens none of the routes swept here, because everything of it is a route members already
+        // reach and the section only widens what they show; its control is the test of what a member
+        // granted calls sees.
+        if section != "calls" {
+            assert!(through > 0, "{section} opened no route at all");
+        }
+    }
+
+    // Holding every section there is still leaves out what no group can grant: users, tokens, access
+    // rules, the audit log, captures and the groups themselves.
+    grant_sections(&mut office, &group, "Helpers", &GRANTABLE_SECTIONS).await;
+    assert_eq!(session_sections(&mut member).await.len(), 12);
+    let (mut administrators, mut opened) = (0, 0);
+    for (method, path) in &routes {
+        let reply = probe(&mut member, method, path).await;
+        if route_section(path) == "admin" {
+            assert_eq!(
+                (reply.status, error_code(&reply)),
+                (StatusCode::FORBIDDEN, "admin_only"),
+                "a member granted every section reaching {method} {path}: {}",
+                reply.body
+            );
+            administrators += 1;
+        } else {
+            assert!(
+                reply.status != StatusCode::FORBIDDEN && reply.status != StatusCode::UNAUTHORIZED,
+                "a member granted every section reaching {method} {path}: {} {}",
+                reply.status,
+                reply.body
+            );
+            opened += 1;
+        }
+    }
+    assert!(
+        administrators > 10 && opened > 60,
+        "{administrators}, {opened}"
+    );
+    for known in [
+        "/api/v1/permission-groups",
+        "/api/v1/users",
+        "/api/v1/tokens",
+        "/api/v1/settings/access",
+        "/api/v1/audit",
+        "/api/v1/captures",
+    ] {
+        assert_eq!(
+            error_code(&member.get(known).await),
+            "admin_only",
+            "{known}"
+        );
+    }
+
+    // Taking the member out of the group takes everything with it, on the very next request.
+    let emptied = office
+        .json(
+            "PUT",
+            &format!("/api/v1/permission-groups/{group}/members"),
+            json!({ "members": [] }),
+        )
+        .await;
+    assert_eq!(emptied.status, StatusCode::OK, "{}", emptied.body);
+    assert!(session_sections(&mut member).await.is_empty());
+    assert_eq!(
+        error_code(&member.get("/api/v1/flows").await),
+        "section_required"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn permission_groups_are_an_administrators_and_their_sessions_and_audit_say_what_changed() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let mut kim = invite_and_join(&mut office, "kim@example.com", "Kim Lee", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let kim_id = user_id(&mut office, "kim@example.com").await;
+
+    // An administrator holds every section, a member in no group none.
+    assert_eq!(session_sections(&mut office).await.len(), 12);
+    assert!(session_sections(&mut sam).await.is_empty());
+
+    // The union over several groups, each section once.
+    let flows = permission_group(
+        &mut office,
+        "Flow editors",
+        &["flows", "prompts"],
+        &[&sam_id],
+    )
+    .await;
+    let desk = permission_group(
+        &mut office,
+        "Front desk",
+        &["prompts", "queues"],
+        &[&sam_id, &kim_id],
+    )
+    .await;
+    assert_eq!(
+        session_sections(&mut sam).await,
+        vec!["flows", "prompts", "queues"]
+    );
+    assert_eq!(session_sections(&mut kim).await, vec!["prompts", "queues"]);
+    let listed = office.get("/api/v1/permission-groups").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body[0]["name"], "Flow editors");
+    assert_eq!(listed.body[0]["sections"], json!(["flows", "prompts"]));
+    assert_eq!(listed.body[0]["members"], json!([sam_id]));
+    assert_eq!(listed.body[1]["name"], "Front desk");
+
+    // Leaving one group keeps what another still grants; deleting a group takes its grant away.
+    let left = office
+        .json(
+            "PUT",
+            &format!("/api/v1/permission-groups/{desk}/members"),
+            json!({ "members": [kim_id] }),
+        )
+        .await;
+    assert_eq!(left.status, StatusCode::OK, "{}", left.body);
+    assert_eq!(session_sections(&mut sam).await, vec!["flows", "prompts"]);
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/permission-groups/{flows}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(session_sections(&mut sam).await.is_empty());
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/permission-groups/{flows}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A group is refused what would escalate, a duplicate name and somebody else's user.
+    let escalating = office
+        .json(
+            "POST",
+            "/api/v1/permission-groups",
+            json!({ "name": "Escalation", "sections": ["users"] }),
+        )
+        .await;
+    assert!(escalating.status.is_client_error(), "{}", escalating.body);
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                "/api/v1/permission-groups",
+                json!({ "name": "Front desk", "sections": [] }),
+            )
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let strangers = user_id(&mut other, "them@example.com").await;
+    let foreign = office
+        .json(
+            "PUT",
+            &format!("/api/v1/permission-groups/{desk}/members"),
+            json!({ "members": [strangers] }),
+        )
+        .await;
+    assert!(foreign.status.is_client_error(), "{}", foreign.body);
+    // Another organisation's administrator cannot see or change this one's group.
+    assert_eq!(
+        other
+            .get(&format!("/api/v1/permission-groups/{desk}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(other.get("/api/v1/permission-groups").await.body, json!([]));
+
+    // Members cannot manage groups, whatever they hold: the grant of a grant is an escalation.
+    let own = permission_group(&mut office, "Everything", &GRANTABLE_SECTIONS, &[&sam_id]).await;
+    assert_eq!(
+        error_code(
+            &sam.json(
+                "PUT",
+                &format!("/api/v1/permission-groups/{own}/members"),
+                json!({ "members": [sam_id] }),
+            )
+            .await
+        ),
+        "admin_only"
+    );
+
+    // Each change is in the audit log.
+    let log = office.get("/api/v1/audit?limit=100").await.body.to_string();
+    for action in [
+        "permission_group.created",
+        "permission_group.members_changed",
+        "permission_group.deleted",
+    ] {
+        assert!(log.contains(action), "{action} in {log}");
+    }
+    grant_sections(&mut office, &own, "Everything", &["flows"]).await;
+    let log = office.get("/api/v1/audit?limit=100").await.body.to_string();
+    assert!(log.contains("permission_group.updated"), "{log}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_granted_calls_or_mailboxes_sees_everything_of_it_and_nothing_of_the_other() {
+    use siphon_pbx_core::voicemail;
+    use siphon_pbx_flow::ids::MailboxId;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let mut lee = invite_and_join(&mut office, "lee@example.com", "Lee Park", "member").await;
+    let lee_id = user_id(&mut office, "lee@example.com").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/holder",
+            json!({ "holder": sam_id }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    let tenant = tenant_of(&test, "office.test").await;
+    transcribed_call(
+        &test,
+        &tenant,
+        "placed@example.invalid",
+        Some("201"),
+        &[],
+        siphon_pbx_flow::executor::Outcome::DialledOut {
+            number: "+15550199".to_owned(),
+        },
+    )
+    .await;
+    let placed = call_id_of(&mut office, "placed@example.invalid").await;
+    let created = office
+        .json("POST", "/api/v1/mailboxes", json!({ "name": "Sales" }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let sales = created.body["id"].as_str().expect("id").to_owned();
+    voicemail::save(
+        &test.database,
+        None,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &MailboxId::from(sales.as_str()),
+            key: "for-sales",
+            sip_call_id: "sales@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(),
+    )
+    .await
+    .unwrap();
+    let transcript = format!("/api/v1/calls/{placed}/transcript");
+    let messages = format!("/api/v1/mailboxes/{sales}/messages");
+    let administrators_mailboxes = count_mailboxes(&mut office).await;
+    assert!(administrators_mailboxes >= 2, "{administrators_mailboxes}");
+
+    // Before any grant Lee sees none of it: no call, no transcript, the shared mailbox not even there.
+    assert!(listed_calls(&mut lee).await.is_empty());
+    assert_eq!(lee.get(&transcript).await.status, StatusCode::NOT_FOUND);
+    assert!(count_mailboxes(&mut lee).await < administrators_mailboxes);
+    assert_eq!(lee.get(&messages).await.status, StatusCode::NOT_FOUND);
+
+    // `calls` shows Lee every call and what was said on it, and does not touch the mailboxes.
+    let group = permission_group(&mut office, "Supervisors", &["calls"], &[&lee_id]).await;
+    assert_eq!(listed_calls(&mut lee).await.len(), 1);
+    assert_eq!(lee.get(&transcript).await.status, StatusCode::OK);
+    assert!(count_mailboxes(&mut lee).await < administrators_mailboxes);
+    assert_eq!(lee.get(&messages).await.status, StatusCode::NOT_FOUND);
+    // Sam, in no group, is exactly as before: their own call.
+    assert_eq!(listed_calls(&mut sam).await.len(), 1);
+
+    // `mailboxes` shows Lee every mailbox and its messages, and no longer the calls.
+    grant_sections(&mut office, &group, "Supervisors", &["mailboxes"]).await;
+    assert_eq!(count_mailboxes(&mut lee).await, administrators_mailboxes);
+    let read = lee.get(&messages).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body.as_array().expect("messages").len(), 1);
+    assert!(listed_calls(&mut lee).await.is_empty());
+    assert_eq!(lee.get(&transcript).await.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn flows_lets_a_member_read_the_designers_names_and_nothing_behind_them() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Carrier", &["203.0.113.0/24"]),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let toggle = office
+        .json(
+            "POST",
+            "/api/v1/toggles",
+            json!({ "name": "Closed", "on": false }),
+        )
+        .await;
+    assert_eq!(toggle.status, StatusCode::CREATED, "{}", toggle.body);
+    let group = permission_group(&mut office, "Designers", &["trunks"], &[&sam_id]).await;
+
+    // Without `flows` the route is refused, even to a member who may read the trunks themselves.
+    let refused = sam.get("/api/v1/directory").await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "section_required")
+    );
+    assert_eq!(sam.get("/api/v1/trunks").await.status, StatusCode::OK);
+
+    // With `flows` alone it answers, with ids and names and no setting of what is behind them.
+    grant_sections(&mut office, &group, "Designers", &["flows"]).await;
+    let directory = sam.get("/api/v1/directory").await;
+    assert_eq!(directory.status, StatusCode::OK, "{}", directory.body);
+    assert_eq!(directory.body["trunks"][0]["name"], "Carrier");
+    assert_eq!(directory.body["toggles"][0]["name"], "Closed");
+    assert_eq!(directory.body["extensions"][0]["number"], "201");
+    let text = directory.body.to_string();
+    for setting in [
+        "sip.example.com",
+        "203.0.113",
+        "source_networks",
+        "has_password",
+    ] {
+        assert!(!text.contains(setting), "{setting} in {text}");
+    }
+    // The administrator reads the same.
+    assert_eq!(office.get("/api/v1/directory").await.body, directory.body);
+    // And none of the lists behind it is opened.
+    for list in [
+        "/api/v1/trunks",
+        "/api/v1/toggles",
+        "/api/v1/prompts",
+        "/api/v1/queues",
+        "/api/v1/schedules",
+        "/api/v1/extensions",
+        "/api/v1/voice-bots",
+        "/api/v1/announcement-endpoints",
+        "/api/v1/feature-codes",
+        "/api/v1/settings/transfer-destinations",
+    ] {
+        let reply = sam.get(list).await;
+        assert_eq!(
+            (reply.status, error_code(&reply)),
+            (StatusCode::FORBIDDEN, "section_required"),
+            "{list}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_granted_extensions_may_issue_a_phones_password_and_one_without_may_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "phones.office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+
+    let refused = sam
+        .json("POST", "/api/v1/extensions/201/credential", Value::Null)
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "section_required")
+    );
+    // Granting a section that is not extensions does not open it either.
+    let group = permission_group(&mut office, "Phones", &["trunks"], &[&sam_id]).await;
+    assert_eq!(
+        sam.json("POST", "/api/v1/extensions/201/credential", Value::Null)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    // Within its section a grant covers the secret too: otherwise it would be decorative.
+    grant_sections(&mut office, &group, "Phones", &["extensions"]).await;
+    let issued = sam
+        .json("POST", "/api/v1/extensions/201/credential", Value::Null)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert!(
+        issued.body["password"]
+            .as_str()
+            .is_some_and(|p| !p.is_empty())
+    );
+    // Recorded against the member who did it.
+    let log = office.get("/api/v1/audit?limit=20").await.body.to_string();
+    assert!(log.contains("sam@example.com"), "{log}");
     test.finish().await.expect("cleanup");
 }
 
@@ -15709,7 +16323,7 @@ async fn a_member_reads_the_voicemail_of_the_extensions_they_hold_and_nobody_els
         .await;
     assert_eq!(
         (created.status, error_code(&created)),
-        (StatusCode::FORBIDDEN, "admin_only")
+        (StatusCode::FORBIDDEN, "section_required")
     );
     test.finish().await.expect("cleanup");
 }
@@ -17829,7 +18443,7 @@ async fn an_administrator_gives_a_shared_mailbox_to_members_and_takes_it_back() 
         .await;
     assert_eq!(
         (own.status, error_code(&own)),
-        (StatusCode::FORBIDDEN, "admin_only")
+        (StatusCode::FORBIDDEN, "section_required")
     );
 
     let given = office
@@ -18037,7 +18651,7 @@ async fn whether_a_mailbox_emails_new_messages_starts_off_and_is_an_administrato
     let refused = member.json("PUT", &path, attach.clone()).await;
     assert_eq!(
         (refused.status, error_code(&refused)),
-        (StatusCode::FORBIDDEN, "admin_only")
+        (StatusCode::FORBIDDEN, "section_required")
     );
     let changed = office.json("PUT", &path, attach).await;
     assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
@@ -20337,7 +20951,7 @@ async fn each_person_chooses_their_own_language_and_an_administrator_the_organis
         .await;
     assert_eq!(
         (refused.status, error_code(&refused)),
-        (StatusCode::FORBIDDEN, "admin_only")
+        (StatusCode::FORBIDDEN, "section_required")
     );
     let set = office
         .json(
@@ -20673,14 +21287,14 @@ async fn an_administrator_binds_their_own_extensions_to_teams_users_once_connect
         .await;
     assert_eq!(
         (as_member.status, error_code(&as_member)),
-        (StatusCode::FORBIDDEN, "admin_only"),
+        (StatusCode::FORBIDDEN, "section_required"),
         "{}",
         as_member.body
     );
     let read_as_member = member.get("/api/v1/teams").await;
     assert_eq!(
         (read_as_member.status, error_code(&read_as_member)),
-        (StatusCode::FORBIDDEN, "admin_only")
+        (StatusCode::FORBIDDEN, "section_required")
     );
 
     let bound = office
@@ -27920,7 +28534,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
         let refused = probe(&mut member, method, &target).await;
         assert_eq!(
             (refused.status, error_code(&refused)),
-            (StatusCode::FORBIDDEN, "admin_only"),
+            (StatusCode::FORBIDDEN, "section_required"),
             "a member reaching {method} {target}"
         );
     }

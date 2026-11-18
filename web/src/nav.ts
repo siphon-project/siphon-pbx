@@ -114,8 +114,10 @@ export function offers(role: Role, path: string): boolean {
   );
 }
 
-/** Whether the directory is loaded for `role`: every list in it is an administrator's, so a member's would
- *  only answer admin_only. */
-export function loadsDirectory(role: Role): boolean {
-  return role === "admin";
+/** How the directory is loaded for `me`: from the per-resource lists for an administrator, from the one
+ *  read-only `/directory` route for a member whose permission groups grant `flows` (the lists themselves are
+ *  other sections' and would be refused), and not at all for any other member. */
+export function directorySource(me: Me): "lists" | "choices" | "none" {
+  if (roleOf(me) === "admin") return "lists";
+  return me.user?.sections.includes("flows") ? "choices" : "none";
 }

@@ -10,11 +10,12 @@ use siphon_pbx_flow::queue::QueueSettings;
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying};
 
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Queues>,
 ) -> ApiResult<Json<Vec<QueueRecord>>> {
     Ok(Json(
         queues::list(&state.database, acting.organisation()).await?,
@@ -23,7 +24,7 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Queues>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<QueueRecord>> {
     Ok(Json(
@@ -33,7 +34,7 @@ pub async fn get(
 
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Queues>,
     ApiJson(body): ApiJson<QueueSettings>,
 ) -> ApiResult<(StatusCode, Json<QueueRecord>)> {
     let created = queues::create(
@@ -48,7 +49,7 @@ pub async fn create(
 
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Queues>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<QueueSettings>,
 ) -> ApiResult<Json<QueueRecord>> {
@@ -66,7 +67,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Queues>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     queues::delete(

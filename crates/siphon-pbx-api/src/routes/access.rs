@@ -22,12 +22,13 @@ use crate::AppState;
 use crate::client_address::ClientAddress;
 use crate::error::ApiResult;
 use crate::routes::operator::organisation_id;
+use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
 
 /// The organisation's rules: deny rules first, then allow rules.
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
 ) -> ApiResult<Json<Vec<AccessRule>>> {
     Ok(Json(
         access_rules::list(&state.database, acting.organisation()).await?,
@@ -38,7 +39,7 @@ pub async fn list(
 /// came from.
 pub async fn add(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     ClientAddress(address): ClientAddress,
     ApiJson(body): ApiJson<NewAccessRule>,
 ) -> ApiResult<impl IntoResponse> {
@@ -59,7 +60,7 @@ pub async fn add(
 /// request came from.
 pub async fn remove(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::AdminOnly>,
     ClientAddress(address): ClientAddress,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {

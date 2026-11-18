@@ -41,6 +41,7 @@ use siphon_pbx_flow::validate::Validation;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::section;
 use crate::session::{Acting, ApiJson};
 use crate::simulation::{self, SimulateRequest, SimulateResponse, SimulationFailure};
 
@@ -90,7 +91,7 @@ pub struct NamedModel {
 /// refuses as ambiguous.
 pub async fn availability(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
 ) -> ApiResult<impl IntoResponse> {
     let models: Vec<_> = providers::list_models(&state.database, acting.organisation())
         .await?
@@ -188,7 +189,7 @@ pub struct DraftResponse {
 /// validator; feed the errors back; stop at [`ATTEMPTS`]. Then simulate the call the model proposed.
 pub async fn draft(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     ApiJson(body): ApiJson<DraftRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let tenant = acting.organisation();

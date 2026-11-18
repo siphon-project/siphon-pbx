@@ -24,6 +24,7 @@ use siphon_pbx_core::transcribers::{
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying};
 
 /// The largest transcript accepted. A whole call's speech is bounded by
@@ -129,7 +130,10 @@ fn describe(runs_transcription: bool) -> (Vec<KindDescription>, Vec<RoleDescript
 }
 
 /// The organisation's transcriber, and what a transcribed call would send to one of either kind.
-pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+pub async fn get(
+    State(state): State<AppState>,
+    acting: Acting<section::DataSharing>,
+) -> ApiResult<impl IntoResponse> {
     let transcriber = transcribers::get(&state.database, acting.organisation()).await?;
     let runs_transcription = state.voice_runtime.is_some();
     let (kinds, roles) = describe(runs_transcription);
@@ -148,7 +152,7 @@ pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<imp
 /// one, it keeps the secret it has.
 pub async fn set(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     ApiJson(body): ApiJson<TranscriberSettings>,
 ) -> ApiResult<impl IntoResponse> {
     if body.secret.is_some() {
@@ -180,7 +184,7 @@ pub async fn set(
 /// transcriber takes its `failed` port and the call carries on, which is what having none has always meant.
 pub async fn remove(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::DataSharing>,
 ) -> ApiResult<StatusCode> {
     transcribers::remove(&state.database, Actor::User(&user), &user.tenant_id).await?;
     Ok(StatusCode::NO_CONTENT)

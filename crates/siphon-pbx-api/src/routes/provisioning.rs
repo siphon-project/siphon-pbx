@@ -25,6 +25,7 @@ use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::section;
 use crate::session::HandlingASecret;
 use crate::site::{RequestHost, TenantSite};
 
@@ -49,7 +50,7 @@ pub struct IssuedLink {
 /// Issue a provisioning link for an extension, on the hostname the administrator is using.
 pub async fn issue(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::Extensions>,
     RequestHost(host): RequestHost,
     Path(number): Path<String>,
 ) -> ApiResult<Json<IssuedLink>> {

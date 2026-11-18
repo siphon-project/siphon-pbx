@@ -6,11 +6,12 @@ use siphon_pbx_core::feature_codes::{self, FeatureCode, FeatureCodeSettings};
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying};
 
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::FeatureCodes>,
 ) -> ApiResult<Json<Vec<FeatureCode>>> {
     Ok(Json(
         feature_codes::list(&state.database, acting.organisation()).await?,
@@ -19,7 +20,7 @@ pub async fn list(
 
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::FeatureCodes>,
     ApiJson(body): ApiJson<FeatureCodeSettings>,
 ) -> ApiResult<(StatusCode, Json<FeatureCode>)> {
     let created = feature_codes::create(
@@ -38,7 +39,7 @@ pub async fn create(
 /// rename. Core refuses a body that names a different code rather than quietly claiming it.
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::FeatureCodes>,
     Path(code): Path<String>,
     ApiJson(body): ApiJson<FeatureCodeSettings>,
 ) -> ApiResult<Json<FeatureCode>> {
@@ -56,7 +57,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::FeatureCodes>,
     Path(code): Path<String>,
 ) -> ApiResult<StatusCode> {
     feature_codes::delete(&state.database, Actor::User(&user), &user.tenant_id, &code).await?;

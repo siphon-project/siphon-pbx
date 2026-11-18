@@ -26,6 +26,7 @@ use siphon_pbx_core::call_recordings::{self, Cursor, Filter, Page, Recording, So
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::section;
 use crate::session::{Acting, MembersToo, ReachingCallContent};
 use crate::site::TenantSite;
 
@@ -88,7 +89,8 @@ impl FromRequestParts<AppState> for ReadingRecordings {
         if let Some(viewer) = by_token(parts, state).await? {
             return Ok(Self(viewer));
         }
-        let MembersToo(acting) = MembersToo::<Acting>::from_request_parts(parts, state).await?;
+        let MembersToo(acting) =
+            MembersToo::<Acting<section::Calls>>::from_request_parts(parts, state).await?;
         Ok(Self(acting.viewer()))
     }
 }
@@ -104,9 +106,10 @@ impl FromRequestParts<AppState> for HearingRecordings {
         if let Some(viewer) = by_token(parts, state).await? {
             return Ok(Self(viewer));
         }
-        let MembersToo(ReachingCallContent(user)) =
-            MembersToo::<ReachingCallContent>::from_request_parts(parts, state).await?;
-        Ok(Self(Viewer::for_user(&user)))
+        let MembersToo(ReachingCallContent(user, granted)) =
+            MembersToo::<ReachingCallContent<section::Calls>>::from_request_parts(parts, state)
+                .await?;
+        Ok(Self(granted.viewer(&user)))
     }
 }
 

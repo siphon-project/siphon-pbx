@@ -4,6 +4,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api/client";
 import type {
+  Choices,
   Extension,
   FeatureCode,
   FlowSummary,
@@ -94,11 +95,65 @@ const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
 /** Whether whoever is signed in may load it. Every list in it is an administrator's, so for a member each
  *  would answer admin_only; the app says which before it renders anything that reads the directory. */
-let allowed = true;
+let allowed: "lists" | "choices" | "none" = "lists";
 
-/** Say whether the directory may be loaded, before the pages that read it render (see `loadsDirectory`). */
-export function allowDirectory(allow: boolean): void {
-  allowed = allow;
+/** Say how the directory may be loaded, before the pages that read it render (see `directorySource`). */
+export function allowDirectory(source: "lists" | "choices" | "none"): void {
+  allowed = source;
+}
+
+/**
+ * The directory as the read-only `/directory` route answers it, for a member granted `flows` and no section
+ * that owns the lists behind it. It has the names and ids a picker shows and the few figures a block's card
+ * and the simulator read (opening hours in words, who staffs a queue); every other field of a record is a
+ * setting that route does not carry, so it is left at an empty value and nothing the designer renders reads
+ * it. The cast is that one fact, kept in one place.
+ */
+export function fromChoices(choices: Choices): Omit<Directory, "loaded"> {
+  const stamp = "";
+  return {
+    extensions: choices.extensions.map((extension) => ({ ...extension, holder: null })),
+    prompts: choices.prompts.map((prompt) => ({ ...prompt, sample_rate: 0, channels: 0, size_bytes: 0, created_at: stamp })),
+    mailboxes: choices.mailboxes.map(
+      (mailbox) =>
+        ({
+          id: mailbox.id,
+          name: mailbox.name,
+          extension: mailbox.extension,
+          greeting: mailbox.has_greeting ? "greeting" : null,
+          max_message_secs: null,
+          members: [],
+          email_delivery: "off",
+        }) as Mailbox,
+    ),
+    schedules: choices.schedules.map(
+      (schedule) =>
+        ({
+          id: schedule.id,
+          name: schedule.name,
+          summary: schedule.summary,
+          holidays: Array.from({ length: schedule.holidays }),
+          weekly: [],
+          override: null,
+        }) as unknown as ScheduleRecord,
+    ),
+    toggles: choices.toggles.map((toggle) => ({ ...toggle, changed_at: stamp, used_in: [] })),
+    featureCodes: choices.feature_codes as unknown as FeatureCode[],
+    queues: choices.queues.map(
+      (queue) =>
+        ({
+          id: queue.id,
+          name: queue.name,
+          max_wait_secs: queue.max_wait_secs,
+          members: queue.members.map((extension) => ({ extension, priority: 1, dynamic: false })),
+        }) as unknown as QueueRecord,
+    ),
+    trunks: choices.trunks as unknown as Trunk[],
+    voiceBots: choices.voice_bots as unknown as VoiceBot[],
+    announcementEndpoints: choices.announcement_endpoints as unknown as AnnouncementEndpoint[],
+    providedVoiceBot: choices.provided_voice_bot ? [choices.provided_voice_bot] : [],
+    transferDestinations: choices.transfer_destinations as unknown as TransferDestination[],
+  };
 }
 
 function set(update: Partial<Directory>): void {
@@ -108,9 +163,16 @@ function set(update: Partial<Directory>): void {
 
 /** Reload some parts of the directory, or all of it. */
 export async function refresh(...parts: Part[]): Promise<void> {
-  if (!allowed) return;
+  if (allowed === "none") return;
   const wanted = parts.length ? parts : (Object.keys(loaders) as Part[]);
   try {
+    if (allowed === "choices") {
+      const loaded = fromChoices(await api.directory());
+      const update: Partial<Directory> = { loaded: true };
+      for (const part of wanted) (update as Record<Part, unknown>)[part] = loaded[part];
+      set(update);
+      return;
+    }
     const values = await Promise.all(wanted.map((part) => loaders[part]()));
     const update: Partial<Directory> = { loaded: true };
     wanted.forEach((part, index) => {

@@ -69,6 +69,7 @@ pub mod originate;
 pub mod outbox;
 pub mod passkeys;
 pub mod password;
+pub mod permissions;
 pub mod prompts;
 pub mod provisioning;
 pub mod proxy_rules;
@@ -185,6 +186,10 @@ uuid_id!(
 uuid_id!(
     /// An API token an operator issued, which acts as that operator at the operator address.
     OperatorTokenId
+);
+uuid_id!(
+    /// A permission group of an organisation: a named set of console sections its members may manage.
+    PermissionGroupId
 );
 uuid_id!(
     /// A passkey of a user or an operator.

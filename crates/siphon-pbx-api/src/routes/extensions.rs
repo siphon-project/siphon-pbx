@@ -16,13 +16,14 @@ use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying, HandlingASecret, MembersToo};
 
 /// The extensions the signed-in user may see: every one for an administrator, for a member the ones they hold
 /// (which is how the You page shows a member their do-not-disturb and forwards).
 pub async fn list(
     State(state): State<AppState>,
-    MembersToo(acting): MembersToo<Acting>,
+    MembersToo(acting): MembersToo<Acting<section::Extensions>>,
 ) -> ApiResult<Json<Vec<Extension>>> {
     Ok(Json(
         extensions::list_visible(&state.database, &acting.viewer()).await?,
@@ -31,7 +32,7 @@ pub async fn list(
 
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
     ApiJson(body): ApiJson<NewExtension>,
 ) -> ApiResult<(StatusCode, Json<Extension>)> {
     let created = extensions::create(
@@ -46,7 +47,7 @@ pub async fn create(
 
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<ExtensionUpdate>,
 ) -> ApiResult<Json<Extension>> {
@@ -65,7 +66,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Extensions>,
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
     extensions::delete(
@@ -85,7 +86,7 @@ pub async fn delete(
 /// mailbox, messages and all.
 pub async fn create_mailbox(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
     Path(number): Path<String>,
 ) -> ApiResult<(StatusCode, Json<Mailbox>)> {
     let mailbox = mailboxes::create_for_extension(
@@ -102,7 +103,7 @@ pub async fn create_mailbox(
 /// Never a password.
 pub async fn credentials(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
 ) -> ApiResult<Json<Vec<CredentialState>>> {
     Ok(Json(
         sip_credentials::list(&state.database, acting.organisation()).await?,
@@ -113,7 +114,7 @@ pub async fn credentials(
 /// polls this to show registration state; an extension not in the answer is offline.
 pub async fn registrations(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
 ) -> ApiResult<Json<Vec<ExtensionRegistration>>> {
     Ok(Json(
         registrations::list_extensions(&state.database, acting.organisation()).await?,
@@ -125,7 +126,7 @@ pub async fn registrations(
 /// [`registrations`]; an extension with no IMS line is not in the answer.
 pub async fn ims_registrations(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
 ) -> ApiResult<Json<Vec<LineRegistrations>>> {
     Ok(Json(
         ims_registrations::list(&state.database, acting.organisation()).await?,
@@ -140,7 +141,7 @@ pub async fn ims_registrations(
 /// for a provisioning link, which hands a phone its credential.
 pub async fn issue_credential(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::Extensions>,
     Path(number): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let issued = sip_credentials::issue(
@@ -162,7 +163,7 @@ pub async fn issue_credential(
 /// Take the extension's credential away: its phone can no longer register.
 pub async fn revoke_credential(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::Extensions>,
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
     let number = ExtensionId::from(number);
@@ -189,7 +190,7 @@ pub struct HolderBody {
 /// a member; an administrator sees them anyway.
 pub async fn set_holder(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<HolderBody>,
 ) -> ApiResult<Json<Extension>> {
@@ -217,7 +218,7 @@ pub struct OutboundCallerIdBody {
 /// show the trunk's own. A number the organisation's flows do not claim is refused.
 pub async fn set_outbound_caller_id(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<OutboundCallerIdBody>,
 ) -> ApiResult<Json<Extension>> {
@@ -245,7 +246,7 @@ pub struct OutboundFlowBody {
 /// organisation's. Another organisation's flow is not found, and an inbound flow is refused.
 pub async fn set_outbound_flow(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<OutboundFlowBody>,
 ) -> ApiResult<Json<Extension>> {
@@ -273,7 +274,7 @@ pub struct RegistrationBody {
 /// credential is kept, so on again it registers with the password it has.
 pub async fn set_registration(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Extensions>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<RegistrationBody>,
 ) -> ApiResult<Json<Extension>> {
@@ -301,7 +302,7 @@ pub struct DoNotDisturbBody {
 /// for one they hold, and any other is not found.
 pub async fn set_do_not_disturb(
     State(state): State<AppState>,
-    MembersToo(acting): MembersToo<Acting>,
+    MembersToo(acting): MembersToo<Acting<section::Extensions>>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<DoNotDisturbBody>,
 ) -> ApiResult<Json<Extension>> {
@@ -325,7 +326,7 @@ pub async fn set_do_not_disturb(
 /// extension; a member only for one they hold, and any other is not found.
 pub async fn set_forwarding(
     State(state): State<AppState>,
-    MembersToo(acting): MembersToo<Acting>,
+    MembersToo(acting): MembersToo<Acting<section::Extensions>>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<CallForwarding>,
 ) -> ApiResult<Json<Extension>> {

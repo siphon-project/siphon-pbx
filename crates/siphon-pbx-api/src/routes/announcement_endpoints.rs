@@ -21,6 +21,7 @@ use siphon_pbx_core::deployment_announcement_endpoint::{
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
 
 fn no_store() -> [(HeaderName, HeaderValue); 1] {
@@ -28,7 +29,10 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 }
 
 /// The organisation's endpoints, by name.
-pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+pub async fn list(
+    State(state): State<AppState>,
+    acting: Acting<section::DataSharing>,
+) -> ApiResult<impl IntoResponse> {
     let endpoints = announcement_endpoints::list(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json::<Vec<AnnouncementEndpoint>>(endpoints)))
 }
@@ -36,7 +40,7 @@ pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<im
 /// One of the organisation's endpoints.
 pub async fn get(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let endpoint = announcement_endpoints::get(
@@ -51,7 +55,7 @@ pub async fn get(
 /// Add an endpoint. The answer carries the signing secret that was made for it, once.
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     ApiJson(body): ApiJson<AnnouncementEndpointSettings>,
 ) -> ApiResult<impl IntoResponse> {
     // As for a provider's key: an operator may not be handed the secret, and creating one makes one.
@@ -74,7 +78,7 @@ pub async fn create(
 /// operator as a whole by the core write, and the secret itself is never touched here: see [`rotate`].
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<AnnouncementEndpointSettings>,
 ) -> ApiResult<impl IntoResponse> {
@@ -94,7 +98,7 @@ pub async fn update(
 /// receiver, and an endpoint that had none is called again from now on.
 pub async fn rotate(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     acting.may_set_a_secret()?;
@@ -112,7 +116,7 @@ pub async fn rotate(
 /// Remove an endpoint and its signing secret.
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::DataSharing>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     announcement_endpoints::delete(
@@ -134,7 +138,7 @@ pub async fn delete(
 /// as it would be on a call, unless the operator allowed it.
 pub async fn test(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let outcome = announcement_endpoints::try_out(
@@ -211,7 +215,7 @@ pub async fn operator_delete(
 /// about where it is or what it is signed with.
 pub async fn provided(
     State(state): State<AppState>,
-    _acting: Acting,
+    _acting: Acting<section::DataSharing>,
 ) -> ApiResult<impl IntoResponse> {
     let provided = deployment_announcement_endpoint::provided(&state.database).await?;
     Ok((

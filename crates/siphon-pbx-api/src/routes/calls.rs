@@ -12,13 +12,13 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use serde::Deserialize;
-use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::call_recordings::{self, Part};
 use siphon_pbx_core::calls::{self, Call};
 use siphon_pbx_core::transcripts::{self, StoredTranscript};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::section;
 use crate::session::{Acting, Destroying, MembersToo, ReachingCallContent};
 
 /// How far back the list looks when nothing says otherwise, and at most: a month, about as long as
@@ -45,7 +45,7 @@ pub struct CallQuery {
 /// gets their own calls only, each saying whether it was one they missed.
 pub async fn list(
     State(state): State<AppState>,
-    MembersToo(acting): MembersToo<Acting>,
+    MembersToo(acting): MembersToo<Acting<section::Calls>>,
     Query(query): Query<CallQuery>,
 ) -> ApiResult<Json<Vec<Call>>> {
     if let Some(call_id) = &query.call_id {
@@ -96,11 +96,11 @@ pub async fn list(
 /// transcript, so the answer does not say that anything was said.
 pub async fn transcript(
     State(state): State<AppState>,
-    MembersToo(ReachingCallContent(user)): MembersToo<ReachingCallContent>,
+    MembersToo(ReachingCallContent(user, granted)): MembersToo<ReachingCallContent<section::Calls>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<StoredTranscript>> {
     Ok(Json(
-        transcripts::get(&state.database, &Viewer::for_user(&user), &id).await?,
+        transcripts::get(&state.database, &granted.viewer(&user), &id).await?,
     ))
 }
 
@@ -119,7 +119,7 @@ pub async fn transcript(
 /// was recording it, so the recording carries on as a new part. See `siphon_pbx_control::media_intent`.
 pub async fn recording(
     State(state): State<AppState>,
-    MembersToo(acting): MembersToo<Acting>,
+    MembersToo(acting): MembersToo<Acting<section::Calls>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<Part>>> {
     Ok(Json(
@@ -138,11 +138,11 @@ pub async fn recording(
 /// exactly as an unrecorded call is, so the answer does not say that anything was recorded.
 pub async fn recording_audio(
     State(state): State<AppState>,
-    MembersToo(ReachingCallContent(user)): MembersToo<ReachingCallContent>,
+    MembersToo(ReachingCallContent(user, granted)): MembersToo<ReachingCallContent<section::Calls>>,
     Path((id, position)): Path<(String, i32)>,
 ) -> ApiResult<axum::response::Response> {
     let audio =
-        call_recordings::audio(&state.database, &Viewer::for_user(&user), &id, position).await?;
+        call_recordings::audio(&state.database, &granted.viewer(&user), &id, position).await?;
     Ok((
         [
             (
@@ -165,9 +165,9 @@ pub async fn recording_audio(
 /// recording split by how the media engine works, not separate things an operator chose to keep.
 pub async fn delete_recording(
     State(state): State<AppState>,
-    MembersToo(Destroying(user)): MembersToo<Destroying>,
+    MembersToo(Destroying(user, granted)): MembersToo<Destroying<section::Calls>>,
     Path(id): Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
-    call_recordings::delete(&state.database, &Viewer::for_user(&user), &id).await?;
+    call_recordings::delete(&state.database, &granted.viewer(&user), &id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

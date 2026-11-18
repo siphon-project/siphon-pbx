@@ -25,6 +25,7 @@ use siphon_pbx_flow::ids::PromptId;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying};
 
 /// Content types a WAV upload may arrive with.
@@ -57,7 +58,10 @@ fn require_wav(headers: &HeaderMap) -> ApiResult<()> {
     }
 }
 
-pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<Vec<Prompt>>> {
+pub async fn list(
+    State(state): State<AppState>,
+    acting: Acting<section::Prompts>,
+) -> ApiResult<Json<Vec<Prompt>>> {
     Ok(Json(
         prompts::list(&state.database, acting.organisation()).await?,
     ))
@@ -71,7 +75,7 @@ pub struct Upload {
 
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Prompts>,
     Query(upload): Query<Upload>,
     headers: HeaderMap,
     body: Bytes,
@@ -103,7 +107,7 @@ pub struct FromText {
 /// in the API. Nothing is written until the audio is in hand.
 pub async fn create_from_text(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Prompts>,
     Query(upload): Query<Upload>,
     ApiJson(body): ApiJson<FromText>,
 ) -> ApiResult<(StatusCode, Json<Prompt>)> {
@@ -130,7 +134,7 @@ pub async fn create_from_text(
 /// so everything that plays it plays the new audio; a generation that fails changes nothing.
 pub async fn replace_audio_from_text(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Prompts>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<FromText>,
 ) -> ApiResult<Json<Prompt>> {
@@ -194,7 +198,7 @@ fn caching(entity_tag: &str) -> ApiResult<[(HeaderName, HeaderValue); 2]> {
 /// 304 reads only the stored hash, not the audio.
 pub async fn audio(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Prompts>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -216,7 +220,7 @@ pub async fn audio(
 
 pub async fn replace_audio(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Prompts>,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -236,7 +240,7 @@ pub async fn replace_audio(
 
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Prompts>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<PromptUpdate>,
 ) -> ApiResult<Json<Prompt>> {
@@ -254,7 +258,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Prompts>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     prompts::delete(

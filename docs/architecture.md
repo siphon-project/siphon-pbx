@@ -1777,7 +1777,7 @@ and its own hostnames.
   (`MembersToo`, `extensions::ensure_visible`), and `GET /extensions` shows a member only those.
 - **Default-deny, by type.** Who reaches a handler is decided by the extractor it takes
   (`crates/siphon-pbx-api/src/session.rs`). Every organisation extractor refuses a member with 403
-  `admin_only`, so a handler, including one added later, is an administrator's unless its extractor is
+  (`admin_only`, or `section_required` where a permission group could grant it), so a handler, including one added later, is an administrator's unless its extractor is
   wrapped in `MembersToo`. The handlers about the signed-in account's own way in take `SignedIn`, which
   admits either role. A handler opted in reads through a `Viewer` (`access.rs`): everything for an
   administrator or an operator acting as the organisation, only their own for a member, and the filter
@@ -1799,6 +1799,47 @@ and its own hostnames.
     names the first phone rung when the control plane did not say who answered), or it ended in a mailbox
     they may see. A ring-group member who only rang gets 404 for the transcript;
   - only the legs that rang their own extensions, since a leg to somebody else's phone names where it is.
+- **Permission groups: letting a member manage part of the console.** A member can be given console
+  sections beyond what is theirs, without being made an administrator. A *group*
+  (`permission_groups`, `permission_group_members`, migration 98) names a set of sections and has members;
+  a member holds the **union** of their groups' sections, read afresh on every request so a change to a
+  group applies to the next one. An administrator holds every section already, so being in a group gives
+  them nothing. Groups, not individual grants, are the unit so that mapping an identity provider's groups
+  onto them later needs no new concept.
+  - **Sections** (`siphon_pbx_core::permissions::Section`, the names in the CHECK on the table): `flows`
+    (flows, simulator, copilot, and the read-only `/directory` the designer picks from), `schedules`
+    (schedules, toggles), `prompts`, `queues`, `extensions` (extensions, credentials, provisioning links,
+    registrations), `mailboxes` (every mailbox and its messages, not only the member's own), `calls` (every
+    call, recording and transcript, not only the member's own), `feature_codes`, `trunks`, `settings`
+    (organisation settings, languages, dialling plan, outbound flow, mail server, version information),
+    `integrations` (Teams, transfer destinations) and `data_sharing` (where caller data and audio can go:
+    AI providers, the transcriber, recording delivery, announcement endpoints and voice bots, whose address
+    is where a live call's audio is streamed). `data_sharing` is its own section so that managing flows or
+    trunks never carries the power to point recordings or transcripts at an address of the member's choosing.
+  - **`flows` implies one read, not many.** A designer needs the names of prompts, queues, trunks and so on,
+    which sit behind other sections. `GET /api/v1/directory` answers with ids, names and the few figures a
+    block's card shows (opening hours in words, who staffs a queue), gated on `flows`, with no setting,
+    address or secret. The per-resource lists stay closed to `flows`.
+  - **Never grantable** (an `admin_only` route, no name in the list, refused by the database too): users,
+    invitations and roles, the permission groups themselves, API tokens, the organisation's access rules,
+    the audit log and packet captures. A grant over any of them is a way to become an administrator, or to
+    undo the record of having done so.
+  - **Named at compile time.** Every organisation extractor takes a marker from `crates/siphon-pbx-api/src/section.rs`
+    (`Acting<section::Flows>`, `Destroying<section::Trunks>`, `HandlingASecret<section::Extensions>`, or
+    `section::AdminOnly`), with no default, so a handler cannot be written without saying which section it
+    belongs to; that file's table is the full route mapping. `admit` in `session.rs` is still the one place
+    a member is kept out: an administrator or an operator acting as the organisation passes, a member
+    passes only a grantable section one of their groups grants, and is otherwise answered 403
+    `section_required` (grantable, not held) or `admin_only` (never grantable).
+  - **Widening, not opening.** A member always reaches their own mailboxes and calls. With the `mailboxes` or
+    `calls` section the same routes read through `Viewer::for_user_in`, which returns everything of that
+    section instead of their own; the filter stays in the core query.
+  - **Secrets.** A member granted a section may handle the secrets in it (a trunk's password, a phone's SIP
+    password with `extensions`, an AI key with `data_sharing`), as an administrator may: refusing them would
+    make the grant decorative. An operator acting as the organisation is still refused them.
+  - **API.** `/api/v1/permission-groups` (list, create), `/{id}` (get, change name and sections, delete),
+    `/{id}/members` (replace the members) and `/permission-groups/sections`, all an administrator's, each
+    change in the audit log. `/session` carries `user.sections`: every section for an administrator.
 - **Numbers.** An inbound number leads to one flow on the whole system, so the number decides which
   organisation a call from a trunk belongs to, whatever hostnames the organisation has. A flow claims
   numbers three ways and a call takes the most specific claim that matches it: a number named outright,

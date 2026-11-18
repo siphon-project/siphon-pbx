@@ -17,6 +17,7 @@ import type {
   AiProviderSettings,
   AiVoice,
   AiVoiceSettings,
+  Choices,
   CountryPlan,
   NewOrganisation,
   ApiToken,
@@ -98,7 +99,10 @@ import type {
   RecoveryCodes,
   RegistrationCredentialJSON,
   RequestOptionsJSON,
+  PermissionGroup,
+  PermissionGroupSettings,
   Role,
+  Section,
   Schedule,
   ScheduleOutcome,
   ScheduleRecord,
@@ -345,7 +349,7 @@ export const api = {
     diallingPlan: () => get<DiallingPlanState>("/organisation/dialling-plan"),
     /** The built-in plan of each common country, to start the organisation's own from. */
     diallingPlans: () => get<CountryPlan[]>("/organisation/dialling-plans"),
-    /** An administrator's: a member is refused with `admin_only`. */
+    /** An administrator's, or a member's whose group grants `settings`: any other member is refused (`section_required`). */
     setDefaultLocale: (locale: Locale | null) => put<LocaleChoice>("/organisation/default-locale", { locale }),
     outboundFlow: () => get<OutboundFlowState>("/organisation/outbound-flow"),
     setOutboundFlow: (flow_id: string | null) =>
@@ -851,6 +855,18 @@ export const api = {
     update: (code: string, settings: FeatureCodeSettings) =>
       put<FeatureCode>(`/feature-codes/${segment(code)}`, settings),
     remove: (code: string) => remove(`/feature-codes/${segment(code)}`),
+  },
+  directory: () => get<Choices>("/directory"),
+  permissionGroups: {
+    sections: () => get<Section[]>("/permission-groups/sections"),
+    list: () => get<PermissionGroup[]>("/permission-groups"),
+    get: (id: string) => get<PermissionGroup>(`/permission-groups/${segment(id)}`),
+    create: (settings: PermissionGroupSettings) => post<PermissionGroup>("/permission-groups", settings),
+    update: (id: string, settings: PermissionGroupSettings) =>
+      put<PermissionGroup>(`/permission-groups/${segment(id)}`, settings),
+    setMembers: (id: string, members: string[]) =>
+      put<PermissionGroup>(`/permission-groups/${segment(id)}/members`, { members }),
+    remove: (id: string) => remove(`/permission-groups/${segment(id)}`),
   },
   toggles: {
     list: () => get<Toggle[]>("/toggles"),

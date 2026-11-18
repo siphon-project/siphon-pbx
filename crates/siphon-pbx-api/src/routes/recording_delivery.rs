@@ -23,6 +23,7 @@ use siphon_pbx_core::recording_upload::{self, State as DeliveryState};
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator, Destroying, HandlingASecret};
 
 fn no_store() -> [(HeaderName, HeaderValue); 1] {
@@ -86,7 +87,10 @@ pub async fn operator_delete(
 // ── the organisation's receiver ──────────────────────────────────────────────────────────────────────
 
 /// The organisation's own receiver, which receiver is in use and whether the operator lets it set one.
-pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+pub async fn get(
+    State(state): State<AppState>,
+    acting: Acting<section::DataSharing>,
+) -> ApiResult<impl IntoResponse> {
     let connection = state.database.get().await?;
     let view = recording_delivery::organisation(&*connection, acting.organisation()).await?;
     Ok((no_store(), Json(view)))
@@ -96,7 +100,7 @@ pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<imp
 /// one. The first time it needs a token, and the answer carries the signing secret that was made, once.
 pub async fn set(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::DataSharing>,
     ApiJson(body): ApiJson<OrganisationSettings>,
 ) -> ApiResult<impl IntoResponse> {
     let written = recording_delivery::set_organisation(
@@ -114,7 +118,7 @@ pub async fn set(
 /// Make the organisation's signing secret anew; the answer carries it, once. The old one stops verifying.
 pub async fn rotate(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::DataSharing>,
 ) -> ApiResult<impl IntoResponse> {
     let written = recording_delivery::rotate_organisation_secret(
         &state.database,
@@ -129,7 +133,7 @@ pub async fn rotate(
 /// Remove the organisation's own receiver, its secrets with it. The operator's, if any, is used from then on.
 pub async fn remove(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::DataSharing>,
 ) -> ApiResult<StatusCode> {
     recording_delivery::remove_organisation(&state.database, Actor::User(&user), &user.tenant_id)
         .await?;
@@ -150,7 +154,7 @@ pub struct DeliveryQuery {
 /// The organisation's uploads, newest first, optionally only those in one state. 422 for a state that is none.
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Query(query): Query<DeliveryQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let wanted = query
@@ -172,7 +176,7 @@ pub async fn list(
 /// already removed the call's audio.
 pub async fn resend(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::DataSharing>,
     Path(call_id): Path<String>,
 ) -> ApiResult<StatusCode> {
     recording_upload::resend(&state.database, acting.organisation(), &call_id).await?;

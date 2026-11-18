@@ -108,6 +108,19 @@ All notable changes to siphon-pbx are documented here. The format follows
   name, and the inspector opens the flow after saving this one. A simulated call lights up only the blocks of the
   flow being edited and marks the Go to flow block with where it carried on.
 
+- **Permission groups let an administrator hand a member part of the console.** A group names a set of
+  sections (flows, schedules, prompts, queues, extensions, mailboxes, calls, feature codes, trunks,
+  settings, integrations, data sharing) and has members; a member holds the union of their groups' sections on top of
+  their own extensions, voicemail and calls, and an administrator already has all. Users, invitations,
+  roles, groups, API tokens, access rules, the audit log and captures cannot be granted, since a grant
+  over them would be a way to become an administrator. `mailboxes` and `calls` widen what a member sees
+  to every mailbox or call. `/api/v1/permission-groups` manages them (administrators only, audited) and
+  `/session` lists the sections the user holds; every handler now names its section in its type, so a new
+  one cannot skip the question. Data sharing (AI providers, the transcriber, recording delivery, announcement
+  endpoints, voice bots) is its own section, and `flows` also opens a read-only `GET /api/v1/directory` of
+  names and ids so the designer works without the lists behind other sections; the flow designer loads it for
+  such a member. The console page for groups follows.
+
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
   and the same "what it is told about a call" setting a voice bot has, shows the

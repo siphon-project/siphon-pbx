@@ -163,6 +163,107 @@ export interface DiallingPlanState {
  *  theirs. The API is what enforces it; the app only decides what to offer. */
 export type Role = "admin" | "member";
 
+/**
+ * A part of the console an administrator can let a member manage through a permission group. Users,
+ * invitations, roles, permission groups, API tokens, access rules, the audit log and captures are not
+ * among them: a grant over those would be a way to become an administrator.
+ */
+export type Section =
+  | "flows"
+  | "schedules"
+  | "prompts"
+  | "queues"
+  | "extensions"
+  | "mailboxes"
+  | "calls"
+  | "feature_codes"
+  | "trunks"
+  | "settings"
+  | "integrations"
+  | "data_sharing";
+
+/** A named set of sections and the people who hold them. A member holds the union of their groups'. */
+export interface PermissionGroup {
+  id: string;
+  name: string;
+  sections: Section[];
+  /** The ids of the users in it. */
+  members: string[];
+  created_at: string;
+}
+
+/** A permission group as created or changed; who is in it is set apart. */
+export interface PermissionGroupSettings {
+  name: string;
+  sections: Section[];
+}
+
+/** What the flow designer picks from, by id and name only: no setting, address or secret. */
+export interface Named {
+  id: string;
+  name: string;
+}
+export interface ExtensionChoice {
+  number: string;
+  name: string;
+  mailbox: string | null;
+}
+export interface PromptChoice {
+  id: string;
+  name: string;
+  duration_ms: number;
+}
+export interface MailboxChoice {
+  id: string;
+  name: string;
+  extension: string | null;
+  has_greeting: boolean;
+}
+export interface ScheduleChoice {
+  id: string;
+  name: string;
+  summary: string[];
+  holidays: number;
+}
+export interface QueueChoice {
+  id: string;
+  name: string;
+  members: string[];
+  max_wait_secs: number;
+}
+export interface ToggleChoice {
+  id: string;
+  name: string;
+  on: boolean;
+}
+export interface FeatureCodeChoice {
+  code: string;
+  name: string;
+}
+export interface TransferChoice {
+  name: string;
+  description: string;
+}
+export interface ProvidedVoiceBotChoice {
+  name: string;
+  organisations_may_add_bots: boolean;
+}
+/** `GET /directory`: everything a flow can name. Open to whoever holds `flows`. */
+export interface Choices {
+  extensions: ExtensionChoice[];
+  prompts: PromptChoice[];
+  mailboxes: MailboxChoice[];
+  schedules: ScheduleChoice[];
+  toggles: ToggleChoice[];
+  feature_codes: FeatureCodeChoice[];
+  queues: QueueChoice[];
+  trunks: Named[];
+  voice_bots: Named[];
+  announcement_endpoints: Named[];
+  provided_voice_bot: ProvidedVoiceBotChoice | null;
+  transfer_destinations: TransferChoice[];
+}
+
 /** The signed-in user of an organisation. */
 export interface User {
   user_id: string;
@@ -171,6 +272,10 @@ export interface User {
   role: Role;
   /** The extensions they hold, by number: a member's voicemail is theirs. */
   extensions: string[];
+  /** The sections they may manage beyond their own extensions, voicemail and calls: all of them for an
+   *  administrator, the union of their permission groups' for a member. The API enforces it; the console
+   *  only decides what to offer. */
+  sections: Section[];
 }
 
 /** A user as the organisation's list of people shows them. */

@@ -32,6 +32,7 @@ use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ApiResult};
+use crate::section;
 use crate::session::{Acting, ApiJson};
 use crate::{AppState, Metrics};
 
@@ -351,7 +352,7 @@ fn named_flows(flow: &siphon_pbx_flow::model::Flow) -> Vec<siphon_pbx_flow::ids:
 
 pub async fn simulate(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     ApiJson(request): ApiJson<SimulateRequest>,
 ) -> ApiResult<Json<SimulateResponse>> {
     run(

@@ -12,6 +12,7 @@ use siphon_pbx_core::{Error, TrunkId, extensions, is_uuid, trunks};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::section;
 use crate::session::{Acting, CurrentOperator};
 
 /// How far back a list looks when nothing says otherwise.
@@ -39,7 +40,7 @@ pub struct Window {
 /// The organisation's recently captured SIP, newest first.
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     Query(asked): Query<Window>,
 ) -> ApiResult<Json<Vec<ExchangeSummary>>> {
     let (since, limit) = window(asked.hours, asked.limit);
@@ -91,7 +92,7 @@ pub struct ExtensionQuery {
 /// addressed to it, whether or not a flow took them.
 pub async fn extension(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     Query(query): Query<ExtensionQuery>,
 ) -> ApiResult<Json<Vec<ExchangeSummary>>> {
     if !extensions::exists(&state.database, acting.organisation(), &query.number).await? {
@@ -130,7 +131,7 @@ pub struct TrunkQuery {
 /// crossed it.
 pub async fn trunk(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     Query(query): Query<TrunkQuery>,
 ) -> ApiResult<Json<Vec<ExchangeSummary>>> {
     if !is_uuid(&query.id) {
@@ -212,7 +213,7 @@ async fn packets(
 /// Everything captured under one Call-ID of the organisation's.
 pub async fn exchange(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     Query(query): Query<ExchangeQuery>,
 ) -> ApiResult<Json<ExchangeView>> {
     view(&state, CaptureScope::Tenant(acting.organisation()), query).await
@@ -268,7 +269,7 @@ async fn view(
 /// One of the organisation's exchanges as a pcap file, frames rebuilt around each captured payload.
 pub async fn pcap(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     Query(query): Query<ExchangeQuery>,
 ) -> ApiResult<Response> {
     pcap_file(&state, CaptureScope::Tenant(acting.organisation()), query).await

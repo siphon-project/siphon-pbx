@@ -15,10 +15,11 @@ use siphon_pbx_core::invites::{self, InviteDetails};
 use siphon_pbx_core::locale::{self, Locale};
 use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::organisation::{self, Organisation};
+use siphon_pbx_core::permissions::{self, Section, Sections};
 use siphon_pbx_core::second_factor::SignedIn as SignInAttempt;
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
-use siphon_pbx_core::users;
+use siphon_pbx_core::users::{self, Role};
 use siphon_pbx_core::views::{self, VIEW_SESSION_LIFETIME};
 use siphon_pbx_core::{Error, FlowId, TenantId, operators};
 use siphon_pbx_flow::countries::{COUNTRIES, Country};
@@ -27,6 +28,7 @@ use siphon_pbx_flow::numbers::NumberPlan;
 
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
+use crate::section;
 use crate::session::{
     Acting, ApiJson, CurrentOperator, SignedIn, end_cookie, session_cookie, start_cookie, token,
     view_cookie, with_cookie,
@@ -148,6 +150,9 @@ pub struct MeUser {
     #[serde(flatten)]
     user: SessionUser,
     extensions: Vec<ExtensionId>,
+    /// The console sections they may manage beyond their own extensions, voicemail and calls: every
+    /// section for an administrator, the union of their permission groups' for a member.
+    sections: Vec<Section>,
 }
 
 /// Who is acting as an organisation from the operator console, for the banner its app shows.
@@ -185,10 +190,20 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
     let organisation = organisation::get(&state.database, &user.tenant_id).await?;
     let extensions =
         users::held_extensions(&state.database, &user.tenant_id, &user.user_id).await?;
+    let sections = match user.role {
+        Role::Admin => Sections::every(),
+        Role::Member => {
+            permissions::sections_of(&state.database, &user.tenant_id, &user.user_id).await?
+        }
+    };
     let locale = locale::user(&state.database, &user).await?;
     let default_locale = locale::organisation_default(&state.database, &user.tenant_id).await?;
     Ok(Me {
-        user: Some(MeUser { user, extensions }),
+        user: Some(MeUser {
+            user,
+            extensions,
+            sections: sections.iter().collect(),
+        }),
         organisation,
         view: None,
         locale,
@@ -405,7 +420,7 @@ pub async fn set_own_locale(
 /// refused. Every one of its people reads it from their session, which is why it has no route of its own.
 pub async fn set_default_locale(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
     ApiJson(body): ApiJson<LocaleChoice>,
 ) -> ApiResult<Json<LocaleChoice>> {
     let locale = locale::set_organisation_default(
@@ -421,7 +436,7 @@ pub async fn set_default_locale(
 /// The organisation's settings.
 pub async fn organisation(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
 ) -> ApiResult<Json<Organisation>> {
     Ok(Json(
         organisation::get(&state.database, acting.organisation()).await?,
@@ -431,7 +446,7 @@ pub async fn organisation(
 /// Change the organisation's settings.
 pub async fn update_organisation(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
     ApiJson(body): ApiJson<Organisation>,
 ) -> ApiResult<Json<Organisation>> {
     Ok(Json(
@@ -457,7 +472,7 @@ pub struct OutboundFlowState {
 /// Which flow the organisation's outbound calls run.
 pub async fn outbound_flow(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
 ) -> ApiResult<Json<OutboundFlowState>> {
     let flow_id = organisation::outbound_flow(&state.database, acting.organisation()).await?;
     Ok(Json(OutboundFlowState { flow_id }))
@@ -466,7 +481,7 @@ pub async fn outbound_flow(
 /// Choose the flow outbound calls run, or take it away with a null id.
 pub async fn set_outbound_flow(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
     ApiJson(body): ApiJson<OutboundFlowState>,
 ) -> ApiResult<Json<OutboundFlowState>> {
     let flow_id = organisation::set_outbound_flow(
@@ -509,14 +524,14 @@ impl DiallingPlanState {
 
 /// The dialling conventions of each country in the built-in table, by name, to start the organisation's
 /// own plan from. The same for every organisation.
-pub async fn dialling_plans(_acting: Acting) -> Json<&'static [Country]> {
+pub async fn dialling_plans(_acting: Acting<section::Settings>) -> Json<&'static [Country]> {
     Json(COUNTRIES)
 }
 
 /// The organisation's dialling conventions.
 pub async fn dialling_plan(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
 ) -> ApiResult<Json<DiallingPlanState>> {
     let plan = organisation::dialling_plan(&state.database, acting.organisation()).await?;
     Ok(Json(DiallingPlanState { plan }))
@@ -526,7 +541,7 @@ pub async fn dialling_plan(
 /// has a plan it keeps one, since without it a divert or a call out to a full number fails every call.
 pub async fn update_dialling_plan(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
     ApiJson(body): ApiJson<DiallingPlanState>,
 ) -> ApiResult<Json<DiallingPlanState>> {
     let plan = body.into_plan()?;
@@ -569,7 +584,7 @@ pub struct OrganisationSystem {
 /// This build and the state of live calls.
 pub async fn system(
     State(state): State<AppState>,
-    _acting: Acting,
+    _acting: Acting<section::Settings>,
 ) -> ApiResult<Json<OrganisationSystem>> {
     Ok(Json(OrganisationSystem {
         release: state.release,

@@ -14,11 +14,12 @@ use siphon_pbx_flow::validate::{Validation, validate_as as validate_flow};
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying};
 
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
 ) -> ApiResult<Json<Vec<FlowSummary>>> {
     Ok(Json(
         flows::list(&state.database, acting.organisation()).await?,
@@ -62,7 +63,7 @@ pub(crate) async fn with_validation(
 
 pub async fn get(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<FlowWithValidation>> {
     let flow = flows::get(&state.database, acting.organisation(), &FlowId::new(id)).await?;
@@ -87,7 +88,7 @@ fn inbound() -> FlowDirection {
 
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     ApiJson(body): ApiJson<NewFlow>,
 ) -> ApiResult<(StatusCode, Json<FlowWithValidation>)> {
     let flow = flows::create(
@@ -114,7 +115,7 @@ pub struct DraftBody {
 
 pub async fn save_draft(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<DraftBody>,
 ) -> ApiResult<Json<FlowWithValidation>> {
@@ -140,7 +141,7 @@ pub struct PublishBody {
 /// Publish the draft. A draft with errors is answered 422 with the validation.
 pub async fn publish(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<PublishBody>,
 ) -> ApiResult<Response> {
@@ -171,7 +172,7 @@ pub async fn publish(
 
 pub async fn versions(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<FlowVersion>>> {
     Ok(Json(
@@ -181,7 +182,7 @@ pub async fn versions(
 
 pub async fn version(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     Path((id, version)): Path<(String, i32)>,
 ) -> ApiResult<Json<Flow>> {
     Ok(Json(
@@ -210,7 +211,7 @@ enum MakeLive {
 /// Make a published version live again. One that no longer validates is answered 422.
 pub async fn make_live(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     Path((id, version)): Path<(String, i32)>,
 ) -> ApiResult<Response> {
     let seen = directory::load(
@@ -240,7 +241,7 @@ pub async fn make_live(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Flows>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     flows::delete(
@@ -266,7 +267,7 @@ pub struct ValidateBody {
 /// Validate a flow document (usually the editor's unsaved state) against the directory.
 pub async fn validate(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Flows>,
     ApiJson(body): ApiJson<ValidateBody>,
 ) -> ApiResult<Json<Validation>> {
     Ok(Json(

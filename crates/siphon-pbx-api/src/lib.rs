@@ -20,6 +20,7 @@ mod metrics;
 mod operator_access;
 mod rate_limit;
 mod routes;
+mod section;
 mod session;
 mod sign_in_throttle;
 mod simulation;
@@ -694,6 +695,26 @@ pub fn router(state: AppState) -> Router {
             get(routes::system::outbound_flow).put(routes::system::set_outbound_flow),
         )
         .route("/system", get(routes::system::system))
+        // Which console sections a member may manage. An administrator's alone: not a section anyone can be
+        // granted, because a grant over these would be a way to become an administrator.
+        .route(
+            "/permission-groups/sections",
+            get(routes::permission_groups::sections),
+        )
+        .route(
+            "/permission-groups",
+            get(routes::permission_groups::list).post(routes::permission_groups::create),
+        )
+        .route(
+            "/permission-groups/{id}",
+            get(routes::permission_groups::get)
+                .put(routes::permission_groups::update)
+                .delete(routes::permission_groups::delete),
+        )
+        .route(
+            "/permission-groups/{id}/members",
+            put(routes::permission_groups::set_members),
+        )
         .route("/users", get(routes::users::list))
         .route("/users/invites", post(routes::users::invite))
         .route(
@@ -893,6 +914,9 @@ pub fn router(state: AppState) -> Router {
         // so the page that offers to configure a model says what using it would send; `draft` answers
         // with a document and never saves or publishes one.
         .route("/flows/copilot", get(routes::copilot::availability))
+        // What the designer picks from, as ids and names only, so a member granted `flows` alone can use it
+        // without the lists behind the sections that own them.
+        .route("/directory", get(routes::directory::get))
         .route("/flows/draft", post(routes::copilot::draft))
         // The AI providers an organisation configures for itself, and the voices on them. A provider's
         // key goes in and never comes back out.

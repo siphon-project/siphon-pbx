@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import memberSession from "./api/member-session.fixture.json";
-import type { Me } from "./api/types";
-import { landingFor, loadsDirectory, navFor, offers, roleOf } from "./nav";
+import type { Me, Section } from "./api/types";
+import { directorySource, landingFor, navFor, offers, roleOf } from "./nav";
 
 const paths = (role: "admin" | "member") => navFor(role).flatMap((section) => section.entries.map((entry) => entry.to));
 
@@ -49,7 +49,7 @@ describe("what the app offers", () => {
   it("shows an operator acting as the organisation what an administrator sees, and a member what is theirs", () => {
     const organisation = { name: "Example Office", time_zone: "Europe/Amsterdam" };
     const languages = { locale: null, default_locale: null };
-    const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"] };
+    const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"], sections: [] };
     const viewing: Me = { ...languages, organisation, view: { operator: "Robin Hale", expires_at: "2026-09-29T12:00:00Z" } };
     expect(roleOf(viewing)).toBe("admin");
     expect(roleOf({ ...languages, organisation, user: { ...user, role: "member" } })).toBe("member");
@@ -62,13 +62,22 @@ describe("what the app offers", () => {
     const me = memberSession as Me;
     expect(roleOf(me)).toBe("member");
     expect(me.user?.extensions).toEqual(["201"]);
-    expect(Object.keys(me.user ?? {}).sort()).toEqual(["email", "extensions", "name", "role", "user_id"]);
+    expect(Object.keys(me.user ?? {}).sort()).toEqual(["email", "extensions", "name", "role", "sections", "user_id"]);
+    expect(me.user?.sections).toEqual([]);
     expect(offers(roleOf(me), landingFor(roleOf(me)))).toBe(true);
-    expect(loadsDirectory(roleOf(me))).toBe(false);
+    expect(directorySource(me)).toBe("none");
   });
 
   it("loads the directory only for an administrator", () => {
-    expect(loadsDirectory("admin")).toBe(true);
-    expect(loadsDirectory("member")).toBe(false);
+    const organisation = { name: "Example Office", time_zone: "Europe/Amsterdam" };
+    const languages = { locale: null, default_locale: null };
+    const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"] };
+    const as = (role: "admin" | "member", sections: Section[]): Me => ({ ...languages, organisation, user: { ...user, role, sections } });
+    expect(directorySource(as("admin", []))).toBe("lists");
+    expect(directorySource(as("member", []))).toBe("none");
+    // The positive control beside it: the same member holding `flows` gets the read-only route, and a
+    // section that is not flows does not.
+    expect(directorySource(as("member", ["flows"]))).toBe("choices");
+    expect(directorySource(as("member", ["prompts", "queues"]))).toBe("none");
   });
 });

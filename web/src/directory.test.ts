@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Prompt } from "./api/types";
-import { allowDirectory, refresh, withRecord } from "./directory";
+import { allowDirectory, fromChoices, refresh, withRecord } from "./directory";
 
 function prompt(id: string, name: string, durationMs = 2000): Prompt {
   return {
@@ -38,19 +38,49 @@ describe("a record the API answered with, put into the directory", () => {
 
 describe("the directory for somebody who may not load it", () => {
   afterEach(() => {
-    allowDirectory(true);
+    allowDirectory("lists");
     vi.unstubAllGlobals();
   });
 
   it("asks the API nothing for a member, and every list for an administrator", async () => {
     const fetch = vi.fn(async () => new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetch);
-    allowDirectory(false);
+    allowDirectory("none");
     await refresh();
     expect(fetch).not.toHaveBeenCalled();
     // The same refresh, allowed, asks: the silence above was the refusal, not a refresh that does nothing.
-    allowDirectory(true);
+    allowDirectory("lists");
     await refresh();
     expect(fetch).toHaveBeenCalled();
+  });
+
+  it("loads a member granted flows from the one read-only route and from no list", async () => {
+    const choices = {
+      extensions: [{ number: "201", name: "Reception", mailbox: null }],
+      prompts: [{ id: "p1", name: "Welcome", duration_ms: 1000 }],
+      mailboxes: [{ id: "m1", name: "Sales", extension: null, has_greeting: true }],
+      schedules: [{ id: "s1", name: "Office hours", summary: ["Mon-Fri 08:30-17:30"], holidays: 2 }],
+      toggles: [{ id: "t1", name: "Closed", on: false }],
+      feature_codes: [{ code: "*72", name: "Divert" }],
+      queues: [{ id: "q1", name: "Support", members: ["201"], max_wait_secs: 120 }],
+      trunks: [{ id: "k1", name: "Carrier" }],
+      voice_bots: [{ id: "b1", name: "Assistant" }],
+      announcement_endpoints: [{ id: "e1", name: "Weather" }],
+      provided_voice_bot: null,
+      transfer_destinations: [{ name: "sales", description: "The sales desk" }],
+    };
+    const fetch = vi.fn(async () => new Response(JSON.stringify(choices), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetch);
+    allowDirectory("choices");
+    await refresh();
+    const requested = (fetch.mock.calls as unknown as [string][]).map(([url]) => String(url));
+    expect(requested).toHaveLength(1);
+    expect(requested[0]).toContain("/directory");
+    const built = fromChoices(choices);
+    expect(built.queues[0]?.members.map((member) => member.extension)).toEqual(["201"]);
+    expect(built.schedules[0]?.holidays).toHaveLength(2);
+    expect(built.schedules[0]?.summary).toEqual(["Mon-Fri 08:30-17:30"]);
+    expect(built.mailboxes[0]?.greeting).not.toBeNull();
+    expect(built.trunks).toEqual([{ id: "k1", name: "Carrier" }]);
   });
 });

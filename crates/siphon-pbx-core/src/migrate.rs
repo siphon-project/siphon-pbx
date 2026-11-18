@@ -875,6 +875,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 97,
         sql: include_str!("../migrations/0097_call_handling_codes.sql"),
     },
+    // Expanding: it only adds tables (permission groups and their members), which a release that knows
+    // nothing about them neither reads nor writes, so its members hold no more than they did.
+    // `compatible_from` stays at 97.
+    Migration {
+        version: 98,
+        name: "permission groups",
+        compatible_from: 97,
+        sql: include_str!("../migrations/0098_permission_groups.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

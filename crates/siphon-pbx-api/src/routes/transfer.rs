@@ -17,12 +17,13 @@ use siphon_pbx_core::transfer_destinations::{
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::operator::organisation_id;
+use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
 
 /// The organisation's transfer destinations, whether it allows any number, and whether the operator lets it.
 pub async fn get(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Integrations>,
 ) -> ApiResult<Json<TransferSettingsView>> {
     Ok(Json(
         transfer_destinations::get(&state.database, acting.organisation()).await?,
@@ -34,7 +35,7 @@ pub async fn get(
 /// not hold up against the organisation's own extensions and queues.
 pub async fn put(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Integrations>,
     ApiJson(body): ApiJson<TransferSettings>,
 ) -> ApiResult<Json<TransferSettingsView>> {
     Ok(Json(

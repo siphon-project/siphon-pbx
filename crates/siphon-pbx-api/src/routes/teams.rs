@@ -23,6 +23,7 @@ use siphon_pbx_core::tenants::{self, Tenant};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::operator::organisation_id;
+use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator};
 
 /// The deployment as a Teams Direct Routing SBC: what the operator console shows, and what the carrier
@@ -136,7 +137,7 @@ pub async fn clear_label(
 /// The organisation's Teams connection: the deployment's SBC, its own derived trunk, and its lines.
 pub async fn connection(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Integrations>,
 ) -> ApiResult<Json<TeamsConnection>> {
     let organisation = acting.organisation();
     let deployment = TeamsDeployment::of(&state.teams);
@@ -158,7 +159,7 @@ pub async fn connection(
 /// since neither could ever ring the line.
 pub async fn bind(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Integrations>,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<NewTeamsLine>,
 ) -> ApiResult<Json<TeamsLine>> {
@@ -191,7 +192,7 @@ pub async fn bind(
 /// carve-out here would refuse an operator only the long way round of what they may do directly.
 pub async fn unbind(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Integrations>,
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
     let organisation = acting.organisation();

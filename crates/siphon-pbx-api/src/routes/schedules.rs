@@ -10,11 +10,12 @@ use siphon_pbx_flow::schedule::Schedule;
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying};
 
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Schedules>,
 ) -> ApiResult<Json<Vec<ScheduleRecord>>> {
     Ok(Json(
         schedules::list(
@@ -28,7 +29,7 @@ pub async fn list(
 
 pub async fn get(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Schedules>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
@@ -44,7 +45,7 @@ pub async fn get(
 
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Schedules>,
     ApiJson(body): ApiJson<Schedule>,
 ) -> ApiResult<(StatusCode, Json<ScheduleRecord>)> {
     let created = schedules::create(
@@ -59,7 +60,7 @@ pub async fn create(
 
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Schedules>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<Schedule>,
 ) -> ApiResult<Json<ScheduleRecord>> {
@@ -78,7 +79,7 @@ pub async fn update(
 
 pub async fn set_override(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Schedules>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<OverrideRequest>,
 ) -> ApiResult<Json<ScheduleRecord>> {
@@ -97,7 +98,7 @@ pub async fn set_override(
 
 pub async fn clear_override(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Schedules>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
@@ -114,7 +115,7 @@ pub async fn clear_override(
 /// What the schedule says right now.
 pub async fn status(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Schedules>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleStatus>> {
     let now = jiff::Timestamp::now();
@@ -130,7 +131,7 @@ pub async fn status(
 
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Schedules>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     schedules::delete(

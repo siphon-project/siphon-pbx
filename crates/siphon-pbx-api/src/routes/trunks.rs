@@ -26,6 +26,7 @@ use siphon_pbx_core::trunks::{self, Authentication, Direction, TrunkSettings};
 use super::operator_system::Reading;
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying};
 
 /// The header every trunk answer carries: a trunk is the organisation's account with a carrier, not
@@ -35,14 +36,17 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 }
 
 /// The organisation's trunks, by name. Whether each has a password, never the password.
-pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+pub async fn list(
+    State(state): State<AppState>,
+    acting: Acting<section::Trunks>,
+) -> ApiResult<impl IntoResponse> {
     let trunks = trunks::list(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json(trunks)))
 }
 
 pub async fn get(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Trunks>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let trunk = trunks::get(&state.database, acting.organisation(), &TrunkId::new(id)).await?;
@@ -53,7 +57,7 @@ pub async fn get(
 /// page polls this; a trunk not in the answer has reported no state yet.
 pub async fn registrations(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Trunks>,
 ) -> ApiResult<impl IntoResponse> {
     let states: Vec<TrunkRegistration> =
         registrations::list_trunks(&state.database, acting.organisation()).await?;
@@ -136,7 +140,10 @@ fn health_of(trunk_id: TrunkId, direction: Direction, group: Option<&GatewayGrou
 /// differently. Only groups named by one of THIS organisation's trunk ids are read, so another
 /// organisation's group and the Teams group in the same admin answer never reach the caller. When the admin
 /// API is not configured or does not answer, the reading says so with its reason rather than a state.
-pub async fn health(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+pub async fn health(
+    State(state): State<AppState>,
+    acting: Acting<section::Trunks>,
+) -> ApiResult<impl IntoResponse> {
     let trunks = trunks::list(&state.database, acting.organisation()).await?;
     let reading: Reading<Vec<TrunkHealth>> = match &state.sip_admin {
         None => Reading::not_configured(),
@@ -163,7 +170,7 @@ pub async fn health(State(state): State<AppState>, acting: Acting) -> ApiResult<
 /// is refused.
 pub async fn create(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Trunks>,
     ApiJson(body): ApiJson<TrunkSettings>,
 ) -> ApiResult<impl IntoResponse> {
     // A digest trunk is created with a password, so an operator acting as the organisation can add one
@@ -193,7 +200,7 @@ pub async fn create(
 /// Change a trunk. A digest trunk sent without a password, or with an empty one, keeps the one it has.
 pub async fn update(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Trunks>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<TrunkSettings>,
 ) -> ApiResult<impl IntoResponse> {
@@ -229,7 +236,7 @@ pub async fn update(
 /// Delete a trunk, its password and its source networks with it.
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Trunks>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     trunks::delete(

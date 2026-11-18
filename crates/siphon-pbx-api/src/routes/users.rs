@@ -15,11 +15,15 @@ use siphon_pbx_core::{Error, UserId, hostnames, sessions};
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::system::signed_in;
+use crate::section;
 use crate::session::{Acting, ApiJson, Destroying, HandlingASecret};
 use crate::site::TenantSite;
 
 /// Everybody in the organisation, with the extensions each holds, and the invites nobody has used yet.
-pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<People>> {
+pub async fn list(
+    State(state): State<AppState>,
+    acting: Acting<section::AdminOnly>,
+) -> ApiResult<Json<People>> {
     Ok(Json(
         users::list(&state.database, acting.organisation()).await?,
     ))
@@ -57,7 +61,7 @@ pub struct Invitation {
 /// operator acting as the organisation is refused, as for any other credential.
 pub async fn invite(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::AdminOnly>,
     ApiJson(body): ApiJson<InviteRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let tenant = &user.tenant_id;
@@ -113,7 +117,7 @@ pub async fn invite(
 /// Withdraw an invite nobody has used yet: its link stops working. [`HandlingASecret`], as issuing it is.
 pub async fn withdraw_invite(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::AdminOnly>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     users::withdraw_invite(&state.database, Actor::User(&user), &user.tenant_id, &id).await?;
@@ -129,7 +133,7 @@ pub struct RoleBody {
 /// Make a user an administrator or a member. The organisation's last administrator stays one.
 pub async fn set_role(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<RoleBody>,
 ) -> ApiResult<Json<User>> {
@@ -149,7 +153,7 @@ pub async fn set_role(
 /// held by nobody. Nobody removes themselves, and the last administrator stays.
 pub async fn remove(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::AdminOnly>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let removed = UserId::new(id);

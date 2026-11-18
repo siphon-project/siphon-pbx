@@ -8,6 +8,7 @@ use siphon_pbx_core::audit::{self, AuditScope, Entry};
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, CurrentOperator};
 
 /// How many entries a page holds when nothing says otherwise, and at most.
@@ -27,7 +28,7 @@ pub struct Page {
 /// The organisation's changes.
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::AdminOnly>,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Entry>>> {
     entries(&state, AuditScope::Tenant(acting.organisation()), page).await

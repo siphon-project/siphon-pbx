@@ -7,6 +7,7 @@
 //! the SQL of the query it guards, never in the API or the page, so there is one answer to "whose is this"
 //! and a route cannot forget to ask it.
 
+use crate::permissions::{Section, Sections};
 use crate::sessions::SessionUser;
 use crate::users::Role;
 use crate::{TenantId, UserId};
@@ -29,6 +30,20 @@ impl Viewer {
                 tenant: user.tenant_id.clone(),
                 user: user.user_id.clone(),
             },
+        }
+    }
+
+    /// Who a signed-in user reads as when what is read belongs to `section`: everything for an
+    /// administrator, and for a member everything too **if** one of their permission groups grants that
+    /// section, otherwise only their own. `held` is the member's sections, read for this request.
+    ///
+    /// This is how a member in a group that grants `calls` or `mailboxes` sees every call or every
+    /// mailbox rather than their own; the filter stays in the core query, which is only handed a wider
+    /// viewer.
+    pub fn for_user_in(user: &SessionUser, held: &Sections, section: Section) -> Self {
+        match user.role {
+            Role::Member if !held.contains(section) => Self::for_user(user),
+            Role::Admin | Role::Member => Self::Everything(user.tenant_id.clone()),
         }
     }
 
@@ -204,6 +219,32 @@ mod tests {
             Some("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b")
         );
         assert_eq!(member.tenant(), administrator.tenant());
+    }
+
+    #[test]
+    fn a_member_reads_everything_of_a_section_only_when_a_group_grants_that_section() {
+        let sam = user(Role::Member);
+        let held: Sections = [Section::Calls].into_iter().collect();
+        // The positive control: the granted section widens the view.
+        assert_eq!(
+            Viewer::for_user_in(&sam, &held, Section::Calls),
+            Viewer::Everything(sam.tenant_id.clone())
+        );
+        // Beside it, a section the groups do not grant, and no groups at all, stay their own.
+        assert_eq!(
+            Viewer::for_user_in(&sam, &held, Section::Mailboxes),
+            Viewer::for_user(&sam)
+        );
+        assert_eq!(
+            Viewer::for_user_in(&sam, &Sections::none(), Section::Calls),
+            Viewer::for_user(&sam)
+        );
+        // An administrator reads everything whatever groups they are in.
+        let alex = user(Role::Admin);
+        assert_eq!(
+            Viewer::for_user_in(&alex, &Sections::none(), Section::Calls),
+            Viewer::Everything(alex.tenant_id.clone())
+        );
     }
 
     #[test]

@@ -23,6 +23,7 @@ use siphon_pbx_core::mail::{self, MailTransport, Scope, Source, TransportSetting
 
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::section;
 use crate::session::{Acting, ApiJson, CurrentOperator, Destroying, HandlingASecret};
 
 fn no_store() -> [(HeaderName, HeaderValue); 1] {
@@ -77,7 +78,10 @@ async fn send_test(
 
 /// The organisation's own server, the instance default beside it, and which of the two its mail leaves
 /// through.
-pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+pub async fn get(
+    State(state): State<AppState>,
+    acting: Acting<section::Settings>,
+) -> ApiResult<impl IntoResponse> {
     let settings = mail::for_organisation(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json(settings)))
 }
@@ -85,7 +89,7 @@ pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<imp
 /// Set the organisation's own server, or change it. Sent without a password it keeps the stored one.
 pub async fn set(
     State(state): State<AppState>,
-    acting: Acting,
+    acting: Acting<section::Settings>,
     ApiJson(body): ApiJson<TransportSettings>,
 ) -> ApiResult<impl IntoResponse> {
     if body.password.is_some() {
@@ -105,7 +109,7 @@ pub async fn set(
 /// Remove the organisation's own server. Its mail then leaves through the instance default, if any.
 pub async fn delete(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    Destroying(user, _): Destroying<section::Settings>,
 ) -> ApiResult<StatusCode> {
     mail::delete(
         &state.database,
@@ -119,7 +123,7 @@ pub async fn delete(
 /// Send a test message through whichever server the organisation's mail leaves through.
 pub async fn test(
     State(state): State<AppState>,
-    HandlingASecret(user): HandlingASecret,
+    HandlingASecret(user, _): HandlingASecret<section::Settings>,
     ApiJson(body): ApiJson<TestBody>,
 ) -> ApiResult<impl IntoResponse> {
     tracing::info!(organisation = %user.tenant_id, "an administrator is sending a test message");

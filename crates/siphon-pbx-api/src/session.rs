@@ -19,11 +19,15 @@
 //!   factor, its passkeys), for a user of either role. An operator acting as the organisation has no
 //!   account in it, which is a different answer again.
 //!
-//! **An organisation's members are refused by default.** Every extractor above but [`SignedIn`] answers a
-//! member 403 `admin_only`, so a handler is an administrator's unless it was opted in by wrapping its
-//! extractor in [`MembersToo`], and a handler added later is an administrator's unless somebody decides
-//! otherwise. A handler opted in reads through the extractor's [`Viewer`], and the core query it calls
-//! shows a member only what is theirs.
+//! **An organisation's members are refused by default, and every handler names its section.** Every
+//! extractor above but [`SignedIn`] takes a [`Scope`] marker from [`crate::section`] as a type parameter
+//! (`Acting<section::Flows>`), with no default, so a handler cannot be written without saying which part of
+//! the console it belongs to. An administrator gets through whatever it says. A member gets through only
+//! when the marker is a grantable section and one of their permission groups grants it, and is otherwise
+//! answered 403 `section_required` (a section they could be granted) or `admin_only` (one nobody can be
+//! granted: users, tokens, access rules, audit, captures, the groups themselves). A handler is also open to
+//! members when wrapped in [`MembersToo`], and then reads through a [`Viewer`] that shows a member only what
+//! is theirs, widened to everything of its section when a group grants it.
 //!
 //! One rule is not decided here, because it needs the stored row rather than the request: a trunk, an AI
 //! provider or the voice bot that holds a secret cannot be changed at all by an operator acting as the
@@ -33,6 +37,7 @@
 //! **Adding a handler is choosing one of these.** A handler that deletes, that touches a credential or a
 //! secret, or that opens what a caller said must not take [`Acting`].
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use axum::Json;
@@ -45,12 +50,14 @@ use serde::de::DeserializeOwned;
 use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::audit;
 use siphon_pbx_core::operators::{self, SessionOperator};
+use siphon_pbx_core::permissions::{self, Section, Sections};
 use siphon_pbx_core::sessions::{self, SessionUser};
 use siphon_pbx_core::users::Role;
 use siphon_pbx_core::{TenantId, views};
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::section::{Need, Scope};
 use crate::site::{OperatorSite, TenantSite};
 
 /// The cookie of a user's session, on an organisation's hostname.
@@ -204,8 +211,8 @@ impl From<Refused> for ApiError {
     }
 }
 
-/// The answer to a member of the organisation reaching a handler that is an administrator's. 403, not
-/// 401: the session is good, and the page must not sign them out over it.
+/// The answer to a member of the organisation reaching a handler that is an administrator's and that no
+/// group can grant. 403, not 401: the session is good, and the page must not sign them out over it.
 pub fn admin_only() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
@@ -214,10 +221,24 @@ pub fn admin_only() -> ApiError {
     )
 }
 
+/// The answer to a member reaching a handler of a section none of their groups grants. A different code
+/// from [`admin_only`], so the console can tell "ask for this permission" from "this is not grantable".
+pub fn section_required(section: Section) -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "section_required",
+        format!(
+            "this needs an administrator of the organisation, or a permission group that grants {}",
+            section.as_str()
+        ),
+    )
+}
+
 /// Who is on an organisation's hostname, before anything about the handler they reached is applied.
 pub enum Present {
-    /// The organisation's own signed-in user, of either role.
-    User(SessionUser),
+    /// The organisation's own signed-in user, of either role, with the sections their groups grant (read
+    /// for a member only: an administrator holds every one and needs no lookup).
+    User(SessionUser, Sections),
     /// An operator inside a live session in the organisation.
     Operator {
         organisation: TenantId,
@@ -227,13 +248,20 @@ pub enum Present {
 
 /// Who is on the organisation's hostname: its own user's session if the request carries one, otherwise an
 /// operator's session inside it, otherwise 401. The view cookie is only looked at when there is no user
-/// session, so an ordinary request costs the same as it did before operators could enter.
+/// session, so an ordinary request costs the same as it did before operators could enter. A member's
+/// sections are read afresh with every request, so a change to a group takes effect on the next one.
 async fn present(parts: &mut Parts, state: &AppState) -> Result<Present, ApiError> {
     let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
     if let Some(token) = token(&parts.headers, session_cookie(state.secure_cookies))
         && let Some(user) = sessions::user(&state.database, &tenant, &token).await?
     {
-        return Ok(Present::User(user));
+        let sections = match user.role {
+            Role::Admin => Sections::every(),
+            Role::Member => {
+                permissions::sections_of(&state.database, &tenant, &user.user_id).await?
+            }
+        };
+        return Ok(Present::User(user, sections));
     }
     if let Some(token) = token(&parts.headers, view_cookie(state.secure_cookies))
         && let Some(viewing) = views::viewer(&state.database, &tenant, &token).await?
@@ -246,23 +274,35 @@ async fn present(parts: &mut Parts, state: &AppState) -> Result<Present, ApiErro
     Err(ApiError::unauthorized())
 }
 
-/// Whether a handler lets the organisation's members in.
+/// Whether a handler lets the organisation's members in regardless of their groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Members {
-    /// The default: only an administrator, or an operator acting as the organisation, gets through.
+    /// The default: an administrator, an operator acting as the organisation, or a member whose groups
+    /// grant the handler's section gets through.
     Refused,
     /// The handler was opted in with [`MembersToo`], and reads through a [`Viewer`] that shows a member
-    /// only what is theirs.
+    /// only what is theirs (or everything of its section, when a group grants it).
     Admitted,
 }
 
 /// **The one place a member is kept out.** Every organisation extractor but [`SignedIn`] passes the user
-/// through here, so a handler that takes one of them is an administrator's unless it was wrapped in
-/// [`MembersToo`].
-fn admit(user: SessionUser, members: Members) -> Result<SessionUser, ApiError> {
+/// through here, so a handler that takes one of them is an administrator's, or a section's, unless it was
+/// wrapped in [`MembersToo`].
+fn admit(
+    user: SessionUser,
+    sections: &Sections,
+    members: Members,
+    need: Need,
+) -> Result<SessionUser, ApiError> {
     match (members, user.role) {
-        (Members::Refused, Role::Member) => Err(admin_only()),
-        (Members::Refused | Members::Admitted, Role::Admin | Role::Member) => Ok(user),
+        (Members::Refused | Members::Admitted, Role::Admin) | (Members::Admitted, Role::Member) => {
+            Ok(user)
+        }
+        (Members::Refused, Role::Member) => match need {
+            Need::Section(section) if sections.contains(section) => Ok(user),
+            Need::Section(section) => Err(section_required(section)),
+            Need::Administrator => Err(admin_only()),
+        },
     }
 }
 
@@ -272,17 +312,48 @@ pub trait OfTheOrganisation: Sized {
     fn from_present(present: Present, members: Members) -> Result<Self, ApiError>;
 }
 
-/// The organisation's own user, or [`Refused`] for an operator acting as it.
-fn own_user(present: Present, members: Members, refused: Refused) -> Result<SessionUser, ApiError> {
+/// The organisation's own user and the sections they hold, or [`Refused`] for an operator acting as it.
+fn own_user(
+    present: Present,
+    members: Members,
+    need: Need,
+    refused: Refused,
+) -> Result<(SessionUser, Sections), ApiError> {
     match present {
-        Present::User(user) => admit(user, members),
+        Present::User(user, sections) => {
+            admit(user, &sections, members, need).map(|user| (user, sections))
+        }
         Present::Operator { .. } => Err(refused.into()),
     }
 }
 
+/// The sections a user holds, carried by the extractors that reach a handler of section `S`, so the handler
+/// can read through the right [`Viewer`].
+pub struct Granted<S: Scope> {
+    sections: Sections,
+    scope: PhantomData<fn() -> S>,
+}
+
+impl<S: Scope> Granted<S> {
+    fn new(sections: Sections) -> Self {
+        Self {
+            sections,
+            scope: PhantomData,
+        }
+    }
+
+    /// Who `user` reads as in this handler's section: their own, unless a group grants the section.
+    pub fn viewer(&self, user: &SessionUser) -> Viewer {
+        match S::NEED {
+            Need::Section(section) => Viewer::for_user_in(user, &self.sections, section),
+            Need::Administrator => Viewer::for_user(user),
+        }
+    }
+}
+
 /// A handler an organisation's members may reach as well as its administrators, reading through a
-/// [`Viewer`] so a member sees only what is theirs. What an operator acting as the organisation may do is
-/// still `T`'s to say.
+/// [`Viewer`] so a member sees only what is theirs, or everything of its section when a group grants it.
+/// What an operator acting as the organisation may do is still `T`'s to say.
 ///
 /// Opting a handler in is a decision about that handler alone, and the filter behind it lives in the core
 /// query it calls, never here.
@@ -306,86 +377,85 @@ impl<T: OfTheOrganisation> FromRequestParts<AppState> for MembersToo<T> {
 /// Only the handlers about that user's **own** way in take it: their password, their second factor, their
 /// passkeys. An operator acting as the organisation is answered [`Refused::OwnAccount`] rather than 401,
 /// because there is nothing there for them to sign in to. Anything about the organisation itself takes
-/// [`Acting`] or one of the three carve-outs, which keep a member out unless wrapped in [`MembersToo`].
+/// [`Acting`] or one of the three carve-outs, which name their section.
 pub struct SignedIn(pub SessionUser);
 
 impl FromRequestParts<AppState> for SignedIn {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        Ok(Self(own_user(
+        own_user(
             present(parts, state).await?,
             Members::Admitted,
+            Need::Administrator,
             Refused::OwnAccount,
-        )?))
+        )
+        .map(|(user, _)| Self(user))
     }
 }
 
-/// Implement [`FromRequestParts`] for an organisation extractor by refusing members, which is what every
-/// one of them does unless it is wrapped in [`MembersToo`].
+/// Implement [`FromRequestParts`] for an organisation extractor by refusing members its section does not
+/// reach, which is what every one of them does unless it is wrapped in [`MembersToo`].
 macro_rules! refusing_members {
-    ($extractor:ty) => {
-        impl FromRequestParts<AppState> for $extractor {
+    ($extractor:ident) => {
+        impl<S: Scope> FromRequestParts<AppState> for $extractor<S> {
             type Rejection = ApiError;
 
             async fn from_request_parts(
                 parts: &mut Parts,
                 state: &AppState,
             ) -> Result<Self, ApiError> {
-                <$extractor>::from_present(present(parts, state).await?, Members::Refused)
+                <$extractor<S>>::from_present(present(parts, state).await?, Members::Refused)
             }
         }
     };
 }
 
-/// The organisation's own user, in a handler that destroys something. An operator acting as the
-/// organisation is refused with [`Refused::Destroying`].
-pub struct Destroying(pub SessionUser);
+/// The organisation's own user, in a handler of section `S` that destroys something. An operator acting
+/// as the organisation is refused with [`Refused::Destroying`].
+pub struct Destroying<S: Scope>(pub SessionUser, pub Granted<S>);
 
-impl OfTheOrganisation for Destroying {
+impl<S: Scope> OfTheOrganisation for Destroying<S> {
     fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
-        own_user(present, members, Refused::Destroying).map(Self)
+        own_user(present, members, S::NEED, Refused::Destroying)
+            .map(|(user, sections)| Self(user, Granted::new(sections)))
     }
 }
 refusing_members!(Destroying);
 
-/// The organisation's own user, in a handler that issues, rotates or revokes a credential or a secret. An
-/// operator acting as the organisation is refused with [`Refused::ASecret`].
+/// The organisation's own user, in a handler of section `S` that issues, rotates or revokes a credential
+/// or a secret. An operator acting as the organisation is refused with [`Refused::ASecret`].
+///
+/// A member whose group grants the section may handle its secrets: a trunk's password is the trunk
+/// section's, and withholding it would make the grant decorative.
 ///
 /// A write that only *may* carry a secret (a trunk, an AI provider, the voice bot) takes [`Acting`]
 /// instead and calls [`Acting::may_set_a_secret`] when the request it was sent actually carries one. Such
 /// a record that already holds a secret is closed to an operator as a whole, by the core write itself.
-pub struct HandlingASecret(pub SessionUser);
+pub struct HandlingASecret<S: Scope>(pub SessionUser, pub PhantomData<fn() -> S>);
 
-impl OfTheOrganisation for HandlingASecret {
+impl<S: Scope> OfTheOrganisation for HandlingASecret<S> {
     fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
-        own_user(present, members, Refused::ASecret).map(Self)
+        own_user(present, members, S::NEED, Refused::ASecret)
+            .map(|(user, _)| Self(user, PhantomData))
     }
 }
 refusing_members!(HandlingASecret);
 
-/// The organisation's own user, in a handler that opens what a caller said. An operator acting as the
-/// organisation is refused with [`Refused::CallContent`].
-pub struct ReachingCallContent(pub SessionUser);
+/// The organisation's own user, in a handler of section `S` that opens what a caller said. An operator
+/// acting as the organisation is refused with [`Refused::CallContent`].
+pub struct ReachingCallContent<S: Scope>(pub SessionUser, pub Granted<S>);
 
-impl OfTheOrganisation for ReachingCallContent {
+impl<S: Scope> OfTheOrganisation for ReachingCallContent<S> {
     fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
-        own_user(present, members, Refused::CallContent).map(Self)
+        own_user(present, members, S::NEED, Refused::CallContent)
+            .map(|(user, sections)| Self(user, Granted::new(sections)))
     }
 }
 refusing_members!(ReachingCallContent);
 
-/// Whoever is acting as an organisation on one of its own hostnames: one of its administrators, or an
-/// operator inside a live session opened from the operator console.
-///
-/// Handlers that read, and handlers that make an ordinary change, take this. It carries **who**, not just
-/// which organisation, because every change it makes is recorded in that organisation's audit log against
-/// whoever really made it: an operator's write is `actor_kind = 'operator'` with the operator's own id and
-/// name, never the organisation's user. See [`Acting::audit_actor`].
-///
-/// A handler that destroys something, that issues or revokes a credential or a secret, or that opens what
-/// a caller said must take [`Destroying`], [`HandlingASecret`] or [`ReachingCallContent`] instead.
-pub enum Acting {
+/// Who is acting inside an [`Acting`].
+enum Who {
     /// The organisation's own signed-in user.
     TheOrganisationsUser(SessionUser),
     /// An operator inside a live session in the organisation.
@@ -395,21 +465,42 @@ pub enum Acting {
     },
 }
 
-impl Acting {
+/// Whoever is acting as an organisation on one of its own hostnames, in a handler of section `S`: one of
+/// its administrators, a member whose permission groups grant `S`, or an operator inside a live session
+/// opened from the operator console.
+///
+/// Handlers that read, and handlers that make an ordinary change, take this. It carries **who**, not just
+/// which organisation, because every change it makes is recorded in that organisation's audit log against
+/// whoever really made it: an operator's write is `actor_kind = 'operator'` with the operator's own id and
+/// name, never the organisation's user. See [`Acting::audit_actor`].
+///
+/// A handler that destroys something, that issues or revokes a credential or a secret, or that opens what
+/// a caller said must take [`Destroying`], [`HandlingASecret`] or [`ReachingCallContent`] instead.
+pub struct Acting<S: Scope> {
+    who: Who,
+    sections: Sections,
+    scope: PhantomData<fn() -> S>,
+}
+
+impl<S: Scope> Acting<S> {
     /// The organisation being acted on.
     pub fn organisation(&self) -> &TenantId {
-        match self {
-            Self::TheOrganisationsUser(user) => &user.tenant_id,
-            Self::AnOperator { organisation, .. } => organisation,
+        match &self.who {
+            Who::TheOrganisationsUser(user) => &user.tenant_id,
+            Who::AnOperator { organisation, .. } => organisation,
         }
     }
 
     /// Who reads: everything for an administrator or an operator acting as the organisation, only their
-    /// own for a member (who is only ever here through [`MembersToo`]).
+    /// own for a member (who is only ever here through [`MembersToo`], or through a group that grants this
+    /// handler's section, which shows them everything of it).
     pub fn viewer(&self) -> Viewer {
-        match self {
-            Self::TheOrganisationsUser(user) => Viewer::for_user(user),
-            Self::AnOperator { organisation, .. } => Viewer::Everything(organisation.clone()),
+        match &self.who {
+            Who::TheOrganisationsUser(user) => match S::NEED {
+                Need::Section(section) => Viewer::for_user_in(user, &self.sections, section),
+                Need::Administrator => Viewer::for_user(user),
+            },
+            Who::AnOperator { organisation, .. } => Viewer::Everything(organisation.clone()),
         }
     }
 
@@ -417,9 +508,9 @@ impl Acting {
     /// log as the operator, so the organisation can tell a change it did not make from one it did, and so
     /// can the operator months later.
     pub fn audit_actor(&self) -> audit::Actor<'_> {
-        match self {
-            Self::TheOrganisationsUser(user) => audit::Actor::User(user),
-            Self::AnOperator { operator, .. } => audit::Actor::Operator(operator),
+        match &self.who {
+            Who::TheOrganisationsUser(user) => audit::Actor::User(user),
+            Who::AnOperator { operator, .. } => audit::Actor::Operator(operator),
         }
     }
 
@@ -433,24 +524,37 @@ impl Acting {
     /// That half is enforced in the core write, against the row it has locked (see `Error::HoldsASecret`),
     /// and answered with the same code. A record holding no secret stays an operator's to change, which
     /// keeps a carrier host or an endpoint fixable where there is nothing to send anywhere.
+    ///
+    /// A member whose group grants the section may set the secrets in it, as an administrator may.
     pub fn may_set_a_secret(&self) -> Result<(), ApiError> {
-        match self {
-            Self::TheOrganisationsUser(_) => Ok(()),
-            Self::AnOperator { .. } => Err(Refused::ASecret.into()),
+        match &self.who {
+            Who::TheOrganisationsUser(_) => Ok(()),
+            Who::AnOperator { .. } => Err(Refused::ASecret.into()),
         }
     }
 }
 
-impl OfTheOrganisation for Acting {
+impl<S: Scope> OfTheOrganisation for Acting<S> {
     fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
         match present {
-            Present::User(user) => admit(user, members).map(Self::TheOrganisationsUser),
+            Present::User(user, sections) => {
+                let user = admit(user, &sections, members, S::NEED)?;
+                Ok(Self {
+                    who: Who::TheOrganisationsUser(user),
+                    sections,
+                    scope: PhantomData,
+                })
+            }
             Present::Operator {
                 organisation,
                 operator,
-            } => Ok(Self::AnOperator {
-                organisation,
-                operator,
+            } => Ok(Self {
+                who: Who::AnOperator {
+                    organisation,
+                    operator,
+                },
+                sections: Sections::none(),
+                scope: PhantomData,
             }),
         }
     }

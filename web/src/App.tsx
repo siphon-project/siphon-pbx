@@ -31,7 +31,7 @@ import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
 import { Join } from "./pages/Join";
 import { Mailboxes, MemberVoicemail } from "./pages/Mailboxes";
-import { landingFor, loadsDirectory, navFor, offers, roleOf } from "./nav";
+import { directorySource, landingFor, navFor, offers, roleOf } from "./nav";
 import { Prompts } from "./pages/Prompts";
 import { Queues } from "./pages/Queues";
 import { Schedules } from "./pages/Schedules";
@@ -107,7 +107,7 @@ export function App() {
   /** Into the organisation's app as `me`. Whether the directory may load is settled here, before any page
    *  that reads it renders: a member's would only be refused. */
   const enter = useCallback((me: Me) => {
-    allowDirectory(loadsDirectory(roleOf(me)));
+    allowDirectory(directorySource(me));
     setBoot({ state: "signed-in", me });
   }, []);
 
