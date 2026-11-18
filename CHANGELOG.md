@@ -44,6 +44,24 @@ All notable changes to siphon-pbx are documented here. The format follows
   it only over trunks that carry extensions, and takes its "no route" port when it names none. Creating an
   extension longer than the dialling plan's longest extension number is now refused, naming the limit.
 
+- **An extension can be put on do-not-disturb and can forward its calls.** In the extension's details, under
+  "Calls in" (or `PUT /api/v1/extensions/{number}/do-not-disturb`, `{"on": true}`, and
+  `PUT /api/v1/extensions/{number}/forwarding`, `{"always", "busy", "no_answer", "no_answer_seconds"}`), and by
+  the member who holds the extension on the You page. Do-not-disturb means its phone is not rung: a call
+  placed to it takes the flow's `unavailable` route, which for a direct dial is its own mailbox, and it reads as
+  unavailable to a status block, a queue and a ring group. A forward goes to another extension of the
+  organisation or to a number outside written with a `+`: every call (the phone is not rung), a call that finds
+  the phone busy, and a call it rang for the extension's own ring time (5 to 120 seconds, 20 by default, which
+  governs over the ring block's own) without an answer or could not ring at all. A forwarded extension rings
+  with its own do-not-disturb and forwards applying, cut after 5 forwards so a ring of them cannot loop; a
+  forward to a number goes out through the organisation's outbound trunks with the same `Diversion` and
+  `History-Info` a Divert block sends, naming the forwarding extension and the reason. Forwards apply to a call
+  placed to the extension itself, a direct dial or a Ring extension block, and **not** to a member of a ring
+  group or queue, which a call reaches as part of the group; do-not-disturb does take a member out of both.
+  A forward to an emergency number, to the extension itself or to an extension that does not exist is refused,
+  and an extension another one forwards to cannot be deleted. A member lists, and sets this on, only the
+  extensions they hold.
+
 - **Registration can be switched off for an extension.** A switch in the extension's details (or
   `PUT /api/v1/extensions/{number}/registration`, `{"allowed": false}`) for a desk phone that is retired, an
   account that is suspended, or an extension that exists only as a forward target. Off, the phone's REGISTER is

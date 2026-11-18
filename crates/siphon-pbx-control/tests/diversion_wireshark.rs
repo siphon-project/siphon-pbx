@@ -25,7 +25,10 @@ use std::process::Command;
 mod wireshark;
 
 use siphon_pbx_control::diversion::{self, Hop, Received};
+use siphon_pbx_control::resolve::auto_ring_flow;
 use siphon_pbx_core::trunks::DiversionHeaders;
+use siphon_pbx_flow::directory::{ForwardTarget, Forwarding, StaticDirectory};
+use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command as FlowCommand, Event};
 use siphon_pbx_flow::model::DivertReason;
 
 /// The call this test emits: a number of ours was dialled, extension 201 rang and did not answer, and
@@ -459,4 +462,172 @@ fn wireshark_reads_back_a_chain_whose_carried_hops_were_rewritten_to_name_us() {
         dissected.verbose
     );
     std::fs::remove_dir_all(&directory).ok();
+}
+
+/// What the executor commands when 201's own forwarding sends a call placed to 201 on to a number outside,
+/// then the headers the adapter builds from that command with the same function it uses for a Divert block.
+///
+/// Driven from the real direct-dial flow (`auto_ring_flow`), so what is asserted is the chain from an
+/// extension's setting to the wire: the executor's command names the diverting party and the reason, and
+/// the headers are built from nothing else.
+fn forwarded_by_201(forwarding: Forwarding, events: &[Event]) -> Vec<(String, String)> {
+    let directory = StaticDirectory::new()
+        .with_extension("201", true)
+        .with_forwarding_trunk("carrier")
+        .with_forwarding("201", forwarding);
+    let flow = std::sync::Arc::new(auto_ring_flow("201", &directory));
+    let now: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("a time");
+    let (mut executor, mut commands) = CallExecutor::start(
+        flow,
+        CallInfo {
+            caller_number: "+15550142".to_owned(),
+            caller_withheld: false,
+            caller_name: String::new(),
+            dialled_number: "201".to_owned(),
+        },
+        now,
+        &directory,
+    );
+    for event in events {
+        commands.extend(executor.handle(now, event.clone(), &directory));
+    }
+    let divert = commands
+        .into_iter()
+        .find_map(|command| match command {
+            FlowCommand::Divert {
+                original_number,
+                diverting_number,
+                reason,
+                target,
+                ..
+            } => Some((original_number, diverting_number, reason, target)),
+            _ => None,
+        })
+        .expect("the extension's forwarding commanded a divert");
+    let (original_number, diverting_number, reason, target) = divert;
+    assert!(
+        matches!(&target, siphon_pbx_flow::executor::DivertTo::Number { number, .. } if number == "+15550188"),
+        "{target:?}"
+    );
+    diversion::headers(
+        &Received::default(),
+        &Hop {
+            original: &format!("sip:{original_number}@pbx.example.test"),
+            diverting: &format!("sip:{diverting_number}@pbx.example.test"),
+            target: "sip:+15550188@carrier.example.test",
+            reason,
+            own_host: "pbx.example.test",
+        },
+        DiversionHeaders::Both,
+    )
+}
+
+fn forward_to_the_number(always: bool, busy: bool, no_answer: bool) -> Forwarding {
+    let target = || {
+        Some(ForwardTarget::Number {
+            number: "+15550188".to_owned(),
+        })
+    };
+    Forwarding {
+        always: always.then(target).flatten(),
+        busy: busy.then(target).flatten(),
+        no_answer: no_answer.then(target).flatten(),
+        no_answer_seconds: 20,
+    }
+}
+
+#[test]
+fn wireshark_reads_back_the_diversion_of_a_call_an_extension_forwarded_to_a_number() {
+    wireshark::require_decoder();
+    // Each forward carries its own reason on the wire, which is what a carrier or a mailbox reads. The
+    // three cases are one executor, three settings, three different Diversion headers.
+    for (forwarding, events, reason) in [
+        (
+            forward_to_the_number(true, false, false),
+            vec![],
+            "unconditional",
+        ),
+        (
+            forward_to_the_number(false, true, false),
+            vec![Event::RingBusy],
+            "user-busy",
+        ),
+        (
+            forward_to_the_number(false, false, true),
+            vec![Event::RingNoAnswer],
+            "no-answer",
+        ),
+    ] {
+        let headers = forwarded_by_201(forwarding, &events);
+        let diversion = value_of(&headers, "Diversion");
+        assert_eq!(
+            diversion,
+            format!("<sip:201@pbx.example.test>;reason={reason};counter=1"),
+            "the builder's own value"
+        );
+        let directory = work_directory(&format!("forward-{reason}"));
+        let message = invite(&headers, "sip:+15550188@carrier.example.test");
+        let dissected = dissect(
+            &directory,
+            &message,
+            &["sip.Diversion", "sip.History-Info", "sip.Method"],
+        );
+        assert_eq!(dissected.field(2), "INVITE", "{:?}", dissected.fields);
+        // The diverting party is extension 201 and the reason is the one the setting means, as the
+        // dissector reads them back.
+        assert_eq!(dissected.field(0), diversion, "{reason}");
+        // The call was placed to 201 and 201 forwarded it, so the first hop is 201 with the cause that
+        // says why (RFC 4458: 302 unconditional, 486 busy, 408 no answer), and the target is the second.
+        let cause = match reason {
+            "unconditional" => 302,
+            "user-busy" => 486,
+            _ => 408,
+        };
+        assert_eq!(
+            dissected.field(1),
+            format!(
+                "<sip:201@pbx.example.test?Reason=SIP%3Bcause%3D{cause}>;index=1, \
+                 <sip:+15550188@carrier.example.test>;index=2"
+            ),
+            "{reason}"
+        );
+        assert!(!dissected.verbose.contains("Malformed"), "{reason}");
+        assert!(
+            !dissected.verbose.contains("Unrecognised SIP header"),
+            "{reason}"
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+}
+
+#[test]
+fn an_extension_with_no_forward_set_commands_no_divert_so_there_is_no_diversion_to_decode() {
+    // The negative's positive control is the test above: the same flow and call, with the forward set,
+    // commands one. Here nothing is set, and the ring is an ordinary one.
+    let directory = StaticDirectory::new().with_extension("201", true);
+    let flow = std::sync::Arc::new(auto_ring_flow("201", &directory));
+    let now: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("a time");
+    let (_, commands) = CallExecutor::start(
+        flow,
+        CallInfo {
+            caller_number: "+15550142".to_owned(),
+            caller_withheld: false,
+            caller_name: String::new(),
+            dialled_number: "201".to_owned(),
+        },
+        now,
+        &directory,
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, FlowCommand::Ring { .. })),
+        "{commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, FlowCommand::Divert { .. })),
+        "{commands:?}"
+    );
 }

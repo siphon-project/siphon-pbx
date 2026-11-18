@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 import type {
+  CallForwarding,
   CredentialState,
   ExchangeSummary,
   Extension,
@@ -16,6 +17,7 @@ import { Icon } from "../components/Icon";
 import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
 import { OutboundFlowSelect } from "../components/OutboundFlowSelect";
+import { CallsIn } from "../components/CallsIn";
 import { OwnNumberSelect } from "../components/OwnNumberSelect";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
@@ -23,6 +25,7 @@ import { refresh, useDirectory } from "../directory";
 import { Link } from "../router";
 import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
+import { callHandlingLabels } from "../callHandling";
 import { registrationOff } from "../extensionRegistration";
 import { accessLabel, deviceLabel, registeredDevices } from "../imsRegistration";
 import { unavailable, useViewing } from "../view";
@@ -85,6 +88,26 @@ export function Extensions() {
           ? `The phone of extension ${extension.number} can register again`
           : `The phone of extension ${extension.number} can no longer register`,
       );
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  const setDoNotDisturb = async (extension: Extension, on: boolean) => {
+    try {
+      await api.extensions.setDoNotDisturb(extension.number, on);
+      await refresh("extensions");
+      toast(on ? `Extension ${extension.number} is on do not disturb` : `Extension ${extension.number} takes calls again`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  const setForwarding = async (extension: Extension, forwarding: CallForwarding) => {
+    try {
+      await api.extensions.setForwarding(extension.number, forwarding);
+      await refresh("extensions");
+      toast(`Forwards of extension ${extension.number} saved`);
     } catch (error) {
       toastError(error);
     }
@@ -277,6 +300,11 @@ export function Extensions() {
                             {extension.name}
                           </span>
                         </button>
+                        {callHandlingLabels(extension).map((label) => (
+                          <span key={label.text} className={`pill ${label.tone}`} style={{ marginLeft: 8 }} title={label.title}>
+                            {label.text}
+                          </span>
+                        ))}
                         {teamsNumbers.has(extension.number) ? (
                           <span
                             className="pill idle"
@@ -363,6 +391,8 @@ export function Extensions() {
       {detail ? (
         <ExtensionDetail
           extension={directory.extensions.find((extension) => extension.number === detail.number) ?? detail}
+          onDoNotDisturb={(on) => void setDoNotDisturb(detail, on)}
+          onForwarding={(forwarding) => void setForwarding(detail, forwarding)}
           onOutboundCallerId={(number) => void setOutboundCallerId(detail, number)}
           onOutboundFlow={(flowId) => void setOutboundFlow(detail, flowId)}
           onRegistration={(allowed) => void setRegistration(detail, allowed)}
@@ -436,12 +466,18 @@ function ExtensionDetail({
   onProvision,
   onAddMailbox,
   onRemoveMailbox,
+  onDoNotDisturb,
+  onForwarding,
   onOutboundCallerId,
   onOutboundFlow,
   onRegistration,
   onClose,
 }: {
   extension: Extension;
+  /** Put it on do-not-disturb, or take it off. */
+  onDoNotDisturb: (on: boolean) => void;
+  /** Save where it forwards its calls. */
+  onForwarding: (forwarding: CallForwarding) => void;
   /** Switch registration off or on. */
   onRegistration: (allowed: boolean) => void;
   /** Choose the number its calls out show; empty for the trunk's own. */
@@ -483,6 +519,8 @@ function ExtensionDetail({
             )}
           </span>
         </div>
+
+        <CallsIn extension={extension} onDoNotDisturb={onDoNotDisturb} onForwarding={onForwarding} />
 
         <div className="stack-tight">
           <span className="section-title">Calls out</span>

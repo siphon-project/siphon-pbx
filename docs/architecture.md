@@ -1692,6 +1692,31 @@ and its own hostnames.
   registrations list and so the directory snapshot's available/unavailable state) leave an extension with
   registration off out, so a binding that outlives the switch counts for nothing and the extension is simply
   unavailable to a flow.
+- **Do-not-disturb and forwards, per extension.** `extensions.do_not_disturb` and `forward_always`,
+  `forward_busy`, `forward_no_answer` with `forward_no_answer_seconds` (5 to 120, default 20; migration 0092). A
+  forward's target is one text value, an extension number of the same organisation or a number outside in
+  international form (`+` and 6 to 15 digits); the two cannot be mistaken for each other, and the shape is a
+  `CHECK` as well as validated where it is set. `extensions::set_do_not_disturb` and `extensions::set_forwarding`
+  are one core call each (so a feature code can set them from the phone); the latter refuses an emergency
+  number (on what was typed, before its shape), the extension itself and an extension that is not the
+  organisation's, locking the target `FOR SHARE`, and `extensions::delete` holds back an extension another
+  forwards to. The directory snapshot carries both beside the registration: `extension_state` reads
+  do-not-disturb as unavailable for every reader, and `extension_do_not_disturb` lets a ring of one extension
+  tell it from "not registered". **The executor is the one place a forward is read** (`ring_one_extension` and
+  `forward` in `siphon-pbx-flow`), for a call placed to one extension, so a direct dial, a Ring extension
+  block and the simulator behave alike: do-not-disturb takes the block's `unavailable` port without ringing;
+  a forward of every call diverts at once; otherwise the phone rings (for its no-answer time when it has a
+  no-answer forward) and busy, no answer and unreachable (the no-answer forward too, with reason
+  `unavailable`) divert. A divert is the same `Command::Divert` a Divert block issues, so the live adapter
+  builds the same `Diversion` and `History-Info`, naming the forwarding extension; to a number it goes out
+  through the organisation's outbound-capable trunks in name order (`forwarding_trunks`), shown as the caller
+  (or, for a caller that is one of our extensions, as that extension's outbound caller ID, else the trunk's
+  own number). An extension reached by a forward applies its own settings in turn, bounded by
+  `MAX_FORWARD_HOPS` (5), after which the call leaves by the port the refused forward answers (busy, no
+  answer, else unavailable). A call whose forward fails leaves by the ring block's ports, and the mailbox
+  it falls to is the dialled extension's. Ring groups drop a do-not-disturb member and ignore forwards;
+  queues see do-not-disturb as unavailable. A member may set both for the extensions they hold
+  (`MembersToo`, `extensions::ensure_visible`), and `GET /extensions` shows a member only those.
 - **Default-deny, by type.** Who reaches a handler is decided by the extractor it takes
   (`crates/siphon-pbx-api/src/session.rs`). Every organisation extractor refuses a member with 403
   `admin_only`, so a handler, including one added later, is an administrator's unless its extractor is

@@ -776,6 +776,26 @@ export interface Extension {
   /** Whether its phone may register. Off, the phone's REGISTER is refused and it is rung by nobody; the
    *  extension stays a valid target (unavailable) and its password is kept. */
   registration_allowed: boolean;
+  /** Do-not-disturb: its phone is not rung, and a call placed to it takes the flow's unavailable port (a direct
+   *  dial goes to its mailbox). */
+  do_not_disturb: boolean;
+  /** Where it sends its calls on. */
+  forwarding: CallForwarding;
+}
+
+/**
+ * What an extension forwards. Each target is an extension number of the organisation or a number outside written
+ * with a `+` and its country code, or null for no forward.
+ */
+export interface CallForwarding {
+  /** Every call, without ringing the phone. */
+  always: string | null;
+  /** A call that finds the phone on another call. */
+  busy: string | null;
+  /** A call the phone rings for `no_answer_seconds` without an answer, or cannot ring at all. */
+  no_answer: string | null;
+  /** How long the phone rings before the no-answer forward is taken: 5 to 120. */
+  no_answer_seconds: number;
 }
 
 /** An extension as created. It gets a mailbox of its own unless `voicemail` says otherwise. */

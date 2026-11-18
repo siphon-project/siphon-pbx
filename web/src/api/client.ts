@@ -40,6 +40,7 @@ import type {
   ExchangeKind,
   ExchangeSummary,
   ExchangeView,
+  CallForwarding,
   Extension,
   ExtensionRegistration,
   FeatureCode,
@@ -626,6 +627,12 @@ export const api = {
      *  dropped; its password is kept, so on again it registers with the one it has. */
     setRegistration: (number: string, allowed: boolean) =>
       put<Extension>(`/extensions/${segment(number)}/registration`, { allowed }),
+    /** Put the extension on do-not-disturb, or take it off. A member may for an extension they hold. */
+    setDoNotDisturb: (number: string, on: boolean) =>
+      put<Extension>(`/extensions/${segment(number)}/do-not-disturb`, { on }),
+    /** Say where the extension forwards its calls. A member may for an extension they hold. */
+    setForwarding: (number: string, forwarding: CallForwarding) =>
+      put<Extension>(`/extensions/${segment(number)}/forwarding`, forwarding),
   },
 
   /** The organisation's Microsoft Teams connection and the extensions that ring a Teams user. Binding is

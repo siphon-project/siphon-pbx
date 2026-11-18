@@ -34,6 +34,7 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::extensions::CallForwarding;
 use crate::{
     TenantId, announcement_endpoints, deployment_announcement_endpoint, deployment_voice_bot,
     organisation, queues, registrations, schedules, teams, transfer_destinations, trunks,
@@ -58,7 +59,9 @@ pub async fn load(
 
     for row in connection
         .query(
-            "SELECT number, outbound_caller_id FROM extensions WHERE tenant_id = $1::text::uuid",
+            "SELECT number, outbound_caller_id, do_not_disturb, forward_always, forward_busy,
+                    forward_no_answer, forward_no_answer_seconds
+             FROM extensions WHERE tenant_id = $1::text::uuid",
             &[&tenant_param],
         )
         .await?
@@ -79,6 +82,26 @@ pub async fn load(
                      its calls show the trunk's number instead"
                 );
             }
+        }
+        // Do-not-disturb and the forwards are carried beside the registration, not folded into it: a ring of
+        // the one extension needs to tell "switched off" from "not registered" (the second may still be
+        // reached another way), while every other reader just sees the extension as unavailable.
+        if row.get::<_, bool>(2) {
+            directory = directory.with_do_not_disturb(extension.clone());
+        }
+        let seconds: i32 = row.get(6);
+        let forwarding = CallForwarding {
+            always: row.get(3),
+            busy: row.get(4),
+            no_answer: row.get(5),
+            no_answer_seconds: u16::try_from(seconds).map_err(|_| Error::Corrupt {
+                what: "extension forward",
+                reason: format!("{seconds} is not a number of seconds"),
+            })?,
+        }
+        .for_flow()?;
+        if forwarding.is_set() {
+            directory = directory.with_forwarding(extension.clone(), forwarding);
         }
         let state = if registered.contains(&extension) {
             ExtensionState::Available
@@ -148,10 +171,15 @@ pub async fn load(
     for trunk in trunks::list(database, tenant).await? {
         let id = TrunkId::from(trunk.id.to_string());
         directory = if trunk.carries_extensions {
-            directory.with_trunk_carrying_extensions(id)
+            directory.with_trunk_carrying_extensions(id.clone())
         } else {
-            directory.with_trunk(id)
+            directory.with_trunk(id.clone())
         };
+        // A call forwarded to a number outside goes out through the trunks that carry calls out, in name
+        // order: the first that takes it wins.
+        if trunk.direction != trunks::Direction::Inbound {
+            directory = directory.with_forwarding_trunk(id);
+        }
     }
     if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
         directory = directory.with_number_plan(plan);

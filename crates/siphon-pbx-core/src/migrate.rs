@@ -857,6 +857,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 90,
         sql: include_str!("../migrations/0095_extension_registration.sql"),
     },
+    // Expanding: it only adds defaulted or nullable columns, which a release that does not know them never
+    // reads or writes. `compatible_from` stays at 90.
+    Migration {
+        version: 96,
+        name: "extension call handling",
+        compatible_from: 90,
+        sql: include_str!("../migrations/0096_extension_call_handling.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

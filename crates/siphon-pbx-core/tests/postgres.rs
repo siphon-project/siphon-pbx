@@ -26,7 +26,7 @@ use siphon_pbx_core::capture::attribution::{self, Attribution, ExchangeKind};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet, Peer};
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::error::Error;
-use siphon_pbx_core::extensions::{self, ExtensionUpdate, NewExtension};
+use siphon_pbx_core::extensions::{self, CallForwarding, ExtensionUpdate, NewExtension};
 use siphon_pbx_core::feature_codes::{self, FeatureAction, FeatureCodeSettings};
 use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
@@ -70,7 +70,7 @@ use siphon_pbx_core::{
     base64url, directory, instances, leader, password, prompts, queues, sessions, sip_credentials,
     totp,
 };
-use siphon_pbx_flow::directory::{Directory, ExtensionState};
+use siphon_pbx_flow::directory::{Directory, ExtensionState, ForwardTarget};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95,
+            89, 90, 91, 92, 93, 94, 95, 96,
         ]
     );
     drop(connection);
@@ -3790,7 +3790,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3798,7 +3798,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95,
+                90, 91, 92, 93, 94, 95, 96,
             ]
         );
     }
@@ -19601,6 +19601,195 @@ async fn the_directory_a_call_runs_against_holds_an_outbound_caller_id_only_whil
         later.extension_outbound_caller_id(&ExtensionId::from("201")),
         None
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_directory_a_call_runs_against_holds_do_not_disturb_forwards_and_the_trunks_a_forward_uses()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    for (name, direction, network) in [
+        ("Carrier", Direction::Outbound, "203.0.113.0/25"),
+        ("Inbound only", Direction::Inbound, "203.0.113.128/25"),
+    ] {
+        trunks::create(
+            database,
+            by,
+            &tenant,
+            None,
+            &TrunkSettings {
+                direction,
+                ..ip_trunk(name, &[network])
+            },
+        )
+        .await
+        .expect("trunk");
+    }
+    extensions::set_do_not_disturb(database, by, &tenant, &ExtensionId::from("201"), true)
+        .await
+        .expect("do not disturb");
+    extensions::set_forwarding(
+        database,
+        by,
+        &tenant,
+        &ExtensionId::from("202"),
+        &CallForwarding {
+            always: Some("201".to_owned()),
+            busy: None,
+            no_answer: Some("+15550188".to_owned()),
+            no_answer_seconds: 45,
+        },
+    )
+    .await
+    .expect("forwarding");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(seen.extension_do_not_disturb(&ExtensionId::from("201")));
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("201")),
+        ExtensionState::Unavailable
+    );
+    let forwarding = seen
+        .extension_forwarding(&ExtensionId::from("202"))
+        .expect("202 forwards");
+    assert_eq!(
+        forwarding.always,
+        Some(ForwardTarget::Extension {
+            extension: ExtensionId::from("201")
+        })
+    );
+    assert_eq!(forwarding.busy, None);
+    assert_eq!(
+        forwarding.no_answer,
+        Some(ForwardTarget::Number {
+            number: "+15550188".to_owned()
+        })
+    );
+    assert_eq!(forwarding.no_answer_seconds, 45);
+    // The controls: an extension that set nothing has nothing, and is not on do-not-disturb.
+    assert!(!seen.extension_do_not_disturb(&ExtensionId::from("203")));
+    assert!(
+        seen.extension_forwarding(&ExtensionId::from("203"))
+            .is_none()
+    );
+    // Only the trunk that carries calls out is one a forward goes through, though both exist.
+    assert_eq!(
+        seen.forwarding_trunks().len(),
+        1,
+        "{:?}",
+        seen.forwarding_trunks()
+    );
+    let all: Vec<_> = trunks::list(database, &tenant)
+        .await
+        .expect("trunks")
+        .into_iter()
+        .map(|trunk| (trunk.name, trunk.id.to_string()))
+        .collect();
+    let carrier = all
+        .iter()
+        .find(|(name, _)| name == "Carrier")
+        .expect("carrier");
+    assert_eq!(seen.forwarding_trunks()[0].as_str(), carrier.1);
+    assert_eq!(all.len(), 2);
+
+    // Setting what it already is records nothing more, and taking it off is what the directory then says.
+    let audited = || async {
+        audit::list(database, AuditScope::Tenant(&tenant), None, 100)
+            .await
+            .expect("audit")
+            .iter()
+            .filter(|entry| entry.action == "extension.do_not_disturb_set")
+            .count()
+    };
+    assert_eq!(audited().await, 1);
+    extensions::set_do_not_disturb(database, by, &tenant, &ExtensionId::from("201"), true)
+        .await
+        .expect("again");
+    assert_eq!(
+        audited().await,
+        1,
+        "a change that changed nothing was audited"
+    );
+    extensions::set_do_not_disturb(database, by, &tenant, &ExtensionId::from("201"), false)
+        .await
+        .expect("off");
+    let later = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(!later.extension_do_not_disturb(&ExtensionId::from("201")));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_forward_that_is_not_an_extension_or_an_international_number() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let connection = database.get().await.expect("connection");
+    let update = |column: &str| {
+        format!(
+            "UPDATE extensions SET {column} = $2 WHERE tenant_id = $1::text::uuid AND number = '201'"
+        )
+    };
+    let tenant_text = tenant.as_str();
+    // Accepted, as the controls: an extension, and a number outside in international form.
+    for good in ["202", "+15550188"] {
+        connection
+            .execute(&update("forward_busy"), &[&tenant_text, &good])
+            .await
+            .unwrap_or_else(|error| panic!("{good}: {error}"));
+    }
+    for bad in [
+        "",
+        "2",
+        "0202",
+        "1234567",
+        "15550188",
+        "+0555018",
+        "+1555",
+        "sip:202@x",
+        "201",
+    ] {
+        let refused = connection
+            .execute(&update("forward_busy"), &[&tenant_text, &bad])
+            .await
+            .expect_err(bad);
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::CHECK_VIOLATION),
+            "{bad:?}: {refused}"
+        );
+    }
+    // The time, in range and out of it.
+    for seconds in [5_i32, 120] {
+        connection
+            .execute(
+                "UPDATE extensions SET forward_no_answer_seconds = $2
+                 WHERE tenant_id = $1::text::uuid AND number = '201'",
+                &[&tenant_text, &seconds],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{seconds}: {error}"));
+    }
+    for seconds in [4_i32, 121] {
+        let refused = connection
+            .execute(
+                "UPDATE extensions SET forward_no_answer_seconds = $2
+                 WHERE tenant_id = $1::text::uuid AND number = '201'",
+                &[&tenant_text, &seconds],
+            )
+            .await
+            .expect_err("out of range");
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::CHECK_VIOLATION),
+            "{seconds}"
+        );
+    }
+    drop(connection);
     test.finish().await.expect("cleanup");
 }
 

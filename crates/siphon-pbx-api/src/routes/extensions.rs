@@ -6,7 +6,7 @@ use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use siphon_pbx_core::audit::Actor;
-use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate, NewExtension};
+use siphon_pbx_core::extensions::{self, CallForwarding, Extension, ExtensionUpdate, NewExtension};
 use siphon_pbx_core::ims_registrations::{self, LineRegistrations};
 use siphon_pbx_core::mailboxes::{self, Mailbox};
 use siphon_pbx_core::registrations::{self, ExtensionRegistration};
@@ -16,14 +16,16 @@ use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{Acting, ApiJson, Destroying, HandlingASecret};
+use crate::session::{Acting, ApiJson, Destroying, HandlingASecret, MembersToo};
 
+/// The extensions the signed-in user may see: every one for an administrator, for a member the ones they hold
+/// (which is how the You page shows a member their do-not-disturb and forwards).
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    MembersToo(acting): MembersToo<Acting>,
 ) -> ApiResult<Json<Vec<Extension>>> {
     Ok(Json(
-        extensions::list(&state.database, acting.organisation()).await?,
+        extensions::list_visible(&state.database, &acting.viewer()).await?,
     ))
 }
 
@@ -286,4 +288,57 @@ pub async fn set_registration(
     // Recorded with the write; this only makes this node act on it now rather than within a few seconds.
     state.credential_cache.changed();
     Ok(Json(extension))
+}
+
+/// Whether an extension is on do-not-disturb, as set.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoNotDisturbBody {
+    on: bool,
+}
+
+/// Put an extension on do-not-disturb, or take it off. An administrator may for any extension; a member only
+/// for one they hold, and any other is not found.
+pub async fn set_do_not_disturb(
+    State(state): State<AppState>,
+    MembersToo(acting): MembersToo<Acting>,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<DoNotDisturbBody>,
+) -> ApiResult<Json<Extension>> {
+    let number = ExtensionId::from(number);
+    extensions::ensure_visible(&state.database, &acting.viewer(), &number).await?;
+    Ok(Json(
+        extensions::set_do_not_disturb(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &number,
+            body.on,
+        )
+        .await?,
+    ))
+}
+
+/// Say where an extension forwards its calls: every call, a call that finds it busy, and a call it rings for
+/// the no-answer time without an answer. An extension of the organisation, or a number outside written with a
+/// `+`; a number the organisation's plan names as an emergency number is refused. An administrator may for any
+/// extension; a member only for one they hold, and any other is not found.
+pub async fn set_forwarding(
+    State(state): State<AppState>,
+    MembersToo(acting): MembersToo<Acting>,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<CallForwarding>,
+) -> ApiResult<Json<Extension>> {
+    let number = ExtensionId::from(number);
+    extensions::ensure_visible(&state.database, &acting.viewer(), &number).await?;
+    Ok(Json(
+        extensions::set_forwarding(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &number,
+            &body,
+        )
+        .await?,
+    ))
 }

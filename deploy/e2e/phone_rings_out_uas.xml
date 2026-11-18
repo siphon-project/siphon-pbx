@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A registered desk phone that rings and nobody picks up: it alerts, and answers the CANCEL the PBX sends when
+  the ring time runs out.
+
+    recv INVITE -> 180 -> recv CANCEL -> 200 (to the CANCEL) -> 487 -> recv ACK
+
+  It is the phone of an extension that forwards a call it did not answer. `phone_rings_on_uas.xml` is the
+  same ladder for a ring group, and checks that the INVITE carried the engine's early offer, which a plain
+  call to one extension does not: the phone that answers one (`phone_answers_uas.xml`) answers with the offer
+  of its own. This one asserts nothing about the body, because what it is there to show is that it was rung
+  and left ringing.
+
+  The 487 names `CSeq: 1 INVITE` outright, as the ring group's phone does: `[last_CSeq:]` would reflect the
+  CANCEL's method.
+-->
+<scenario name="A registered phone that rings and is not answered">
+
+  <recv request="INVITE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=ringout[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="CANCEL" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=ringout[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 487 Request Terminated
+[last_Via:]
+[last_From:]
+[last_To:];tag=ringout[call_number]
+[last_Call-ID:]
+CSeq: 1 INVITE
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+</scenario>

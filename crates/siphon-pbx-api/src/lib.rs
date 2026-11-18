@@ -747,6 +747,14 @@ pub fn router(state: AppState) -> Router {
             put(routes::extensions::set_registration),
         )
         .route(
+            "/extensions/{number}/forwarding",
+            put(routes::extensions::set_forwarding),
+        )
+        .route(
+            "/extensions/{number}/do-not-disturb",
+            put(routes::extensions::set_do_not_disturb),
+        )
+        .route(
             "/extensions/{number}/mailbox",
             post(routes::extensions::create_mailbox),
         )

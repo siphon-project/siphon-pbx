@@ -13,12 +13,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
+use siphon_pbx_flow::directory::{ForwardTarget, Forwarding, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
     BotReport, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord, ConsultTarget, DivertTo,
-    Event, HangupCause, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
-    REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg,
-    TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
+    Event, HangupCause, MAX_FORWARD_HOPS, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS,
+    RECORDING_START_MS, REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId,
+    TransferLeg, TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -8809,4 +8809,720 @@ fn a_divert_to_an_extension_shaped_number_needs_a_trunk_that_carries_extensions(
         "{:?}",
         refused.commands
     );
+}
+
+// ── an extension's own do-not-disturb and forwards ──────────────────────────────────────────────────
+
+/// A call to the main number that rings extension 201 for 30 seconds, every port left to its own
+/// hang-up so a test reads which one the call left by.
+fn ringing_201() -> Arc<Flow> {
+    ringing("201", 30)
+}
+
+fn ringing(extension: &str, timeout_secs: u16) -> Arc<Flow> {
+    let mut build = Build::new();
+    build
+        .node("desk", ring_block(extension, timeout_secs))
+        .wire("in", port::NEXT, "desk");
+    build.finish()
+}
+
+/// The directory the forwarding tests share: a dialling plan, and the carrier a forward to a number
+/// goes out through.
+fn forwarding_directory() -> StaticDirectory {
+    with_trunk().with_forwarding_trunk("carrier")
+}
+
+fn to_extension(number: &str) -> Option<ForwardTarget> {
+    Some(ForwardTarget::Extension {
+        extension: ExtensionId::from(number),
+    })
+}
+
+fn to_number(number: &str) -> Option<ForwardTarget> {
+    Some(ForwardTarget::Number {
+        number: number.to_owned(),
+    })
+}
+
+fn forwards(
+    always: Option<ForwardTarget>,
+    busy: Option<ForwardTarget>,
+    no_answer: Option<ForwardTarget>,
+    no_answer_seconds: u16,
+) -> Forwarding {
+    Forwarding {
+        always,
+        busy,
+        no_answer,
+        no_answer_seconds,
+    }
+}
+
+fn rings_commanded(simulation: &Simulation) -> Vec<(Vec<String>, u64)> {
+    simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match &timed.command {
+            Command::Ring {
+                targets,
+                timeout_ms,
+            } => Some((
+                targets
+                    .iter()
+                    .map(|target| target.as_str().to_owned())
+                    .collect(),
+                *timeout_ms,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every divert commanded, with the moment it was.
+fn diverts_commanded(simulation: &Simulation) -> Vec<(Timestamp, Command)> {
+    simulation
+        .commands
+        .iter()
+        .filter(|timed| matches!(timed.command, Command::Divert { .. }))
+        .map(|timed| (timed.at, timed.command.clone()))
+        .collect()
+}
+
+fn noted(simulation: &Simulation, fragment: &str) -> bool {
+    simulation
+        .trace
+        .iter()
+        .any(|entry| matches!(&entry.step, Step::Note { text } if text.contains(fragment)))
+}
+
+#[test]
+fn do_not_disturb_takes_the_unavailable_port_without_ringing_the_phone() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(2_000)))],
+    );
+    let directory = forwarding_directory().with_do_not_disturb("201");
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:desk:unavailable");
+    assert!(
+        rings_commanded(&simulation).is_empty(),
+        "{:?}",
+        simulation.commands
+    );
+    // The control: the same phone, not on do-not-disturb, rings and answers.
+    let simulation = run_with(ringing_201(), &forwarding_directory(), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    assert_eq!(rings_commanded(&simulation).len(), 1);
+}
+
+#[test]
+fn do_not_disturb_goes_on_to_the_mailbox_when_the_flow_draws_one() {
+    // A direct dial is a ring that falls through to the extension's own mailbox on its unavailable port.
+    let mut build = Build::new();
+    build
+        .node("desk", ring_block("203", 30))
+        .node(
+            "mail",
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::Own(siphon_pbx_flow::model::OwnMailbox {
+                    of: siphon_pbx_flow::model::MailboxOwner::RingingExtension,
+                }),
+            }),
+        )
+        .wire("in", port::NEXT, "desk")
+        .wire("desk", port::UNAVAILABLE, "mail");
+    let flow = build.finish();
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("203", phone(PhoneState::Available, Some(2_000)))],
+    );
+    let directory = forwarding_directory().with_do_not_disturb("203");
+    let simulation = run_with(flow, &directory, &scenario);
+    assert!(
+        matches!(simulation.outcome, Outcome::VoicemailLeft { ref mailbox, .. } | Outcome::NoMessageLeft { ref mailbox } if mailbox.as_str() == "vm-203"),
+        "{:?}",
+        simulation.outcome
+    );
+    assert!(rings_commanded(&simulation).is_empty());
+}
+
+#[test]
+fn a_call_forwarded_always_goes_to_the_other_extension_without_ringing_the_first() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20));
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            ("204", phone(PhoneState::Available, Some(3_000))),
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert!(
+        rings_commanded(&simulation).is_empty(),
+        "201's phone is not rung"
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    match commanded_divert(&simulation) {
+        Command::Divert {
+            original_number,
+            diverting_number,
+            reason,
+            target,
+            ..
+        } => {
+            assert_eq!(original_number, "+15550100");
+            assert_eq!(
+                diverting_number, "201",
+                "the diverting party is the forwarded extension"
+            );
+            assert_eq!(reason, DivertReason::Unconditional);
+            assert_eq!(
+                target,
+                DivertTo::Extension {
+                    extension: ExtensionId::from("204")
+                }
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(noted(
+        &simulation,
+        "extension 201 forwards (unconditional): diverting to extension 204"
+    ));
+    // The control: an extension nobody set anything on rings its own phone and diverts nothing.
+    let control = run_with(
+        ringing("202", 30),
+        &directory,
+        &with_phones(
+            scenario_at_start(),
+            &[("202", phone(PhoneState::Available, Some(1_000)))],
+        ),
+    );
+    assert_eq!(
+        control.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("202")
+        }
+    );
+    assert!(diverts_commanded(&control).is_empty());
+}
+
+fn scenario_at_start() -> Scenario {
+    scenario(WEDNESDAY_1728)
+}
+
+#[test]
+fn a_call_forwarded_always_to_a_number_goes_out_through_the_trunk_with_the_extension_as_diverting_party()
+ {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_number("+15550188"), None, None, 20));
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+        ..with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(PhoneState::Available, Some(1_000)))],
+        )
+    };
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::DialledOut {
+            number: "+15550188".to_owned()
+        }
+    );
+    match commanded_divert(&simulation) {
+        Command::Divert {
+            diverting_number,
+            reason,
+            target,
+            timeout_ms,
+            ..
+        } => {
+            assert_eq!(diverting_number, "201");
+            assert_eq!(reason, DivertReason::Unconditional);
+            assert_eq!(
+                target,
+                DivertTo::Number {
+                    number: "+15550188".to_owned(),
+                    trunks: vec![TrunkId::from("carrier")],
+                    caller_id: CallerId::Caller,
+                }
+            );
+            assert_eq!(timeout_ms, 30_000, "the block's own ring time");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_forward_to_a_number_presents_an_extension_caller_as_that_extensions_own_number() {
+    // A caller that is one of ours has no number a carrier can place, so the forwarded leg shows what a
+    // call out from that extension shows: its outbound caller ID, or with none the trunk's own.
+    let base = forwarding_directory()
+        .with_extension("205", true)
+        .with_forwarding("201", forwards(to_number("+15550188"), None, None, 20));
+    for (directory, expected) in [
+        (
+            base.clone()
+                .with_extension_outbound_caller_id("205", "+15550123"),
+            CallerId::Fixed {
+                number: "+15550123".to_owned(),
+            },
+        ),
+        (base.clone(), CallerId::Trunk),
+    ] {
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.caller_number = "205".to_owned();
+        scenario.outside = Some(OutsideAnswer::NoAnswer);
+        let simulation = run_with(ringing_201(), &directory, &scenario);
+        match commanded_divert(&simulation) {
+            Command::Divert {
+                target: DivertTo::Number { caller_id, .. },
+                ..
+            } => assert_eq!(caller_id, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_busy_forward_is_taken_only_by_a_busy_phone() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(None, to_extension("204"), None, 20));
+    let answers_204 = ("204", phone(PhoneState::Available, Some(2_000)));
+    // Busy: forwarded, with the reason that says so.
+    let busy = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Busy, None)), answers_204],
+    );
+    let simulation = run_with(ringing_201(), &directory, &busy);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    match commanded_divert(&simulation) {
+        Command::Divert {
+            diverting_number,
+            reason,
+            ..
+        } => {
+            assert_eq!(diverting_number, "201");
+            assert_eq!(reason, DivertReason::UserBusy);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The controls: a free phone that answers keeps the call, and one that only rings out is not busy.
+    let free = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            answers_204,
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &free);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    assert!(diverts_commanded(&simulation).is_empty());
+    let rings_out = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None)), answers_204],
+    );
+    let simulation = run_with(ringing_201(), &directory, &rings_out);
+    assert_eq!(ended_at_node(&simulation), "end:desk:no_answer");
+    assert!(diverts_commanded(&simulation).is_empty());
+}
+
+#[test]
+fn a_busy_phone_with_no_busy_forward_takes_the_blocks_busy_port() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(None, None, to_extension("204"), 20));
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Busy, None))],
+    );
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:desk:busy");
+    assert!(diverts_commanded(&simulation).is_empty());
+}
+
+#[test]
+fn a_no_answer_forward_rings_for_the_extensions_own_time_and_then_forwards() {
+    let directory =
+        forwarding_directory().with_forwarding("201", forwards(None, None, to_extension("204"), 8));
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, None)),
+            ("204", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    // The extension's 8 seconds govern, not the block's 30.
+    assert_eq!(
+        rings_commanded(&simulation),
+        vec![(vec!["201".to_owned()], 8_000)]
+    );
+    let diverts = diverts_commanded(&simulation);
+    assert_eq!(diverts.len(), 1);
+    assert_eq!(
+        diverts[0].0.duration_since(scenario.start).as_millis(),
+        8_000,
+        "forwarded when the extension's ring time ran out"
+    );
+    match &diverts[0].1 {
+        Command::Divert {
+            diverting_number,
+            reason,
+            ..
+        } => {
+            assert_eq!(diverting_number, "201");
+            assert_eq!(*reason, DivertReason::NoAnswer);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    // The control: with no no-answer forward the block's own 30 seconds apply and nothing is diverted.
+    let simulation = run_with(ringing_201(), &forwarding_directory(), &scenario);
+    assert_eq!(
+        rings_commanded(&simulation),
+        vec![(vec!["201".to_owned()], 30_000)]
+    );
+    assert_eq!(ended_at_node(&simulation), "end:desk:no_answer");
+    assert!(diverts_commanded(&simulation).is_empty());
+}
+
+#[test]
+fn a_no_answer_forward_is_also_taken_for_a_phone_that_cannot_be_reached() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(None, None, to_number("+15550188"), 20));
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 1_000 }),
+        ..with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(PhoneState::Unavailable, None))],
+        )
+    };
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    match commanded_divert(&simulation) {
+        Command::Divert { reason, .. } => assert_eq!(reason, DivertReason::Unavailable),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        simulation.outcome,
+        Outcome::DialledOut {
+            number: "+15550188".to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_forward_that_is_not_answered_leaves_by_the_blocks_port_for_what_the_forward_did() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20));
+    for (state, expected) in [
+        (PhoneState::Busy, "end:desk:busy"),
+        (PhoneState::Unavailable, "end:desk:unavailable"),
+        (PhoneState::Available, "end:desk:no_answer"),
+    ] {
+        let scenario = with_phones(scenario(WEDNESDAY_1728), &[("204", phone(state, None))]);
+        let simulation = run_with(ringing_201(), &directory, &scenario);
+        assert_eq!(ended_at_node(&simulation), expected, "{state:?}");
+    }
+}
+
+#[test]
+fn a_forward_follows_the_forwards_of_the_extension_it_reaches() {
+    // 201 forwards everything to 202, which forwards everything to 204: nothing rings but 204.
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("202"), None, None, 20))
+        .with_forwarding("202", forwards(to_extension("204"), None, None, 20));
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("202", phone(PhoneState::Available, Some(500))),
+            ("204", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert!(rings_commanded(&simulation).is_empty());
+    let diverts = diverts_commanded(&simulation);
+    assert_eq!(
+        diverts.len(),
+        1,
+        "only the extension that rings is diverted to"
+    );
+    match &diverts[0].1 {
+        Command::Divert {
+            diverting_number,
+            target,
+            ..
+        } => {
+            assert_eq!(
+                diverting_number, "202",
+                "the last extension to forward is the diverting party"
+            );
+            assert_eq!(
+                *target,
+                DivertTo::Extension {
+                    extension: ExtensionId::from("204")
+                }
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+}
+
+#[test]
+fn a_forwarded_to_extension_forwards_on_by_its_own_busy_and_no_answer_settings() {
+    // 201 busy -> 202; 202 busy -> 204; 204 answers. Then 201 no answer -> 202; 202 no answer -> number.
+    let directory = forwarding_directory()
+        .with_forwarding(
+            "201",
+            forwards(None, to_extension("202"), to_extension("202"), 5),
+        )
+        .with_forwarding(
+            "202",
+            forwards(None, to_extension("204"), to_number("+15550188"), 6),
+        );
+    let busy_chain = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Busy, None)),
+            ("204", phone(PhoneState::Available, Some(1_000))),
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &busy_chain);
+    let diverts = diverts_commanded(&simulation);
+    assert_eq!(diverts.len(), 2);
+    match &diverts[1].1 {
+        Command::Divert {
+            diverting_number,
+            reason,
+            ..
+        } => {
+            assert_eq!(diverting_number, "202");
+            assert_eq!(*reason, DivertReason::UserBusy);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    let rings_out = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 1_000 }),
+        ..with_phones(
+            scenario(WEDNESDAY_1728),
+            &[
+                ("201", phone(PhoneState::Available, None)),
+                ("202", phone(PhoneState::Available, None)),
+            ],
+        )
+    };
+    let simulation = run_with(ringing_201(), &directory, &rings_out);
+    let diverts = diverts_commanded(&simulation);
+    assert_eq!(diverts.len(), 2);
+    // 5 s at 201, then 202 rings for its own 6 s before it forwards.
+    assert_eq!(
+        diverts[1].0.duration_since(rings_out.start).as_millis(),
+        11_000
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::DialledOut {
+            number: "+15550188".to_owned()
+        }
+    );
+}
+
+#[test]
+fn forwards_that_loop_on_every_call_are_cut_and_leave_by_the_unavailable_port() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("202"), None, None, 20))
+        .with_forwarding("202", forwards(to_extension("201"), None, None, 20));
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(500))),
+            ("202", phone(PhoneState::Available, Some(500))),
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:desk:unavailable");
+    assert!(rings_commanded(&simulation).is_empty());
+    assert!(diverts_commanded(&simulation).is_empty());
+    assert!(
+        simulation.trace.iter().any(|entry| matches!(
+            &entry.step,
+            Step::Left { reason, .. } if reason.contains("forwarded 5 times")
+        )),
+        "{:?}",
+        simulation.trace
+    );
+}
+
+#[test]
+fn forwards_that_loop_through_ringing_phones_stop_after_the_hop_limit() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(None, None, to_extension("202"), 5))
+        .with_forwarding("202", forwards(None, None, to_extension("201"), 5));
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, None)),
+            ("202", phone(PhoneState::Available, None)),
+        ],
+    );
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(
+        diverts_commanded(&simulation).len(),
+        usize::from(MAX_FORWARD_HOPS)
+    );
+    // The last ring's failure port: nobody answered.
+    assert_eq!(ended_at_node(&simulation), "end:desk:no_answer");
+}
+
+#[test]
+fn a_forward_to_an_extension_on_do_not_disturb_takes_the_unavailable_port() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20))
+        .with_do_not_disturb("204");
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, Some(1_000)))],
+    );
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:desk:unavailable");
+    assert!(diverts_commanded(&simulation).is_empty());
+    // The control: the same forward to an extension that is not on do-not-disturb is placed.
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20));
+    let simulation = run_with(ringing_201(), &directory, &scenario);
+    assert_eq!(diverts_commanded(&simulation).len(), 1);
+}
+
+#[test]
+fn a_forward_to_an_extension_that_no_longer_exists_is_not_placed() {
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("299"), None, None, 20));
+    let simulation = run_with(ringing_201(), &directory, &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:desk:unavailable");
+    assert!(diverts_commanded(&simulation).is_empty());
+}
+
+#[test]
+fn a_forward_to_a_number_with_no_trunk_to_go_out_through_is_not_placed() {
+    let directory =
+        with_trunk().with_forwarding("201", forwards(to_number("+15550188"), None, None, 20));
+    let simulation = run_with(ringing_201(), &directory, &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:desk:unavailable");
+    assert!(diverts_commanded(&simulation).is_empty());
+}
+
+fn group_of_201_and_202() -> Arc<Flow> {
+    let mut build = Build::new();
+    build
+        .node(
+            "team",
+            Block::RingGroup(RingGroup {
+                extensions: vec![ExtensionId::from("201"), ExtensionId::from("202")],
+                strategy: RingStrategy::All,
+                timeout_secs: 30,
+            }),
+        )
+        .wire("in", port::NEXT, "team");
+    build.finish()
+}
+
+#[test]
+fn do_not_disturb_takes_a_member_out_of_a_ring_group_and_forwards_are_ignored_there() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let directory = forwarding_directory().with_do_not_disturb("201");
+    let simulation = run_with(group_of_201_and_202(), &directory, &scenario);
+    assert_eq!(
+        rings_commanded(&simulation),
+        vec![(vec!["202".to_owned()], 30_000)]
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("202")
+        }
+    );
+    // Everyone on do-not-disturb: nobody is rung.
+    let directory = directory.with_do_not_disturb("202");
+    let simulation = run_with(group_of_201_and_202(), &directory, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:team:unavailable");
+    assert!(rings_commanded(&simulation).is_empty());
+    // A forward is the extension's answer to a call to it, not to the group: both are still rung.
+    let directory = forwarding_directory()
+        .with_forwarding("201", forwards(to_extension("204"), None, None, 20));
+    let simulation = run_with(group_of_201_and_202(), &directory, &scenario);
+    assert_eq!(
+        rings_commanded(&simulation),
+        vec![(vec!["201".to_owned(), "202".to_owned()], 30_000)]
+    );
+    assert!(diverts_commanded(&simulation).is_empty());
+}
+
+#[test]
+fn an_extension_on_do_not_disturb_reads_as_unavailable_to_an_extension_status_block() {
+    let mut build = Build::new();
+    build
+        .node(
+            "status",
+            Block::ExtensionStatus(ExtensionStatus {
+                extensions: vec![ExtensionId::from("201")],
+                threshold_percent: 50,
+            }),
+        )
+        .wire("in", port::NEXT, "status");
+    let flow = build.finish();
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None))],
+    );
+    let simulation = run_with(flow.clone(), &forwarding_directory(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:status:all_available");
+    let directory = forwarding_directory().with_do_not_disturb("201");
+    let simulation = run_with(flow, &directory, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:status:none_available");
 }

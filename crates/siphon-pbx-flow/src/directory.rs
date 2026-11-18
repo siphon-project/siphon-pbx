@@ -31,6 +31,86 @@ pub enum ExtensionState {
     Unavailable,
 }
 
+/// How long an extension rings before its no-answer forward is taken, when it was not told otherwise.
+pub const DEFAULT_FORWARD_NO_ANSWER_SECS: u16 = 20;
+
+/// The shortest and longest an extension may be told to ring before its no-answer forward is taken.
+pub const FORWARD_NO_ANSWER_SECS: std::ops::RangeInclusive<u16> = 5..=120;
+
+/// Where an extension sends its calls on: another extension of the organisation, or a number outside.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "to", rename_all = "snake_case")]
+pub enum ForwardTarget {
+    /// Another extension of the same organisation, rung as any ring is: its own do-not-disturb and
+    /// forwards apply to the call.
+    Extension { extension: ExtensionId },
+    /// A number outside, in international form (`+` and the digits), placed through the organisation's
+    /// outbound trunks. Never an extension: a number is told from one by its leading `+`.
+    Number { number: String },
+}
+
+impl ForwardTarget {
+    /// How the target is kept in the one text column it is stored in, and typed in the console: the
+    /// extension's number, or the outside number with its `+`.
+    pub fn as_text(&self) -> &str {
+        match self {
+            Self::Extension { extension } => extension.as_str(),
+            Self::Number { number } => number,
+        }
+    }
+
+    /// What the target is called in a trace line.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Extension { extension } => format!("extension {extension}"),
+            Self::Number { number } => number.clone(),
+        }
+    }
+}
+
+/// What an extension does with a call it is rung for, beyond ringing its phone. Each forward is
+/// independent: any of the three may be set without the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forwarding {
+    /// Every call, without ringing the phone. Wins over the other two.
+    #[serde(default)]
+    pub always: Option<ForwardTarget>,
+    /// A call that finds the phone on another call.
+    #[serde(default)]
+    pub busy: Option<ForwardTarget>,
+    /// A call the phone rang for [`Self::no_answer_seconds`] without being answered, or could not be
+    /// rung at all (nothing registered).
+    #[serde(default)]
+    pub no_answer: Option<ForwardTarget>,
+    /// How long the phone rings before the no-answer forward is taken. When the extension has a no-answer
+    /// forward this is the ring time, whatever the flow block ringing it says.
+    #[serde(default = "default_no_answer_seconds")]
+    pub no_answer_seconds: u16,
+}
+
+fn default_no_answer_seconds() -> u16 {
+    DEFAULT_FORWARD_NO_ANSWER_SECS
+}
+
+impl Default for Forwarding {
+    fn default() -> Self {
+        Self {
+            always: None,
+            busy: None,
+            no_answer: None,
+            no_answer_seconds: DEFAULT_FORWARD_NO_ANSWER_SECS,
+        }
+    }
+}
+
+impl Forwarding {
+    /// Whether any forward is set.
+    pub fn is_set(&self) -> bool {
+        self.always.is_some() || self.busy.is_some() || self.no_answer.is_some()
+    }
+}
+
 /// Read-only access to the configuration and live state a flow depends on.
 pub trait Directory {
     /// Whether the extension exists.
@@ -153,6 +233,26 @@ pub trait Directory {
     /// the rest and forgot this would answer "none" for every extension, and every call a phone placed
     /// would show the trunk's number while the extension's page says otherwise.
     fn extension_outbound_caller_id(&self, extension: &ExtensionId) -> Option<&str>;
+    /// Whether the extension is on do-not-disturb: its phone is not rung, whatever it is registered as.
+    /// [`Directory::extension_state`] reads such an extension as unavailable, so a status block, a queue and
+    /// a ring group all leave it alone; a ring of that one extension also takes its `unavailable` port at
+    /// once instead of ringing.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "never", and every call would ring a phone its owner switched off.
+    fn extension_do_not_disturb(&self, extension: &ExtensionId) -> bool;
+    /// What the extension forwards its calls to, when it forwards any.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "none", and no call would ever be forwarded.
+    fn extension_forwarding(&self, extension: &ExtensionId) -> Option<&Forwarding>;
+    /// The trunks a call forwarded to a number outside is placed through, in the order they are tried: every
+    /// trunk of the organisation that carries calls out. The first that takes the call wins.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "no trunk", and every forward to a number would fail as
+    /// unreachable.
+    fn forwarding_trunks(&self) -> &[TrunkId];
 }
 
 /// Which bot a voice block hands the caller to, or why it hands them to none.
@@ -265,6 +365,9 @@ pub struct StaticDirectory {
     transfer_destinations: BTreeSet<TransferDestinationName>,
     announcement_endpoints: BTreeSet<AnnouncementEndpointId>,
     extension_outbound_caller_ids: BTreeMap<ExtensionId, String>,
+    do_not_disturb: BTreeSet<ExtensionId>,
+    forwarding: BTreeMap<ExtensionId, Forwarding>,
+    forwarding_trunks: Vec<TrunkId>,
 }
 
 impl StaticDirectory {
@@ -423,6 +526,28 @@ impl StaticDirectory {
         self
     }
 
+    /// Put an extension on do-not-disturb.
+    pub fn with_do_not_disturb(mut self, extension: impl Into<ExtensionId>) -> Self {
+        self.do_not_disturb.insert(extension.into());
+        self
+    }
+
+    /// Say where an extension forwards its calls.
+    pub fn with_forwarding(
+        mut self,
+        extension: impl Into<ExtensionId>,
+        forwarding: Forwarding,
+    ) -> Self {
+        self.forwarding.insert(extension.into(), forwarding);
+        self
+    }
+
+    /// Add a trunk a forward to a number outside may go out through. Tried in the order added.
+    pub fn with_forwarding_trunk(mut self, trunk: impl Into<TrunkId>) -> Self {
+        self.forwarding_trunks.push(trunk.into());
+        self
+    }
+
     /// List one of the organisation's transfer destinations, by name.
     pub fn with_transfer_destination(mut self, name: impl Into<TransferDestinationName>) -> Self {
         self.transfer_destinations.insert(name.into());
@@ -436,6 +561,11 @@ impl Directory for StaticDirectory {
     }
 
     fn extension_state(&self, extension: &ExtensionId) -> ExtensionState {
+        // Do-not-disturb is read here once, so every reader of the state (a status block, a queue, a ring
+        // group) agrees that such an extension cannot take a call.
+        if self.do_not_disturb.contains(extension) {
+            return ExtensionState::Unavailable;
+        }
         self.extensions
             .get(extension)
             .copied()
@@ -533,6 +663,18 @@ impl Directory for StaticDirectory {
             .get(extension)
             .map(String::as_str)
     }
+
+    fn extension_do_not_disturb(&self, extension: &ExtensionId) -> bool {
+        self.do_not_disturb.contains(extension)
+    }
+
+    fn extension_forwarding(&self, extension: &ExtensionId) -> Option<&Forwarding> {
+        self.forwarding.get(extension)
+    }
+
+    fn forwarding_trunks(&self) -> &[TrunkId] {
+        &self.forwarding_trunks
+    }
 }
 
 #[cfg(test)]
@@ -566,6 +708,34 @@ mod tests {
             directory.extension_outbound_caller_id(&ExtensionId::from("202")),
             None
         );
+    }
+
+    #[test]
+    fn do_not_disturb_reads_as_unavailable_and_only_for_the_extension_that_set_it() {
+        let directory = StaticDirectory::new()
+            .with_extension("201", true)
+            .with_extension("202", true)
+            .with_do_not_disturb("201");
+        assert!(directory.extension_do_not_disturb(&ExtensionId::from("201")));
+        assert_eq!(
+            directory.extension_state(&ExtensionId::from("201")),
+            ExtensionState::Unavailable
+        );
+        // The control: the neighbour is untouched and still takes a call.
+        assert!(!directory.extension_do_not_disturb(&ExtensionId::from("202")));
+        assert!(directory.extension_available(&ExtensionId::from("202")));
+    }
+
+    #[test]
+    fn forwarding_defaults_to_nothing_set_and_twenty_seconds() {
+        let forwarding = Forwarding::default();
+        assert!(!forwarding.is_set());
+        assert_eq!(forwarding.no_answer_seconds, 20);
+        let parsed: Forwarding =
+            serde_json::from_str(r#"{"busy":{"to":"number","number":"+15550123"}}"#)
+                .expect("parse");
+        assert!(parsed.is_set());
+        assert_eq!(parsed.no_answer_seconds, 20);
     }
 
     #[test]

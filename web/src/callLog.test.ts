@@ -7,7 +7,7 @@ import type { Flow } from "./flow/model";
 
 const directory: Directory = {
   loaded: true,
-  extensions: [{ number: "201", name: "Alex Morgan", mailbox: "vm-201", holder: null, outbound_caller_id: null, outbound_flow_id: null, registration_allowed: true }],
+  extensions: [{ number: "201", name: "Alex Morgan", mailbox: "vm-201", holder: null, outbound_caller_id: null, outbound_flow_id: null, registration_allowed: true, do_not_disturb: false, forwarding: { always: null, busy: null, no_answer: null, no_answer_seconds: 20 } }],
   prompts: [
     { id: "welcome", name: "Welcome", duration_ms: 4800, sample_rate: 8000, channels: 1, size_bytes: 38_444, created_at: "2026-09-01T09:00:00Z" },
   ],

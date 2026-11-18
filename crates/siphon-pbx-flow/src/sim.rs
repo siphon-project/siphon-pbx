@@ -1373,6 +1373,10 @@ impl Directory for ScenarioDirectory<'_> {
     }
 
     fn extension_state(&self, extension: &ExtensionId) -> ExtensionState {
+        // Do-not-disturb is the directory's setting and overrides what the phone would do.
+        if self.inner.extension_do_not_disturb(extension) {
+            return ExtensionState::Unavailable;
+        }
         match self.phones.get(extension).map(|phone| phone.state) {
             Some(PhoneState::Available) => ExtensionState::Available,
             Some(PhoneState::Busy) => ExtensionState::Busy,
@@ -1458,6 +1462,21 @@ impl Directory for ScenarioDirectory<'_> {
 
     fn extension_outbound_caller_id(&self, extension: &ExtensionId) -> Option<&str> {
         self.inner.extension_outbound_caller_id(extension)
+    }
+
+    fn extension_do_not_disturb(&self, extension: &ExtensionId) -> bool {
+        self.inner.extension_do_not_disturb(extension)
+    }
+
+    fn extension_forwarding(
+        &self,
+        extension: &ExtensionId,
+    ) -> Option<&crate::directory::Forwarding> {
+        self.inner.extension_forwarding(extension)
+    }
+
+    fn forwarding_trunks(&self) -> &[crate::ids::TrunkId] {
+        self.inner.forwarding_trunks()
     }
 
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {

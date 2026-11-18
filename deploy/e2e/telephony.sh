@@ -6421,6 +6421,275 @@ registration_registers "switched back on, with the password it had"
 registration_rings "on again"
 printf '   (switched back on: the same password registers and the phone is rung again)\n'
 
+step "an extension on do not disturb is not rung: the caller reaches its own mailbox, and its phone sees no INVITE"
+# Two extensions of their own for this and the steps after it, so nothing here leans on state another step left:
+# A has a mailbox and is the one whose calls are handled, B is where they are forwarded to. Each phone registers
+# from a port of its own and is run as a SIPp UAS on that port, which is also where it logs what reaches it, so
+# "it was not rung" is read from the phone's own log and not inferred from a timeout. Ports 5192-5194 are the
+# two phones and the caller, with media on 6300, 6310 and 6320.
+handling_base="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max end')"
+[ -n "$handling_base" ] || fail "no numeric extension to derive free ones from"
+handling_a=$((handling_base + 1))
+handling_b=$((handling_base + 2))
+api_call POST /extensions "$(jq -cn --arg number "$handling_a" '{number: $number, name: "Call handling A"}')" >/dev/null
+api_call POST /extensions "$(jq -cn --arg number "$handling_b" '{number: $number, name: "Call handling B", voicemail: false}')" >/dev/null
+handling_a_password="$(api_call POST "/extensions/$handling_a/credential" | jq -r .password)"
+handling_b_password="$(api_call POST "/extensions/$handling_b/credential" | jq -r .password)"
+[ -n "$handling_a_password" ] && [ "$handling_a_password" != null ] && [ -n "$handling_b_password" ] &&
+  [ "$handling_b_password" != null ] || fail "no credential was issued for the call handling extensions"
+handling_a_mailbox="$(api_call GET /extensions | jq -r --arg number "$handling_a" '.[] | select(.number == $number) | .mailbox')"
+[ -n "$handling_a_mailbox" ] && [ "$handling_a_mailbox" != null ] || fail "extension $handling_a has no mailbox of its own"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+cp "$here/phone_rings_out_uas.xml" "$work/scenarios/phone_rings_out_uas.xml"
+cp "$here/carrier_busy_uas.xml" "$work/scenarios/carrier_busy_uas.xml"
+cp "$here/invite_auto_ring_voicemail_uac.xml" "$work/scenarios/invite_auto_ring_voicemail_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@office.test/' -e 's/@\[remote_ip\]/@office.test/' \
+  "$here/invite_ring_answered_uac.xml" >"$work/scenarios/invite_ring_answered_office_uac.xml"
+grep -q 'sip:\[service\]@office.test SIP/2.0' "$work/scenarios/invite_ring_answered_office_uac.xml" ||
+  fail "the answered-call scenario was not addressed to the organisation's SIP domain"
+# handling_register <extension> <password> <port>: the extension's phone registers from that port, and the binding
+# has reached siphon-pbx with a source before this returns.
+handling_register() {
+  register_phone office.test "$1" "$2" 10s "$3" || {
+    tail -n 40 "$work/sipp-register-$1-$3.log" >&2
+    fail "extension $1 did not register from port $3"
+  }
+  wait_for_binding_from "$1" "$3"
+}
+# handling_phone <scenario> <port> <media port> <name>: a phone listening where an extension registered from,
+# logging every message it receives under <name>. The container id is left in `phone_container`.
+handling_phone() {
+  rm -rf "$work/handling-$4"
+  mkdir -p "$work/handling-$4"
+  chmod 777 "$work/handling-$4"
+  phone_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/handling-$4:/phone" --workdir /phone \
+    "$sipp_image" -sf "/scenarios/$1" \
+    -i "$stack_address" -p "$2" -mi "$stack_address" -mp "$3" \
+    -m 1 -timeout 120s -trace_msg)"
+}
+# handling_rung <name>: whether the phone logging under that name has been sent an INVITE. Waits first, so an
+# INVITE that was wrongly sent has had the time it would have taken to arrive.
+handling_rung() {
+  sleep 2
+  cat "$work"/handling-"$1"/*_messages.log 2>/dev/null | grep -q '^INVITE sip:'
+}
+# handling_call <name> <dialled number> <caller scenario> [caller port] [caller media port]: a caller dials the
+# extension at the organisation's SIP domain. The Call-ID is left in `call_id`.
+handling_call() {
+  call_id="e2e-handling-$1-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$3" -i "$stack_address" -p "${4:-5194}" -mi "$stack_address" -mp "${5:-6320}" \
+    -s "$2" -cid_str "$call_id" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    fail "the call to extension $2 did not complete ($1)"
+  fi
+}
+handling_stop() { docker rm --force "$1" >/dev/null 2>&1 || true; }
+# handling_delete_messages: A's mailbox emptied, so a later step counts what it left itself.
+handling_delete_messages() {
+  local messages
+  messages="$(api_call GET "/mailboxes/$handling_a_mailbox/messages")"
+  for message in $(jq -r '.[].id' <<<"$messages"); do
+    api_call DELETE "/mailboxes/$handling_a_mailbox/messages/$message" >/dev/null
+  done
+}
+handling_register "$handling_a" "$handling_a_password" 5192
+
+# The control, before anything is set: the phone is rung and answers.
+handling_phone phone_answers_uas.xml 5192 6300 a-before
+handling_call dnd-before "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$phone_container" "extension $handling_a rung with nothing set"
+handling_stop "$phone_container"
+printf '   (with nothing set its phone is rung and answers)\n'
+
+api_call PUT "/extensions/$handling_a/do-not-disturb" '{"on":true}' | jq -e '.do_not_disturb == true' >/dev/null ||
+  fail "do not disturb was not set on extension $handling_a"
+[ "$(api_call GET /extensions | jq -r --arg number "$handling_a" '.[] | select(.number == $number) | .do_not_disturb')" = true ] ||
+  fail "the extension list does not say extension $handling_a is on do not disturb"
+handling_phone phone_answers_uas.xml 5192 6300 a-dnd
+handling_call dnd "$handling_a" invite_auto_ring_voicemail_uac.xml
+if handling_rung a-dnd; then
+  handling_stop "$phone_container"
+  fail "the phone of extension $handling_a was rung while it was on do not disturb"
+fi
+handling_stop "$phone_container"
+record="$(call_record "$call_id")"
+jq -e --arg mailbox "$handling_a_mailbox" --arg extension "$handling_a" '.final_code == 200 and .flow_id == null
+  and .dialled_number == $extension and (.legs | length) == 0
+  and .outcome.outcome == "voicemail_left" and .outcome.mailbox == $mailbox
+  and (.trace | any(.step == "left" and .port == "unavailable" and (.reason | contains("do not disturb"))))' \
+  <<<"$record" >/dev/null || fail "the call to extension $handling_a on do not disturb was kept as $record"
+[ "$(api_call GET "/mailboxes/$handling_a_mailbox/messages" | jq length)" = 1 ] ||
+  fail "extension $handling_a's mailbox does not hold the message a caller left it on do not disturb"
+handling_delete_messages
+printf '   (on do not disturb: its phone was not rung, and the caller left a message in its mailbox)\n'
+
+api_call PUT "/extensions/$handling_a/do-not-disturb" '{"on":false}' | jq -e '.do_not_disturb == false' >/dev/null ||
+  fail "do not disturb was not cleared on extension $handling_a"
+handling_phone phone_answers_uas.xml 5192 6300 a-after
+handling_call dnd-after "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$phone_container" "extension $handling_a rung once do not disturb is off"
+handling_stop "$phone_container"
+printf '   (off again: the phone is rung and answers)\n'
+
+step "an extension that forwards every call: another extension of the organisation is rung instead, and the phone that was dialled is not"
+handling_register "$handling_b" "$handling_b_password" 5193
+# The control was the call above, before anything was set: A rang its own phone. Now every call goes to B, so
+# the absence of an INVITE at A's phone is the setting's doing and B's phone answering is where the call went.
+api_call PUT "/extensions/$handling_a/forwarding" "$(jq -cn --arg target "$handling_b" '{always: $target}')" |
+  jq -e --arg target "$handling_b" '.forwarding.always == $target and .forwarding.no_answer_seconds == 20' >/dev/null ||
+  fail "extension $handling_a would not forward every call to extension $handling_b"
+handling_phone phone_answers_uas.xml 5192 6300 a-always
+a_phone="$phone_container"
+handling_phone phone_answers_uas.xml 5193 6310 b-always
+b_phone="$phone_container"
+handling_call always "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$b_phone" "extension $handling_b rung for a call forwarded to it"
+handling_stop "$b_phone"
+if handling_rung a-always; then
+  handling_stop "$a_phone"
+  fail "the phone of extension $handling_a was rung although it forwards every call"
+fi
+handling_stop "$a_phone"
+record="$(call_record "$call_id")"
+jq -e --arg a "$handling_a" --arg b "$handling_b" '.final_code == 200 and .dialled_number == $a
+  and .outcome.outcome == "answered" and .outcome.by == $b
+  and (.trace | any(.step == "note" and (.text | contains("extension " + $a + " forwards (unconditional)")
+                                          and contains("extension " + $b))))' \
+  <<<"$record" >/dev/null || fail "the call forwarded from extension $handling_a to $handling_b was kept as $record"
+printf '   (the call to extension %s was answered by extension %s, and the first phone was not rung)\n' "$handling_a" "$handling_b"
+
+step "an extension that forwards every call to a number outside: the carrier is told whose call it was, and why"
+# The carrier is told what only its own log can say, as in the divert step above: the INVITE it received, not
+# anything this PBX logged about what it meant to send. That step narrowed the trunk to History-Info alone, so
+# it is put back to both headers first, and the Diversion header asserted below is then the trunk's to send.
+api_call PUT "/trunks/$carrier_trunk" "$(jq -cn --arg host "$stack_address" '{
+  name: "Loopback carrier",
+  direction: "outbound",
+  host: $host,
+  port: 5090,
+  transport: "udp",
+  authentication: "ip",
+  diversion_headers: "both",
+  source_networks: [$host]
+}')" | jq -e '.diversion_headers == "both"' >/dev/null || fail "the trunk would not take both diversion headers back"
+api_call PUT "/extensions/$handling_a/forwarding" '{"always":"+15550199"}' |
+  jq -e '.forwarding.always == "+15550199"' >/dev/null || fail "extension $handling_a would not forward to a number outside"
+rm -f "$work"/carrier/carrier_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+handling_phone phone_answers_uas.xml 5192 6300 a-number
+a_phone="$phone_container"
+handling_call number "$handling_a" invite_ring_answered_office_uac.xml
+invite="$(diverted_invite)"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+if handling_rung a-number; then
+  handling_stop "$a_phone"
+  fail "the phone of extension $handling_a was rung although it forwards every call"
+fi
+handling_stop "$a_phone"
+grep -qE '^INVITE sip:\+15550199@' <<<"$invite" || fail "the carrier's INVITE is not for the number forwarded to: $invite"
+# The call was placed to extension A, which forwarded it: that is who the far end is told diverted it, as the
+# organisation's own party, and why. The number a caller dialled is the extension, so it heads the chain.
+grep -qE "^Diversion: <sip:$handling_a@office\.test>;reason=unconditional;counter=1\$" <<<"$invite" ||
+  fail "the carrier's INVITE carries no Diversion naming extension $handling_a and unconditional: $invite"
+grep -qE "^History-Info: <sip:$handling_a@office\.test\?Reason=SIP%3Bcause%3D302>;index=1, <sip:\+15550199@${stack_address//./\\.}(:5090)?>;index=2\$" <<<"$invite" ||
+  fail "the carrier's INVITE carries no History-Info chain from extension $handling_a: $invite"
+# The caller is passed on as themselves, never as the extension, which no carrier can place.
+grep -qE '^From: .*<sip:\+15550142@' <<<"$invite" ||
+  fail "the forwarded call did not present the original caller in its From: $invite"
+if grep -qE "^(From|P-Asserted-Identity): .*sip:$handling_a@" <<<"$invite"; then
+  fail "the forwarded call presented extension $handling_a to the carrier: $invite"
+fi
+record="$(call_record "$call_id")"
+jq -e --arg a "$handling_a" '.final_code == 200 and .dialled_number == $a
+  and .outcome.outcome == "dialled_out" and .outcome.number == "+15550199"
+  and (.trace | any(.step == "note" and (.text | contains("extension " + $a + " forwards (unconditional)")
+                                          and contains("+15550199"))))
+  and (.legs | length) == 1 and .legs[0].outcome == "answered" and (.legs[0].target | contains("+15550199"))' \
+  <<<"$record" >/dev/null || fail "the call forwarded out through the trunk was kept as $record"
+printf '   (the carrier received the call with Diversion naming extension %s, unconditional)\n' "$handling_a"
+
+step "an extension that forwards a busy call, and one it rang for its own time without an answer"
+# Busy: A's phone answers 486, which is the phone's own word for "on another call", and the call goes on to B.
+api_call PUT "/extensions/$handling_a/forwarding" "$(jq -cn --arg target "$handling_b" '{busy: $target}')" |
+  jq -e --arg target "$handling_b" '.forwarding.always == null and .forwarding.busy == $target' >/dev/null ||
+  fail "extension $handling_a would not forward a busy call to extension $handling_b"
+handling_phone carrier_busy_uas.xml 5192 6300 a-busy
+a_phone="$phone_container"
+handling_phone phone_answers_uas.xml 5193 6310 b-busy
+b_phone="$phone_container"
+handling_call busy "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$a_phone" "extension $handling_a rung and answering busy"
+phone_passed "$b_phone" "extension $handling_b rung for a busy call forwarded to it"
+handling_stop "$a_phone"
+handling_stop "$b_phone"
+record="$(call_record "$call_id")"
+jq -e --arg a "$handling_a" --arg b "$handling_b" '.final_code == 200 and .outcome.outcome == "answered"
+  and .outcome.by == $b
+  and (.trace | any(.step == "note" and (.text | contains("extension " + $a + " forwards (user_busy)"))))' \
+  <<<"$record" >/dev/null || fail "the busy call forwarded from extension $handling_a was kept as $record"
+printf '   (a busy phone: the call went on to extension %s)\n' "$handling_b"
+# The control, which is what makes the forward above the setting's doing and not what a busy phone does anyway:
+# the same busy phone with no busy forward sends the caller to its own mailbox, and the other phone is not rung.
+api_call PUT "/extensions/$handling_a/forwarding" '{}' |
+  jq -e '.forwarding.busy == null' >/dev/null || fail "extension $handling_a's forwards would not clear"
+handling_phone carrier_busy_uas.xml 5192 6300 a-busy-alone
+a_phone="$phone_container"
+handling_phone phone_answers_uas.xml 5193 6310 b-busy-alone
+b_phone="$phone_container"
+handling_call busy-alone "$handling_a" invite_auto_ring_voicemail_uac.xml
+phone_passed "$a_phone" "extension $handling_a rung and answering busy, forwarding nothing"
+handling_stop "$a_phone"
+if handling_rung b-busy-alone; then
+  handling_stop "$b_phone"
+  fail "extension $handling_b was rung for a busy call that extension $handling_a does not forward"
+fi
+handling_stop "$b_phone"
+jq -e --arg mailbox "$handling_a_mailbox" '.outcome.outcome == "voicemail_left" and .outcome.mailbox == $mailbox' \
+  <<<"$(call_record "$call_id")" >/dev/null || fail "a busy call with no forward did not reach the mailbox"
+handling_delete_messages
+printf '   (without the forward the same busy phone sent the caller to its mailbox)\n'
+
+# No answer: A rings for its own 5 seconds, which is not the 30 a call to an extension is otherwise rung for, and
+# the call goes on to B. The time is measured on the record: answered well before the standard ring would have
+# run out, and not before A's own time had.
+api_call PUT "/extensions/$handling_a/forwarding" \
+  "$(jq -cn --arg target "$handling_b" '{no_answer: $target, no_answer_seconds: 5}')" |
+  jq -e --arg target "$handling_b" '.forwarding.no_answer == $target and .forwarding.no_answer_seconds == 5' >/dev/null ||
+  fail "extension $handling_a would not forward an unanswered call to extension $handling_b"
+handling_phone phone_rings_out_uas.xml 5192 6300 a-no-answer
+a_phone="$phone_container"
+handling_phone phone_answers_uas.xml 5193 6310 b-no-answer
+b_phone="$phone_container"
+handling_call no-answer "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$a_phone" "extension $handling_a rung until its own time ran out"
+phone_passed "$b_phone" "extension $handling_b rung for a call forwarded to it on no answer"
+handling_stop "$a_phone"
+handling_stop "$b_phone"
+record="$(call_record "$call_id")"
+jq -e --arg a "$handling_a" --arg b "$handling_b" "$JQ_SECONDS"' .final_code == 200 and .outcome.outcome == "answered"
+  and .outcome.by == $b
+  and (.trace | any(.step == "note" and (.text | contains("extension " + $a + " forwards (no_answer)"))))
+  and ((.answered_at | seconds) - (.started_at | seconds)) >= 4
+  and ((.answered_at | seconds) - (.started_at | seconds)) < 20' \
+  <<<"$record" >/dev/null || fail "the unanswered call forwarded from extension $handling_a was kept as $record"
+printf '   (it rang its own 5 seconds, then went on to extension %s)\n' "$handling_b"
+
+# Left as found: nothing set on either extension, and the phones' bindings are theirs to lapse.
+api_call PUT "/extensions/$handling_a/forwarding" '{}' >/dev/null
+[ "$(api_call GET /extensions | jq -r --arg number "$handling_a" \
+  '.[] | select(.number == $number) | (.do_not_disturb or (.forwarding.always != null)
+    or (.forwarding.busy != null) or (.forwarding.no_answer != null))')" = false ] ||
+  fail "extension $handling_a was left with call handling set"
+
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain
 # and, in its To, extension 201. Nothing claimed it — a REGISTER reaches no flow — so this is the whole

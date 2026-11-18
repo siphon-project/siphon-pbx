@@ -14864,6 +14864,8 @@ fn member_route(method: &str, path: &str) -> bool {
     match method {
         "GET" => {
             path == "/api/v1/mailboxes"
+                // The extensions they hold, which is how the You page shows their forwards.
+                || path == "/api/v1/extensions"
                 || path == messages
                 || path == format!("{message}/audio")
                 || path == "/api/v1/calls"
@@ -14881,6 +14883,12 @@ fn member_route(method: &str, path: &str) -> bool {
         "DELETE" => {
             path == message
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording"
+        }
+        // A member sets do-not-disturb and the forwards of the extensions they hold, and the route says
+        // for itself which those are.
+        "PUT" => {
+            path == "/api/v1/extensions/299/forwarding"
+                || path == "/api/v1/extensions/299/do-not-disturb"
         }
         _ => false,
     }
@@ -15257,6 +15265,237 @@ async fn an_administrator_switches_registration_off_and_on_for_an_extension() {
     );
     let log = office.get("/api/v1/audit").await.body.to_string();
     assert!(log.contains("extension.registration_set"), "{log}");
+    test.finish().await.expect("cleanup");
+}
+
+fn extension_in<'a>(listed: &'a Value, number: &str) -> &'a Value {
+    listed
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .find(|extension| extension["number"] == number)
+        .expect("the extension")
+}
+
+#[tokio::test]
+async fn an_administrator_sets_do_not_disturb_and_forwards_and_the_extension_carries_them() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    // Every extension starts with nothing set.
+    let before = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&before, "201")["do_not_disturb"], false);
+    assert_eq!(
+        extension_in(&before, "201")["forwarding"],
+        json!({ "always": null, "busy": null, "no_answer": null, "no_answer_seconds": 20 })
+    );
+
+    let dnd = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/do-not-disturb",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(dnd.status, StatusCode::OK, "{}", dnd.body);
+    assert_eq!(dnd.body["do_not_disturb"], true);
+
+    let path = "/api/v1/extensions/201/forwarding";
+    let set = office
+        .json(
+            "PUT",
+            path,
+            json!({ "always": "202", "busy": "+15550188", "no_answer": "203", "no_answer_seconds": 35 }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let after = office.get("/api/v1/extensions").await.body;
+    assert_eq!(
+        extension_in(&after, "201")["forwarding"],
+        json!({ "always": "202", "busy": "+15550188", "no_answer": "203", "no_answer_seconds": 35 })
+    );
+    assert_eq!(extension_in(&after, "201")["do_not_disturb"], true);
+    // The control: its neighbour has neither.
+    assert_eq!(extension_in(&after, "202")["do_not_disturb"], false);
+    assert_eq!(
+        extension_in(&after, "202")["forwarding"]["always"],
+        Value::Null
+    );
+
+    // Refused, each with the setting left as it was: itself, an extension that is not there, an emergency
+    // number, a number that is neither, a no-answer time out of range, and a field nobody knows.
+    for (body, status) in [
+        (json!({ "always": "201" }), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({ "busy": "299" }), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({ "busy": "112" }), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({ "no_answer": "+112" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "always": "0301234567" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "always": "sip:202@example.com" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "no_answer_seconds": 4 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "no_answer_seconds": 121 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "sometimes": "202" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let reply = office.json("PUT", path, body.clone()).await;
+        assert_eq!(reply.status, status, "{body}: {}", reply.body);
+    }
+    let emergency = office.json("PUT", path, json!({ "busy": "112" })).await;
+    assert!(
+        emergency.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("emergency")),
+        "{}",
+        emergency.body
+    );
+    let unchanged = office.get("/api/v1/extensions").await.body;
+    assert_eq!(
+        extension_in(&unchanged, "201")["forwarding"],
+        extension_in(&after, "201")["forwarding"]
+    );
+    // An extension that is not there is not found.
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/extensions/299/forwarding",
+                json!({ "always": "202" })
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // An extension another forwards to cannot be deleted, until that forward is gone.
+    let held = office.delete("/api/v1/extensions/202").await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    assert!(held.body.to_string().contains("201"), "{}", held.body);
+
+    // Clearing: nulls, and the time back to its default.
+    let cleared = office.json("PUT", path, json!({})).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(
+        cleared.body["forwarding"],
+        json!({ "always": null, "busy": null, "no_answer": null, "no_answer_seconds": 20 })
+    );
+    let off = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/do-not-disturb",
+            json!({ "on": false }),
+        )
+        .await;
+    assert_eq!(off.body["do_not_disturb"], false);
+    assert_eq!(
+        office.delete("/api/v1/extensions/202").await.status,
+        StatusCode::NO_CONTENT,
+        "the control: once nothing forwards to it, it goes"
+    );
+    let log = office.get("/api/v1/audit").await.body.to_string();
+    assert!(log.contains("extension.forwarding_set"), "{log}");
+    assert!(log.contains("extension.do_not_disturb_set"), "{log}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_sets_do_not_disturb_and_forwards_for_the_extensions_they_hold_and_no_others() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/holder",
+            json!({ "holder": sam_id }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+
+    // What a member lists is the extensions they hold.
+    let listed = sam.get("/api/v1/extensions").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let numbers: Vec<&str> = listed
+        .body
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .filter_map(|extension| extension["number"].as_str())
+        .collect();
+    assert_eq!(numbers, vec!["201"]);
+
+    // Their own: both settings take.
+    let own = sam
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/forwarding",
+            json!({ "no_answer": "202", "no_answer_seconds": 15 }),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["forwarding"]["no_answer"], "202");
+    let own = sam
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/do-not-disturb",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["do_not_disturb"], true);
+
+    // Somebody else's: not found, and nothing changed. 202 exists (the administrator sees it) and nobody
+    // holds it, so this is not a missing extension.
+    assert!(extension_in(&office.get("/api/v1/extensions").await.body, "202")["holder"].is_null());
+    for (path, body) in [
+        (
+            "/api/v1/extensions/202/forwarding",
+            json!({ "always": "201" }),
+        ),
+        (
+            "/api/v1/extensions/202/do-not-disturb",
+            json!({ "on": true }),
+        ),
+    ] {
+        let reply = sam.json("PUT", path, body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            reply.body
+        );
+    }
+    let after = office.get("/api/v1/extensions").await.body;
+    assert_eq!(extension_in(&after, "202")["do_not_disturb"], false);
+    assert_eq!(
+        extension_in(&after, "202")["forwarding"]["always"],
+        Value::Null
+    );
+    // The control: the administrator may set the very same thing on it.
+    let admin = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/do-not-disturb",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(admin.status, StatusCode::OK, "{}", admin.body);
     test.finish().await.expect("cleanup");
 }
 

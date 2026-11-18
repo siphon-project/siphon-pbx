@@ -16,7 +16,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
+use crate::directory::{Directory, ForwardTarget, Forwarding, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{
     AnnouncementEndpointId, ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ToggleId,
     TransferDestinationName, TrunkId, VoiceBotId,
@@ -26,9 +26,17 @@ use crate::model::{
     OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource,
     VoicemailTarget, port, variable,
 };
-use crate::numbers;
+use crate::numbers::{self, NumberForm};
 use crate::queue::FailoverReason;
 use crate::schedule::ScheduleOutcome;
+
+/// How many times one call may be forwarded on from an extension's own settings before the chain is cut.
+///
+/// Forwards are set per extension by different people, so a ring of them (A to B, B back to A) cannot be
+/// refused when it is set, only when the call runs. The call then leaves by the port the forward that was
+/// refused would have been the answer to (busy, no answer, or unavailable), as though the last extension
+/// had simply not been forwarded.
+pub const MAX_FORWARD_HOPS: u8 = 5;
 
 /// How many blocks a call may pass through without waiting for anything. The validator already
 /// refuses loops of instant blocks; this bounds a flow that was never validated.
@@ -960,6 +968,9 @@ enum Phase {
     Diverting {
         node: NodeId,
         to: DivertedTo,
+        /// Set when an extension's own forwarding sent the call here rather than a Divert block, so the
+        /// extension it is rung at may forward it on in its turn.
+        chain: Option<ForwardChain>,
     },
     /// Waiting for the transcription to be attached. The call is up and the two parties can talk; this
     /// only holds the flow's next step, and only for [`TRANSCRIPTION_START_MS`].
@@ -1027,8 +1038,28 @@ enum MenuStage {
     Waiting,
 }
 
+/// A call an extension's own forwarding has sent on, and how far along the chain it is.
+#[derive(Debug, Clone, Copy)]
+struct ForwardChain {
+    /// How many forwards the call has taken.
+    hops: u8,
+    /// How long the next extension rings when it has no no-answer time of its own: the ring block's.
+    fallback_timeout_secs: u16,
+}
+
+/// What a ring of one extension does if that extension forwards.
+#[derive(Debug)]
+struct RingForwarding {
+    extension: ExtensionId,
+    forwarding: Forwarding,
+    /// The ring block's own timeout, which the next extension in a chain rings for when it sets none.
+    fallback_timeout_secs: u16,
+}
+
 #[derive(Debug)]
 struct RingState {
+    /// Set for a ring of exactly one extension that forwards busy or on no answer.
+    forwarding: Option<RingForwarding>,
     node: NodeId,
     members: Vec<ExtensionId>,
     strategy: RingStrategy,
@@ -1420,8 +1451,8 @@ impl CallExecutor {
                     Phase::DiallingOut { node, number } => {
                         self.dial_out_event(node, number, event, now, directory, out);
                     }
-                    Phase::Diverting { node, to } => {
-                        self.divert_event(node, to, event, now, directory, out);
+                    Phase::Diverting { node, to, chain } => {
+                        self.divert_event(node, to, chain, event, now, directory, out);
                     }
                     Phase::Transcribing { node, timer } => {
                         self.transcribing_event(node, timer, event, now, directory, out);
@@ -1854,19 +1885,41 @@ impl CallExecutor {
                     return;
                 }
                 Block::RingExtension(block) => {
-                    self.start_ring(
+                    self.ring_one_extension(
                         node.id.clone(),
-                        vec![block.extension.clone()],
-                        RingStrategy::All,
+                        &block.extension,
                         block.timeout_secs,
+                        now,
+                        directory,
                         out,
                     );
                     return;
                 }
                 Block::RingGroup(block) => {
+                    // Do-not-disturb takes a member out of the group, and forwards are not read at all: a
+                    // forward is the extension's answer to a call placed to it, and a group's call is placed
+                    // to the group. Sending a member's share of it elsewhere would ring a phone nobody
+                    // dialled and could take the call somewhere the group was never meant to reach.
+                    let members: Vec<ExtensionId> = block
+                        .extensions
+                        .iter()
+                        .filter(|member| !directory.extension_do_not_disturb(member))
+                        .cloned()
+                        .collect();
+                    if members.is_empty() && !block.extensions.is_empty() {
+                        self.exit(
+                            &node.id,
+                            port::UNAVAILABLE,
+                            "every member is on do not disturb".to_owned(),
+                            now,
+                            directory,
+                            out,
+                        );
+                        return;
+                    }
                     self.start_ring(
                         node.id.clone(),
-                        block.extensions.clone(),
+                        members,
                         block.strategy,
                         block.timeout_secs,
                         out,
@@ -1988,6 +2041,7 @@ impl CallExecutor {
                     self.phase = Phase::Diverting {
                         node: node.id.clone(),
                         to: DivertedTo::of(&target),
+                        chain: None,
                     };
                     out.push(Command::Divert {
                         original_number,
@@ -2807,6 +2861,278 @@ impl CallExecutor {
 
     // ── ringing ─────────────────────────────────────────────────────────────────────────────────
 
+    /// Ring one extension, as its own settings say: not at all on do-not-disturb, somewhere else when it
+    /// forwards every call, and otherwise its phone, with the forward it has for a busy or an unanswered
+    /// call kept ready.
+    ///
+    /// **This is the one place an extension's own forwarding is read for a call placed to it**, which is
+    /// why a direct dial, a flow's Ring extension block and the simulator all behave alike.
+    fn ring_one_extension(
+        &mut self,
+        node: NodeId,
+        extension: &ExtensionId,
+        timeout_secs: u16,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        if directory.extension_do_not_disturb(extension) {
+            self.exit(
+                &node,
+                port::UNAVAILABLE,
+                format!("extension {extension} is on do not disturb"),
+                now,
+                directory,
+                out,
+            );
+            return;
+        }
+        let forwarding = directory
+            .extension_forwarding(extension)
+            .filter(|forwarding| forwarding.is_set())
+            .cloned();
+        if let Some(always) = forwarding
+            .as_ref()
+            .and_then(|forwarding| forwarding.always.clone())
+        {
+            self.forward(
+                node,
+                extension,
+                always,
+                DivertReason::Unconditional,
+                ForwardChain {
+                    hops: 0,
+                    fallback_timeout_secs: timeout_secs,
+                },
+                now,
+                directory,
+                out,
+            );
+            return;
+        }
+        // The extension's own no-answer time governs when it has a no-answer forward, whether it is
+        // shorter or longer than the block's: it is the person's own setting for how long their phone
+        // rings before the call goes on.
+        let ring_secs = match &forwarding {
+            Some(forwarding) if forwarding.no_answer.is_some() => forwarding.no_answer_seconds,
+            _ => timeout_secs,
+        };
+        self.start_ring(
+            node,
+            vec![extension.clone()],
+            RingStrategy::All,
+            ring_secs,
+            out,
+        );
+        if let (Phase::Ringing(state), Some(forwarding)) = (&mut self.phase, forwarding) {
+            state.forwarding = Some(RingForwarding {
+                extension: extension.clone(),
+                forwarding,
+                fallback_timeout_secs: timeout_secs,
+            });
+        }
+    }
+
+    /// Send the call on from `from` to `target`, because `reason`.
+    ///
+    /// An extension forwarded to is rung exactly as a call placed to it would be: do-not-disturb takes the
+    /// call out through the block's `unavailable` port, a forward of every call is followed without ringing
+    /// anything, and its own busy and no-answer forwards are kept ready for the ring. A number outside is
+    /// placed through the organisation's outbound trunks with the diversion headers saying whose call it
+    /// was. Both go out as [`Command::Divert`], so the far end is told the same thing a Divert block tells.
+    ///
+    /// Bounded by [`MAX_FORWARD_HOPS`]; past it the call leaves by the port `reason` would have taken had
+    /// there been no forward, which says why it could not be placed.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &mut self,
+        node: NodeId,
+        from: &ExtensionId,
+        target: ForwardTarget,
+        reason: DivertReason,
+        chain: ForwardChain,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let refused_port = match reason {
+            DivertReason::UserBusy => port::BUSY,
+            DivertReason::NoAnswer => port::NO_ANSWER,
+            DivertReason::Unconditional | DivertReason::Unavailable => port::UNAVAILABLE,
+        };
+        if chain.hops >= MAX_FORWARD_HOPS {
+            self.exit(
+                &node,
+                refused_port,
+                format!(
+                    "extension {from} forwards on to {}, but the call has been forwarded {MAX_FORWARD_HOPS} times already; the forwards loop or run too long",
+                    target.describe()
+                ),
+                now,
+                directory,
+                out,
+            );
+            return;
+        }
+        let chain = ForwardChain {
+            hops: chain.hops + 1,
+            ..chain
+        };
+        let original_number = self.variable(variable::DIALLED_NUMBER).to_owned();
+        let (divert_to, diverted_to, timeout_secs) = match &target {
+            ForwardTarget::Extension { extension: next } => {
+                if !directory.has_extension(next) {
+                    self.exit(
+                        &node,
+                        refused_port,
+                        format!(
+                            "extension {from} forwards to extension {next}, which does not exist"
+                        ),
+                        now,
+                        directory,
+                        out,
+                    );
+                    return;
+                }
+                if directory.extension_do_not_disturb(next) {
+                    self.exit(
+                        &node,
+                        port::UNAVAILABLE,
+                        format!(
+                            "extension {from} forwards to extension {next}, which is on do not disturb"
+                        ),
+                        now,
+                        directory,
+                        out,
+                    );
+                    return;
+                }
+                let next_forwarding = directory
+                    .extension_forwarding(next)
+                    .filter(|forwarding| forwarding.is_set());
+                if let Some(always) =
+                    next_forwarding.and_then(|forwarding| forwarding.always.clone())
+                {
+                    // Nothing is rung for an extension that forwards every call, so the hop is only a
+                    // note in the trace; the chain it adds to is what stops a loop of them.
+                    self.record(
+                        now,
+                        Some(&node),
+                        Step::Note {
+                            text: format!(
+                                "extension {from} forwards ({reason}) to extension {next}, which forwards every call"
+                            ),
+                        },
+                    );
+                    self.forward(
+                        node,
+                        next,
+                        always,
+                        DivertReason::Unconditional,
+                        chain,
+                        now,
+                        directory,
+                        out,
+                    );
+                    return;
+                }
+                let timeout_secs = match next_forwarding {
+                    Some(forwarding) if forwarding.no_answer.is_some() => {
+                        forwarding.no_answer_seconds
+                    }
+                    _ => chain.fallback_timeout_secs,
+                };
+                (
+                    DivertTo::Extension {
+                        extension: next.clone(),
+                    },
+                    DivertedTo::Extension(next.clone()),
+                    timeout_secs,
+                )
+            }
+            ForwardTarget::Number { number } => {
+                let trunks = directory.forwarding_trunks().to_vec();
+                if trunks.is_empty() {
+                    self.exit(
+                        &node,
+                        refused_port,
+                        format!(
+                            "extension {from} forwards to {number}, but the organisation has no trunk that carries calls out"
+                        ),
+                        now,
+                        directory,
+                        out,
+                    );
+                    return;
+                }
+                let sent =
+                    match numbers::outgoing(directory.number_plan(), number, &NumberForm::E164) {
+                        Ok(sent) => sent,
+                        Err(unwritable) => {
+                            self.fail(
+                                Some(node),
+                                format!(
+                                    "{}, so the forward from extension {from} was never placed",
+                                    unwritable_reason(number, unwritable)
+                                ),
+                                now,
+                                out,
+                            );
+                            return;
+                        }
+                    };
+                // The forwarded caller is shown as themselves, and the diversion headers say whose call
+                // it was. A caller that is one of our own extensions has no number a carrier can place,
+                // so it shows what a call out from that extension shows: its outbound caller ID, or the
+                // trunk's own number.
+                let caller = self.variable(variable::CALLER_NUMBER).to_owned();
+                let caller_id = if directory.has_extension(&ExtensionId::from(caller.as_str())) {
+                    match directory
+                        .extension_outbound_caller_id(&ExtensionId::from(caller.as_str()))
+                    {
+                        Some(shown) => CallerId::Fixed {
+                            number: shown.to_owned(),
+                        },
+                        None => CallerId::Trunk,
+                    }
+                } else {
+                    CallerId::Caller
+                };
+                (
+                    DivertTo::Number {
+                        number: sent.clone(),
+                        trunks,
+                        caller_id,
+                    },
+                    DivertedTo::Number(sent),
+                    chain.fallback_timeout_secs,
+                )
+            }
+        };
+        self.record(
+            now,
+            Some(&node),
+            Step::Note {
+                text: format!(
+                    "extension {from} forwards ({reason}): diverting to {}",
+                    divert_to.describe()
+                ),
+            },
+        );
+        self.phase = Phase::Diverting {
+            node,
+            to: diverted_to,
+            chain: Some(chain),
+        };
+        out.push(Command::Divert {
+            original_number,
+            diverting_number: from.as_str().to_owned(),
+            reason,
+            target: divert_to,
+            timeout_ms: u64::from(timeout_secs) * 1000,
+        });
+    }
+
     fn start_ring(
         &mut self,
         node: NodeId,
@@ -2825,6 +3151,7 @@ impl CallExecutor {
             timeout_ms,
         });
         self.phase = Phase::Ringing(RingState {
+            forwarding: None,
             node,
             members,
             strategy,
@@ -2912,10 +3239,12 @@ impl CallExecutor {
     /// rather than each having a port of its own as a dial out's do. A divert is a decision this PBX
     /// made on the caller's behalf, so what the flow has to decide is the same either way: the
     /// forwarding did not work, and the caller is still holding the line.
+    #[allow(clippy::too_many_arguments)]
     fn divert_event(
         &mut self,
         node: NodeId,
         to: DivertedTo,
+        chain: Option<ForwardChain>,
         event: Event,
         now: Timestamp,
         directory: &dyn Directory,
@@ -2939,15 +3268,51 @@ impl CallExecutor {
                 self.phase = Phase::Connected;
                 return;
             }
-            Event::DivertBusy => (port::BUSY, format!("{} is busy", to.describe())),
-            Event::DivertNoAnswer => (port::NO_ANSWER, format!("{} did not answer", to.describe())),
-            Event::DivertUnavailable => (
-                port::UNAVAILABLE,
-                format!("{} could not be reached", to.describe()),
-            ),
+            Event::DivertBusy | Event::DivertNoAnswer | Event::DivertUnavailable => {
+                // A call an extension's forwarding sent here may be forwarded on by the extension it
+                // reached, by that extension's own settings: its busy forward for a busy phone, its
+                // no-answer forward for one that did not answer or cannot be reached.
+                if let (Some(chain), DivertedTo::Extension(reached)) = (chain, &to) {
+                    let (reason, onward) = match event {
+                        Event::DivertBusy => (
+                            DivertReason::UserBusy,
+                            directory
+                                .extension_forwarding(reached)
+                                .and_then(|forwarding| forwarding.busy.clone()),
+                        ),
+                        Event::DivertNoAnswer => (
+                            DivertReason::NoAnswer,
+                            directory
+                                .extension_forwarding(reached)
+                                .and_then(|forwarding| forwarding.no_answer.clone()),
+                        ),
+                        _ => (
+                            DivertReason::Unavailable,
+                            directory
+                                .extension_forwarding(reached)
+                                .and_then(|forwarding| forwarding.no_answer.clone()),
+                        ),
+                    };
+                    if let Some(onward) = onward {
+                        let reached = reached.clone();
+                        self.forward(node, &reached, onward, reason, chain, now, directory, out);
+                        return;
+                    }
+                }
+                match event {
+                    Event::DivertBusy => (port::BUSY, format!("{} is busy", to.describe())),
+                    Event::DivertNoAnswer => {
+                        (port::NO_ANSWER, format!("{} did not answer", to.describe()))
+                    }
+                    _ => (
+                        port::UNAVAILABLE,
+                        format!("{} could not be reached", to.describe()),
+                    ),
+                }
+            }
             // Anything else is not about this divert; keep waiting for the one that is.
             other => {
-                self.phase = Phase::Diverting { node, to };
+                self.phase = Phase::Diverting { node, to, chain };
                 let _ = other;
                 return;
             }
@@ -2963,6 +3328,36 @@ impl CallExecutor {
         directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
+        // The one extension a ring was for may forward the call on when it is busy or does not answer.
+        // Not an unreachable phone's own forward (the same no-answer one is taken: nobody can answer it).
+        if let Some(ring) = &state.forwarding {
+            let (reason, onward) = match event {
+                Event::RingBusy => (DivertReason::UserBusy, ring.forwarding.busy.clone()),
+                Event::RingNoAnswer => (DivertReason::NoAnswer, ring.forwarding.no_answer.clone()),
+                Event::RingUnavailable => {
+                    (DivertReason::Unavailable, ring.forwarding.no_answer.clone())
+                }
+                _ => (DivertReason::Unconditional, None),
+            };
+            if let Some(onward) = onward {
+                let from = ring.extension.clone();
+                let fallback_timeout_secs = ring.fallback_timeout_secs;
+                self.forward(
+                    state.node,
+                    &from,
+                    onward,
+                    reason,
+                    ForwardChain {
+                        hops: 0,
+                        fallback_timeout_secs,
+                    },
+                    now,
+                    directory,
+                    out,
+                );
+                return;
+            }
+        }
         match event {
             Event::RingAnswered { by } => {
                 self.record(

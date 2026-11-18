@@ -1,8 +1,12 @@
 // The signed-in user's own page: who they are here, what they may do, the extensions they hold, and the
 // ways to change how they sign in. Every user has it; for a member it is half of what there is.
 
-import type { Me } from "../api/types";
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../api/client";
+import type { CallForwarding, Extension, Me } from "../api/types";
+import { CallsIn } from "../components/CallsIn";
 import { Topbar } from "../components/Page";
+import { toast, toastError } from "../components/Toasts";
 import { type Account, AccountActions } from "../components/SignedIn";
 import { avatarTint, initials } from "../format";
 
@@ -44,6 +48,7 @@ export function You({ me, account }: { me: Me; account: Account }) {
             )}
           </div>
         </div>
+        {user.extensions.length ? <YourCalls numbers={user.extensions} /> : null}
         <div className="card panel stack">
           <div className="nav-label" style={{ padding: 0 }}>
             Signing in
@@ -51,6 +56,56 @@ export function You({ me, account }: { me: Me; account: Account }) {
           <AccountActions {...account} />
         </div>
       </div>
+    </>
+  );
+}
+
+/**
+ * Do-not-disturb and forwards for the extensions the signed-in user holds. Read from the extensions list, which
+ * shows a member only what they hold; the directory is an administrator's and is not loaded for a member.
+ */
+function YourCalls({ numbers }: { numbers: string[] }) {
+  const [held, setHeld] = useState<Extension[]>([]);
+  const load = useCallback(() => {
+    api.extensions.list().then(
+      (all) => setHeld(all.filter((extension) => numbers.includes(extension.number))),
+      toastError,
+    );
+  }, [numbers]);
+  useEffect(load, [load]);
+
+  const replace = (updated: Extension) =>
+    setHeld((current) => current.map((extension) => (extension.number === updated.number ? updated : extension)));
+  const doNotDisturb = async (extension: Extension, on: boolean) => {
+    try {
+      replace(await api.extensions.setDoNotDisturb(extension.number, on));
+      toast(on ? `Extension ${extension.number} is on do not disturb` : `Extension ${extension.number} takes calls again`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+  const forwarding = async (extension: Extension, forwards: CallForwarding) => {
+    try {
+      replace(await api.extensions.setForwarding(extension.number, forwards));
+      toast(`Forwards of extension ${extension.number} saved`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+  return (
+    <>
+      {held.map((extension) => (
+        <div className="card panel stack" key={extension.number}>
+          <div className="nav-label" style={{ padding: 0 }}>
+            Extension {extension.number}
+          </div>
+          <CallsIn
+            extension={extension}
+            onDoNotDisturb={(on) => void doNotDisturb(extension, on)}
+            onForwarding={(forwards) => void forwarding(extension, forwards)}
+          />
+        </div>
+      ))}
     </>
   );
 }

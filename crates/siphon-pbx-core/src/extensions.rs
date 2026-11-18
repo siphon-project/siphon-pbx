@@ -4,11 +4,15 @@
 //! fixed once created; renumbering is creating the new number and deleting the old one.
 
 use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::directory::{
+    DEFAULT_FORWARD_NO_ANSWER_SECS, FORWARD_NO_ANSWER_SECS, ForwardTarget, Forwarding,
+};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId};
 use siphon_pbx_flow::model::{FlowDirection, Reference};
 use siphon_pbx_flow::numbers::NumberPlan;
 use tokio_postgres::GenericClient;
 
+use crate::access::Viewer;
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, parse_stored};
@@ -49,6 +53,145 @@ pub struct Extension {
     /// it back on restores the phone with the password it has.
     #[serde(default = "registration_allowed_by_default")]
     pub registration_allowed: bool,
+    /// Do-not-disturb: its phone is not rung, and a call placed to it takes the flow's `unavailable` port
+    /// (a direct dial goes to its mailbox). It reads as unavailable to a status block, a queue and a ring
+    /// group.
+    #[serde(default)]
+    pub do_not_disturb: bool,
+    /// Where it sends its calls on.
+    #[serde(default)]
+    pub forwarding: CallForwarding,
+}
+
+/// What an extension forwards, as the console and the API write it: each target is an extension number of
+/// the organisation, or a number outside in international form (a `+` and the digits), or `null` for none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallForwarding {
+    /// Every call, without ringing the phone.
+    #[serde(default)]
+    pub always: Option<String>,
+    /// A call that finds the phone on another call.
+    #[serde(default)]
+    pub busy: Option<String>,
+    /// A call the phone rings for [`Self::no_answer_seconds`] without being answered, or cannot ring at all.
+    #[serde(default)]
+    pub no_answer: Option<String>,
+    /// How long the phone rings before the no-answer forward is taken: 5 to 120 seconds, 20 if not given.
+    #[serde(default = "default_no_answer_seconds")]
+    pub no_answer_seconds: u16,
+}
+
+fn default_no_answer_seconds() -> u16 {
+    DEFAULT_FORWARD_NO_ANSWER_SECS
+}
+
+impl Default for CallForwarding {
+    fn default() -> Self {
+        Self {
+            always: None,
+            busy: None,
+            no_answer: None,
+            no_answer_seconds: DEFAULT_FORWARD_NO_ANSWER_SECS,
+        }
+    }
+}
+
+impl CallForwarding {
+    /// The three targets with the kind of forward each is, for the checks and the audit record.
+    fn targets(&self) -> [(&'static str, Option<&str>); 3] {
+        [
+            ("always", self.always.as_deref()),
+            ("busy", self.busy.as_deref()),
+            ("no_answer", self.no_answer.as_deref()),
+        ]
+    }
+
+    /// The forwarding a flow reads, from what is stored. A stored target that does not read back as one is
+    /// [`Error::Corrupt`], never a quietly dropped forward.
+    pub fn for_flow(&self) -> Result<Forwarding> {
+        let read = |target: &Option<String>| -> Result<Option<ForwardTarget>> {
+            target
+                .as_deref()
+                .map(|text| {
+                    parse_forward_target(text).map_err(|error| Error::Corrupt {
+                        what: "extension forward",
+                        reason: error.to_string(),
+                    })
+                })
+                .transpose()
+        };
+        Ok(Forwarding {
+            always: read(&self.always)?,
+            busy: read(&self.busy)?,
+            no_answer: read(&self.no_answer)?,
+            no_answer_seconds: self.no_answer_seconds,
+        })
+    }
+}
+
+/// Read what is typed or stored as a forward's target: an extension number, or a number outside in
+/// international form. The two cannot be mistaken for each other: only the number has a `+`.
+pub fn parse_forward_target(text: &str) -> Result<ForwardTarget> {
+    let text = text.trim();
+    if let Some(digits) = text.strip_prefix('+') {
+        let is_number = (6..=15).contains(&digits.len())
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && !digits.starts_with('0');
+        if is_number {
+            return Ok(ForwardTarget::Number {
+                number: text.to_owned(),
+            });
+        }
+    } else if check_number(text).is_ok() {
+        return Ok(ForwardTarget::Extension {
+            extension: ExtensionId::from(text),
+        });
+    }
+    Err(Error::Invalid(format!(
+        "{text:?} is not somewhere to forward to: give an extension number, or a number outside written \
+         with a + and its country code (6 to 15 digits)"
+    )))
+}
+
+/// The settings that say what an extension does with a call, read for one row.
+struct CallHandling {
+    do_not_disturb: bool,
+    forwarding: CallForwarding,
+}
+
+async fn call_handling(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<CallHandling> {
+    let row = client
+        .query_opt(
+            "SELECT do_not_disturb, forward_always, forward_busy, forward_no_answer,
+                    forward_no_answer_seconds
+             FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?;
+    call_handling_of(&row, 0)
+}
+
+/// The five call-handling columns of `row`, starting at column `first`.
+fn call_handling_of(row: &tokio_postgres::Row, first: usize) -> Result<CallHandling> {
+    let seconds: i32 = row.get(first + 4);
+    Ok(CallHandling {
+        do_not_disturb: row.get(first),
+        forwarding: CallForwarding {
+            always: row.get(first + 1),
+            busy: row.get(first + 2),
+            no_answer: row.get(first + 3),
+            no_answer_seconds: u16::try_from(seconds).map_err(|_| Error::Corrupt {
+                what: "extension forward",
+                reason: format!("{seconds} is not a number of seconds"),
+            })?,
+        },
+    })
 }
 
 fn registration_allowed_by_default() -> bool {
@@ -181,32 +324,82 @@ pub async fn exists(database: &Database, tenant: &TenantId, number: &str) -> Res
 
 /// All extensions, by number, each with the mailbox of its own.
 pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extension>> {
+    list_for(database, tenant, None).await
+}
+
+/// The extensions `viewer` may see: every one for an administrator, for a member the extensions they hold.
+pub async fn list_visible(database: &Database, viewer: &Viewer) -> Result<Vec<Extension>> {
+    list_for(database, viewer.tenant(), viewer.member()).await
+}
+
+async fn list_for(
+    database: &Database,
+    tenant: &TenantId,
+    member: Option<&str>,
+) -> Result<Vec<Extension>> {
     let connection = database.get().await?;
     let rows = connection
         .query(
             "SELECT extensions.number, extensions.name, mailboxes.id::text, extensions.user_id::text,
                     extensions.outbound_caller_id, extensions.outbound_flow_id::text,
-                    extensions.registration_allowed
+                    extensions.registration_allowed, extensions.do_not_disturb,
+                    extensions.forward_always, extensions.forward_busy, extensions.forward_no_answer,
+                    extensions.forward_no_answer_seconds
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
              WHERE extensions.tenant_id = $1::text::uuid
+               AND ($2::text IS NULL OR extensions.user_id = $2::text::uuid)
              ORDER BY length(extensions.number), extensions.number",
-            &[&tenant.as_str()],
+            &[&tenant.as_str(), &member],
         )
         .await?;
-    Ok(rows
-        .iter()
-        .map(|row| Extension {
-            number: ExtensionId::from(row.get::<_, String>(0)),
-            name: row.get(1),
-            mailbox: row.get::<_, Option<String>>(2).map(MailboxId::from),
-            holder: row.get::<_, Option<String>>(3).map(UserId::new),
-            outbound_caller_id: row.get(4),
-            outbound_flow_id: row.get::<_, Option<String>>(5).map(FlowId::new),
-            registration_allowed: row.get(6),
+    rows.iter()
+        .map(|row| {
+            let handling = call_handling_of(row, 7)?;
+            Ok(Extension {
+                number: ExtensionId::from(row.get::<_, String>(0)),
+                name: row.get(1),
+                mailbox: row.get::<_, Option<String>>(2).map(MailboxId::from),
+                holder: row.get::<_, Option<String>>(3).map(UserId::new),
+                outbound_caller_id: row.get(4),
+                outbound_flow_id: row.get::<_, Option<String>>(5).map(FlowId::new),
+                registration_allowed: row.get(6),
+                do_not_disturb: handling.do_not_disturb,
+                forwarding: handling.forwarding,
+            })
         })
-        .collect())
+        .collect()
+}
+
+/// Refuse with [`Error::NotFound`] unless `viewer` may see extension `number`: it exists, and for a member
+/// they hold it. Answered as not found for an extension that is somebody else's, as a mailbox is, so a
+/// member cannot learn which numbers exist by asking.
+pub async fn ensure_visible(
+    database: &Database,
+    viewer: &Viewer,
+    number: &ExtensionId,
+) -> Result<()> {
+    let connection = database.get().await?;
+    let visible: bool = connection
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM extensions
+                 WHERE tenant_id = $1::text::uuid AND number = $2
+                   AND ($3::text IS NULL OR user_id = $3::text::uuid))",
+            &[
+                &viewer.tenant().as_str(),
+                &number.as_str(),
+                &viewer.member(),
+            ],
+        )
+        .await?
+        .get(0);
+    if visible {
+        Ok(())
+    } else {
+        Err(Error::NotFound("extension"))
+    }
 }
 
 /// Create an extension, with the mailbox of its own unless it is one of the few that wants none.
@@ -255,6 +448,8 @@ pub async fn create(
         outbound_caller_id: None,
         outbound_flow_id: None,
         registration_allowed: true,
+        do_not_disturb: false,
+        forwarding: CallForwarding::default(),
     })
 }
 
@@ -297,6 +492,7 @@ pub async fn update(
     let holder = updated.get::<_, Option<String>>(0).map(UserId::new);
     mailboxes::rename_personal(&transaction, tenant, number, &name).await?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    let handling = call_handling(&transaction, tenant, number).await?;
     audit::record(
         &transaction,
         Some(tenant),
@@ -314,6 +510,8 @@ pub async fn update(
         outbound_caller_id: updated.get(1),
         outbound_flow_id: updated.get::<_, Option<String>>(2).map(FlowId::new),
         registration_allowed: updated.get(3),
+        do_not_disturb: handling.do_not_disturb,
+        forwarding: handling.forwarding,
     })
 }
 
@@ -365,6 +563,7 @@ pub async fn set_holder(
         .await?
         .ok_or(Error::NotFound("extension"))?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    let handling = call_handling(&transaction, tenant, number).await?;
     audit::record(
         &transaction,
         Some(tenant),
@@ -385,6 +584,8 @@ pub async fn set_holder(
         outbound_caller_id: row.get(1),
         outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
         registration_allowed: row.get(3),
+        do_not_disturb: handling.do_not_disturb,
+        forwarding: handling.forwarding,
     })
 }
 
@@ -436,6 +637,7 @@ pub async fn set_outbound_caller_id(
         .await?
         .ok_or(Error::NotFound("extension"))?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    let handling = call_handling(&transaction, tenant, number).await?;
     audit::record(
         &transaction,
         Some(tenant),
@@ -453,6 +655,8 @@ pub async fn set_outbound_caller_id(
         outbound_caller_id: caller_id.map(str::to_owned),
         outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
         registration_allowed: row.get(3),
+        do_not_disturb: handling.do_not_disturb,
+        forwarding: handling.forwarding,
     })
 }
 
@@ -501,6 +705,7 @@ pub async fn set_outbound_flow(
         .await?
         .ok_or(Error::NotFound("extension"))?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    let handling = call_handling(&transaction, tenant, number).await?;
     audit::record(
         &transaction,
         Some(tenant),
@@ -521,6 +726,8 @@ pub async fn set_outbound_flow(
         outbound_caller_id: row.get(2),
         outbound_flow_id: flow.cloned(),
         registration_allowed: row.get(3),
+        do_not_disturb: handling.do_not_disturb,
+        forwarding: handling.forwarding,
     })
 }
 
@@ -562,6 +769,7 @@ pub async fn set_registration_allowed(
         )
         .await?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    let handling = call_handling(&transaction, tenant, number).await?;
     if before != allowed {
         // Recorded last, with the audit record, so the generation's lock is held for as little as it can be.
         crate::credential_changes::record(
@@ -600,7 +808,190 @@ pub async fn set_registration_allowed(
         outbound_caller_id: row.get(2),
         outbound_flow_id: row.get::<_, Option<String>>(3).map(FlowId::new),
         registration_allowed: allowed,
+        do_not_disturb: handling.do_not_disturb,
+        forwarding: handling.forwarding,
     })
+}
+
+/// Read one extension in full, inside the transaction that has just changed it.
+async fn read_one(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<Extension> {
+    let row = client
+        .query_opt(
+            "SELECT extensions.name, mailboxes.id::text, extensions.user_id::text,
+                    extensions.outbound_caller_id, extensions.outbound_flow_id::text,
+                    extensions.registration_allowed, extensions.do_not_disturb,
+                    extensions.forward_always, extensions.forward_busy, extensions.forward_no_answer,
+                    extensions.forward_no_answer_seconds
+             FROM extensions LEFT JOIN mailboxes
+               ON mailboxes.tenant_id = extensions.tenant_id
+              AND mailboxes.extension_number = extensions.number
+             WHERE extensions.tenant_id = $1::text::uuid AND extensions.number = $2",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?;
+    let handling = call_handling_of(&row, 6)?;
+    Ok(Extension {
+        number: number.clone(),
+        name: row.get(0),
+        mailbox: row.get::<_, Option<String>>(1).map(MailboxId::from),
+        holder: row.get::<_, Option<String>>(2).map(UserId::new),
+        outbound_caller_id: row.get(3),
+        outbound_flow_id: row.get::<_, Option<String>>(4).map(FlowId::new),
+        registration_allowed: row.get(5),
+        do_not_disturb: handling.do_not_disturb,
+        forwarding: handling.forwarding,
+    })
+}
+
+/// Put `number` on do-not-disturb, or take it off.
+///
+/// **One call, so a feature code can do the same from the phone itself.** Its phone is then not rung and a
+/// call placed to it leaves by the flow's `unavailable` port (a direct dial goes to its mailbox); it reads
+/// as unavailable to every reader of the extension's state. Forwards are kept, and apply again when it is
+/// switched off. Setting what it already is records nothing.
+pub async fn set_do_not_disturb(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    on: bool,
+) -> Result<Extension> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let before: bool = transaction
+        .query_opt(
+            "SELECT do_not_disturb FROM extensions
+             WHERE tenant_id = $1::text::uuid AND number = $2 FOR UPDATE",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?
+        .get(0);
+    if before != on {
+        transaction
+            .execute(
+                "UPDATE extensions SET do_not_disturb = $3
+                 WHERE tenant_id = $1::text::uuid AND number = $2",
+                &[&tenant.as_str(), &number.as_str(), &on],
+            )
+            .await?;
+        audit::record(
+            &transaction,
+            Some(tenant),
+            by,
+            "extension.do_not_disturb_set",
+            &format!("{number} {}", if on { "on" } else { "off" }),
+        )
+        .await?;
+    }
+    let extension = read_one(&transaction, tenant, number).await?;
+    transaction.commit().await?;
+    Ok(extension)
+}
+
+/// Say where `number` forwards its calls: every call, a call that finds it busy, and a call it rings for
+/// `no_answer_seconds` without an answer. A `null` target clears that forward.
+///
+/// **One call, so a feature code can do the same from the phone itself.** Each target is an extension
+/// number of the same organisation, which must exist and must not be `number` itself, or a number outside
+/// in international form. A number that is one of the organisation's emergency numbers is refused: a call
+/// must never be sent on to the emergency services by a forward. A ring of forwards (A to B, B back to A)
+/// cannot be refused here, because B changes on its own, so it is cut while the call runs
+/// ([`siphon_pbx_flow::executor::MAX_FORWARD_HOPS`]).
+///
+/// The extension a forward names is locked `FOR SHARE` for the check, so deleting it at the same moment is
+/// waited for rather than slipped past.
+pub async fn set_forwarding(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    forwarding: &CallForwarding,
+) -> Result<Extension> {
+    if !FORWARD_NO_ANSWER_SECS.contains(&forwarding.no_answer_seconds) {
+        return Err(Error::Invalid(format!(
+            "the no-answer time is {} to {} seconds",
+            FORWARD_NO_ANSWER_SECS.start(),
+            FORWARD_NO_ANSWER_SECS.end()
+        )));
+    }
+    let mut stored: [Option<String>; 3] = [None, None, None];
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    for (slot, (kind, typed)) in stored.iter_mut().zip(forwarding.targets()) {
+        let Some(typed) = typed.map(str::trim).filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        // The emergency check is on what was typed, before the shape is judged: "112" is refused as
+        // the emergency number it is, not as something that merely is not a forward.
+        let digits = typed.strip_prefix('+').unwrap_or(typed);
+        refuse_emergency_numbers(&transaction, tenant, kind, [typed, digits]).await?;
+        let target = parse_forward_target(typed)
+            .map_err(|error| Error::Invalid(format!("{kind}: {error}")))?;
+        if let ForwardTarget::Extension { extension } = &target {
+            if extension == number {
+                return Err(Error::Invalid(format!(
+                    "{kind}: an extension cannot forward to itself"
+                )));
+            }
+            let exists = transaction
+                .query_opt(
+                    "SELECT 1 FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2
+                     FOR SHARE",
+                    &[&tenant.as_str(), &extension.as_str()],
+                )
+                .await?;
+            if exists.is_none() {
+                return Err(Error::Invalid(format!(
+                    "{kind}: extension {extension} does not exist in this organisation"
+                )));
+            }
+        }
+        *slot = Some(target.as_text().to_owned());
+    }
+    let [always, busy, no_answer] = stored;
+    let updated = transaction
+        .execute(
+            "UPDATE extensions
+             SET forward_always = $3, forward_busy = $4, forward_no_answer = $5,
+                 forward_no_answer_seconds = $6
+             WHERE tenant_id = $1::text::uuid AND number = $2",
+            &[
+                &tenant.as_str(),
+                &number.as_str(),
+                &always,
+                &busy,
+                &no_answer,
+                &i32::from(forwarding.no_answer_seconds),
+            ],
+        )
+        .await?;
+    if updated == 0 {
+        return Err(Error::NotFound("extension"));
+    }
+    let describe = |target: &Option<String>| target.as_deref().unwrap_or("none").to_owned();
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.forwarding_set",
+        &format!(
+            "{number}: always {}, busy {}, no answer {} after {} s",
+            describe(&always),
+            describe(&busy),
+            describe(&no_answer),
+            forwarding.no_answer_seconds
+        ),
+    )
+    .await?;
+    let extension = read_one(&transaction, tenant, number).await?;
+    transaction.commit().await?;
+    Ok(extension)
 }
 
 /// Whether `caller_id` is written as a number: digits with an optional leading `+`, long enough that it
@@ -649,6 +1040,26 @@ pub async fn delete(
         )
         .await?;
     }
+    // An extension another one forwards to is held back, as one a flow rings is: deleting it would leave that
+    // forward pointing at nothing, and its calls would go nowhere the person who set it chose.
+    let forwarded_from: Vec<String> = transaction
+        .query(
+            "SELECT number FROM extensions
+             WHERE tenant_id = $1::text::uuid AND number <> $2
+               AND $2 IN (forward_always, forward_busy, forward_no_answer)
+             ORDER BY number",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if !forwarded_from.is_empty() {
+        return Err(Error::Conflict(format!(
+            "the extension is still forwarded to by extension {}",
+            forwarded_from.join(", ")
+        )));
+    }
     let deleted = transaction
         .execute(
             "DELETE FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2",
@@ -692,6 +1103,45 @@ mod tests {
             serde_json::from_str(r#"{ "number": "700", "name": "Lift", "voicemail": false }"#)
                 .expect("parse");
         assert!(!without.voicemail);
+    }
+
+    #[test]
+    fn a_forward_target_is_an_extension_or_an_international_number_and_nothing_else() {
+        assert_eq!(
+            parse_forward_target(" 204 ").expect("extension"),
+            ForwardTarget::Extension {
+                extension: ExtensionId::from("204")
+            }
+        );
+        assert_eq!(
+            parse_forward_target("+15550188").expect("number"),
+            ForwardTarget::Number {
+                number: "+15550188".to_owned()
+            }
+        );
+        for bad in [
+            "",
+            "2",
+            "0204",
+            "1234567",
+            "+0155501",
+            "+1555",
+            "+1555018812345678",
+            "15550188x",
+            "+1555 0188",
+            "sip:204@example.com",
+            "*30",
+        ] {
+            assert!(parse_forward_target(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn forwarding_defaults_to_nothing_set_and_twenty_seconds_and_rejects_unknown_fields() {
+        let none: CallForwarding = serde_json::from_str("{}").expect("parse");
+        assert_eq!(none, CallForwarding::default());
+        assert_eq!(none.no_answer_seconds, 20);
+        assert!(serde_json::from_str::<CallForwarding>(r#"{"sometimes":"204"}"#).is_err());
     }
 
     #[test]
