@@ -2060,6 +2060,9 @@ export type Step =
   | { step: "left"; port: string; reason: string }
   | { step: "note"; text: string }
   | { step: "connected"; extension: string }
+  /** The call was handed to another flow, `version` of it. The lines after this one, until the next of these,
+   *  name blocks of that flow; lines before the first name blocks of the flow the call entered. */
+  | { step: "entered_flow"; flow: string; version: number }
   /** One transfer a voice bot asked for, refused or failed ones included. */
   | {
       step: "transfer";

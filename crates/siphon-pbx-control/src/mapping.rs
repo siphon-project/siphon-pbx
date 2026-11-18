@@ -10,8 +10,8 @@
 
 use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId, VoiceOption};
 use siphon_pbx_flow::ids::{
-    AnnouncementEndpointId, ExtensionId, MailboxId, PromptId, ToggleId, TransferDestinationName,
-    TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, PromptId, ToggleId,
+    TransferDestinationName, TrunkId, VoiceBotId,
 };
 use siphon_pbx_flow::model::{CallerId, DivertReason, ToggleSetting};
 
@@ -46,6 +46,12 @@ pub enum Action {
     /// and never an address.
     PlayRemote {
         endpoint: AnnouncementEndpointId,
+    },
+    /// Load the live version of one of the organisation's flows and hand the call to it. The actor reads
+    /// it for the call's own organisation, so the flow is named and a flow of another organisation is one
+    /// that does not exist.
+    GoToFlow {
+        flow: FlowId,
     },
     /// Stop whatever is playing.
     Stop,
@@ -257,6 +263,7 @@ pub fn translate(command: &Command) -> Action {
         Command::PlayRemote { endpoint } => Action::PlayRemote {
             endpoint: endpoint.clone(),
         },
+        Command::GoToFlow { flow } => Action::GoToFlow { flow: flow.clone() },
         Command::StopPlayback => Action::Stop,
         Command::SetOverride { toggle, state } => Action::SetOverride {
             toggle: toggle.clone(),
@@ -462,6 +469,18 @@ mod tests {
             }
         );
         assert_eq!(translate(&Command::StopPlayback), Action::Stop);
+    }
+
+    #[test]
+    fn a_hand_over_names_its_flow() {
+        assert_eq!(
+            translate(&Command::GoToFlow {
+                flow: FlowId::from("department")
+            }),
+            Action::GoToFlow {
+                flow: FlowId::from("department")
+            }
+        );
     }
 
     #[test]

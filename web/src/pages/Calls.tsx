@@ -19,6 +19,7 @@ import {
   callLegs,
   callLength,
   callPath,
+  flowVersionKey,
   legOutcome,
   missedByThem,
   outcomeSentence,
@@ -241,6 +242,9 @@ function Path({ call, directory }: { call: CallRecord; directory: Directory }) {
   const flowId = call.flow_id;
   const [flow, setFlow] = useState<Flow | null>(null);
   const [loading, setLoading] = useState(flowId !== null);
+  // The other flows the call was handed to, each at the version the trace names, by `flowVersionKey`. One that
+  // cannot be read (the flow was deleted since) is null, and its blocks are named by their ids.
+  const [handedTo, setHandedTo] = useState<Record<string, Flow | null>>({});
 
   useEffect(() => {
     if (flowId === null) return;
@@ -251,6 +255,25 @@ function Path({ call, directory }: { call: CallRecord; directory: Directory }) {
   }, [flowId, call.flow_version]);
 
   const path = callPath(call.trace, call.started_at);
+
+  useEffect(() => {
+    let current = true;
+    for (const named of callPath(call.trace, call.started_at).flows) {
+      api.flows
+        .version(named.id, named.version)
+        .then(
+          (loaded) => loaded,
+          () => null,
+        )
+        .then((loaded) => {
+          if (current) setHandedTo((known) => ({ ...known, [flowVersionKey(named)]: loaded }));
+        });
+    }
+    return () => {
+      current = false;
+    };
+  }, [call.trace, call.started_at]);
+
   const finished = path.finished;
   const extension = (number: string) => {
     const name = extensionName(directory, number);
@@ -267,7 +290,9 @@ function Path({ call, directory }: { call: CallRecord; directory: Directory }) {
       ) : (
         <ol className="path">
           {path.steps.map((step, index) => {
-            const label = stepLabel(step, flow, directory);
+            const inFlow = step.flow ? (handedTo[flowVersionKey(step.flow)] ?? null) : flow;
+            const label = stepLabel(step, inFlow, directory);
+            const handedOver = step.flow && step.flow !== path.steps[index - 1]?.flow ? step.flow : null;
             return (
               <li key={index} className="path-step">
                 <span className={`tile t-${label.family}`}>
@@ -279,6 +304,13 @@ function Path({ call, directory }: { call: CallRecord; directory: Directory }) {
                     <span className="mono faint path-time">{offset(step.offset_ms)}</span>
                   </span>
                   {label.kind ? <span className="faint">{label.kind}</span> : null}
+                  {handedOver ? (
+                    <span className="path-note">
+                      <span>
+                        handed to flow <strong>{inFlow?.name ?? handedOver.id}</strong>, version {handedOver.version}
+                      </span>
+                    </span>
+                  ) : null}
                   {step.notes.map((note, noteIndex) => (
                     <span key={noteIndex} className="path-note">
                       <span className="mono faint path-time">{offset(note.offset_ms)}</span>

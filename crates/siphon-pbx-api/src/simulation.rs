@@ -26,7 +26,7 @@ use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
     AttachmentAnswer, BotAnswer, CallHandlingAnswer, ConsultAnswer, DEFAULT_MAX_CALL_MS, KeyPress,
     OutsideAnswer, OverrideAnswer, Phone, PickUpAnswer, PrepareAnswer, ReferAnswer,
-    RemoteAnnouncementAnswer, Scenario, SimulationError, simulate as simulate_call,
+    RemoteAnnouncementAnswer, Scenario, ScenarioFlow, SimulationError, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -213,6 +213,11 @@ pub(crate) async fn run(
         .await
         .map_err(SimulationFailure::Server)?;
     let validation = validate(&request.flow, &seen);
+    // The flows a go-to-flow block can hand the call to, as they are live now: the ones this flow names and,
+    // transitively, the ones those name. Only those, so a simulation costs what the flow reaches.
+    let live_flows = live_flows_reached(database, tenant, &request.flow)
+        .await
+        .map_err(SimulationFailure::Server)?;
     let scenario = Scenario {
         start,
         caller_number: request.caller_number,
@@ -235,6 +240,7 @@ pub(crate) async fn run(
         refer: request.refer,
         consult: request.consult,
         remote_announcement: request.remote_announcement,
+        flows: live_flows,
         max_call_ms: DEFAULT_MAX_CALL_MS,
     };
     let flow = Arc::new(request.flow);
@@ -294,6 +300,53 @@ pub(crate) async fn run(
             .collect(),
         validation,
     })
+}
+
+/// The live version of every flow `flow` hands a call to, and of every flow those hand it to in turn.
+///
+/// A flow that does not exist or has no live version is left out, which is what makes the block take its
+/// `unavailable` port in the simulation as it does on a call. Each flow is read once however many blocks
+/// name it, and a loop between flows ends because a flow already read is not read again.
+async fn live_flows_reached(
+    database: &Database,
+    tenant: &TenantId,
+    flow: &siphon_pbx_flow::model::Flow,
+) -> Result<BTreeMap<siphon_pbx_flow::ids::FlowId, ScenarioFlow>, siphon_pbx_core::Error> {
+    let mut found = BTreeMap::new();
+    let mut asked: BTreeSet<siphon_pbx_flow::ids::FlowId> = BTreeSet::new();
+    let mut pending = named_flows(flow);
+    while let Some(id) = pending.pop() {
+        if !asked.insert(id.clone()) {
+            continue;
+        }
+        let stored = siphon_pbx_core::FlowId::from(&id);
+        match flows::live_by_id(database, tenant, &stored).await {
+            Ok(Some(live)) => {
+                pending.extend(named_flows(&live.document));
+                found.insert(
+                    id,
+                    ScenarioFlow {
+                        version: live.version,
+                        flow: live.document,
+                    },
+                );
+            }
+            // Not live, not this organisation's, or not an identifier at all: none of them can be entered.
+            Ok(None) | Err(siphon_pbx_core::Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
+}
+
+fn named_flows(flow: &siphon_pbx_flow::model::Flow) -> Vec<siphon_pbx_flow::ids::FlowId> {
+    flow.references()
+        .into_iter()
+        .filter_map(|reference| match reference {
+            siphon_pbx_flow::model::Reference::Flow(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub async fn simulate(

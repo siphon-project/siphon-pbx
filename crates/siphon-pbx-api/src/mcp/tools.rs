@@ -130,7 +130,7 @@ const TOOLS: [Tool; 7] = [
         kind: Kind::ListDirectory,
         name: "list_directory",
         title: "List what a flow can name",
-        description: "The organisation's extensions, prompts, voicemail boxes, schedules, toggles, queues and voice bots: what a flow's blocks refer to by number or id.",
+        description: "The organisation's extensions, prompts, voicemail boxes, schedules, toggles, queues, voice bots, announcement endpoints and flows: what a flow's blocks refer to by number or id.",
         scope: Scope::FlowsRead,
         input: Input::Arguments(&[]),
     },
@@ -178,6 +178,7 @@ enum Content {
         queues: Vec<QueueRecord>,
         voice_bots: Vec<NamedVoiceBot>,
         announcement_endpoints: Vec<NamedAnnouncementEndpoint>,
+        flows: Vec<NamedFlow>,
     },
     Validation(Validation),
     Simulation(SimulateResponse),
@@ -204,6 +205,20 @@ pub struct NamedVoiceBot {
 pub struct NamedAnnouncementEndpoint {
     id: AnnouncementEndpointId,
     name: String,
+}
+
+/// A flow as another flow's author needs to name it: which flow, what it is called and which way its calls go,
+/// because a go-to-flow block can only hand a call to a flow that goes the same way.
+///
+/// **Nothing of what is in it.** Its blocks are `get_flow`'s, which a token holding `flows:read` has anyway;
+/// this is only the list of what can be named.
+#[derive(Serialize)]
+pub struct NamedFlow {
+    id: FlowId,
+    name: String,
+    direction: siphon_pbx_flow::model::FlowDirection,
+    /// Whether a published version is live: a go-to-flow block naming one that is not takes `unavailable`.
+    live: bool,
 }
 
 /// Why a call ended without content.
@@ -520,13 +535,23 @@ async fn run(
                     name: endpoint.name,
                 })
                 .collect(),
+            flows: flows::list(database, tenant)
+                .await?
+                .into_iter()
+                .map(|flow| NamedFlow {
+                    id: flow.id,
+                    name: flow.name,
+                    direction: flow.direction,
+                    live: flow.live_version.is_some(),
+                })
+                .collect(),
         }),
         Kind::ValidateFlow => {
             let document = arguments.get("flow").cloned().unwrap_or(Value::Null);
             let flow: Flow = serde_json::from_value(document)
                 .map_err(|error| Stop::Refused(format!("flow is not a flow document: {error}")))?;
             Ok(Content::Validation(
-                validation(database, tenant, &flow).await?,
+                validation(database, tenant, None, &flow).await?,
             ))
         }
         Kind::SimulateFlow => {

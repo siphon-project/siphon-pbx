@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
-use crate::ids::{ExtensionId, NodeId, PortId, TransferDestinationName, VoiceBotId};
+use crate::ids::{ExtensionId, FlowId, NodeId, PortId, TransferDestinationName, VoiceBotId};
 use crate::model::{
-    Block, BlockKind, CallHandlingChange, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable,
-    Matcher, Node, NumberRange, NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget,
-    port, variable,
+    Block, BlockKind, CallHandlingChange, DivertTarget, Flow, FlowDirection, GoToFlow, Inbound,
+    IvrMenu, MatchVariable, Matcher, Node, NumberRange, NumericNumber, PickUpFrom, Ringing,
+    ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 
@@ -119,6 +119,16 @@ pub enum IssueCode {
     UnknownVoiceBot,
     /// A remote announcement names an announcement endpoint the organisation does not have.
     UnknownAnnouncementEndpoint,
+    /// A go-to-flow block names a flow the organisation does not have.
+    UnknownFlow,
+    /// A go-to-flow block names a flow that takes calls the other way: an inbound flow's call cannot be
+    /// handed to an outbound one, which expects the number its caller dialled out to.
+    WrongFlowDirection,
+    /// A go-to-flow block names the flow it is in, which would hand every call back to its own entry.
+    GoesToItself,
+    /// A go-to-flow block names a flow with no published version, so a call reaching the block takes
+    /// `unavailable` until one is published. A warning, not an error: the flow may be published next.
+    FlowNotLive,
     AmbiguousVoiceBot,
     /// The block names one of the organisation's bots, and the operator lets organisations use only the bot
     /// it provides, so a call reaching the block goes to the operator's bot instead. A warning, not an error.
@@ -204,7 +214,15 @@ impl Validation {
 }
 
 /// Check a flow's structure and every reference it makes into the directory.
+///
+/// A flow checked here does not know which of the organisation's flows it is, so a go-to-flow block naming
+/// itself goes unnoticed; [`validate_as`] is the one for a flow that has an id.
 pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
+    validate_as(flow, None, directory)
+}
+
+/// [`validate`] for the flow `own`, which a go-to-flow block may not name.
+pub fn validate_as(flow: &Flow, own: Option<&FlowId>, directory: &dyn Directory) -> Validation {
     let mut validation = Validation::default();
     let nodes = check_nodes(flow, &mut validation);
     check_edges(flow, &nodes, &mut validation);
@@ -214,6 +232,16 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
     check_instant_cycles(flow, &nodes, &mut validation);
     for node in &flow.nodes {
         check_block(&node.id, &node.block, directory, &mut validation);
+        if let Block::GoToFlow(block) = &node.block {
+            check_go_to_flow(
+                &node.id,
+                block,
+                own,
+                flow.direction(),
+                directory,
+                &mut validation,
+            );
+        }
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
     check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
@@ -669,6 +697,57 @@ fn check_instant_cycles(
     }
 }
 
+/// A go-to-flow block names a flow of the organisation, other than this one, that takes calls the same way.
+fn check_go_to_flow(
+    node: &NodeId,
+    block: &GoToFlow,
+    own: Option<&FlowId>,
+    direction: Option<FlowDirection>,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    let here = Some(node);
+    if own == Some(&block.flow) {
+        validation.error(
+            IssueCode::GoesToItself,
+            here,
+            None,
+            "this block hands the call to the flow it is in, which would start it over".to_owned(),
+        );
+        return;
+    }
+    let Some(listing) = directory.flow(&block.flow) else {
+        validation.error(
+            IssueCode::UnknownFlow,
+            here,
+            None,
+            format!("flow {} does not exist", block.flow),
+        );
+        return;
+    };
+    if direction.is_some_and(|direction| direction != listing.direction) {
+        validation.error(
+            IssueCode::WrongFlowDirection,
+            here,
+            None,
+            format!(
+                "flow {} takes {} calls and this flow takes the other kind: a call can only be handed to a flow that goes the same way",
+                block.flow, listing.direction
+            ),
+        );
+    }
+    if !listing.live {
+        validation.warning(
+            IssueCode::FlowNotLive,
+            here,
+            format!(
+                "flow {} has no published version yet, so a call reaching this block takes unavailable until it has",
+                block.flow
+            ),
+        );
+    }
+}
+
 fn check_block(
     node: &NodeId,
     block: &Block,
@@ -1072,6 +1151,8 @@ fn check_block(
                 );
             }
         }
+        // Checked by `check_go_to_flow`, which needs to know which flow this is.
+        Block::GoToFlow(_) => {}
         // An entry block carries no settings, and a refusal names one of a fixed set of causes, so
         // there is nothing left to check on either.
         Block::Outbound | Block::Reject(_) | Block::HangUp => {}
@@ -1149,12 +1230,13 @@ fn check_inbound(
             );
         }
     }
+    // A warning rather than an error, since a go-to-flow block in another flow can hand calls to this one
+    // without it claiming any number. Whether one does is not something this flow can see.
     if inbound.numbers.is_empty() && inbound.ranges.is_empty() && !inbound.catch_all {
-        validation.error(
+        validation.warning(
             IssueCode::NoNumbers,
             here,
-            None,
-            "the inbound block needs a number, a block of numbers, or every other number"
+            "the inbound block claims no number, so this flow is reached only from other flows' go-to-flow blocks; add a number, a block of numbers, or every other number to take calls directly"
                 .to_owned(),
         );
     }

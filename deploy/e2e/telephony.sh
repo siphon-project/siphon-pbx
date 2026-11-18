@@ -34,6 +34,10 @@
 #     no flow owns                     organisation, placed to its SIP domain, is rung as an internal
 #                                       call through a synthesised flow; recorded with no flow
 #   a flow that plays a prompt       200, answered with anchored media, the prompt played, then hung up
+#   a flow that hands the call to    200, and the call carries on in the other flow, which claims no number
+#     another flow                     and plays its own prompt: the record names the flow the call came in on
+#                                      and the version it was handed to, it ends at the other flow's own
+#                                      hang-up, and deleting the flow another flow hands calls to is 409
 #   an IVR menu and a keypress       200: a prompt too large to carry inline plays from the shared
 #                                      volume, the caller's RFC 4733 "1" reaches the flow, and the call
 #                                      leaves the menu through that option's port to the branch behind it
@@ -1417,6 +1421,68 @@ jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
 jq -e "$JQ_SECONDS"' .answered_at != null and .ended_by == "flow" and .direction == "inbound"
   and (.answered_at | seconds) >= (.started_at | seconds) and (.answered_at | seconds) <= (.ended_at | seconds)' \
   <<<"$record" >/dev/null || fail "the answered call did not keep when it was answered and who ended it: $record"
+
+step "a flow that hands the call to another flow: the other flow plays its prompt, and the record names both"
+# **What this proves that no unit test can:** a go-to-flow block on the real stack. The department's flow
+# claims no number, so it publishes with the warning that only another flow's block reaches it, and nothing
+# but the hand-over can lead a call into it. The first flow hangs up at its own node if the hand-over fails
+# (the `unavailable` port), and the department's hang-up is a different node, so where the call ended says
+# which flow carried it. The department's prompt is the same WAV the welcome line plays, so a 200 whose trace
+# names the department's own greeting is the block having run on a call that was answered and anchored.
+department_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+  name: "Department line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: []}},
+    {id: "department-greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "department-bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "department-greeting"},
+    {from: "department-greeting", port: "next", to: "department-bye"}
+  ]
+}')" no_numbers)"
+handing_flow="$(publish_flow "$(jq -cn --arg department "$department_flow" '{
+  name: "Handing line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550153"]}},
+    {id: "hand-over", position: {x: 200, y: 0}, block: {type: "go_to_flow", flow: $department}},
+    {id: "handing-bye", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "hand-over"},
+    {from: "hand-over", port: "unavailable", to: "handing-bye"}
+  ]
+}')")"
+call_id="e2e-hand-over-$run@example.invalid"
+place_answered_call +15550153 "$call_id"
+record="$(call_record "$call_id")"
+# The record keeps the flow the call came in on; the trace says it was handed on, to which version, and what
+# ran there. Ending at the department's own hang-up is what shows the call was carried by that flow and not
+# by the first one's `unavailable` port.
+jq -e --arg handing "$handing_flow" --arg department "$department_flow" '.final_code == 200
+  and .flow_id == $handing and .flow_version == 1
+  and .outcome.outcome == "hung_up" and .outcome.node == "department-bye"
+  and ([.trace[] | select(.step == "entered_flow")] | length == 1
+       and .[0].flow == $department and .[0].version == 1)
+  and (.trace | map(.node) | any(. == "department-greeting"))
+  and (.trace | map(.node) | any(. == "handing-bye") | not)' \
+  <<<"$record" >/dev/null || fail "the call handed to another flow was kept as $record"
+# A flow another flow hands calls to is not deleted from under it. A flow nobody hands calls to is the positive
+# control, deleted by the same request, so the 409 is about the hand-over and not about deleting flows.
+status="$(office_status_for DELETE "/flows/$department_flow")"
+[ "$status" = 409 ] || fail "deleting the flow another flow hands calls to answered $status, not 409"
+api_call GET "/flows/$department_flow" | jq -e '.id != null' >/dev/null ||
+  fail "the flow another flow hands calls to is gone after a refused delete"
+unused_flow="$(publish_flow '{
+  "name": "Unused department line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": []}},
+    {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]
+}' no_numbers)"
+status="$(office_status_for DELETE "/flows/$unused_flow")"
+[ "$status" = 204 ] || fail "deleting a flow nobody hands calls to answered $status, not 204"
 
 step "a caller that offers video: the engine declines the video stream rather than echoing it back"
 call_id="e2e-video-declined-$run@example.invalid"

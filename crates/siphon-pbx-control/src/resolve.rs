@@ -567,6 +567,21 @@ pub struct OutboundFlow {
     pub directory: Arc<StaticDirectory>,
 }
 
+/// What a go-to-flow block asks for: the live version of one flow of the organisation.
+pub type LiveFlowFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<Option<LiveFlowVersion>, siphon_pbx_core::Error>> + Send + 'a>,
+>;
+
+/// A flow of the organisation as it is live, which a call is handed to.
+///
+/// The document and the version it is: the call is pinned to this version from the hand-over on, and the
+/// call's record names it, so a flow published a moment later does not change what an answered call does.
+#[derive(Debug, Clone)]
+pub struct LiveFlowVersion {
+    pub version: i32,
+    pub flow: Arc<Flow>,
+}
+
 /// How to reach a trunk, and who the call says it is coming from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrunkRoute {
@@ -624,8 +639,25 @@ pub struct OwnerHop {
     pub signer: siphon_pbx_core::cluster_hop::TrunkHopSigner,
 }
 
+/// Where a go-to-flow block's flow is read from.
+///
+/// Its own trait, which [`FlowResolver`] extends, because the one thing that needs it without the rest is
+/// the routing of a call out through the organisation's outbound flow ([`crate::transfer_route`]), which
+/// follows a hand-over exactly as a live call does and has no use for the other thirty questions.
+pub trait LiveFlows: Send + Sync + 'static {
+    /// The live version of one flow of `tenant`, for a go-to-flow block to hand the call to. `None` when the
+    /// organisation has no such flow or it has no live version, which the block takes its `unavailable` port
+    /// for.
+    ///
+    /// **Keyed on the call's own organisation**, which the resolution settled: a flow id of another
+    /// organisation is a flow that does not exist here, so one organisation's flow can never be entered by
+    /// another's call. Unlike [`FlowResolver::outbound_flow`] it carries no directory: the call keeps the one
+    /// it started with, which is what makes a hand-over one flow's worth of references for the whole call.
+    fn live_flow<'a>(&'a self, tenant: &'a TenantId, flow: &'a FlowId) -> LiveFlowFuture<'a>;
+}
+
 /// Finds the flow a dialled number enters, and how to reach an extension.
-pub trait FlowResolver: Send + Sync + 'static {
+pub trait FlowResolver: LiveFlows {
     /// The flow `number` enters, with the directory as it stands at `now`. `domain` is the host part
     /// of the Request-URI (the organisation the call was placed to), used to ring an internal
     /// extension when no stored flow claims the number.
@@ -1664,6 +1696,19 @@ impl DatabaseResolver {
         }
         Ok(siphon_pbx_flow::numbers::read(&plan, number).destination
             == siphon_pbx_flow::numbers::Destination::Internal)
+    }
+}
+
+impl LiveFlows for DatabaseResolver {
+    fn live_flow<'a>(&'a self, tenant: &'a TenantId, flow: &'a FlowId) -> LiveFlowFuture<'a> {
+        Box::pin(async move {
+            Ok(flows::live_by_id(&self.database, tenant, flow)
+                .await?
+                .map(|live| LiveFlowVersion {
+                    version: live.version,
+                    flow: Arc::new(live.document),
+                }))
+        })
     }
 }
 

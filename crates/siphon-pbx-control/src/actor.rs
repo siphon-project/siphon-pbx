@@ -2434,12 +2434,16 @@ impl Calling<'_> {
         // The flow is run for the party that **stays** on the call, because that is who will be
         // talking to the number and whose own number a "show the caller" policy means.
         let (trunks, number_out, caller_id) = match crate::transfer_route::route_a_transfer_out(
+            services.resolver.as_ref(),
+            tenant,
             &flow.flow,
             flow.directory.as_ref(),
             number,
             survivor,
             now,
-        ) {
+        )
+        .await
+        {
             crate::transfer_route::Routed::OutThroughTrunks {
                 trunks,
                 number,
@@ -3888,6 +3892,10 @@ impl Calling<'_> {
             }
             Action::PlayRemote { endpoint } => {
                 self.play_remote(&endpoint, command, executor, services, directory, tenant)
+                    .await
+            }
+            Action::GoToFlow { flow } => {
+                self.go_to_flow(&flow, executor, services, directory, tenant)
                     .await
             }
             Action::Stop => {
@@ -5741,6 +5749,53 @@ impl Calling<'_> {
         }
     }
 
+    /// Load the live version of the flow a go-to-flow block names and give it to the executor, which carries
+    /// the call on in it from its entry. The version read now is the one the call runs from here on, however
+    /// many more are published while it is up.
+    ///
+    /// **Always answered:** a flow that is gone, has no live version or could not be read is
+    /// [`Event::FlowUnavailable`], which the executor takes the block's `unavailable` port for, so the call
+    /// is never left waiting on a hand-over nobody is doing.
+    async fn go_to_flow(
+        &mut self,
+        flow: &siphon_pbx_flow::ids::FlowId,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        let stored = siphon_pbx_core::FlowId::from(flow);
+        let event = match services.resolver.live_flow(tenant, &stored).await {
+            Ok(Some(live)) => Event::FlowLoaded {
+                flow: flow.clone(),
+                version: live.version,
+                document: siphon_pbx_flow::executor::LoadedFlow(live.flow),
+            },
+            Ok(None) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    %flow,
+                    "the flow this block hands the call to does not exist or has no live version, so the block takes its unavailable port"
+                );
+                Event::FlowUnavailable {
+                    reason: format!("flow {flow} does not exist or has no live version"),
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %flow,
+                    %error,
+                    "the flow this block hands the call to could not be read"
+                );
+                Event::FlowUnavailable {
+                    reason: format!("flow {flow} could not be read: {error}"),
+                }
+            }
+        };
+        Step::Restart(executor.handle(services.clock.now(), event, directory))
+    }
+
     /// Tell the flow the remote announcement's audio cannot be had.
     fn remote_unavailable(
         &self,
@@ -6462,12 +6517,15 @@ impl Calling<'_> {
                     }
                 };
                 let routed = crate::transfer_route::route_a_transfer_out(
+                    services.resolver.as_ref(),
+                    tenant,
                     &flow.flow,
                     flow.directory.as_ref(),
                     &number,
                     &self.caller_number,
                     now,
-                );
+                )
+                .await;
                 let (trunks, number_out, caller_id, ring_secs) = match routed {
                     crate::transfer_route::Routed::OutThroughTrunks {
                         trunks,
@@ -7452,6 +7510,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Answer => "answer",
         Command::Play { .. } => "play",
         Command::PlayRemote { .. } => "play_remote",
+        Command::GoToFlow { .. } => "go_to_flow",
         Command::PlayTone { .. } => "play_tone",
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
@@ -7496,6 +7555,7 @@ fn command_arguments(command: &Command) -> String {
     match command {
         Command::Play { prompt } => format!("prompt={prompt}"),
         Command::PlayRemote { endpoint } => format!("endpoint={endpoint}"),
+        Command::GoToFlow { flow } => format!("flow={flow}"),
         Command::PlayTone { tone } => format!("tone={tone:?}"),
         Command::StartTranscription { summarise } => format!("summarise={summarise}"),
         Command::SetOverride { toggle, state } => format!("toggle={toggle} state={state:?}"),
@@ -9475,6 +9535,12 @@ mod tests {
         /// The organisation's published outbound flow, which is what routes a transfer to a number
         /// outside it. `None` is an organisation that publishes none.
         outbound_flow: Option<Flow>,
+        /// The organisation's live flows a go-to-flow block can hand a call to: id, live version, document.
+        /// The lookup answers for these ids and for no others, and only for the fixture's organisation, as the
+        /// store does.
+        live_flows: Vec<(&'static str, i32, Flow)>,
+        /// Reading a live flow fails (the database is away).
+        live_flow_fails: bool,
         /// The IMS session the resolution carries: a call an S-CSCF handed over.
         ims: Option<ImsSession>,
         /// Which extensions have an IMS line, and its public identity.
@@ -9524,6 +9590,8 @@ mod tests {
                 caller_extension: None,
                 voice_bots: Vec::new(),
                 outbound_flow: None,
+                live_flows: Vec::new(),
+                live_flow_fails: false,
                 ims: None,
                 ims_lines: Vec::new(),
                 teams: None,
@@ -9612,6 +9680,12 @@ mod tests {
             self
         }
 
+        /// The organisation has this flow live, at this version, for a go-to-flow block to hand a call to.
+        fn with_live_flow(mut self, id: &'static str, version: i32, flow: Flow) -> Self {
+            self.live_flows.push((id, version, flow));
+            self
+        }
+
         /// The call was placed by the registered phone of this extension of the organisation.
         fn placed_by(mut self, extension: &str) -> Self {
             self.caller = CallerOrigin::RegisteredPhone;
@@ -9684,6 +9758,31 @@ mod tests {
                     _ => None,
                 })
                 .collect()
+        }
+    }
+
+    impl crate::resolve::LiveFlows for FakeResolver {
+        fn live_flow<'a>(
+            &'a self,
+            tenant: &'a TenantId,
+            flow: &'a FlowId,
+        ) -> crate::resolve::LiveFlowFuture<'a> {
+            Box::pin(async move {
+                if self.live_flow_fails {
+                    return Err(siphon_pbx_core::Error::Invalid(
+                        "no database to read the flow from".to_owned(),
+                    ));
+                }
+                Ok(self
+                    .live_flows
+                    .iter()
+                    .filter(|_| tenant.as_str() == TENANT)
+                    .find(|(id, _, _)| *id == flow.as_str())
+                    .map(|(_, version, document)| crate::resolve::LiveFlowVersion {
+                        version: *version,
+                        flow: Arc::new(document.clone()),
+                    }))
+            })
         }
     }
 
@@ -14992,6 +15091,166 @@ mod tests {
             }
         );
         assert_eq!(visited(record), vec!["inbound", "welcome", "bye"]);
+    }
+
+    // ── handing a call to another flow ──────────────────────────────────────────────────────────
+
+    const DEPARTMENT: &str = "7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b";
+    const SECOND_DEPARTMENT: &str = "8f9a0b1c-2d3e-4f40-9b5c-6d7e8f9a0b1c";
+
+    /// inbound, then a hand-over to `target`, with `unavailable` going to a hang-up of its own so which way
+    /// the call went is told by where it ended.
+    fn hand_over_flow(target: &str) -> Flow {
+        flow(
+            vec![
+                node(
+                    "hand_over",
+                    Block::GoToFlow(siphon_pbx_flow::model::GoToFlow {
+                        flow: siphon_pbx_flow::ids::FlowId::from(target),
+                    }),
+                ),
+                node("sorry", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "hand_over"),
+                edge("hand_over", port::UNAVAILABLE, "sorry"),
+            ],
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_handed_to_another_flow_runs_that_flow_at_its_live_version_and_records_both() {
+        let resolver = FakeResolver::new(Lookup::Live(hand_over_flow(DEPARTMENT))).with_live_flow(
+            DEPARTMENT,
+            7,
+            announcement_flow(),
+        );
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        // The department's own block ran: the call was answered and its prompt played, which the first flow
+        // never does.
+        assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            record.outcome,
+            Outcome::HungUp {
+                node: NodeId::from("bye")
+            }
+        );
+        // The record keeps the flow the call came in on, and the trace says where it went from there.
+        assert_eq!(record.flow_id, Some(FlowId::new(FLOW)));
+        assert_eq!(record.flow_version, 3);
+        let handed: Vec<(String, i32)> = record
+            .trace
+            .iter()
+            .filter_map(|entry| match &entry.step {
+                siphon_pbx_flow::executor::Step::EnteredFlow { flow, version } => {
+                    Some((flow.to_string(), *version))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(handed, vec![(DEPARTMENT.to_owned(), 7)]);
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "hand_over", "inbound", "welcome", "bye"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_over_to_a_flow_that_is_not_live_takes_unavailable_and_the_call_is_still_answered()
+     {
+        // The positive control is the test above: the same flow with the department live.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(hand_over_flow(DEPARTMENT))),
+            handover(Some(NUMBER)),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            record.outcome,
+            Outcome::HungUp {
+                node: NodeId::from("sorry")
+            }
+        );
+        assert!(finished.prompts_played.is_empty());
+        assert!(!record.trace.iter().any(|entry| matches!(
+            entry.step,
+            siphon_pbx_flow::executor::Step::EnteredFlow { .. }
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_over_whose_flow_cannot_be_read_takes_unavailable() {
+        let mut resolver = FakeResolver::new(Lookup::Live(hand_over_flow(DEPARTMENT)))
+            .with_live_flow(DEPARTMENT, 7, announcement_flow());
+        resolver.live_flow_fails = true;
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            record.outcome,
+            Outcome::HungUp {
+                node: NodeId::from("sorry")
+            }
+        );
+        assert!(finished.prompts_played.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_flows_handing_the_call_back_and_forth_end_it_as_a_flow_error_and_record_it() {
+        let resolver = FakeResolver::new(Lookup::Live(hand_over_flow(DEPARTMENT)))
+            .with_live_flow(DEPARTMENT, 7, hand_over_flow(SECOND_DEPARTMENT))
+            .with_live_flow(SECOND_DEPARTMENT, 2, hand_over_flow(DEPARTMENT));
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(
+                &record.outcome,
+                Outcome::FlowError { node: Some(node), message }
+                    if node.as_str() == "hand_over" && message.contains("handed from flow to flow")
+            ),
+            "{:?}",
+            record.outcome
+        );
+        assert_eq!(
+            record
+                .trace
+                .iter()
+                .filter(|entry| matches!(
+                    entry.step,
+                    siphon_pbx_flow::executor::Step::EnteredFlow { .. }
+                ))
+                .count(),
+            siphon_pbx_flow::executor::MAX_FLOW_HANDOFFS as usize
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
     }
 
     // ── a remote announcement ───────────────────────────────────────────────────────────────────

@@ -252,7 +252,7 @@ impl Capability {
             // administrator is most likely to agree to without thinking. "It drafts a call flow" sounds
             // like a schema goes out; what actually goes out is the shape of their business.
             Self::FlowCopilot => {
-                "what you type in the copilot, and this organisation's own directory: its extension numbers and names, trunk names, prompt names, voicemail boxes, schedules, toggles and queues. That is configuration about a real business, not just a schema. No caller's audio, no transcript and no call detail \u{2014} the copilot never reads a call."
+                "what you type in the copilot, and this organisation's own directory: its extension numbers and names, trunk names, prompt names, flow names, voicemail boxes, schedules, toggles and queues. That is configuration about a real business, not just a schema. No caller's audio, no transcript and no call detail \u{2014} the copilot never reads a call."
             }
         }
     }
@@ -266,7 +266,7 @@ impl Capability {
         match self {
             Self::TextToSpeech | Self::SpeechToText | Self::LanguageModel => None,
             Self::FlowCopilot => Some(
-                "what you type in the copilot, and nothing else. No extension number, trunk name, prompt name or queue of yours leaves this machine: the draft comes back naming placeholders, and you pick the real ones in the editor.",
+                "what you type in the copilot, and nothing else. No extension number, trunk name, prompt name, flow name or queue of yours leaves this machine: the draft comes back naming placeholders, and you pick the real ones in the editor.",
             ),
         }
     }

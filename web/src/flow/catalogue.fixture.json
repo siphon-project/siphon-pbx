@@ -135,6 +135,18 @@
       "type": "divert"
     },
     {
+      "description": "Hand the call to another flow, which carries on from its entry.",
+      "family": "route",
+      "name": "Go to flow",
+      "ports": {
+        "ports": [
+          "unavailable"
+        ],
+        "rule": "fixed"
+      },
+      "type": "go_to_flow"
+    },
+    {
       "description": "Play a prompt, then carry on.",
       "family": "prompt",
       "name": "Announcement",

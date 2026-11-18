@@ -1,0 +1,80 @@
+{
+  "flow": "1a2b3c4d-0000-4000-8000-000000000002",
+  "started_at": "2026-09-16T16:05:00Z",
+  "trace": [
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "block": "inbound",
+      "node": "in",
+      "step": "entered"
+    },
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "node": "in",
+      "port": "next",
+      "reason": "call to +15550100 from +15550142",
+      "step": "left"
+    },
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "block": "go_to_flow",
+      "node": "hand_over",
+      "step": "entered"
+    },
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "flow": "1a2b3c4d-0000-4000-8000-000000000002",
+      "node": "hand_over",
+      "step": "entered_flow",
+      "version": 3
+    },
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "block": "inbound",
+      "node": "in",
+      "step": "entered"
+    },
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "node": "in",
+      "port": "next",
+      "reason": "call to +15550100 from +15550142",
+      "step": "left"
+    },
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "block": "announcement",
+      "node": "department_prompt",
+      "step": "entered"
+    },
+    {
+      "at": "2026-09-16T16:05:00Z",
+      "node": "department_prompt",
+      "step": "note",
+      "text": "waiting 1500 ms for the media path to come up before the first audio"
+    },
+    {
+      "at": "2026-09-16T16:05:04.5Z",
+      "node": "department_prompt",
+      "port": "next",
+      "reason": "played",
+      "step": "left"
+    },
+    {
+      "at": "2026-09-16T16:05:04.5Z",
+      "block": "hang_up",
+      "node": "end:department_prompt:next",
+      "step": "entered"
+    },
+    {
+      "at": "2026-09-16T16:05:04.5Z",
+      "node": "end:department_prompt:next",
+      "outcome": {
+        "node": "end:department_prompt:next",
+        "outcome": "hung_up"
+      },
+      "step": "finished"
+    }
+  ],
+  "version": 3
+}

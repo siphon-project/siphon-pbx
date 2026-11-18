@@ -3052,13 +3052,18 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     let seen = directory::load(database, &tenant, now())
         .await
         .expect("directory");
-    match flows::publish(database, by, &tenant, &id, 1, &seen)
-        .await
-        .expect("publish")
-    {
-        PublishOutcome::Refused { validation } => assert!(!validation.is_publishable()),
-        other => panic!("the starter has no number, got {other:?}"),
-    }
+    // The starter claims no number, which is a warning now (another flow's go-to-flow block can reach it), so
+    // it would publish and claim nothing; publishing it is covered by the go-to-flow test, and is left out here
+    // so the versions below stay counted from this flow's first real one.
+    let starter_validation = siphon_pbx_flow::validate::validate(&created.draft, &seen);
+    assert!(starter_validation.is_publishable());
+    assert_eq!(
+        starter_validation
+            .with_code(siphon_pbx_flow::validate::IssueCode::NoNumbers)
+            .count(),
+        1
+    );
+    assert!(created.summary.numbers.is_empty());
 
     let saved = flows::save_draft(
         database,
@@ -35420,5 +35425,204 @@ async fn each_node_drops_the_bindings_of_an_extension_whose_registration_was_swi
     let (_, pass) = sync_once(database, &admin, at).await;
     assert!(matches!(pass, Pass::Flushed(_)), "{pass:?}");
     assert_eq!(seen.lock().unwrap().len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+/// A flow that hands every call to `target`, and says so by its `unavailable` port too.
+fn go_to_flow_flow(name: &str, number: &str, target: &str) -> Flow {
+    let node = |id: &str, block: Block| Node {
+        id: NodeId::from(id),
+        position: Position::default(),
+        label: None,
+        block,
+    };
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            node(
+                "inbound",
+                Block::Inbound(Inbound {
+                    numbers: vec![number.to_owned()],
+                    ..Inbound::default()
+                }),
+            ),
+            node(
+                "hand_over",
+                Block::GoToFlow(siphon_pbx_flow::model::GoToFlow {
+                    flow: siphon_pbx_flow::ids::FlowId::from(target),
+                }),
+            ),
+            node("sorry", Block::HangUp),
+        ],
+        edges: [
+            ("inbound", port::NEXT, "hand_over"),
+            ("hand_over", port::UNAVAILABLE, "sorry"),
+        ]
+        .into_iter()
+        .map(|(from, port, to)| Edge {
+            from: NodeId::from(from),
+            port: port.into(),
+            to: NodeId::from(to),
+        })
+        .collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_flow_another_flow_hands_calls_to_is_in_the_directory_and_cannot_be_deleted_until_none_does()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
+
+    // The department's flow claims no number: a starter flow, which publishes with a warning because
+    // another flow's go-to-flow block is how a call reaches it.
+    let department = flows::create(database, by, &tenant, "Dutch line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    let before = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let department_name = siphon_pbx_flow::ids::FlowId::from(&department);
+    let listed = before.flow(&department_name).expect("listed");
+    assert_eq!(listed.direction, FlowDirection::Inbound);
+    assert!(!listed.live, "nothing is published yet");
+    assert!(published(
+        flows::publish(database, by, &tenant, &department, 1, &before)
+            .await
+            .expect("publish")
+    ));
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(seen.flow(&department_name).expect("listed").live);
+
+    // A flow that does not exist is refused beside the one that does being accepted.
+    let broken = flows::create(database, by, &tenant, "Broken line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &broken,
+        1,
+        &go_to_flow_flow(
+            "Broken line",
+            "+15550101",
+            "00000000-0000-4000-8000-000000000000",
+        ),
+    )
+    .await
+    .expect("save");
+    match flows::publish(database, by, &tenant, &broken, 2, &seen)
+        .await
+        .expect("publish")
+    {
+        PublishOutcome::Refused { validation } => assert!(
+            validation
+                .issues
+                .iter()
+                .any(|issue| issue.code == siphon_pbx_flow::validate::IssueCode::UnknownFlow),
+            "{validation:?}"
+        ),
+        other => panic!("a go-to-flow naming no flow was published: {other:?}"),
+    }
+    // A flow naming itself is refused: publishing knows which flow it is publishing.
+    flows::save_draft(
+        database,
+        &tenant,
+        &broken,
+        2,
+        &go_to_flow_flow("Broken line", "+15550101", broken.as_str()),
+    )
+    .await
+    .expect("save");
+    match flows::publish(database, by, &tenant, &broken, 3, &seen)
+        .await
+        .expect("publish")
+    {
+        PublishOutcome::Refused { validation } => assert!(
+            validation
+                .issues
+                .iter()
+                .any(|issue| issue.code == siphon_pbx_flow::validate::IssueCode::GoesToItself),
+            "{validation:?}"
+        ),
+        other => panic!("a flow handing calls to itself was published: {other:?}"),
+    }
+    // Its own draft is not another flow's: deleting it is allowed although its draft names it.
+    flows::delete(database, by, &tenant, &broken)
+        .await
+        .expect("a flow naming only itself can be deleted");
+
+    let main = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &main,
+        1,
+        &go_to_flow_flow("Main line", "+15550100", department.as_str()),
+    )
+    .await
+    .expect("save");
+
+    // Named by another flow's draft alone, it stays.
+    match flows::delete(database, by, &tenant, &department).await {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            "the flow is still used by the draft of flow \u{201c}Main line\u{201d}, which hand calls to it"
+        ),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert!(published(
+        flows::publish(database, by, &tenant, &main, 2, &seen)
+            .await
+            .expect("publish")
+    ));
+    // Named by the live version as well.
+    match flows::delete(database, by, &tenant, &department).await {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            "the flow is still used by flow \u{201c}Main line\u{201d}, which hand calls to it"
+        ),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    // The positive control: a flow nobody hands calls to is deleted, and the refusal above is about the name.
+    let unused = flows::create(database, by, &tenant, "Unused line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::delete(database, by, &tenant, &unused)
+        .await
+        .expect("an unused flow is deleted");
+
+    // Cabled away in a new live version and in the draft, it goes.
+    let mut without = flows::starter("Main line", FlowDirection::Inbound);
+    without.nodes[0].block = Block::Inbound(Inbound {
+        numbers: vec!["+15550100".to_owned()],
+        ..Inbound::default()
+    });
+    flows::save_draft(database, &tenant, &main, 2, &without)
+        .await
+        .expect("save");
+    assert!(published(
+        flows::publish(database, by, &tenant, &main, 3, &seen)
+            .await
+            .expect("publish")
+    ));
+    flows::delete(database, by, &tenant, &department)
+        .await
+        .expect("deleted once nothing hands calls to it");
     test.finish().await.expect("cleanup");
 }

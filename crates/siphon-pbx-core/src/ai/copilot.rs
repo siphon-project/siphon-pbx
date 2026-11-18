@@ -216,6 +216,9 @@ pub struct Context {
     /// Announcement endpoint id and name. Never the address or the token: where an endpoint is asked,
     /// and how it is let in, is no part of writing a flow.
     pub announcement_endpoints: Vec<(String, String)>,
+    /// Flow id, name and which way its calls go, so a draft can hand a call to one of them. Never a
+    /// flow's blocks: only what a go-to-flow block needs to name one.
+    pub flows: Vec<(String, String, String)>,
     /// The organisation's time zone, so a schedule reads the way an administrator means it.
     pub time_zone: String,
 }
@@ -245,6 +248,7 @@ impl Context {
         let trunks = crate::trunks::list(database, tenant).await?;
         let voice_bots = crate::voice_bots::list(database, tenant).await?;
         let announcement_endpoints = crate::announcement_endpoints::list(database, tenant).await?;
+        let flows = crate::flows::list(database, tenant).await?;
         let organisation = crate::organisation::get(database, tenant).await?;
         Ok(Self {
             extensions: extensions
@@ -302,6 +306,16 @@ impl Context {
             announcement_endpoints: announcement_endpoints
                 .into_iter()
                 .map(|endpoint| (endpoint.id.as_str().to_owned(), endpoint.name))
+                .collect(),
+            flows: flows
+                .into_iter()
+                .map(|flow| {
+                    (
+                        flow.id.as_str().to_owned(),
+                        flow.name,
+                        flow.direction.as_str().to_owned(),
+                    )
+                })
                 .collect(),
             time_zone: organisation.time_zone.as_str().to_owned(),
         })
@@ -415,6 +429,15 @@ impl Context {
                 .map(|(id, name)| format!("{id} \u{2014} {name}"))
                 .collect(),
             "There are none, so do not use a remote announcement block.",
+        );
+        section(
+            &mut text,
+            "Flows (a go-to-flow block names the id, and only a flow that goes the same way as the one you are drafting)",
+            self.flows
+                .iter()
+                .map(|(id, name, direction)| format!("{id} \u{2014} {name} ({direction})"))
+                .collect(),
+            "There are none, so do not use a go-to-flow block.",
         );
         text
     }
@@ -656,6 +679,10 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::UnknownTrunk
         | IssueCode::UnknownVoiceBot
         | IssueCode::UnknownAnnouncementEndpoint
+        // Which other flows the organisation has, and which way each goes, is the organisation's own.
+        | IssueCode::UnknownFlow
+        | IssueCode::WrongFlowDirection
+        | IssueCode::FlowNotLive
         // A transfer destination is the organisation's own list.
         | IssueCode::UnknownTransferDestination
         // The block names no bot and the organisation has several. Which one is a fact about the
@@ -682,7 +709,10 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // list is something the model can do from the instructions alone. The placeholder then fails as
         // an `Unknown*` above, which is the administrator's, so the two together land the call in the
         // right place.
-        IssueCode::NoEntry
+        // The copilot drafts a flow that has no id yet, so it cannot name itself; the check that needs the id
+        // is made where the flow has one.
+        IssueCode::GoesToItself
+        | IssueCode::NoEntry
         | IssueCode::MultipleEntries
         | IssueCode::EntryHasInput
         | IssueCode::DuplicateNodeId
@@ -920,7 +950,7 @@ fn instructions(sharing: Sharing, context: Option<&Context>) -> String {
                 text,
                 "# This organisation\n\n\
                  You have NOT been told this organisation's extensions, prompts, voicemail boxes, \
-                 schedules, toggles, queues, trunks, voice bots or announcement endpoints, and you must not guess at them. \
+                 schedules, toggles, queues, trunks, voice bots, announcement endpoints or other flows, and you must not guess at them. \
                  Where a block needs one, write a placeholder beginning \"REPLACE-ME-\" that says what \
                  it is for: \"REPLACE-ME-the-extension-for-reception\", \
                  \"REPLACE-ME-the-greeting-to-play\", \"REPLACE-ME-the-office-hours-schedule\". The \
@@ -1187,6 +1217,11 @@ mod tests {
             announcement_endpoints: vec![(
                 "endpoint-weather".to_owned(),
                 "Weather report".to_owned(),
+            )],
+            flows: vec![(
+                "flow-dutch".to_owned(),
+                "Dutch line".to_owned(),
+                "inbound".to_owned(),
             )],
             time_zone: "Europe/Amsterdam".to_owned(),
         }
@@ -1550,6 +1585,9 @@ mod tests {
             IssueCode::UnknownQueue,
             IssueCode::UnknownTrunk,
             IssueCode::UnknownVoiceBot,
+            IssueCode::UnknownFlow,
+            IssueCode::WrongFlowDirection,
+            IssueCode::FlowNotLive,
             IssueCode::AmbiguousVoiceBot,
             IssueCode::NoNumbers,
             IssueCode::InvalidNumber,
@@ -1563,6 +1601,7 @@ mod tests {
             );
         }
         for code in [
+            IssueCode::GoesToItself,
             IssueCode::NoEntry,
             IssueCode::UnconnectedPort,
             IssueCode::UnknownPort,
@@ -1765,6 +1804,38 @@ mod tests {
         assert!(narrow.contains("announcement endpoints"), "{narrow}");
         assert!(!narrow.contains("Weather report"));
         assert!(!narrow.contains("## Announcement endpoints"));
+    }
+
+    #[test]
+    fn flows_are_listed_by_id_name_and_direction_and_an_organisation_with_none_is_told_so() {
+        let context = context();
+        let wide = Drafting::new("Hand over to Dutch.", Sharing::TheDirectory, Some(&context))
+            .expect("a drafting");
+        let shared = wide.conversation().instructions();
+        assert!(shared.contains("## Flows"), "{shared}");
+        assert!(
+            shared.contains("flow-dutch \u{2014} Dutch line (inbound)"),
+            "{shared}"
+        );
+        let none = Context {
+            flows: Vec::new(),
+            ..context.clone()
+        };
+        let rendered = none.as_prompt();
+        assert!(
+            rendered.contains("There are none, so do not use a go-to-flow block."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("flow-dutch"));
+        // Not under the narrower disclosure, where nothing of the organisation is sent.
+        let narrower = Drafting::new("Hand over to Dutch.", Sharing::TheFlowLanguageOnly, None)
+            .expect("a drafting");
+        assert!(
+            !narrower
+                .conversation()
+                .instructions()
+                .contains("Dutch line")
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ use std::collections::HashSet;
 
 use siphon_pbx_flow::directory::{ExtensionState, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
+use siphon_pbx_flow::model::FlowDirection;
 
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -156,6 +157,27 @@ pub async fn load(
         .await?
     {
         directory = directory.with_toggle(ToggleId::from(row.get::<_, String>(0)), row.get(1));
+    }
+    // The organisation's flows, with the way each goes and whether a version is live: what a go-to-flow
+    // block is validated against, and nothing of what is in them. The way a flow goes is read off its
+    // draft's entry block, the same expression the flow list uses.
+    for row in connection
+        .query(
+            "SELECT id::text, live_version IS NOT NULL,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(draft -> 'nodes') node
+                        WHERE node -> 'block' ->> 'type' = 'outbound'
+                    ) THEN 'outbound' ELSE 'inbound' END
+             FROM flows WHERE tenant_id = $1::text::uuid",
+            &[&tenant_param],
+        )
+        .await?
+    {
+        let direction = match row.get::<_, String>(2).as_str() {
+            "outbound" => FlowDirection::Outbound,
+            _ => FlowDirection::Inbound,
+        };
+        directory = directory.with_flow(row.get::<_, String>(0), direction, row.get(1));
     }
     drop(connection);
     // Through the schedules' own read, so an override that has lapsed is cleared here as well.

@@ -1,5 +1,5 @@
-//! Who uses what: deleting an extension, prompt, mailbox, schedule, toggle, queue, voice bot or announcement
-//! endpoint is refused while
+//! Who uses what: deleting an extension, prompt, mailbox, schedule, toggle, queue, voice bot, announcement
+//! endpoint or flow is refused while
 //! a flow (its draft or its live version), a queue, a mailbox, a transfer destination or the transfer
 //! settings' hold prompt still names it, and the refusal says which ones.
 
@@ -68,6 +68,44 @@ pub async fn flows_using(
     Ok(uses)
 }
 
+fn describe(flow: &FlowUse) -> String {
+    let name = &flow.flow;
+    if flow.draft && flow.live {
+        format!("flow \u{201c}{name}\u{201d}")
+    } else if flow.live {
+        format!("the live version of flow \u{201c}{name}\u{201d}")
+    } else {
+        format!("the draft of flow \u{201c}{name}\u{201d}")
+    }
+}
+
+/// Refuse with a [`Error::Conflict`] when another flow's draft or live version hands calls to `flow`.
+///
+/// A flow naming itself is not another flow: the validator refuses that in a draft, but a draft may hold
+/// it, and a flow that cannot be deleted because of its own draft could never be deleted at all.
+pub async fn ensure_flow_not_handed_calls(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    flow: &FlowId,
+) -> Result<()> {
+    let flow_name = siphon_pbx_flow::ids::FlowId::from(flow.as_str());
+    let users: Vec<String> = flows_using(client, tenant, &[Reference::Flow(&flow_name)])
+        .await?
+        .into_iter()
+        .flatten()
+        .filter(|user| user.flow_id != *flow)
+        .map(|user| describe(&user))
+        .collect();
+    if users.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Conflict(format!(
+            "the flow is still used by {}, which hand calls to it",
+            users.join(", ")
+        )))
+    }
+}
+
 /// The names of everything that uses `reference`, for an error message.
 pub async fn users_of(
     client: &impl GenericClient,
@@ -80,14 +118,7 @@ pub async fn users_of(
         .into_iter()
         .flatten()
     {
-        let name = &flow.flow;
-        users.push(if flow.draft && flow.live {
-            format!("flow \u{201c}{name}\u{201d}")
-        } else if flow.live {
-            format!("the live version of flow \u{201c}{name}\u{201d}")
-        } else {
-            format!("the draft of flow \u{201c}{name}\u{201d}")
-        });
+        users.push(describe(&flow));
     }
     if matches!(reference, Reference::Extension(_) | Reference::Prompt(_)) {
         let queues = client

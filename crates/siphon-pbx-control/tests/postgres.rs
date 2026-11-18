@@ -13,7 +13,9 @@ use std::sync::Arc;
 use siphon_pbx_control::control::CallerOrigin;
 use siphon_pbx_control::incoming::CallSource;
 use siphon_pbx_control::prompts::{DatabasePrompts, PromptSource};
-use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, IscPolicy, Peer, Resolution};
+use siphon_pbx_control::resolve::{
+    DatabaseResolver, FlowResolver, IscPolicy, LiveFlows, Peer, Resolution,
+};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::directory;
@@ -5963,6 +5965,118 @@ async fn a_ring_finds_no_phone_for_an_extension_whose_registration_is_off() {
             .expect("targets")
             .len(),
         1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **A hand-over finds the live version of the call's own organisation's flow, and nothing else.**
+///
+/// The live version, not the draft and not a newer unpublished one; none for a flow that has never been
+/// published; and none for another organisation's flow, whose id a call could not otherwise be told apart
+/// from. The positive control is the first assertion: the same lookup finds the flow its own organisation
+/// published.
+#[tokio::test]
+async fn a_hand_over_finds_the_live_version_of_the_calls_own_organisations_flow_and_no_other() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    let by = Actor::Operator(&operator);
+    let department = flows::create(database, by, &tenant, "Dutch line", FlowDirection::Inbound)
+        .await
+        .expect("flow");
+    let unpublished = flows::create(
+        database,
+        by,
+        &tenant,
+        "Unpublished line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    flows::publish(
+        database,
+        by,
+        &tenant,
+        &department.summary.id,
+        department.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish");
+
+    let live = resolver
+        .live_flow(&tenant, &department.summary.id)
+        .await
+        .expect("read")
+        .expect("the published flow is found");
+    assert_eq!(live.version, 1);
+    assert_eq!(live.flow.name, "Dutch line");
+    // A second version, published, replaces the first as the live one; a draft saved after does not.
+    let mut changed = department.draft.clone();
+    changed.name = "Dutch line v2".to_owned();
+    flows::save_draft(
+        database,
+        &tenant,
+        &department.summary.id,
+        department.summary.revision,
+        &changed,
+    )
+    .await
+    .expect("save");
+    let changed_record = flows::get(database, &tenant, &department.summary.id)
+        .await
+        .expect("get");
+    assert!(matches!(
+        flows::publish(
+            database,
+            by,
+            &tenant,
+            &department.summary.id,
+            changed_record.summary.revision,
+            &seen,
+        )
+        .await
+        .expect("publish"),
+        PublishOutcome::Published { version: 2, .. }
+    ));
+    let mut draft_only = changed.clone();
+    draft_only.name = "Dutch line draft".to_owned();
+    flows::save_draft(
+        database,
+        &tenant,
+        &department.summary.id,
+        changed_record.summary.revision,
+        &draft_only,
+    )
+    .await
+    .expect("save");
+    let live = resolver
+        .live_flow(&tenant, &department.summary.id)
+        .await
+        .expect("read")
+        .expect("found");
+    assert_eq!(live.version, 2);
+    assert_eq!(live.flow.name, "Dutch line v2");
+
+    assert!(
+        resolver
+            .live_flow(&tenant, &unpublished.summary.id)
+            .await
+            .expect("read")
+            .is_none(),
+        "a flow with no live version cannot be entered"
+    );
+    let other = another_organisation(database, &operator).await;
+    assert!(
+        resolver
+            .live_flow(&other, &department.summary.id)
+            .await
+            .expect("read")
+            .is_none(),
+        "another organisation's call finds no flow of this one"
     );
     test.finish().await.expect("cleanup");
 }

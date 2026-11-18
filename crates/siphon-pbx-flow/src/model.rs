@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AnnouncementEndpointId, ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId,
-    ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, NodeId, PortId, PromptId, QueueId,
+    ScheduleId, ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::numbers::NumberForm;
 
@@ -122,6 +122,9 @@ pub enum Block {
     /// Ask one of the organisation's announcement endpoints for audio, play what it answers, then
     /// continue; or take `unavailable` when it cannot be had.
     RemoteAnnouncement(RemoteAnnouncement),
+    /// Hand the call to another flow of the organisation, which carries on from its entry; or take
+    /// `unavailable` when that flow cannot be had.
+    GoToFlow(GoToFlow),
     /// Play a menu and branch on the key the caller presses.
     IvrMenu(IvrMenu),
     /// Hand the caller's audio to a voice bot and let them talk to it.
@@ -171,6 +174,7 @@ pub enum BlockKind {
     Divert,
     Announcement,
     RemoteAnnouncement,
+    GoToFlow,
     IvrMenu,
     VoiceBot,
     PrepareVoiceBot,
@@ -189,7 +193,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 27] = [
+    pub const ALL: [BlockKind; 28] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -200,6 +204,7 @@ impl BlockKind {
         Self::MatchVariable,
         Self::ExtensionStatus,
         Self::Divert,
+        Self::GoToFlow,
         Self::Announcement,
         Self::RemoteAnnouncement,
         Self::IvrMenu,
@@ -235,6 +240,7 @@ impl BlockKind {
             Self::Divert => "divert",
             Self::Announcement => "announcement",
             Self::RemoteAnnouncement => "remote_announcement",
+            Self::GoToFlow => "go_to_flow",
             Self::IvrMenu => "ivr_menu",
             Self::VoiceBot => "voice_bot",
             Self::PrepareVoiceBot => "prepare_voice_bot",
@@ -332,6 +338,8 @@ impl BlockKind {
             | Self::SetCallHandling
             | Self::SetVariable
             | Self::MatchVariable
+            // Only fetches another flow's document; whatever that flow's own blocks need, they ask for.
+            | Self::GoToFlow
             | Self::ExtensionStatus => false,
         }
     }
@@ -354,6 +362,7 @@ impl Block {
             Self::Divert(_) => BlockKind::Divert,
             Self::Announcement(_) => BlockKind::Announcement,
             Self::RemoteAnnouncement(_) => BlockKind::RemoteAnnouncement,
+            Self::GoToFlow(_) => BlockKind::GoToFlow,
             Self::IvrMenu(_) => BlockKind::IvrMenu,
             Self::VoiceBot(_) => BlockKind::VoiceBot,
             Self::PrepareVoiceBot(_) => BlockKind::PrepareVoiceBot,
@@ -430,6 +439,10 @@ impl Block {
             // cannot be had is a decision the author makes (carry on without it, or say something else), and an
             // unwired port would leave that decision to the block.
             Self::RemoteAnnouncement(_) => fixed(&[port::NEXT, port::UNAVAILABLE]),
+            // The only port, and a required one: a call leaves this block by being handed over, so `unavailable`
+            // is the case where it could not be (the flow was deleted, has no live version, or turned out to go
+            // the other way), and what the caller hears then is the author's to say.
+            Self::GoToFlow(_) => fixed(&[port::UNAVAILABLE]),
             Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE, port::TRANSFERRED]),
             // `unavailable` covers all three ways a bot fails to get ready (it refused, it could not be
             // reached, the wait ran out): the flow's answer to each is the same, to carry on without it.
@@ -941,6 +954,19 @@ pub struct Announcement {
 pub struct RemoteAnnouncement {
     /// Which of the organisation's announcement endpoints is asked.
     pub endpoint: AnnouncementEndpointId,
+}
+
+/// Hand the call to another flow of the same organisation.
+///
+/// The other flow is the one that is **live when the call reaches the block**, entered from its own entry
+/// block as a call that has just arrived: the call keeps its variables, and everything it has done so far
+/// (answered, rung, played) stays done. Nothing leaves this block except by the hand-over, so the one
+/// output is for the hand-over failing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoToFlow {
+    /// Which of the organisation's flows takes the call.
+    pub flow: FlowId,
 }
 
 /// One key (or short key sequence) in a menu, with its own output port.
@@ -1527,6 +1553,8 @@ pub enum Reference<'a> {
     AnnouncementEndpoint(&'a AnnouncementEndpointId),
     /// One of the organisation's transfer destinations, which a voice block narrows its bot to.
     TransferDestination(&'a TransferDestinationName),
+    /// Another of the organisation's flows, which a go-to-flow block hands the call to.
+    Flow(&'a FlowId),
 }
 
 impl Block {
@@ -1599,6 +1627,7 @@ impl Block {
             Self::RemoteAnnouncement(block) => {
                 vec![Reference::AnnouncementEndpoint(&block.endpoint)]
             }
+            Self::GoToFlow(block) => vec![Reference::Flow(&block.flow)],
             // Only the announcement, and only when one is chosen. A Record step names nothing else:
             // where a recording is kept and for how long are the deployment's settings rather than the
             // flow's, for the same reason a Transcribe step names no recogniser.
@@ -1839,6 +1868,7 @@ mod tests {
         assert!(!BlockKind::IvrMenu.is_instant());
         assert!(!BlockKind::Announcement.is_instant());
         assert!(!BlockKind::RemoteAnnouncement.is_instant());
+        assert!(!BlockKind::GoToFlow.is_instant());
         assert!(!BlockKind::HangUp.is_instant());
     }
 
@@ -1863,6 +1893,24 @@ mod tests {
             serde_json::from_str::<Block>(r#"{ "type": "remote_announcement" }"#).is_err(),
             "the endpoint is required"
         );
+    }
+
+    #[test]
+    fn a_go_to_flow_block_has_only_unavailable_and_names_its_flow() {
+        let block: Block = serde_json::from_str(
+            r#"{ "type": "go_to_flow", "flow": "4d6e1f0a-3b5c-4a7d-8e9f-0a1b2c3d4e5f" }"#,
+        )
+        .expect("block");
+        assert_eq!(block.kind().as_str(), "go_to_flow");
+        assert_eq!(block.ports(), vec![PortId::from(port::UNAVAILABLE)]);
+        assert!(block.optional_ports().is_empty());
+        let flow = FlowId::from("4d6e1f0a-3b5c-4a7d-8e9f-0a1b2c3d4e5f");
+        assert_eq!(block.references(), vec![Reference::Flow(&flow)]);
+        assert!(
+            serde_json::from_str::<Block>(r#"{ "type": "go_to_flow" }"#).is_err(),
+            "the flow is required"
+        );
+        assert!(BlockKind::ALL.contains(&BlockKind::GoToFlow));
     }
 
     #[test]

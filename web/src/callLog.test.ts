@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { CallLeg, CallRecord, LegOutcome, RecordedTraceEntry } from "./api/types";
 import memberCalls from "./api/member-calls.fixture.json";
-import { botReportWords, callFacts, callLegs, callLength, endedByWords, callPath, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
+import handedOver from "./api/handed-over-trace.fixture.json";
+import { botReportWords, callFacts, callLegs, callLength, endedByWords, callPath, flowVersionKey, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
 import type { Directory } from "./directory";
 import type { Flow } from "./flow/model";
 
@@ -233,6 +234,7 @@ describe("the call log", () => {
           notes: [],
         },
       ],
+      flows: [],
       finished: { outcome: { outcome: "answered", by: "201" }, offset_ms: 121_000 },
     });
   });
@@ -502,5 +504,59 @@ describe("the facts a call kept for a recording's receiver", () => {
       { label: "Ended by", value: "the voice bot" },
       { label: "Voice bot", value: "a bot that is gone failed: the bot closed its connection" },
     ]);
+  });
+});
+
+describe("a call handed from one flow to another", () => {
+  // The record the executor wrote for a call that came in on one flow and was handed to a department's.
+  const trace = handedOver.trace as RecordedTraceEntry[];
+
+  it("names the flow each block belongs to, and none for the flow the call entered", () => {
+    const path = callPath(trace, handedOver.started_at);
+    expect(path.steps.map((step) => [step.node, step.flow?.id ?? null, step.flow?.version ?? null])).toEqual([
+      ["in", null, null],
+      ["hand_over", null, null],
+      ["in", handedOver.flow, handedOver.version],
+      ["department_prompt", handedOver.flow, handedOver.version],
+      ["end:department_prompt:next", handedOver.flow, handedOver.version],
+    ]);
+    expect(path.flows).toEqual([{ id: handedOver.flow, version: handedOver.version }]);
+    expect(path.finished?.outcome).toEqual({ outcome: "hung_up", node: "end:department_prompt:next" });
+  });
+
+  it("keeps a left line with the block it left, even where both flows call their entry the same", () => {
+    const path = callPath(trace, handedOver.started_at);
+    expect(path.steps.map((step) => step.left?.port ?? null)).toEqual(["next", null, "next", "next", null]);
+  });
+
+  it("reads a record made before flows could hand a call over exactly as it did, naming no other flow", () => {
+    const before = callPath(answered, started);
+    expect(before.flows).toEqual([]);
+    expect(before.steps.every((step) => !("flow" in step))).toBe(true);
+  });
+
+  it("labels a block with the flow it belongs to, so the same node id is not read in the wrong flow", () => {
+    const path = callPath(trace, handedOver.started_at);
+    const entry: Flow = {
+      name: "Main line",
+      nodes: [
+        { id: "in", position: { x: 0, y: 0 }, block: { type: "inbound", numbers: ["+15550100"], ranges: [], catch_all: false } },
+        { id: "hand_over", position: { x: 0, y: 0 }, block: { type: "go_to_flow", flow: handedOver.flow } },
+      ],
+      edges: [],
+    };
+    const department: Flow = {
+      name: "Dutch line",
+      nodes: [
+        { id: "in", position: { x: 0, y: 0 }, block: { type: "inbound", numbers: [], ranges: [], catch_all: false } },
+        { id: "department_prompt", position: { x: 0, y: 0 }, block: { type: "announcement", prompt: "welcome" } },
+      ],
+      edges: [],
+    };
+    const held: Record<string, Flow> = { [flowVersionKey({ id: handedOver.flow, version: handedOver.version })]: department };
+    const titles = path.steps.map((step) => stepLabel(step, step.flow ? (held[flowVersionKey(step.flow)] ?? null) : entry, directory).title);
+    expect(titles[3]).toBe("Welcome");
+    // The department's entry is told apart from the first flow's, which names a number.
+    expect(titles[0]).not.toBe(titles[2]);
   });
 });

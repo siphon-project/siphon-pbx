@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AnnouncementEndpointId, ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId,
-    TransferDestinationName, TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, PromptId, QueueId, ScheduleId,
+    ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
 };
+use crate::model::FlowDirection;
 use crate::numbers::NumberPlan;
 use crate::queue::QueueSettings;
 use crate::schedule::{Schedule, ScheduleOverride};
@@ -253,6 +254,25 @@ pub trait Directory {
     /// the rest and forgot this would answer "no trunk", and every forward to a number would fail as
     /// unreachable.
     fn forwarding_trunks(&self) -> &[TrunkId];
+    /// What the organisation's other flows are, as a go-to-flow block needs to know: whether this one exists,
+    /// which way its calls go and whether a version of it is live. `None` for a flow the organisation does not
+    /// have. A go-to-flow block naming one it does not have, or one that goes the other way, is refused at
+    /// publish.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "no such flow" for every id, and every go-to-flow block would be
+    /// refused although the organisation has what it names.
+    fn flow(&self, flow: &FlowId) -> Option<FlowListing>;
+}
+
+/// One of the organisation's flows, as another flow's go-to-flow block sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowListing {
+    /// Which way its calls go, from its draft's entry block.
+    pub direction: FlowDirection,
+    /// Whether a published version is live. A call is handed to the live version, so a flow that has none
+    /// is one a call handed to it cannot enter.
+    pub live: bool,
 }
 
 /// Which bot a voice block hands the caller to, or why it hands them to none.
@@ -368,6 +388,7 @@ pub struct StaticDirectory {
     do_not_disturb: BTreeSet<ExtensionId>,
     forwarding: BTreeMap<ExtensionId, Forwarding>,
     forwarding_trunks: Vec<TrunkId>,
+    flows: BTreeMap<FlowId, FlowListing>,
 }
 
 impl StaticDirectory {
@@ -548,6 +569,18 @@ impl StaticDirectory {
         self
     }
 
+    /// Add one of the organisation's flows, which a go-to-flow block may hand a call to.
+    pub fn with_flow(
+        mut self,
+        flow: impl Into<FlowId>,
+        direction: FlowDirection,
+        live: bool,
+    ) -> Self {
+        self.flows
+            .insert(flow.into(), FlowListing { direction, live });
+        self
+    }
+
     /// List one of the organisation's transfer destinations, by name.
     pub fn with_transfer_destination(mut self, name: impl Into<TransferDestinationName>) -> Self {
         self.transfer_destinations.insert(name.into());
@@ -674,6 +707,10 @@ impl Directory for StaticDirectory {
 
     fn forwarding_trunks(&self) -> &[TrunkId] {
         &self.forwarding_trunks
+    }
+
+    fn flow(&self, flow: &FlowId) -> Option<FlowListing> {
+        self.flows.get(flow).copied()
     }
 }
 

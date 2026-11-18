@@ -57,6 +57,7 @@ fn samples() -> Vec<Value> {
                 "reason": "unconditional", "ring_secs": 30 }),
         json!({ "type": "announcement", "prompt": "closed" }),
         json!({ "type": "remote_announcement", "endpoint": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b" }),
+        json!({ "type": "go_to_flow", "flow": "4d6e1f0a-3b5c-4a7d-8e9f-0a1b2c3d4e5f" }),
         json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 3, "response_timeout_ms": 5000,
                 "digit_timeout_ms": 3000, "invalid_prompt": "sorry",
                 "options": [ { "port": "sales", "digits": "1" }, { "port": "support", "digits": "*2#" } ] }),

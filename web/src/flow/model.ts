@@ -159,6 +159,7 @@ export type Block =
   | { type: "divert"; target: DivertTarget; reason: DivertReason; ring_secs: number }
   | { type: "announcement"; prompt: string }
   | { type: "remote_announcement"; endpoint: string }
+  | { type: "go_to_flow"; flow: string }
   | {
       type: "ivr_menu";
       prompt: string;
@@ -230,6 +231,8 @@ export function ports(block: Block): string[] {
       return ["next"];
     case "remote_announcement":
       return ["next", "unavailable"];
+    case "go_to_flow":
+      return ["unavailable"];
     case "destination":
       return ["emergency", "internal", "national", "international", "premium", "other"];
     case "time_schedule":

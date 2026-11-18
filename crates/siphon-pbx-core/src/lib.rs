@@ -160,6 +160,20 @@ uuid_id!(
     /// A call flow (all its versions share it).
     FlowId
 );
+// A flow's id is the storage's, and the flow crate has one of its own that a go-to-flow block names, so the
+// two are converted at the boundary rather than one being used for the other.
+impl From<&FlowId> for siphon_pbx_flow::ids::FlowId {
+    fn from(id: &FlowId) -> Self {
+        Self::new(id.as_str())
+    }
+}
+
+impl From<&siphon_pbx_flow::ids::FlowId> for FlowId {
+    fn from(id: &siphon_pbx_flow::ids::FlowId) -> Self {
+        Self::new(id.as_str())
+    }
+}
+
 uuid_id!(
     /// An operator account: it runs the system, not one organisation on it.
     OperatorId

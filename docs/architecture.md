@@ -959,7 +959,7 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
   transition budget so a flow with no wait between steps cannot spin.
 - **Blocks.** Entry points (inbound number, internal extension, feature code); routing (time
   schedule with holiday calendar and a feature-code override, override toggle, **set override**,
-  variable set and switch, extension status, divert, language); media and people (announcement,
+  variable set and switch, extension status, divert, **go to flow**, language); media and people (announcement,
   **remote announcement**, IVR menu, ring extension, ring group, **pick up**, queue, voicemail, park, conference, record with
   consent, dial external); integration (webhook, sub-flow); AI (agent, intent classification); and hang
   up.
@@ -1353,6 +1353,42 @@ organisation when the call reaches the block, so one deleted since the call bega
 - **Deleting an endpoint** is refused while a draft or live flow names it, as for a prompt or a voice bot.
   The simulator takes a scenario's `remote_announcement` (`{answer: "plays", duration_ms}` or
   `{answer: "unavailable", reason}`; nothing said is an endpoint that does not answer).
+
+#### The go-to-flow block
+
+A `go_to_flow` block (`{ flow }`, family routing, not instant) hands the call to another flow of the same
+organisation, which carries on from its entry. It exists to split a big flow (languages, departments) into
+smaller ones. The only port is `unavailable`, which a flow must wire: the target was deleted, has no live
+version, has no entry, or turned out to go the other way.
+
+- **The target is its live version, read when the call reaches the block** and pinned from then on: a flow
+  published a moment later does not change what an answered call does. The executor emits `GoToFlow {flow}` and
+  is answered with `FlowLoaded {flow, version, document}` or `FlowUnavailable {reason}`; the live adapter reads
+  the document for the call's own organisation (`LiveFlows::live_flow`), so another organisation's flow id is a
+  flow that does not exist. The call keeps its directory, its variables and everything it has already done
+  (answered, rung, played); the target's inbound block passes through as it does at the start of a call.
+- **Same direction only.** The validator refuses a target that does not exist (`unknown_flow`), goes the other
+  way (`wrong_flow_direction`) or is the flow itself (`goes_to_itself`, which needs the flow's id and so is
+  checked wherever the flow has one: publish, make live, the validate endpoint's `flow_id`). A target with no
+  live version is a warning (`flow_not_live`). The executor checks direction again on load, because a flow can
+  change after another was published against it.
+- **Loops between flows are cut.** One flow's cycles are the validator's; flows handing a call back and forth
+  are not visible to it, so a call may be handed over at most 16 times (`MAX_FLOW_HANDOFFS`). The next
+  hand-over ends the call as a flow error naming the block, logged with the call's flow and version.
+- **An inbound flow that claims no number now publishes** with a `no_numbers` warning ("reached only from other
+  flows") instead of an error, since a go-to-flow block is how a call reaches it.
+- **The trace names where the call went.** A `entered_flow {flow, version}` line is written at the hand-over;
+  lines after it, until the next one, name blocks of that flow, and a call never handed over has none, so records
+  from before read as they did. `calls.flow_id` / `flow_version` stay the flow the call entered. The call log
+  reads each flow version the trace names and draws the path across them.
+- **Following a hand-over is the routing's job too.** The organisation's outbound flow, run for a call out
+  placed through the API or a transfer to a number outside, follows a hand-over exactly as a live call does
+  (`transfer_route`), so an outbound flow split by destination routes the same either way.
+- **Deleting a flow another flow's draft or live version names is refused (409)**, naming those flows. A flow
+  naming only itself in its draft does not block its own deletion.
+- **Simulation** loads the live version of every flow the simulated flow names, transitively, and nothing else
+  (`Scenario.flows`); a flow not live is a target that is unavailable. The copilot's directory and `list_directory`
+  list the organisation's flows (id, name, direction).
 
 #### In the console and the flow designer
 

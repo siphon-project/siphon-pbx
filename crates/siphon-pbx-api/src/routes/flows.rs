@@ -10,7 +10,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::flows::{self, FlowRecord, FlowSummary, FlowVersion, PublishOutcome};
 use siphon_pbx_core::{FlowId, TenantId, directory};
 use siphon_pbx_flow::model::{Flow, FlowDirection};
-use siphon_pbx_flow::validate::{Validation, validate as validate_flow};
+use siphon_pbx_flow::validate::{Validation, validate_as as validate_flow};
 
 use crate::AppState;
 use crate::error::ApiResult;
@@ -35,13 +35,18 @@ pub struct FlowWithValidation {
 
 /// What the validator says about `flow` against the organisation's directory as it is now. The validate
 /// endpoint, the flow routes and the MCP tools all ask through this.
+///
+/// `own` is which of the organisation's flows `flow` is, when it is one: the validator needs it to refuse a
+/// go-to-flow block that names the flow it is in.
 pub(crate) async fn validation(
     database: &Database,
     tenant: &TenantId,
+    own: Option<&FlowId>,
     flow: &Flow,
 ) -> siphon_pbx_core::Result<Validation> {
     let seen = directory::load(database, tenant, jiff::Timestamp::now()).await?;
-    Ok(validate_flow(flow, &seen))
+    let own = own.map(siphon_pbx_flow::ids::FlowId::from);
+    Ok(validate_flow(flow, own.as_ref(), &seen))
 }
 
 /// `flow` with what the validator says about its draft. The flow routes and the MCP tools answer with
@@ -51,7 +56,7 @@ pub(crate) async fn with_validation(
     tenant: &TenantId,
     flow: FlowRecord,
 ) -> siphon_pbx_core::Result<FlowWithValidation> {
-    let validation = validation(database, tenant, &flow.draft).await?;
+    let validation = validation(database, tenant, Some(&flow.summary.id), &flow.draft).await?;
     Ok(FlowWithValidation { flow, validation })
 }
 
@@ -252,6 +257,10 @@ pub async fn delete(
 #[serde(deny_unknown_fields)]
 pub struct ValidateBody {
     flow: Flow,
+    /// Which of the organisation's flows the document is the unsaved state of, when it is one. Without it a
+    /// go-to-flow block naming the flow it is in cannot be told from one naming another.
+    #[serde(default)]
+    flow_id: Option<FlowId>,
 }
 
 /// Validate a flow document (usually the editor's unsaved state) against the directory.
@@ -261,6 +270,12 @@ pub async fn validate(
     ApiJson(body): ApiJson<ValidateBody>,
 ) -> ApiResult<Json<Validation>> {
     Ok(Json(
-        validation(&state.database, acting.organisation(), &body.flow).await?,
+        validation(
+            &state.database,
+            acting.organisation(),
+            body.flow_id.as_ref(),
+            &body.flow,
+        )
+        .await?,
     ))
 }

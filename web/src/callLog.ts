@@ -90,10 +90,30 @@ export interface PathStep {
   /** The extension the call was put through to here. */
   connected: { extension: string; offset_ms: number } | null;
   notes: { text: string; offset_ms: number }[];
+  /**
+   * The flow this block belongs to, when the call was handed to another flow before it: the flow and the
+   * version of it that was live at the hand-over. Absent for a block of the flow the call entered, which
+   * is also what every record made before a flow could hand a call over looks like.
+   */
+  flow?: FlowVersionRef;
+}
+
+/** One version of one flow, as a trace names it. */
+export interface FlowVersionRef {
+  id: string;
+  version: number;
+}
+
+/** The key a flow version is held under once it has been read. */
+export function flowVersionKey(flow: FlowVersionRef): string {
+  return `${flow.id}@${flow.version}`;
 }
 
 export interface CallPath {
   steps: PathStep[];
+  /** Every other flow version the call was handed to, once each, in the order it first was: what the page
+   *  has to read to name their blocks. Empty for a call that stayed in the flow it entered. */
+  flows: FlowVersionRef[];
   /** How the flow says the call ended, and when; null for a trace that stops short of it. */
   finished: { outcome: Outcome; offset_ms: number } | null;
 }
@@ -128,12 +148,17 @@ function between(from: string, to: string): number {
 /** A recorded trace as the blocks the call passed through, in order, timed from the call's start. */
 export function callPath(trace: RecordedTraceEntry[], startedAt: string): CallPath {
   const steps: PathStep[] = [];
+  const flows: FlowVersionRef[] = [];
+  // Where the call is: the flow it entered until a line says it was handed on. Every line after a hand-over
+  // belongs to the flow it names, and the same node id in two flows is two different blocks.
+  let current: FlowVersionRef | undefined;
   let finished: CallPath["finished"] = null;
   // The step a line belongs to: the current one when it names the same block or none, else a new one.
   const stepFor = (node: string | null, at: number): PathStep => {
     const last = steps[steps.length - 1];
     if (last && (node === null || last.node === node)) return last;
     const step: PathStep = { node, block: null, offset_ms: at, left: null, connected: null, notes: [] };
+    if (current) step.flow = current;
     steps.push(step);
     return step;
   };
@@ -141,8 +166,15 @@ export function callPath(trace: RecordedTraceEntry[], startedAt: string): CallPa
     const at = between(startedAt, entry.at);
     const node = entry.node ?? null;
     switch (entry.step) {
-      case "entered":
-        steps.push({ node, block: entry.block, offset_ms: at, left: null, connected: null, notes: [] });
+      case "entered": {
+        const step: PathStep = { node, block: entry.block, offset_ms: at, left: null, connected: null, notes: [] };
+        if (current) step.flow = current;
+        steps.push(step);
+        break;
+      }
+      case "entered_flow":
+        current = { id: entry.flow, version: entry.version };
+        if (!flows.some((known) => flowVersionKey(known) === flowVersionKey(current as FlowVersionRef))) flows.push(current);
         break;
       case "left":
         stepFor(node, at).left = { port: entry.port, reason: entry.reason, offset_ms: at };
@@ -161,7 +193,7 @@ export function callPath(trace: RecordedTraceEntry[], startedAt: string): CallPa
         break;
     }
   }
-  return { steps, finished };
+  return { steps, flows, finished };
 }
 
 export interface StepLabel {

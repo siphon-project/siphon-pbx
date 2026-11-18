@@ -1365,9 +1365,13 @@ async fn a_token_reads_its_organisations_flows_through_the_mcp_tools() {
         "toggles",
         "queues",
         "announcement_endpoints",
+        "flows",
     ] {
         assert!(content[kind].is_array(), "{kind}");
     }
+    // The flows are listed with the way each goes, which is what a go-to-flow block is chosen by.
+    assert_eq!(content["flows"][0]["id"], flow_id);
+    assert_eq!(content["flows"][0]["direction"], "inbound");
 
     // What a model can put right is a tool error it reads, not a protocol error.
     for (id, name, arguments, why) in [
@@ -28359,5 +28363,152 @@ async fn an_organisation_cannot_add_an_announcement_endpoint_while_the_operator_
         .json("POST", "/api/v1/announcement-endpoints", own)
         .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    test.finish().await.expect("cleanup");
+}
+
+fn hand_over_flow(target: &str) -> Value {
+    json!({
+        "name": "Main line",
+        "nodes": [
+            { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550100"] } },
+            { "id": "hand_over", "position": { "x": 200, "y": 0 }, "block": { "type": "go_to_flow", "flow": target } },
+            { "id": "sorry", "position": { "x": 400, "y": 0 }, "block": { "type": "hang_up" } }
+        ],
+        "edges": [
+            { "from": "inbound", "port": "next", "to": "hand_over" },
+            { "from": "hand_over", "port": "unavailable", "to": "sorry" }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn a_flow_handing_calls_to_another_is_simulated_into_it_and_keeps_it_from_being_deleted() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    // The department's flow claims no number, so it publishes with a warning and is reached only from
+    // another flow.
+    let created = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Dutch line" }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let department = created.body["id"].as_str().expect("id").to_owned();
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{department}/publish"),
+            json!({ "revision": 1 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    assert_eq!(
+        published.body["validation"]["issues"][0]["code"],
+        "no_numbers"
+    );
+    assert_eq!(
+        published.body["validation"]["issues"][0]["severity"],
+        "warning"
+    );
+
+    let main = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Main line" }))
+        .await
+        .body["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{main}/draft"),
+            json!({ "revision": 1, "flow": hand_over_flow(&department) }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["validation"]["issues"], json!([]));
+
+    // The simulation hands the call over and the trace says where it went.
+    let simulated = office
+        .json(
+            "POST",
+            "/api/v1/simulate",
+            json!({ "flow": hand_over_flow(&department), "local_time": "2026-09-16T10:00:00",
+                    "caller_number": "+15550142" }),
+        )
+        .await;
+    assert_eq!(simulated.status, StatusCode::OK, "{}", simulated.body);
+    assert_eq!(simulated.body["outcome"]["outcome"], "hung_up");
+    assert_eq!(simulated.body["outcome"]["node"], "hang-up");
+    let entered: Vec<&Value> = simulated.body["trace"]
+        .as_array()
+        .expect("trace")
+        .iter()
+        .filter(|entry| entry["step"] == "entered_flow")
+        .collect();
+    assert_eq!(entered.len(), 1, "{}", simulated.body["trace"]);
+    assert_eq!(entered[0]["flow"], json!(department));
+    assert_eq!(entered[0]["version"], 1);
+
+    // Another organisation's simulation of the same document finds no such flow of its own, so the block
+    // takes `unavailable`: the positive control for the one above.
+    let theirs = other
+        .json(
+            "POST",
+            "/api/v1/simulate",
+            json!({ "flow": hand_over_flow(&department), "local_time": "2026-09-16T10:00:00",
+                    "caller_number": "+15550142" }),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert_eq!(theirs.body["outcome"]["node"], "sorry");
+    assert!(
+        theirs.body["validation"]["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .any(|issue| issue["code"] == "unknown_flow"),
+        "{}",
+        theirs.body["validation"]
+    );
+
+    // Named by the draft alone, then by the live version as well, the department cannot be deleted.
+    let refused = office.delete(&format!("/api/v1/flows/{department}")).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("Main line"),
+        "{}",
+        refused.body
+    );
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{main}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/flows/{department}"))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    // A flow nobody hands calls to is deleted, which is what the refusals above are about.
+    assert_eq!(
+        office.delete(&format!("/api/v1/flows/{main}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/flows/{department}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
     test.finish().await.expect("cleanup");
 }

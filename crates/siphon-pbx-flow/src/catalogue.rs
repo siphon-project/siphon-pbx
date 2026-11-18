@@ -180,6 +180,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::NEXT, port::UNAVAILABLE],
             },
         ),
+        BlockKind::GoToFlow => (
+            "Go to flow",
+            Family::Route,
+            "Hand the call to another flow, which carries on from its entry.",
+            PortRule::Fixed {
+                ports: &[port::UNAVAILABLE],
+            },
+        ),
         BlockKind::IvrMenu => (
             "IVR menu",
             Family::Prompt,

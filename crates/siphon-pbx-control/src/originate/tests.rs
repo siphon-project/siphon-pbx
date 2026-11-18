@@ -146,6 +146,17 @@ impl FakeResolver {
     }
 }
 
+impl crate::resolve::LiveFlows for FakeResolver {
+    fn live_flow<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        _flow: &'a siphon_pbx_core::FlowId,
+    ) -> crate::resolve::LiveFlowFuture<'a> {
+        // A placed call's outbound flow in these tests hands the call to no other flow.
+        Box::pin(async { Ok(None) })
+    }
+}
+
 impl FlowResolver for FakeResolver {
     fn resolve<'a>(
         &'a self,

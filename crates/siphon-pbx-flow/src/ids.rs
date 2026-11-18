@@ -83,6 +83,12 @@ string_id!(
 );
 
 string_id!(
+    /// A flow of the organisation, as its storage knows it. A go-to-flow block names the flow it hands the
+    /// call to by this, so renaming a flow leaves every flow that hands calls to it pointing at it.
+    FlowId
+);
+
+string_id!(
     /// A trunk to a carrier, as the organisation's storage knows it. The flow only ever names one;
     /// how it connects is the adapter's business.
     TrunkId

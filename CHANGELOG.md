@@ -95,6 +95,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   and the trunk's own number when the extension has none, where it used to present the bare extension a carrier
   cannot place. The dial-out and divert blocks' fixed caller ID is a picker over the organisation's numbers.
 
+- **A flow can hand the call to another flow: the Go to flow block.** The other flow, the one live when the call
+  reaches the block, carries on from its entry with the call's variables, which lets an administrator split a big
+  flow (languages, departments) into smaller ones. It leaves only by `unavailable`, for a flow that was deleted,
+  has no live version or goes the other way. Both flows must go the same way, a flow cannot name itself, and a
+  call is cut after 16 hand-overs so two flows cannot pass it back and forth. An inbound flow that claims no
+  number now publishes with a warning instead of an error, since this block is how a call reaches it. A flow
+  another flow hands calls to cannot be deleted. The call's record names every flow it was handed to and the
+  call log draws the path across them; the simulator, the planning copilot and `list_directory` know the
+  organisation's flows. The designer's picker for the block is next; for now its inspector takes the flow's id.
+
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
   and the same "what it is told about a call" setting a voice bot has, shows the

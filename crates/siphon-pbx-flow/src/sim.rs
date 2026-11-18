@@ -14,10 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
 use crate::executor::{
-    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TRANSFER_RING_MS, TimerId,
-    TraceEntry, TransferLeg, TransferVerdict, VoiceBotVisit,
+    CallExecutor, CallInfo, Command, DivertTo, Event, LoadedFlow, Outcome, TRANSFER_RING_MS,
+    TimerId, TraceEntry, TransferLeg, TransferVerdict, VoiceBotVisit,
 };
-use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
+use crate::ids::{
+    ExtensionId, FlowId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId,
+};
 use crate::model::{Flow, PickUpFrom};
 use crate::numbers::NumberPlan;
 use crate::queue::{
@@ -75,7 +77,7 @@ pub struct KeyPress {
 }
 
 /// Everything the simulated world does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     /// When the call arrives.
@@ -185,12 +187,26 @@ pub struct Scenario {
     /// off the command log, where [`crate::executor::Command::PlayRemote`] names it.
     #[serde(default)]
     pub remote_announcement: Option<RemoteAnnouncementAnswer>,
+    /// The organisation's other flows, as they are live, which a go-to-flow block may hand the call to. A
+    /// flow not listed here is one the block cannot have, so it takes `unavailable`, the way an extension
+    /// not in `phones` cannot be reached. The simulation API fills this from the organisation's live flows.
+    #[serde(default)]
+    pub flows: BTreeMap<FlowId, ScenarioFlow>,
     #[serde(default = "default_max_call_ms")]
     pub max_call_ms: u64,
 }
 
 fn default_max_call_ms() -> u64 {
     DEFAULT_MAX_CALL_MS
+}
+
+/// A flow of the organisation that is live in the scenario's world, and which version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioFlow {
+    /// The version that is live, which the trace names when a call is handed to it.
+    pub version: i32,
+    pub flow: Flow,
 }
 
 /// What an announcement endpoint does when a remote announcement block asks it for audio.
@@ -331,6 +347,11 @@ enum Pending {
     RemoteAnnouncementUnavailable {
         generation: u64,
         reason: String,
+    },
+    /// The backend's answer to a request for another flow: loaded or not to be had, carrying the event
+    /// already built.
+    FlowSettled {
+        event: Event,
     },
     RingAnswered {
         by: ExtensionId,
@@ -801,6 +822,19 @@ impl<'scenario> World<'scenario> {
                             },
                         ),
                     }
+                }
+                Command::GoToFlow { flow } => {
+                    let event = match self.scenario.flows.get(flow) {
+                        Some(live) => Event::FlowLoaded {
+                            flow: flow.clone(),
+                            version: live.version,
+                            document: LoadedFlow(Arc::new(live.flow.clone())),
+                        },
+                        None => Event::FlowUnavailable {
+                            reason: format!("flow {flow} is not live"),
+                        },
+                    };
+                    self.schedule(now, Pending::FlowSettled { event });
                 }
                 Command::PlayTone { .. } => {
                     self.playback += 1;
@@ -1334,7 +1368,9 @@ impl<'scenario> World<'scenario> {
                     }
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
-                    Pending::AttachmentSettled { event } => Some(Delivery::Call(event)),
+                    Pending::AttachmentSettled { event } | Pending::FlowSettled { event } => {
+                        Some(Delivery::Call(event))
+                    }
                     Pending::OverrideSettled { event }
                     | Pending::CallHandlingSettled { event }
                     | Pending::PickUpSettled { event }
@@ -1520,6 +1556,10 @@ impl Directory for ScenarioDirectory<'_> {
 
     fn forwarding_trunks(&self) -> &[crate::ids::TrunkId] {
         self.inner.forwarding_trunks()
+    }
+
+    fn flow(&self, flow: &crate::ids::FlowId) -> Option<crate::directory::FlowListing> {
+        self.inner.flow(flow)
     }
 
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {

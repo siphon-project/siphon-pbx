@@ -18,8 +18,8 @@ use serde::Serialize;
 
 use crate::directory::{Directory, ForwardTarget, Forwarding, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{
-    AnnouncementEndpointId, ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ToggleId,
-    TransferDestinationName, TrunkId, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, NodeId, PortId, PromptId, QueueId,
+    ToggleId, TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::model::{
     Block, BlockKind, CallHandlingChange, CallerId, DivertReason, DivertTarget, Flow, IvrMenu,
@@ -41,6 +41,11 @@ pub const MAX_FORWARD_HOPS: u8 = 5;
 /// How many blocks a call may pass through without waiting for anything. The validator already
 /// refuses loops of instant blocks; this bounds a flow that was never validated.
 pub const MAX_INSTANT_STEPS: u32 = 256;
+
+/// How many times one call may be handed from flow to flow. Two flows that hand a call to each other
+/// would otherwise pass it back and forth for as long as the adapter answers; the validator cannot see
+/// that, because it checks one flow at a time against what the organisation has now.
+pub const MAX_FLOW_HANDOFFS: u32 = 16;
 
 /// How long a voicemail recording may be open and still hold no audio without that being a fault.
 ///
@@ -362,6 +367,11 @@ pub enum Command {
     /// organisation, builds the context the endpoint's setting allows, and makes the request; whatever
     /// goes wrong on the way is the unavailable event, never silence.
     PlayRemote { endpoint: AnnouncementEndpointId },
+    /// Fetch the live version of one of the organisation's flows, to hand this call to.
+    ///
+    /// **Always answered, one way or the other:** [`Event::FlowLoaded`] with the flow as it is live now, or
+    /// [`Event::FlowUnavailable`] when the organisation has no such flow or it has no live version.
+    GoToFlow { flow: FlowId },
     /// Play a tone to the caller; [`Event::PlaybackFinished`] follows.
     PlayTone { tone: Tone },
     /// Stop whatever is playing. No [`Event::PlaybackFinished`] follows for it.
@@ -644,6 +654,16 @@ impl DivertedTo {
     }
 }
 
+/// A flow document the adapter loaded for a call, held by the event that delivers it.
+///
+/// A newtype so [`Event`] can stay `Eq`: a flow is `PartialEq` only, because its canvas positions are
+/// floats. Positions come out of JSON, which cannot carry a NaN, so the equality is total for every flow
+/// that has ever been stored, and nothing here compares the floats' bits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedFlow(pub Arc<Flow>);
+
+impl Eq for LoadedFlow {}
+
 /// Something that happened to the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -655,6 +675,19 @@ pub enum Event {
     /// not answer in time or answered with something other than playable audio. Nothing was played, or
     /// not to the end; the call takes the block's `unavailable` port.
     RemoteAnnouncementUnavailable {
+        reason: String,
+    },
+    /// The flow a [`Command::GoToFlow`] asked for, as it is live now. The call carries on in it, from its
+    /// entry, under `version`. Not part of the wire: the flow is a whole document the adapter loaded.
+    FlowLoaded {
+        flow: FlowId,
+        version: i32,
+        #[serde(skip_serializing)]
+        document: LoadedFlow,
+    },
+    /// The flow a [`Command::GoToFlow`] asked for cannot be had: the organisation has no such flow, or it
+    /// has no live version, or it could not be read. The call takes the block's `unavailable` port.
+    FlowUnavailable {
         reason: String,
     },
     /// The caller pressed a key (`0`-`9`, `*`, `#`).
@@ -934,6 +967,11 @@ pub struct TraceEntry {
 pub enum Step {
     /// The call entered a block.
     Entered { block: &'static str },
+    /// The call was handed to another flow, `version` of it, and carries on from that flow's entry. Every
+    /// line after this one, until the next of these, names a block of that flow rather than the one the
+    /// call came in on, and a call that was never handed over has none. A line of its own rather than a
+    /// field on each, so a trace stored before flows could hand a call over reads exactly as it did.
+    EnteredFlow { flow: FlowId, version: i32 },
     /// The call left a block through a port.
     Left { port: PortId, reason: String },
     /// Something worth showing that did not move the call.
@@ -968,6 +1006,10 @@ enum Phase {
     },
     /// Waiting for a remote announcement's audio to be fetched and played to the end.
     RemoteAnnouncement {
+        node: NodeId,
+    },
+    /// Waiting for the flow a go-to-flow block named to be loaded.
+    HandingOver {
         node: NodeId,
     },
     Menu(MenuState),
@@ -1303,6 +1345,8 @@ pub struct CallExecutor {
     phase: Phase,
     next_timer: u64,
     instant_steps: u32,
+    /// How many times the call has been handed to another flow. See [`MAX_FLOW_HANDOFFS`].
+    handoffs: u32,
     trace: Vec<TraceEntry>,
     outcome: Option<Outcome>,
     /// Every voice bot the call was handed to, with what it reported. See [`VoiceBotVisit`].
@@ -1394,6 +1438,7 @@ impl CallExecutor {
             phase: Phase::Finished,
             next_timer: 0,
             instant_steps: 0,
+            handoffs: 0,
             trace: Vec::new(),
             outcome: None,
             voice_bots: Vec::new(),
@@ -1459,6 +1504,9 @@ impl CallExecutor {
                     }
                     Phase::RemoteAnnouncement { node } => {
                         self.remote_announcement_event(node, event, now, directory, out);
+                    }
+                    Phase::HandingOver { node } => {
+                        self.hand_over_event(node, event, now, directory, out);
                     }
                     Phase::Menu(state) => self.menu_event(state, event, now, directory, out),
                     Phase::Ringing(state) => {
@@ -1836,6 +1884,26 @@ impl CallExecutor {
                         now,
                         out,
                     );
+                    return;
+                }
+                Block::GoToFlow(block) => {
+                    if self.handoffs >= MAX_FLOW_HANDOFFS {
+                        self.fail(
+                            Some(node.id.clone()),
+                            format!(
+                                "the call has been handed from flow to flow {MAX_FLOW_HANDOFFS} times; the flows hand it back and forth"
+                            ),
+                            now,
+                            out,
+                        );
+                        return;
+                    }
+                    out.push(Command::GoToFlow {
+                        flow: block.flow.clone(),
+                    });
+                    self.phase = Phase::HandingOver {
+                        node: node.id.clone(),
+                    };
                     return;
                 }
                 Block::IvrMenu(menu) => {
@@ -2375,6 +2443,66 @@ impl CallExecutor {
             }
             _ => self.phase = Phase::RemoteAnnouncement { node },
         }
+    }
+
+    /// Waiting for the flow a go-to-flow block named. Loaded: the call carries on in it, from its entry, with
+    /// the variables it has. Not to be had, or one that goes the other way from this flow (a flow changed
+    /// after this one was published): the block's `unavailable` port.
+    fn hand_over_event(
+        &mut self,
+        node: NodeId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::FlowLoaded {
+                flow,
+                version,
+                document,
+            } => {
+                let document = document.0;
+                let entry = document.entries().next().map(|entry| entry.id.clone());
+                let same_way = document.direction() == self.flow.direction();
+                match entry {
+                    Some(entry) if same_way => {
+                        self.handoffs += 1;
+                        self.record(now, Some(&node), Step::EnteredFlow { flow, version });
+                        self.flow = document;
+                        self.run_from(entry, now, directory, out);
+                    }
+                    _ => {
+                        let reason = format!(
+                            "flow {flow} version {version} has no entry or takes calls the other way"
+                        );
+                        self.hand_over_failed(node, reason, now, directory, out);
+                    }
+                }
+            }
+            Event::FlowUnavailable { reason } => {
+                self.hand_over_failed(node, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::HandingOver { node },
+        }
+    }
+
+    fn hand_over_failed(
+        &mut self,
+        node: NodeId,
+        reason: String,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        self.record(
+            now,
+            Some(&node),
+            Step::Note {
+                text: format!("the flow could not be had: {reason}"),
+            },
+        );
+        self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
     }
 
     // ── transcription ────────────────────────────────────────────────────────
@@ -4457,6 +4585,9 @@ impl CallExecutor {
             // arrives for a call that has gone is dropped by the actor, and the play is stopped by the
             // call's teardown, exactly as an announcement's is.
             | Phase::RemoteAnnouncement { node }
+            // The load is with the adapter and ends with the call: a flow that arrives for a call that has
+            // gone is dropped by the actor, as a remote announcement's audio is.
+            | Phase::HandingOver { node }
             | Phase::DiallingOut { node, .. }
             | Phase::Diverting { node, .. } => Outcome::CallerHungUp { node: Some(node) },
             Phase::Menu(state) => Outcome::CallerHungUp {
@@ -4614,6 +4745,12 @@ impl CallExecutor {
                 self.exit(&node, port::UNAVAILABLE, reason, now, directory, out);
                 return;
             }
+            // A flow that could not be loaded is the same category as audio that could not be had: the block's
+            // own `unavailable` port, so the flow says what the caller hears instead.
+            Phase::HandingOver { node } => {
+                self.hand_over_failed(node, reason, now, directory, out);
+                return;
+            }
             Phase::Settling(SettlingState { node, .. })
             | Phase::Announcement { node }
             | Phase::Voicemail(VoicemailState { node, .. })
@@ -4745,6 +4882,7 @@ impl CallExecutor {
                 .or_else(|| state.transfer.as_ref().and_then(|transfer| transfer.timer)),
             Phase::Announcement { .. }
             | Phase::RemoteAnnouncement { .. }
+            | Phase::HandingOver { .. }
             // The notice is a playback and is ended by its own PlaybackFinished, not by a timer.
             | Phase::AnnouncingTheRecording { .. }
             | Phase::Ringing(_)

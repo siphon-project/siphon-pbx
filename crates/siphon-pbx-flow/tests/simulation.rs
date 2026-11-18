@@ -16,24 +16,24 @@ use jiff::Timestamp;
 use siphon_pbx_flow::directory::{ForwardTarget, Forwarding, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
     BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
-    ConsultTarget, DivertTo, Event, HangupCause, MAX_FORWARD_HOPS, MEDIA_SETTLE_MS,
-    OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS, Step,
-    TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg, TransferVerdict,
+    ConsultTarget, DivertTo, Event, HangupCause, LoadedFlow, MAX_FLOW_HANDOFFS, MAX_FORWARD_HOPS,
+    MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS,
+    Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg, TransferVerdict,
     VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
-    AnnouncementEndpointId, ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId,
-    ToggleId, TransferDestinationName, VoiceBotId,
+    AnnouncementEndpointId, ExtensionId, FlowId, MailboxId, NodeId, PortId, PromptId, QueueId,
+    ScheduleId, ToggleId, TransferDestinationName, VoiceBotId,
 };
 use siphon_pbx_flow::model::{
     Announcement, Block, BlockKind, CallHandlingChange, CallerId, DialOut, Divert, DivertReason,
     DivertTarget, DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection,
-    ForwardKind, ForwardScope, Inbound, IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher,
-    Node, Override, PickUp, PickUpFrom, Position, PrepareVoiceBot, QueueBlock, RecordCall, Reject,
-    RejectCause, RemoteAnnouncement, RingExtension, RingGroup, RingStrategy, SetCallHandling,
-    SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting, Transcribe, ValueSource,
-    VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
+    ForwardKind, ForwardScope, GoToFlow, Inbound, IvrMenu, IvrOption, MatchCase, MatchVariable,
+    Matcher, Node, Override, PickUp, PickUpFrom, Position, PrepareVoiceBot, QueueBlock, RecordCall,
+    Reject, RejectCause, RemoteAnnouncement, RingExtension, RingGroup, RingStrategy,
+    SetCallHandling, SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting,
+    Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -47,16 +47,20 @@ use siphon_pbx_flow::sim::{
 };
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, ConsultAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer,
-    Scenario, Simulation, simulate,
+    Scenario, ScenarioFlow, Simulation, simulate,
 };
 use siphon_pbx_flow::validate::{
-    IssueCode, MAX_RECORDING_SECS, MAX_VOICE_SECS, Severity, validate,
+    IssueCode, MAX_RECORDING_SECS, MAX_VOICE_SECS, Severity, validate, validate_as,
 };
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
 
 const WEATHER_ENDPOINT: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
 const WEATHER_MS: u64 = 2_500;
+const MAIN_FLOW: &str = "1a2b3c4d-0000-4000-8000-000000000001";
+const DEPARTMENT_FLOW: &str = "1a2b3c4d-0000-4000-8000-000000000002";
+const SECOND_DEPARTMENT_FLOW: &str = "1a2b3c4d-0000-4000-8000-000000000003";
+const OUTBOUND_FLOW: &str = "1a2b3c4d-0000-4000-8000-000000000004";
 const MENU_MS: u64 = 6_400;
 const CLOSED_MS: u64 = 3_000;
 const INVALID_MS: u64 = 1_500;
@@ -126,6 +130,10 @@ fn directory_without_bots() -> StaticDirectory {
         .with_extension("203", true)
         .with_extension("204", true)
         .with_announcement_endpoint(WEATHER_ENDPOINT)
+        .with_flow(DEPARTMENT_FLOW, FlowDirection::Inbound, true)
+        .with_flow(SECOND_DEPARTMENT_FLOW, FlowDirection::Inbound, true)
+        .with_flow(MAIN_FLOW, FlowDirection::Inbound, true)
+        .with_flow(OUTBOUND_FLOW, FlowDirection::Outbound, true)
         .with_prompt("menu", MENU_MS)
         .with_prompt("closed", CLOSED_MS)
         .with_prompt("invalid", INVALID_MS)
@@ -345,6 +353,7 @@ fn scenario(start: &str) -> Scenario {
         refer: None,
         consult: None,
         remote_announcement: None,
+        flows: BTreeMap::new(),
         max_call_ms: 3_600_000,
     }
 }
@@ -9699,4 +9708,551 @@ fn an_extension_on_do_not_disturb_reads_as_unavailable_to_an_extension_status_bl
     let directory = forwarding_directory().with_do_not_disturb("201");
     let simulation = run_with(flow, &directory, &scenario);
     assert_eq!(ended_at_node(&simulation), "end:status:none_available");
+}
+
+// ── go to flow ──────────────────────────────────────────────────────────────────────────────────────
+
+fn go_to_flow_block(flow: &str) -> Block {
+    Block::GoToFlow(GoToFlow {
+        flow: FlowId::from(flow),
+    })
+}
+
+/// A scenario in which the organisation's other flows are live, as `(id, version, flow)`.
+fn scenario_with_flows(flows: &[(&str, i32, &Arc<Flow>)]) -> Scenario {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    for (id, version, flow) in flows {
+        scenario.flows.insert(
+            FlowId::from(*id),
+            ScenarioFlow {
+                version: *version,
+                flow: Flow::clone(flow),
+            },
+        );
+    }
+    scenario
+}
+
+/// The flows a call was handed to, in order, as the trace names them.
+fn handed_to(simulation: &Simulation) -> Vec<(String, i32)> {
+    simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::EnteredFlow { flow, version } => Some((flow.to_string(), *version)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The department's flow: an inbound block that claims no number (it is reached only from another flow),
+/// then a prompt.
+fn department_flow() -> Arc<Flow> {
+    Build::new()
+        .node("department_prompt", announcement_block("closed"))
+        .wire("in", port::NEXT, "department_prompt")
+        .finish()
+}
+
+fn hands_to(target: &str) -> Arc<Flow> {
+    Build::new()
+        .node("hand_over", go_to_flow_block(target))
+        .wire("in", port::NEXT, "hand_over")
+        .finish()
+}
+
+#[test]
+fn a_call_handed_to_another_flow_carries_on_from_that_flows_entry() {
+    let department = department_flow();
+    let scenario = scenario_with_flows(&[(DEPARTMENT_FLOW, 3, &department)]);
+    let simulation = run(hands_to(DEPARTMENT_FLOW), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:department_prompt:next");
+    assert_eq!(
+        simulation.path(),
+        vec![
+            "in",
+            "hand_over",
+            "in",
+            "department_prompt",
+            "end:department_prompt:next"
+        ],
+        "the second flow is entered from its own entry block"
+    );
+    assert_eq!(
+        handed_to(&simulation),
+        vec![(DEPARTMENT_FLOW.to_owned(), 3)]
+    );
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    assert!(commands.contains(&&Command::GoToFlow {
+        flow: FlowId::from(DEPARTMENT_FLOW)
+    }));
+    assert!(
+        commands.contains(&&Command::Play {
+            prompt: PromptId::from("closed")
+        }),
+        "the department's own block ran: {commands:?}"
+    );
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS)
+    );
+}
+
+#[test]
+fn the_hand_over_is_traced_between_the_two_flows_blocks() {
+    let department = department_flow();
+    let scenario = scenario_with_flows(&[(DEPARTMENT_FLOW, 3, &department)]);
+    let simulation = run(hands_to(DEPARTMENT_FLOW), &scenario);
+    let at_hand_over = simulation
+        .trace
+        .iter()
+        .position(|entry| matches!(entry.step, Step::EnteredFlow { .. }))
+        .expect("an EnteredFlow line");
+    assert!(matches!(
+        &simulation.trace[at_hand_over - 1].step,
+        Step::Entered { block } if *block == "go_to_flow"
+    ));
+    assert!(matches!(
+        &simulation.trace[at_hand_over + 1].step,
+        Step::Entered { block } if *block == "inbound"
+    ));
+}
+
+#[test]
+fn a_flow_that_is_not_live_takes_unavailable_and_says_why() {
+    let flow = Build::new()
+        .node("hand_over", go_to_flow_block(DEPARTMENT_FLOW))
+        .node("fallback", announcement_block("closed"))
+        .wire("in", port::NEXT, "hand_over")
+        .wire("hand_over", port::UNAVAILABLE, "fallback")
+        .finish();
+    let scenario = scenario_with_flows(&[]);
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:fallback:next");
+    assert!(handed_to(&simulation).is_empty());
+    assert!(
+        simulation.trace.iter().any(|entry| matches!(
+            &entry.step,
+            Step::Note { text } if text.contains("could not be had") && text.contains(DEPARTMENT_FLOW)
+        )),
+        "{:#?}",
+        simulation.trace
+    );
+}
+
+#[test]
+fn a_flow_that_goes_the_other_way_at_run_time_takes_unavailable() {
+    // Published when it was inbound and changed since: the validator refused the other direction at
+    // publish, so what is left to catch is the flow that changed afterwards.
+    let outbound = Build::outbound().finish();
+    let scenario = scenario_with_flows(&[(DEPARTMENT_FLOW, 1, &outbound)]);
+    let simulation = run(hands_to(DEPARTMENT_FLOW), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:hand_over:unavailable");
+    assert!(handed_to(&simulation).is_empty(), "the call never left");
+}
+
+#[test]
+fn a_flow_with_no_entry_takes_unavailable() {
+    let entryless = Arc::new(Flow {
+        name: "no entry".to_owned(),
+        nodes: Vec::new(),
+        edges: Vec::new(),
+    });
+    let scenario = scenario_with_flows(&[(DEPARTMENT_FLOW, 1, &entryless)]);
+    let simulation = run(hands_to(DEPARTMENT_FLOW), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:hand_over:unavailable");
+}
+
+#[test]
+fn two_flows_that_hand_the_call_back_and_forth_are_cut_at_the_limit_and_the_call_is_ended() {
+    let main = hands_to(DEPARTMENT_FLOW);
+    let department = hands_to(MAIN_FLOW);
+    let scenario = scenario_with_flows(&[(MAIN_FLOW, 1, &main), (DEPARTMENT_FLOW, 2, &department)]);
+    let simulation = run(main.clone(), &scenario);
+    assert_eq!(
+        handed_to(&simulation).len(),
+        MAX_FLOW_HANDOFFS as usize,
+        "exactly the limit, then the next hand-over is refused"
+    );
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::FlowError { node: Some(node), message }
+                if node.as_str() == "hand_over" && message.contains("handed from flow to flow")
+        ),
+        "{:?}",
+        simulation.outcome
+    );
+    assert!(
+        simulation.commands.iter().any(|timed| timed.command
+            == Command::Hangup {
+                cause: HangupCause::FlowError
+            }),
+        "the caller is answered with a hang-up and not left on the line"
+    );
+}
+
+#[test]
+fn a_call_handed_down_a_chain_of_flows_ends_in_the_last_one() {
+    let last = department_flow();
+    let middle = hands_to(SECOND_DEPARTMENT_FLOW);
+    let first = hands_to(DEPARTMENT_FLOW);
+    let scenario = scenario_with_flows(&[
+        (DEPARTMENT_FLOW, 4, &middle),
+        (SECOND_DEPARTMENT_FLOW, 7, &last),
+    ]);
+    let simulation = run(first, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:department_prompt:next");
+    assert_eq!(
+        handed_to(&simulation),
+        vec![
+            (DEPARTMENT_FLOW.to_owned(), 4),
+            (SECOND_DEPARTMENT_FLOW.to_owned(), 7)
+        ]
+    );
+}
+
+#[test]
+fn what_the_first_flow_set_is_visible_in_the_flow_it_hands_the_call_to() {
+    let language = |value: &str| {
+        Block::SetVariable(SetVariable {
+            name: "language".to_owned(),
+            value: ValueSource::Static {
+                value: value.to_owned(),
+            },
+        })
+    };
+    let main = Build::new()
+        .node("set_language", language("nl"))
+        .node("hand_over", go_to_flow_block(DEPARTMENT_FLOW))
+        .wire("in", port::NEXT, "set_language")
+        .wire("set_language", port::NEXT, "hand_over")
+        .finish();
+    let department = Build::new()
+        .node(
+            "by_language",
+            Block::MatchVariable(MatchVariable {
+                name: "language".to_owned(),
+                cases: vec![MatchCase {
+                    port: PortId::from("dutch"),
+                    matcher: Matcher::Equals {
+                        value: "nl".to_owned(),
+                    },
+                }],
+            }),
+        )
+        .wire("in", port::NEXT, "by_language")
+        .finish();
+    let scenario = scenario_with_flows(&[(DEPARTMENT_FLOW, 1, &department)]);
+    let simulation = run(main, &scenario);
+    assert_eq!(
+        ended_at_node(&simulation),
+        "end:by_language:dutch",
+        "the match found the value the first flow had set, and not an empty one"
+    );
+    // Positive control: without the hand-over's variables the other case is taken.
+    let department_alone = scenario_with_flows(&[(DEPARTMENT_FLOW, 1, &department)]);
+    let simulation = run(department.clone(), &department_alone);
+    assert_eq!(ended_at_node(&simulation), "end:by_language:no_match");
+}
+
+#[test]
+fn the_caller_hanging_up_while_the_flow_loads_ends_the_call_at_the_block() {
+    let (mut executor, _) = start_call(hands_to(DEPARTMENT_FLOW));
+    assert!(feed(&mut executor, Event::CallerHungUp).is_empty());
+    assert_eq!(
+        executor.outcome(),
+        Some(&Outcome::CallerHungUp {
+            node: Some(NodeId::from("hand_over"))
+        })
+    );
+    assert!(
+        feed(
+            &mut executor,
+            Event::FlowLoaded {
+                flow: FlowId::from(DEPARTMENT_FLOW),
+                version: 1,
+                document: LoadedFlow(department_flow()),
+            }
+        )
+        .is_empty(),
+        "a flow arriving for a call that has gone is dropped"
+    );
+}
+
+#[test]
+fn a_backend_that_cannot_load_the_flow_takes_unavailable_and_not_a_flow_error() {
+    let (mut executor, started) = start_call(hands_to(DEPARTMENT_FLOW));
+    assert_eq!(
+        started,
+        vec![Command::GoToFlow {
+            flow: FlowId::from(DEPARTMENT_FLOW)
+        }],
+        "nothing is answered or played for a hand-over: the next flow decides that"
+    );
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![Command::Hangup {
+            cause: HangupCause::Normal
+        }]
+    );
+    assert!(
+        matches!(
+            executor.outcome(),
+            Some(Outcome::HungUp { node }) if node.as_str() == "end:hand_over:unavailable"
+        ),
+        "{:?}",
+        executor.outcome()
+    );
+}
+
+#[test]
+fn the_adapter_saying_the_flow_is_unavailable_takes_the_port_once() {
+    let (mut executor, _) = start_call(hands_to(DEPARTMENT_FLOW));
+    let commands = feed(
+        &mut executor,
+        Event::FlowUnavailable {
+            reason: "flow has no live version".to_owned(),
+        },
+    );
+    assert_eq!(
+        commands,
+        vec![Command::Hangup {
+            cause: HangupCause::Normal
+        }]
+    );
+    assert!(executor.is_finished());
+    assert!(
+        feed(
+            &mut executor,
+            Event::FlowLoaded {
+                flow: FlowId::from(DEPARTMENT_FLOW),
+                version: 1,
+                document: LoadedFlow(department_flow()),
+            }
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_trace_without_a_hand_over_serialises_as_it_did_before_flows_could_hand_a_call_over() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(announcement_flow_for_trace(), &scenario);
+    let json = serde_json::to_value(&simulation.trace).expect("trace");
+    assert!(
+        json.as_array()
+            .expect("array")
+            .iter()
+            .all(|entry| entry["step"] != "entered_flow"),
+        "{json}"
+    );
+    let handed = run(
+        hands_to(DEPARTMENT_FLOW),
+        &scenario_with_flows(&[(DEPARTMENT_FLOW, 3, &department_flow())]),
+    );
+    let json = serde_json::to_value(&handed.trace).expect("trace");
+    let entered = json
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|entry| entry["step"] == "entered_flow")
+        .expect("a hand-over line");
+    assert_eq!(entered["flow"], DEPARTMENT_FLOW);
+    assert_eq!(entered["version"], 3);
+}
+
+fn announcement_flow_for_trace() -> Arc<Flow> {
+    single_block_flow("welcome", announcement_block("closed"))
+}
+
+fn issues_with(
+    flow: &Flow,
+    own: Option<&FlowId>,
+    directory: &StaticDirectory,
+    code: IssueCode,
+) -> Vec<Severity> {
+    validate_as(flow, own, directory)
+        .issues
+        .iter()
+        .filter(|issue| issue.code == code)
+        .map(|issue| issue.severity)
+        .collect()
+}
+
+fn unchecked_hand_over(target: &str) -> Flow {
+    Build::new()
+        .node("hand_over", go_to_flow_block(target))
+        .wire("in", port::NEXT, "hand_over")
+        .finish_without_validating()
+}
+
+#[test]
+fn a_go_to_flow_naming_a_flow_the_organisation_has_is_accepted_and_one_it_has_not_is_refused() {
+    let known = unchecked_hand_over(DEPARTMENT_FLOW);
+    let validation = validate(&known, &directory());
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    let unknown = unchecked_hand_over("00000000-0000-4000-8000-000000000000");
+    assert_eq!(
+        issues_with(&unknown, None, &directory(), IssueCode::UnknownFlow),
+        vec![Severity::Error]
+    );
+    assert!(!validate(&unknown, &directory()).is_publishable());
+}
+
+#[test]
+fn a_go_to_flow_must_wire_unavailable() {
+    let flow = Flow {
+        name: "unwired".to_owned(),
+        nodes: Build::new()
+            .node("hand_over", go_to_flow_block(DEPARTMENT_FLOW))
+            .wire("in", port::NEXT, "hand_over")
+            .nodes
+            .clone(),
+        edges: vec![Edge {
+            from: NodeId::from("in"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("hand_over"),
+        }],
+    };
+    assert!(
+        validate(&flow, &directory())
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::UnconnectedPort),
+    );
+}
+
+#[test]
+fn a_go_to_flow_to_a_flow_that_goes_the_other_way_is_refused_in_both_directions() {
+    let inbound_to_outbound = unchecked_hand_over(OUTBOUND_FLOW);
+    assert_eq!(
+        issues_with(
+            &inbound_to_outbound,
+            None,
+            &directory(),
+            IssueCode::WrongFlowDirection
+        ),
+        vec![Severity::Error]
+    );
+    let outbound_to_inbound = Build::outbound()
+        .node("hand_over", go_to_flow_block(DEPARTMENT_FLOW))
+        .wire("in", port::NEXT, "hand_over")
+        .finish_without_validating();
+    assert_eq!(
+        issues_with(
+            &outbound_to_inbound,
+            None,
+            &directory(),
+            IssueCode::WrongFlowDirection
+        ),
+        vec![Severity::Error]
+    );
+    // The positive control: the same blocks, the same way round, are accepted.
+    let outbound_to_outbound = Build::outbound()
+        .node("hand_over", go_to_flow_block(OUTBOUND_FLOW))
+        .wire("in", port::NEXT, "hand_over")
+        .finish_without_validating();
+    assert!(
+        issues_with(
+            &outbound_to_outbound,
+            None,
+            &directory(),
+            IssueCode::WrongFlowDirection
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_go_to_flow_naming_the_flow_it_is_in_is_refused_when_the_flow_knows_its_own_id() {
+    let flow = unchecked_hand_over(MAIN_FLOW);
+    let own = FlowId::from(MAIN_FLOW);
+    assert_eq!(
+        issues_with(&flow, Some(&own), &directory(), IssueCode::GoesToItself),
+        vec![Severity::Error]
+    );
+    // Positive control: as another flow, the same document is fine.
+    let other = FlowId::from(SECOND_DEPARTMENT_FLOW);
+    assert!(issues_with(&flow, Some(&other), &directory(), IssueCode::GoesToItself).is_empty());
+    assert!(validate_as(&flow, Some(&other), &directory()).is_publishable());
+}
+
+#[test]
+fn a_go_to_flow_naming_a_flow_with_no_live_version_warns_and_still_publishes() {
+    let directory = directory().with_flow(
+        "1a2b3c4d-0000-4000-8000-0000000000ff",
+        FlowDirection::Inbound,
+        false,
+    );
+    let flow = unchecked_hand_over("1a2b3c4d-0000-4000-8000-0000000000ff");
+    assert_eq!(
+        issues_with(&flow, None, &directory, IssueCode::FlowNotLive),
+        vec![Severity::Warning]
+    );
+    assert!(validate(&flow, &directory).is_publishable());
+}
+
+#[test]
+fn an_inbound_block_claiming_no_number_publishes_with_a_warning_that_it_is_reached_from_other_flows()
+ {
+    let mut build = Build::new();
+    build
+        .node("bye", Block::HangUp)
+        .wire("in", port::NEXT, "bye");
+    let mut flow = build.finish_without_validating();
+    flow.nodes[0].block = Block::Inbound(Inbound::default());
+    let validation = validate(&flow, &directory());
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    let warning = validation
+        .issues
+        .iter()
+        .find(|issue| issue.code == IssueCode::NoNumbers)
+        .expect("a NoNumbers issue");
+    assert_eq!(warning.severity, Severity::Warning);
+    assert!(
+        warning.message.contains("other flows"),
+        "{}",
+        warning.message
+    );
+    // Positive control: a claim silences it.
+    assert!(
+        validate(&unchecked_hand_over(DEPARTMENT_FLOW), &directory())
+            .issues
+            .iter()
+            .all(|issue| issue.code != IssueCode::NoNumbers)
+    );
+}
+
+/// The JSON a call's record keeps for a call handed from one flow to another, pinned to
+/// `web/src/api/handed-over-trace.fixture.json`: the console's call log reads that same file, so its reading
+/// of a hand-over is held to what the executor writes rather than to a hand-written copy. Regenerate with
+/// SIPHON_PBX_WRITE_FIXTURES=1.
+#[test]
+fn the_trace_the_call_log_reads_is_pinned_to_a_fixture_the_executor_wrote() {
+    let department = department_flow();
+    let scenario = scenario_with_flows(&[(DEPARTMENT_FLOW, 3, &department)]);
+    let simulation = run(hands_to(DEPARTMENT_FLOW), &scenario);
+    let served = serde_json::json!({
+        "started_at": "2026-09-16T16:05:00Z",
+        "flow": DEPARTMENT_FLOW,
+        "version": 3,
+        "trace": simulation.trace,
+    });
+    let expected = format!("{}\n", serde_json::to_string_pretty(&served).expect("json"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/handed-over-trace.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/handed-over-trace.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
 }

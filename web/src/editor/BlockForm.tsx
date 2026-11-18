@@ -911,6 +911,13 @@ function Settings({
         />
       );
 
+    case "go_to_flow":
+      return (
+        <Field label="Flow" hint="The id of another flow of this organisation that goes the same way. The call carries on from that flow's entry; unavailable if it cannot be had.">
+          <input className="input mono" value={block.flow} onChange={(event) => onChange({ ...block, flow: event.target.value })} />
+        </Field>
+      );
+
     case "ivr_menu": {
       const setOption = (index: number, option: IvrOption) =>
         onChange({ ...block, options: block.options.map((candidate, other) => (other === index ? option : candidate)) });

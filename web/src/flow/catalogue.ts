@@ -36,6 +36,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "match_variable", name: "Match variable", family: "route", icon: "branch", description: "Branch on a variable, such as the caller's number." },
   { type: "extension_status", name: "Extension status", family: "route", icon: "pulse", description: "Branch on how many people are free." },
   { type: "divert", name: "Divert", family: "route", icon: "divert", description: "Forward the call to an extension or a number outside." },
+  { type: "go_to_flow", name: "Go to flow", family: "route", icon: "flows", description: "Hand the call to another flow, which carries on from its entry." },
   { type: "announcement", name: "Announcement", family: "prompt", icon: "speaker", description: "Play a prompt, then carry on." },
   { type: "remote_announcement", name: "Remote announcement", family: "prompt", icon: "speaker", description: "Play audio fetched from an announcement endpoint, then carry on." },
   { type: "ivr_menu", name: "IVR menu", family: "prompt", icon: "keypad", description: "Play a menu and branch on the key pressed." },
@@ -128,6 +129,8 @@ export function newBlock(
       return { type, prompt: first.prompt ?? "" };
     case "remote_announcement":
       return { type, endpoint: "" };
+    case "go_to_flow":
+      return { type, flow: "" };
     case "ivr_menu":
       return {
         type,

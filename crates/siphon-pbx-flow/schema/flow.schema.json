@@ -66,6 +66,7 @@
         { "$ref": "#/$defs/Divert" },
         { "$ref": "#/$defs/Announcement" },
         { "$ref": "#/$defs/RemoteAnnouncement" },
+        { "$ref": "#/$defs/GoToFlow" },
         { "$ref": "#/$defs/IvrMenu" },
         { "$ref": "#/$defs/VoiceBot" },
         { "$ref": "#/$defs/PrepareVoiceBot" },
@@ -314,6 +315,16 @@
       "properties": {
         "type": { "const": "remote_announcement" },
         "endpoint": { "$ref": "#/$defs/Id", "description": "The id of an announcement endpoint." }
+      }
+    },
+    "GoToFlow": {
+      "type": "object",
+      "description": "Hand the call to another flow of the organisation, which carries on from its entry with the variables the call has. Both flows go the same way (inbound to inbound, outbound to outbound). Output port: unavailable, taken when that flow cannot be had: it was deleted, has no live version, or turned out to go the other way.",
+      "required": ["type", "flow"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "go_to_flow" },
+        "flow": { "$ref": "#/$defs/Id", "description": "The id of a flow of the organisation, other than this one." }
       }
     },
     "IvrMenu": {

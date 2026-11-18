@@ -73,6 +73,8 @@ export function blockTitle(block: Block, directory: Directory): string {
       return promptName(directory, block.prompt);
     case "remote_announcement":
       return endpointLabel(directory, block.endpoint);
+    case "go_to_flow":
+      return block.flow || "no flow";
     case "ivr_menu":
       return promptName(directory, block.prompt);
     case "pick_up":
@@ -159,6 +161,7 @@ export function blockParams(block: Block, directory: Directory): string[] {
       return prompt ? [duration(prompt.duration_ms)] : [];
     }
     case "remote_announcement":
+    case "go_to_flow":
       return [];
     case "ivr_menu":
       return [

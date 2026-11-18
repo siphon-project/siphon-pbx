@@ -720,12 +720,16 @@ impl Run<'_> {
         }
         let (trunks, number, caller_id, ring_secs) =
             match crate::transfer_route::route_a_transfer_out(
+                services.resolver.as_ref(),
+                self.tenant(),
                 &flow.flow,
                 flow.directory.as_ref(),
                 &self.request.to,
                 caller_number,
                 now,
-            ) {
+            )
+            .await
+            {
                 crate::transfer_route::Routed::OutThroughTrunks {
                     trunks,
                     number,

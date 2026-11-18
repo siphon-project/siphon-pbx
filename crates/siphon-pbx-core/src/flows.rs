@@ -15,7 +15,7 @@ use siphon_pbx_flow::ids::NodeId;
 use siphon_pbx_flow::model::{
     Block, Edge, Flow, FlowDirection, Node, NumericNumber, Position, port,
 };
-use siphon_pbx_flow::validate::{Validation, validate};
+use siphon_pbx_flow::validate::{Validation, validate_as};
 use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
@@ -24,7 +24,7 @@ use crate::error::{
     Error, Result, conflict_on_duplicate, is_exclusion_violation, is_unique_violation,
     parse_stored, to_stored,
 };
-use crate::{FlowId, TenantId, clean_name, is_uuid, time};
+use crate::{FlowId, TenantId, clean_name, is_uuid, references, time};
 
 /// The most blocks a flow may hold.
 pub const MAX_NODES: usize = 500;
@@ -620,7 +620,11 @@ pub(crate) async fn publish_in(
             "the flow was saved elsewhere since you opened it (revision {current} is newer than {revision}); reload it before publishing"
         )));
     }
-    let validation = validate(&draft, directory);
+    let validation = validate_as(
+        &draft,
+        Some(&siphon_pbx_flow::ids::FlowId::from(id)),
+        directory,
+    );
     if !validation.is_publishable() {
         return Ok(PublishOutcome::Refused { validation });
     }
@@ -762,7 +766,11 @@ pub async fn make_live(
         .await?
         .ok_or(Error::NotFound("flow version"))?;
     let document: Flow = parse_stored("flow version", row.get(0))?;
-    let validation = validate(&document, directory);
+    let validation = validate_as(
+        &document,
+        Some(&siphon_pbx_flow::ids::FlowId::from(id)),
+        directory,
+    );
     if !validation.is_publishable() {
         return Ok(Err(validation));
     }
@@ -786,7 +794,8 @@ pub async fn make_live(
     Ok(Ok(record))
 }
 
-/// Delete a flow and all its versions. Its numbers stop leading anywhere.
+/// Delete a flow and all its versions. Its numbers stop leading anywhere. Refused while another flow's draft
+/// or live version hands calls to it.
 pub async fn delete(
     database: &Database,
     by: Actor<'_>,
@@ -796,6 +805,9 @@ pub async fn delete(
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    // Before the delete, and in its transaction: a flow another flow hands calls to would leave that
+    // flow's callers at its `unavailable` port from the next call on, with nothing saying why.
+    references::ensure_flow_not_handed_calls(&transaction, tenant, id).await?;
     let name: String = transaction
         .query_opt(
             "DELETE FROM flows WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
@@ -986,14 +998,18 @@ mod tests {
     use super::*;
     use siphon_pbx_flow::directory::StaticDirectory;
     use siphon_pbx_flow::model::Inbound;
-    use siphon_pbx_flow::validate::IssueCode;
+    use siphon_pbx_flow::validate::{IssueCode, validate};
 
     #[test]
-    fn a_new_flow_starts_cabled_but_asks_for_a_number() {
+    fn a_new_flow_starts_cabled_and_says_it_is_reached_only_from_other_flows_until_it_has_a_number()
+    {
         let flow = starter("Main line", FlowDirection::Inbound);
         let validation = validate(&flow, &StaticDirectory::new());
         assert_eq!(validation.with_code(IssueCode::NoNumbers).count(), 1);
-        assert!(!validation.is_publishable());
+        assert!(
+            validation.is_publishable(),
+            "a flow that claims no number is the kind another flow hands calls to"
+        );
         assert_eq!(validation.issues.len(), 1, "{:?}", validation.issues);
     }
 
