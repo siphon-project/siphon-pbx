@@ -3,7 +3,7 @@
 # each protocol generation the client speaks: the revisions that begin with initialize, revision
 # 2026-07-28 found by probing, and 2026-07-28 pinned. Nothing is mocked on either side.
 #
-# Starts siphon-pbx from a binary built beforehand (SIPHON_PBX_BINARY, by default target/debug/siphon-pbx)
+# Starts siphon-pbx from a binary built beforehand (SIPHON_PBX_BINARY, by default debug/siphon-pbx in Cargo's target directory)
 # against the Postgres named by SIPHON_PBX_DATABASE_URL, which should be an empty database. Creates the
 # first operator, an organisation and its administrator through the API, publishes a flow, issues an
 # API token, and runs mcp-client/check.mjs with that token.
@@ -19,7 +19,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$(dirname "$here")")"
-binary="${SIPHON_PBX_BINARY:-$root/target/debug/siphon-pbx}"
+binary="${SIPHON_PBX_BINARY:-${CARGO_TARGET_DIR:-$root/target}/debug/siphon-pbx}"
 : "${SIPHON_PBX_DATABASE_URL:?name an empty Postgres database for siphon-pbx}"
 # Two free ports at once, both held until both are known, so they cannot be the same port.
 read -r free_port free_metrics_port < <(node -e '
