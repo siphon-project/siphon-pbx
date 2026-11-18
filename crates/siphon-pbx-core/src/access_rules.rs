@@ -467,16 +467,27 @@ impl AccessRules {
     }
 
     fn fresh(&self, tenant: &TenantId) -> Option<Held> {
-        let entries = self.lock();
-        let (read_at, held) = entries.get(tenant)?;
-        (read_at.elapsed() < self.lifetime).then(|| Arc::clone(held))
+        self.fresh_at(tenant, Instant::now())
     }
 
     fn keep(&self, tenant: &TenantId, held: Held) {
+        self.keep_at(tenant, held, Instant::now());
+    }
+
+    /// [`Self::fresh`] as of `now`. Time is passed in so a test decides it, rather than racing the
+    /// wall clock on a loaded machine.
+    fn fresh_at(&self, tenant: &TenantId, now: Instant) -> Option<Held> {
+        let entries = self.lock();
+        let (read_at, held) = entries.get(tenant)?;
+        (now.saturating_duration_since(*read_at) < self.lifetime).then(|| Arc::clone(held))
+    }
+
+    /// [`Self::keep`] as of `now`: drops every entry that ran out by then, and keeps this one.
+    fn keep_at(&self, tenant: &TenantId, held: Held, now: Instant) {
         let mut entries = self.lock();
         let lifetime = self.lifetime;
-        entries.retain(|_, (read_at, _)| read_at.elapsed() < lifetime);
-        entries.insert(tenant.clone(), (Instant::now(), held));
+        entries.retain(|_, (read_at, _)| now.saturating_duration_since(*read_at) < lifetime);
+        entries.insert(tenant.clone(), (now, held));
     }
 
     /// The entries, whoever panicked last holding them: each is a copy of what is in the database, so a
@@ -638,16 +649,30 @@ mod tests {
 
     #[test]
     fn the_cache_keeps_only_the_organisations_read_within_one_lifetime() {
-        let cache = AccessRules::with_lifetime(Duration::from_millis(20));
+        // Time is given, not read: on a loaded machine fifty inserts can outlast a short lifetime, and the
+        // first entries would run out before they were counted.
+        let lifetime = Duration::from_millis(20);
+        let cache = AccessRules::with_lifetime(lifetime);
         let held: Held = Arc::from(Vec::new());
+        let start = Instant::now();
         for index in 0..50 {
-            cache.keep(&TenantId::new(format!("tenant-{index}")), Arc::clone(&held));
+            cache.keep_at(
+                &TenantId::new(format!("tenant-{index}")),
+                Arc::clone(&held),
+                start,
+            );
         }
         assert_eq!(cache.len(), 50);
-        std::thread::sleep(Duration::from_millis(40));
-        assert!(cache.fresh(&TenantId::new("tenant-1")).is_none());
+        // Within its lifetime an entry is served; the moment the lifetime has passed it is not.
+        assert!(
+            cache
+                .fresh_at(&TenantId::new("tenant-1"), start + lifetime / 2)
+                .is_some()
+        );
+        let later = start + lifetime * 2;
+        assert!(cache.fresh_at(&TenantId::new("tenant-1"), later).is_none());
         // Back to baseline: one read after every entry ran out drops them all but its own.
-        cache.keep(&TenantId::new("tenant-new"), held);
+        cache.keep_at(&TenantId::new("tenant-new"), held, later);
         assert_eq!(cache.len(), 1);
         cache.forget(&TenantId::new("tenant-new"));
         assert!(cache.is_empty());
