@@ -9,6 +9,7 @@ import type {
   AnnouncementEndpoint,
   AnnouncementEndpointSettings,
   AnnouncementEndpointTest,
+  ProvidedAnnouncementEndpoint,
   VoiceBotContext,
 } from "./api/types";
 import { MAX_NAME_LENGTH } from "./voiceBot";
@@ -84,4 +85,14 @@ export function testSummary(outcome: AnnouncementEndpointTest): string {
   }
   const status = outcome.status_code === undefined ? "" : ` (it answered ${outcome.status_code})`;
   return `Does not play${status}: ${outcome.error ?? "no reason was given"}`;
+}
+
+/** What the designer's endpoint picker calls the operator's endpoint: its name, marked as not the organisation's own. */
+export function providedEndpointLabel(name: string): string {
+  return `${name} (provided by the operator)`;
+}
+
+/** Whether the organisation may add endpoints of its own: yes unless the operator provides one and says no. */
+export function mayAddEndpoints(provided: ProvidedAnnouncementEndpoint | null): boolean {
+  return provided === null || provided.organisations_may_add_endpoints;
 }

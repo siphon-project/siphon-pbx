@@ -3,7 +3,7 @@
 
 import { useId, useState } from "react";
 import { api } from "../api/client";
-import type { AnnouncementEndpoint, Toggle, VoiceBot } from "../api/types";
+import type { AnnouncementEndpoint, ProvidedAnnouncementEndpoint, Toggle, VoiceBot } from "../api/types";
 import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { OverrideState, stateName } from "../components/OverrideState";
@@ -30,6 +30,7 @@ import { flipOverride, makeOverride } from "../overrides";
 import { describeSubset, withSubset } from "../transferDestinations";
 import { Link } from "../router";
 import { noBotNamedLabel } from "../voiceBot";
+import { providedEndpointLabel } from "../announcementEndpoint";
 import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
 import { ResourceDrawer } from "./ResourceDrawer";
 
@@ -193,21 +194,26 @@ function VoiceBotPicker({
  */
 function EndpointPicker({
   endpoints,
+  provided,
   value,
   onChange,
 }: {
   endpoints: AnnouncementEndpoint[];
+  /** The endpoint the operator provides, or null. Unlike a provided voice bot it is an option of its own: a
+   *  block names it by its id, so it is selectable even when the organisation has no endpoint of its own. */
+  provided: ProvidedAnnouncementEndpoint | null;
   value: string;
   onChange: (endpoint: string) => void;
 }) {
   const select = useId();
-  const known = value === "" || endpoints.some((endpoint) => endpoint.id === value);
+  const known =
+    value === "" || endpoints.some((endpoint) => endpoint.id === value) || provided?.id === value;
   return (
     <div className="field">
       <label className="label" htmlFor={select}>
         Endpoint
       </label>
-      {endpoints.length || !known ? (
+      {endpoints.length || provided !== null || !known ? (
         <select id={select} className="select" value={value} onChange={(event) => onChange(event.target.value)}>
           <option value="">Not set — choose an endpoint</option>
           {endpoints.map((endpoint) => (
@@ -215,6 +221,11 @@ function EndpointPicker({
               {endpoint.name}
             </option>
           ))}
+          {provided ? (
+            <option key={provided.id} value={provided.id}>
+              {providedEndpointLabel(provided.name)}
+            </option>
+          ) : null}
           {known ? null : <option value={value}>an endpoint this organisation no longer has</option>}
         </select>
       ) : (
@@ -794,6 +805,7 @@ function Settings({
       return (
         <EndpointPicker
           endpoints={directory.announcementEndpoints}
+          provided={directory.providedAnnouncementEndpoint[0] ?? null}
           value={block.endpoint}
           onChange={(endpoint) => onChange({ ...block, endpoint })}
         />

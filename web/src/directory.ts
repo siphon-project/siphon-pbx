@@ -9,6 +9,7 @@ import type {
   Mailbox,
   Prompt,
   AnnouncementEndpoint,
+  ProvidedAnnouncementEndpoint,
   ProvidedVoiceBot,
   QueueRecord,
   ScheduleRecord,
@@ -35,6 +36,9 @@ export interface Directory {
   /** The bot the operator provides, when there is one: none or one entry. A list, so it is loaded, emptied on
    *  sign-out and refreshed by the same machinery as every other part. */
   providedVoiceBot: ProvidedVoiceBot[];
+  /** The announcement endpoint the operator provides, when there is one: none or one entry, loaded as
+   *  `providedVoiceBot` is. A remote announcement block may name it beside the organisation's own. */
+  providedAnnouncementEndpoint: ProvidedAnnouncementEndpoint[];
   /** The organisation's transfer destinations, which a voice block may narrow its bot to by name. */
   transferDestinations: TransferDestination[];
 }
@@ -57,6 +61,10 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
   announcementEndpoints: api.announcementEndpoints.list,
   providedVoiceBot: async () => {
     const provided = await api.providedVoiceBot.get();
+    return provided ? [provided] : [];
+  },
+  providedAnnouncementEndpoint: async () => {
+    const provided = await api.providedAnnouncementEndpoint.get();
     return provided ? [provided] : [];
   },
   transferDestinations: async () => (await api.transferDestinations.get()).destinations,

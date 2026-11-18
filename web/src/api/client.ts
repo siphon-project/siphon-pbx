@@ -130,6 +130,10 @@ import type {
   AnnouncementEndpointSettings,
   AnnouncementEndpointTest,
   AnnouncementEndpointWithSecret,
+  DeploymentAnnouncementEndpoint,
+  DeploymentAnnouncementEndpointSettings,
+  DeploymentAnnouncementEndpointWritten,
+  ProvidedAnnouncementEndpoint,
   VoiceBot,
   VoiceBotContextDescription,
   VoiceBotMediaDescription,
@@ -547,6 +551,17 @@ export const api = {
       set: (settings: DeploymentVoiceBotSettings) => put<DeploymentVoiceBot>("/operator/voice-bot", settings),
       remove: () => remove("/operator/voice-bot"),
     },
+    /** The announcement endpoint the deployment provides for every organisation. Its signing secret is
+     *  shown once, when it is made or rotated, and never comes back. Removing it is refused (409) while a
+     *  flow names it or while organisations may not add endpoints. */
+    announcementEndpoint: {
+      get: () => get<DeploymentAnnouncementEndpoint | null>("/operator/announcement-endpoint"),
+      set: (settings: DeploymentAnnouncementEndpointSettings) =>
+        put<DeploymentAnnouncementEndpointWritten>("/operator/announcement-endpoint", settings),
+      rotate: () =>
+        post<DeploymentAnnouncementEndpointWritten>("/operator/announcement-endpoint/signing-secret"),
+      remove: () => remove("/operator/announcement-endpoint"),
+    },
     /** The receiver every organisation's recorded calls are sent to. Its token goes in and never comes back
      *  out; the signing secret comes back once, when it is made or rotated. */
     recordingDelivery: {
@@ -706,6 +721,12 @@ export const api = {
     rotateSigningSecret: (id: string) =>
       post<AnnouncementEndpointWithSecret>(`/announcement-endpoints/${segment(id)}/signing-secret`),
     test: (id: string) => post<AnnouncementEndpointTest>(`/announcement-endpoints/${segment(id)}/test`),
+  },
+
+  /** The announcement endpoint the operator provides, as this organisation sees it: its id, name and whether
+   *  the organisation may add its own, or null while none is set. Not a row of `announcementEndpoints`. */
+  providedAnnouncementEndpoint: {
+    get: () => get<ProvidedAnnouncementEndpoint | null>("/provided-announcement-endpoint"),
   },
 
   /** The voice bot the operator provides, as this organisation sees it: its name, or null while none is

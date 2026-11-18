@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
+  Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,
+  the switch for organisations adding their own, and removal that says why it is refused). An organisation's
+  Announcement endpoints page shows it read only with a Test and holds Add back while the switch is off, and a
+  Remote announcement block can pick it in the designer, labelled as the operator's, even with no endpoint of the
+  organisation's own.
+
 - **The deployment announcement endpoint can be applied from a file.** `siphon-pbx announcement-endpoint apply <dir>
   --as <operator> [--check]` (compose: `announcement-endpoint-apply`, profile `announcement-endpoint`) reads
   `announcement-endpoint.yaml` (`name`, `url`, `signing_secret_file`, optional `context` and

@@ -1387,6 +1387,51 @@ export interface AnnouncementEndpointTest {
   error?: string;
 }
 
+/** The announcement endpoint the deployment provides, as the operator reads it back: that it has a signing
+ *  secret, never the secret. Every organisation's remote announcement block may name it by `id`. */
+export interface DeploymentAnnouncementEndpoint {
+  id: string;
+  name: string;
+  url: string;
+  /** Where every organisation's calls ask for their audio, read off the address. */
+  host: string;
+  /** Always true: one is required to store it. */
+  has_signing_secret: boolean;
+  context: VoiceBotContext;
+  /** What that setting sends, in the server's own words. */
+  context_sends: string;
+  /** False: organisations cannot add endpoints of their own, and removing this one is refused. */
+  organisations_may_add_endpoints: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The deployment endpoint as the operator sets it. `signing_secret` is write-only: left out or blank, the
+ *  server makes one the first time and keeps the stored one after. */
+export interface DeploymentAnnouncementEndpointSettings {
+  name: string;
+  url: string;
+  signing_secret?: string | null;
+  /** Left out keeps the stored setting; `full` the first time. */
+  context?: VoiceBotContext;
+  /** Left out keeps the stored value; true the first time. */
+  organisations_may_add_endpoints?: boolean;
+}
+
+/** A write's answer: the endpoint, and the signing secret **once**, when this write (or a rotation) made it.
+ *  Null when it kept the stored one or used the one the operator supplied. */
+export type DeploymentAnnouncementEndpointWritten = DeploymentAnnouncementEndpoint & {
+  signing_secret: string | null;
+};
+
+/** The deployment endpoint as an organisation sees it: the id a block names, its name, and whether the
+ *  organisation may add endpoints of its own. Where it is and how it is signed are the operator's. */
+export interface ProvidedAnnouncementEndpoint {
+  id: string;
+  name: string;
+  organisations_may_add_endpoints: boolean;
+}
+
 /**
  * The voice bot the deployment's operator provides, as an organisation sees it: its name, and whether the
  * organisation may use bots of its own beside it.

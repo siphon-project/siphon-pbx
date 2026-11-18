@@ -888,4 +888,57 @@ mod tests {
         assert!(matches!(sealing_key(None), Err(Error::Conflict(_))));
         assert!(sealing_key(Some(&MasterKey::new([1u8; 32]))).is_ok());
     }
+
+    /// The JSON the routes emit for the operator's view and for what an organisation sees, pinned to
+    /// `web/src/api/deployment-announcement-endpoint.fixture.json`: the console's tests read that same file,
+    /// so its types are held to what these serialisers write. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+    #[test]
+    fn the_json_the_console_reads_is_pinned_to_a_fixture_the_server_wrote() {
+        let created: jiff::Timestamp = "2026-01-02T03:04:05Z".parse().expect("timestamp");
+        let id = "00000000-0000-4000-8000-0000000000d1";
+        let view = |context: BotContext, organisations_may_add_endpoints: bool| {
+            DeploymentAnnouncementEndpoint {
+                id: AnnouncementEndpointId::new(id.to_owned()),
+                name: "Announcements".to_owned(),
+                url: "https://announcements.example.com/audio".to_owned(),
+                host: "announcements.example.com".to_owned(),
+                has_signing_secret: true,
+                context,
+                context_sends: context.sends(),
+                organisations_may_add_endpoints,
+                created_at: created,
+                updated_at: created,
+            }
+        };
+        let served = serde_json::json!({
+            "view": view(BotContext::Organisation, true),
+            "locked": view(BotContext::Full, false),
+            "made": Written {
+                endpoint: view(BotContext::Organisation, true),
+                signing_secret: Some(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned()
+                ),
+            },
+            "kept": Written {
+                endpoint: view(BotContext::Organisation, true),
+                signing_secret: None,
+            },
+            "provided": ProvidedAnnouncementEndpoint {
+                id: AnnouncementEndpointId::new(id.to_owned()),
+                name: "Announcements".to_owned(),
+                organisations_may_add_endpoints: false,
+            },
+        });
+        let expected = format!("{}\n", serde_json::to_string_pretty(&served).expect("json"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/api/deployment-announcement-endpoint.fixture.json");
+        if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+            std::fs::write(&path, &expected).expect("write fixture");
+        }
+        let actual = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            actual == expected,
+            "web/src/api/deployment-announcement-endpoint.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+        );
+    }
 }

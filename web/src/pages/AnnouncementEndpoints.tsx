@@ -17,6 +17,7 @@ import type {
   AnnouncementEndpoint,
   AnnouncementEndpointTest,
   AnnouncementEndpointWithSecret,
+  ProvidedAnnouncementEndpoint,
   VoiceBotContextDescription,
   ViewInfo,
 } from "../api/types";
@@ -26,6 +27,7 @@ import {
   endpointHost,
   endpointProblems,
   endpointSettings,
+  mayAddEndpoints,
   needsSigningSecret,
   testSummary,
 } from "../announcementEndpoint";
@@ -50,6 +52,9 @@ export function AnnouncementEndpoints() {
   // The signing secret of the endpoint just made or rotated: in memory only, until it is dismissed.
   const [shown, setShown] = useState<{ name: string; secret: string } | null>(null);
   const [rotating, setRotating] = useState<AnnouncementEndpoint | null>(null);
+  // The endpoint the operator provides, if any. Its own read, so a failure to read it never hides the
+  // organisation's own endpoints.
+  const [provided, setProvided] = useState<ProvidedAnnouncementEndpoint | null>(null);
   const viewing = useViewing();
 
   const load = useCallback(async () => {
@@ -58,6 +63,11 @@ export function AnnouncementEndpoints() {
     } catch (error) {
       setEndpoints([]);
       toastError(error);
+    }
+    try {
+      setProvided(await api.providedAnnouncementEndpoint.get());
+    } catch {
+      setProvided(null);
     }
   }, []);
 
@@ -69,7 +79,7 @@ export function AnnouncementEndpoints() {
   // as well as this page's own list.
   const saved = async () => {
     await load();
-    await refresh("announcementEndpoints");
+    await refresh("announcementEndpoints", "providedAnnouncementEndpoint");
   };
 
   const remove = async (endpoint: AnnouncementEndpoint) => {
@@ -93,7 +103,7 @@ export function AnnouncementEndpoints() {
     }
   };
 
-  const test = async (endpoint: AnnouncementEndpoint) => {
+  const test = async (endpoint: { id: string }) => {
     setTests((current) => ({ ...current, [endpoint.id]: null }));
     try {
       const outcome = await api.announcementEndpoints.test(endpoint.id);
@@ -108,6 +118,9 @@ export function AnnouncementEndpoints() {
   };
 
   const loaded = endpoints !== null;
+  // The operator may let organisations use only the endpoint it provides. The server refuses an add then
+  // (`organisation_endpoints_not_allowed`), so the button is held back with the reason rather than offered.
+  const mayAdd = mayAddEndpoints(provided);
 
   return (
     <>
@@ -115,7 +128,13 @@ export function AnnouncementEndpoints() {
         title="Announcement endpoints"
         note={loaded ? `${endpoints.length} ${endpoints.length === 1 ? "endpoint" : "endpoints"}` : undefined}
         actions={
-          <button className="btn primary" type="button" onClick={() => setEditing({ stored: null })}>
+          <button
+            className="btn primary"
+            type="button"
+            onClick={() => setEditing({ stored: null })}
+            disabled={!mayAdd}
+            title={mayAdd ? undefined : NOT_ALLOWED}
+          >
             <Icon name="plus" size={14} strokeWidth={1.8} />
             Add an endpoint
           </button>
@@ -141,6 +160,19 @@ export function AnnouncementEndpoints() {
             what came back.
           </span>
         </div>
+        {!mayAdd ? (
+          <div className="notice info">
+            <Icon name="speaker" />
+            <span>{NOT_ALLOWED}</span>
+          </div>
+        ) : null}
+        {provided ? (
+          <ProvidedEndpoint
+            provided={provided}
+            tried={provided.id in tests ? tests[provided.id] : undefined}
+            onTest={() => void test(provided)}
+          />
+        ) : null}
         {shown ? (
           <SigningSecret
             secret={shown.secret}
@@ -221,6 +253,64 @@ export function AnnouncementEndpoints() {
         />
       ) : null}
     </>
+  );
+}
+
+/** Said where adding is held back, and as the button's title. */
+export const NOT_ALLOWED =
+  "Your provider chose the endpoint below as the only one organisations use, so none can be added here. The endpoints listed further down keep working.";
+
+/**
+ * The endpoint the operator provides, read only: its name, and a Test that asks it once the way a call would.
+ * Where it is and how it is signed are the operator's, so neither is shown. A block names it from the designer.
+ */
+export function ProvidedEndpoint({
+  provided,
+  tried,
+  onTest,
+}: {
+  provided: ProvidedAnnouncementEndpoint;
+  tried: Tried | undefined;
+  onTest: () => void;
+}) {
+  const running = tried === null;
+  return (
+    <div className="card table-card">
+      <table className="table">
+        <thead>
+          <tr>
+            <th>Provided by the operator</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style={{ fontWeight: 500 }}>
+              {provided.name}{" "}
+              <span className="pill" style={{ marginLeft: 6 }}>
+                read only
+              </span>
+              <div className="faint" style={{ fontSize: 12, fontWeight: 400 }}>
+                A remote announcement block can name it beside this organisation&rsquo;s own endpoints.
+              </div>
+            </td>
+            <td className="actions">
+              <button className="link" type="button" onClick={onTest} disabled={running}>
+                {running ? "Testing…" : "Test"}
+              </button>
+            </td>
+          </tr>
+          {tried ? (
+            <tr>
+              <td colSpan={2} style={{ fontSize: 12.5 }}>
+                <span className={tried.ok ? "pill ok" : "pill crit"}>{tried.ok ? "plays" : "does not play"}</span>{" "}
+                {testSummary(tried)}
+              </td>
+            </tr>
+          ) : null}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

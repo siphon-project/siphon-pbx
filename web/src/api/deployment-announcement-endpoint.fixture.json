@@ -1,0 +1,57 @@
+{
+  "kept": {
+    "context": "organisation",
+    "context_sends": "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference, and the names and descriptions of its transfer destinations (never where they lead). Nothing about the caller.",
+    "created_at": "2026-01-02T03:04:05Z",
+    "has_signing_secret": true,
+    "host": "announcements.example.com",
+    "id": "00000000-0000-4000-8000-0000000000d1",
+    "name": "Announcements",
+    "organisations_may_add_endpoints": true,
+    "signing_secret": null,
+    "updated_at": "2026-01-02T03:04:05Z",
+    "url": "https://announcements.example.com/audio"
+  },
+  "locked": {
+    "context": "full",
+    "context_sends": "The bot is also told the organisation and its transfer destinations' names and descriptions, the number called, the caller's number and name, which way the call is going and the trunk it came over. A caller who withheld their number is sent only as withheld.",
+    "created_at": "2026-01-02T03:04:05Z",
+    "has_signing_secret": true,
+    "host": "announcements.example.com",
+    "id": "00000000-0000-4000-8000-0000000000d1",
+    "name": "Announcements",
+    "organisations_may_add_endpoints": false,
+    "updated_at": "2026-01-02T03:04:05Z",
+    "url": "https://announcements.example.com/audio"
+  },
+  "made": {
+    "context": "organisation",
+    "context_sends": "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference, and the names and descriptions of its transfer destinations (never where they lead). Nothing about the caller.",
+    "created_at": "2026-01-02T03:04:05Z",
+    "has_signing_secret": true,
+    "host": "announcements.example.com",
+    "id": "00000000-0000-4000-8000-0000000000d1",
+    "name": "Announcements",
+    "organisations_may_add_endpoints": true,
+    "signing_secret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "updated_at": "2026-01-02T03:04:05Z",
+    "url": "https://announcements.example.com/audio"
+  },
+  "provided": {
+    "id": "00000000-0000-4000-8000-0000000000d1",
+    "name": "Announcements",
+    "organisations_may_add_endpoints": false
+  },
+  "view": {
+    "context": "organisation",
+    "context_sends": "The bot is also told which organisation the call belongs to: its id, name, time zone, language and external reference, and the names and descriptions of its transfer destinations (never where they lead). Nothing about the caller.",
+    "created_at": "2026-01-02T03:04:05Z",
+    "has_signing_secret": true,
+    "host": "announcements.example.com",
+    "id": "00000000-0000-4000-8000-0000000000d1",
+    "name": "Announcements",
+    "organisations_may_add_endpoints": true,
+    "updated_at": "2026-01-02T03:04:05Z",
+    "url": "https://announcements.example.com/audio"
+  }
+}

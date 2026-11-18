@@ -2302,7 +2302,8 @@ step "a remote announcement: the PBX POSTs the call's context over HTTPS, plays 
 # a flow's block names an endpoint created through the API; a call reaches it, the PBX POSTs the call id and
 # the context over TLS signed with the endpoint's secret, the endpoint answers a WAV, the engine plays it to the caller,
 # and only then does the flow leave by `next`. A second endpoint answers 500 and the same block leaves by
-# `unavailable`.
+# `unavailable`. The endpoint the deployment provides is then set with the compose one-shot, named by a flow,
+# called and refused removal while the flow names it.
 #
 # **What tells the two calls apart.** Both are answered first (the block answers the call, as an announcement
 # does), so both end `200` then a BYE from the PBX, and the wire's status line cannot tell them apart. What can
@@ -2536,6 +2537,114 @@ api_call DELETE "/announcement-endpoints/$weather_id" >/dev/null
 api_call DELETE "/announcement-endpoints/$broken_id" >/dev/null
 api_call GET /announcement-endpoints | jq -e 'length == 0' >/dev/null ||
   fail "the announcement endpoints were not removed once no flow named them"
+
+# The endpoint the deployment provides, set the way a deployment sets it: the compose one-shot, from a directory,
+# with the secret in a file and never in the YAML. It is pointed at the same endpoint container with the same
+# signing secret, so the signature the container verifies is the real one the PBX made with the secret it holds
+# sealed for the deployment endpoint, which is what makes this more than the apply reporting a change.
+# The switch is off first: an organisation may then add none, and the deployment endpoint cannot be removed.
+deployment_endpoint_dir="$work/announcement-endpoint-apply"
+mkdir -p "$deployment_endpoint_dir"
+printf '%s\n' "$announcement_secret" >"$deployment_endpoint_dir/signing-secret"
+chmod 0600 "$deployment_endpoint_dir/signing-secret"
+write_deployment_endpoint() { # <organisations may add endpoints: true|false>
+  printf 'name: E2E deployment weather\nurl: https://%s:%s/audio\nsigning_secret_file: signing-secret\ncontext: full\norganisations_may_add_endpoints: %s\n' \
+    "$stack_address" "$announcement_port" "$1" >"$deployment_endpoint_dir/announcement-endpoint.yaml"
+}
+# Exported rather than prefixed: compose reads them to interpolate the one-shot's mount and its `--as`, and the
+# one-shot reads the policy the same way the server's file does (the private address of the stack is allowed).
+export SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_DIR="$deployment_endpoint_dir" \
+  SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR="operator@example.com" \
+  SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS=true
+apply_deployment_endpoint() {
+  compose --profile announcement-endpoint run --rm --no-deps -T announcement-endpoint-apply \
+    2>"$work/announcement-endpoint-apply.log"
+}
+write_deployment_endpoint false
+applied="$(apply_deployment_endpoint)" || {
+  cat "$work/announcement-endpoint-apply.log" >&2
+  fail "announcement-endpoint apply refused the directory: $applied"
+}
+case "$(tail -n 1 <<<"$applied")" in
+  "announcement-endpoint: changed ("*) ;;
+  *) fail "announcement-endpoint apply did not say it set the endpoint: $applied" ;;
+esac
+applied="$(apply_deployment_endpoint)" ||
+  fail "announcement-endpoint apply refused the same directory the second time: $applied"
+[ "$(tail -n 1 <<<"$applied")" = "announcement-endpoint: unchanged" ] ||
+  fail "announcement-endpoint apply wrote an unchanged endpoint again: $applied"
+
+operator_response() { # <method> <path>: the body, then the status on a line of its own
+  curl --silent --cookie "$operator_cookies" --resolve "pbx.test:$port:$stack_address" \
+    --request "$1" --header "x-requested-with: siphon-pbx" \
+    --write-out '\n%{http_code}' "http://pbx.test:$port/api/v1$2"
+}
+operator_call GET /operator/announcement-endpoint >"$work/deployment-endpoint.json"
+deployment_id="$(jq -r .id "$work/deployment-endpoint.json")"
+jq -e --arg host "$stack_address" '.name == "E2E deployment weather" and .host == $host
+  and .has_signing_secret == true and .context == "full" and .organisations_may_add_endpoints == false
+  and (has("signing_secret") | not)' "$work/deployment-endpoint.json" >/dev/null ||
+  fail "the operator does not read the deployment endpoint back as applied: $(cat "$work/deployment-endpoint.json")"
+grep -q -F "$announcement_secret" "$work/deployment-endpoint.json" &&
+  fail "the deployment endpoint's signing secret came back out in the operator's read"
+# The organisation sees an id, a name and the switch, and nothing of where it is or how it is signed.
+api_call GET /provided-announcement-endpoint |
+  jq -e --arg id "$deployment_id" '. == {id: $id, name: "E2E deployment weather", organisations_may_add_endpoints: false}' >/dev/null ||
+  fail "the organisation does not see the deployment endpoint by id and name alone: $(api_call GET /provided-announcement-endpoint)"
+api_call GET /announcement-endpoints | jq -e 'length == 0' >/dev/null ||
+  fail "the deployment endpoint appeared among the organisation's own: $(api_call GET /announcement-endpoints)"
+# With the switch off an organisation cannot add one, and the deployment endpoint cannot be removed.
+response="$(office_response POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/audio" \
+  '{name: "E2E refused", url: $url}')")"
+[ "$(tail -n 1 <<<"$response")" = 409 ] && grep -q "organisation_endpoints_not_allowed" <<<"$response" ||
+  fail "an organisation added an endpoint while the operator's switch was off: $response"
+response="$(operator_response DELETE /operator/announcement-endpoint)"
+[ "$(tail -n 1 <<<"$response")" = 409 ] ||
+  fail "the deployment endpoint was removed while organisations may not add their own: $response"
+# The switch on again, by the same one-shot, so the removal below is refused for the flow and nothing else.
+write_deployment_endpoint true
+applied="$(apply_deployment_endpoint)" ||
+  fail "announcement-endpoint apply refused the switch being turned on: $applied"
+case "$(tail -n 1 <<<"$applied")" in
+  "announcement-endpoint: changed ("*) ;;
+  *) fail "announcement-endpoint apply did not say it turned the switch on: $applied" ;;
+esac
+
+# A flow naming the deployment endpoint by its id, on a call that plays: left by `next`, packets sent, and the
+# request carried a signature that verifies and the calling organisation.
+deployment_flow="$(remote_flow "Remote deployment line" +15550125 "$deployment_id")"
+deployment_call_id="e2e-remote-announcement-deployment-$run@example.invalid"
+remote_call +15550125 "$deployment_call_id" 5110 6204
+deployment_packets="$remote_packets_out"
+record="$(call_record "$deployment_call_id")"
+jq -e --arg flow "$deployment_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "played"
+  and (.trace | any(.node == "remote" and .step == "left" and .port == "next"))' \
+  <<<"$record" >/dev/null || fail "the call to the deployment endpoint was kept as $record"
+[ "$deployment_packets" -ge 50 ] ||
+  fail "the engine sent the caller $deployment_packets packets, which is not two seconds of the deployment endpoint's audio"
+[ "$(announcement_requests '.body.call_id == "'"$deployment_call_id"'" and .path == "/audio"')" = 1 ] ||
+  fail "the endpoint was not asked for audio exactly once for the call $deployment_call_id"
+asked="$(jq -c --arg call "$deployment_call_id" 'select(.body.call_id == $call)' "$announcement_dir/requests.jsonl")"
+jq -e --arg organisation "$organisation" '.signature_ok == true and .timestamp_ok == true and .json_ok == true and .status == 200
+  and .body.context.organisation.id == $organisation' <<<"$asked" >/dev/null ||
+  fail "the PBX's request to the deployment endpoint was not signed and told the organisation: $asked"
+printf '   (the caller was sent %s packets by the deployment endpoint)\n' "$deployment_packets"
+
+# Removing it is refused while the flow names it, and goes once the flow does.
+response="$(operator_response DELETE /operator/announcement-endpoint)"
+[ "$(tail -n 1 <<<"$response")" = 409 ] ||
+  fail "the deployment endpoint was removed while a flow names it: $response"
+api_call DELETE "/flows/$deployment_flow" >/dev/null
+response="$(operator_response DELETE /operator/announcement-endpoint)"
+[ "$(tail -n 1 <<<"$response")" = 204 ] ||
+  fail "the deployment endpoint was not removed once no flow named it: $response"
+operator_call GET /operator/announcement-endpoint | jq -e '. == null' >/dev/null ||
+  fail "the operator still reads a deployment endpoint after it was removed"
+api_call GET /provided-announcement-endpoint | jq -e '. == null' >/dev/null ||
+  fail "the organisation still sees a deployment endpoint after it was removed"
+unset SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_DIR SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR \
+  SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS
 
 # Put the stack back as it was: the endpoint stopped and siphon-pbx without the operator's file, so every later
 # step runs under the default policy.

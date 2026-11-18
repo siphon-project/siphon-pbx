@@ -1,7 +1,8 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AnnouncementEndpoints } from "./AnnouncementEndpoints";
+import { mayAddEndpoints } from "../announcementEndpoint";
+import { AnnouncementEndpoints, NOT_ALLOWED, ProvidedEndpoint } from "./AnnouncementEndpoints";
 import { navFor, offers } from "../nav";
 
 afterEach(() => {
@@ -43,5 +44,40 @@ describe("the announcement endpoints page", () => {
     expect(admin.indexOf("/announcement-endpoints")).toBe(admin.indexOf("/voice-bots") + 1);
     expect(offers("admin", "/announcement-endpoints")).toBe(true);
     expect(offers("member", "/announcement-endpoints")).toBe(false);
+  });
+});
+
+describe("the operator's endpoint on an organisation's page", () => {
+  const provided = {
+    id: "00000000-0000-4000-8000-0000000000d1",
+    name: "Announcements",
+    organisations_may_add_endpoints: false,
+  };
+
+  it("is shown by name, read only, with a Test and nothing of where it is", () => {
+    const shown = renderToStaticMarkup(createElement(ProvidedEndpoint, { provided, tried: undefined, onTest: () => {} }));
+    expect(shown).toContain("Provided by the operator");
+    expect(shown).toContain("Announcements");
+    expect(shown).toContain("read only");
+    expect(shown).toContain(">Test<");
+    expect(shown).not.toContain("Remove");
+    expect(shown).not.toContain("https://");
+    expect(shown).not.toContain(provided.id);
+  });
+
+  it("says what a test found, and that one is running", () => {
+    const plays = renderToStaticMarkup(
+      createElement(ProvidedEndpoint, { provided, tried: { ok: true, duration_ms: 1500, sample_rate: 8000, channels: 1 }, onTest: () => {} }),
+    );
+    expect(plays).toContain("plays");
+    const running = renderToStaticMarkup(createElement(ProvidedEndpoint, { provided, tried: null, onTest: () => {} }));
+    expect(running).toContain("Testing…");
+  });
+
+  it("holds adding back only when the operator says organisations may not", () => {
+    expect(mayAddEndpoints(null)).toBe(true);
+    expect(mayAddEndpoints({ ...provided, organisations_may_add_endpoints: true })).toBe(true);
+    expect(mayAddEndpoints(provided)).toBe(false);
+    expect(NOT_ALLOWED).toContain("only one organisations use");
   });
 });

@@ -2333,6 +2333,12 @@ beside the organisation's own endpoints.
 - **What an organisation sees.** `GET /api/v1/provided-announcement-endpoint`: its id, name and the switch, or
   `null`. An organisation tests it with `POST /api/v1/announcement-endpoints/{id}/test`, asked with that
   organisation's own context.
+- **In the console.** The operator console's Announcement endpoint page (beside Voice bot) sets it: name,
+  address, an optional signing secret (blank keeps or makes one, shown once; New secret rotates it), what it is
+  told, and the switch; Remove is disabled while the switch is off and shows the server's 409 as it says it when
+  a flow names it. An organisation's Announcement endpoints page lists it read only with a Test, and holds
+  Add back while the switch is off. In the designer's Remote announcement block it is its own option, "(provided
+  by the operator)", chosen even when the organisation has no endpoint of its own.
 - **`announcement-endpoint.yaml`**, applied with `siphon-pbx announcement-endpoint apply <dir> --as <operator> [--check]`
   (compose: `announcement-endpoint-apply`, profile `announcement-endpoint`, the directory
   `SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_DIR`, the operator `SIPHON_PBX_ANNOUNCEMENT_ENDPOINT_OPERATOR`), sets the

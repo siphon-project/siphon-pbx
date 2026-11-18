@@ -33,7 +33,11 @@ function voiceBotLabel(directory: Directory, bot: string | null): string {
  */
 function endpointLabel(directory: Directory, endpoint: string): string {
   if (!endpoint) return "no endpoint";
-  return directory.announcementEndpoints.find((candidate) => candidate.id === endpoint)?.name ?? "an endpoint that is gone";
+  const own = directory.announcementEndpoints.find((candidate) => candidate.id === endpoint);
+  if (own) return own.name;
+  // The operator's endpoint is named by its id like any other, so a block naming it shows its name.
+  const provided = directory.providedAnnouncementEndpoint.find((candidate) => candidate.id === endpoint);
+  return provided?.name ?? "an endpoint that is gone";
 }
 
 /** A voice block's lines, with the missing instructions said first when there are none: the title names
