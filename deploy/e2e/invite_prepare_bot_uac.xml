@@ -92,4 +92,6 @@ Content-Length: 0
 ]]>
   </send>
 
+  <Reference variables="sdp_in_the_ringing" />
+
 </scenario>
