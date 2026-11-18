@@ -103,7 +103,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   number now publishes with a warning instead of an error, since this block is how a call reaches it. A flow
   another flow hands calls to cannot be deleted. The call's record names every flow it was handed to and the
   call log draws the path across them; the simulator, the planning copilot and `list_directory` know the
-  organisation's flows. The designer's picker for the block is next; for now its inspector takes the flow's id.
+  organisation's flows. In the designer the block's inspector picks the flow by name from the organisation's other
+  flows that go the same way (one with no live version is marked, one that is gone says so), the card shows the
+  name, and the inspector opens the flow after saving this one. A simulated call lights up only the blocks of the
+  flow being edited and marks the Go to flow block with where it carried on.
 
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints

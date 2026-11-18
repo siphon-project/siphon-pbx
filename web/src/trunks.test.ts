@@ -483,6 +483,7 @@ describe("the directory with nothing loaded", () => {
         "announcementEndpoints",
         "extensions",
         "featureCodes",
+        "flows",
         "loaded",
         "mailboxes",
         "prompts",

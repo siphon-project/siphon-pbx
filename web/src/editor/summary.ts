@@ -2,6 +2,7 @@
 
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
+import { flowLabel } from "../goToFlow";
 import type { Block, FlowNode } from "../flow/model";
 import { DIVERT_REASON_LABELS, isOwnMailbox, MAILBOX_OWNER_LABELS, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration } from "../format";
@@ -74,7 +75,7 @@ export function blockTitle(block: Block, directory: Directory): string {
     case "remote_announcement":
       return endpointLabel(directory, block.endpoint);
     case "go_to_flow":
-      return block.flow || "no flow";
+      return flowLabel(directory.flows, block.flow);
     case "ivr_menu":
       return promptName(directory, block.prompt);
     case "pick_up":

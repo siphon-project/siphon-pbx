@@ -8,6 +8,7 @@
 import type { NodeChange, Edge as RfEdge, Node as RfNode } from "@xyflow/react";
 import type { Issue } from "../api/types";
 import type { Directory } from "../directory";
+import { flowLabel } from "../goToFlow";
 import type { Flow } from "../flow/model";
 import type { BlockNodeData } from "./BlockNode";
 import { nodeSummary } from "./summary";
@@ -29,9 +30,15 @@ export interface CanvasState {
   issues: Map<string, Issue[]>;
   selected: string | null;
   /** The simulated call: where each block on its path came in, and the ports the call left through. */
-  path: { steps: Map<string, number>; ports: Map<string, string[]> };
+  path: { steps: Map<string, number>; ports: Map<string, string[]>; handedOver?: ReadonlyMap<string, { flow: string; version: number }> };
   /** The size React Flow last measured for each block, by node id. */
   sizes: ReadonlyMap<string, Size>;
+}
+
+/** The name of the flow the simulated call was handed to from this block, when it was. */
+function handedTo(state: CanvasState, node: string): string | undefined {
+  const handover = state.path.handedOver?.get(node);
+  return handover ? flowLabel(state.directory.flows, handover.flow) : undefined;
 }
 
 /** The React Flow node for every block in the flow. */
@@ -50,6 +57,7 @@ export function canvasNodes(flow: Flow, state: CanvasState): RfNode<BlockNodeDat
       issues: state.issues.get(node.id) ?? [],
       step: state.path.steps.get(node.id),
       takenPorts: state.path.ports.get(node.id) ?? [],
+      handedTo: handedTo(state, node.id),
       connected: flow.edges.filter((edge) => edge.from === node.id).map((edge) => edge.port),
     },
   }));

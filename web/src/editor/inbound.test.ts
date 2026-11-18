@@ -23,6 +23,7 @@ const directory: Directory = {
   announcementEndpoints: [],
   providedVoiceBot: [],
   providedAnnouncementEndpoint: [],
+  flows: [],
   transferDestinations: [],
 };
 

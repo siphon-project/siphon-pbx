@@ -6,6 +6,7 @@ import { api } from "./api/client";
 import type {
   Extension,
   FeatureCode,
+  FlowSummary,
   Mailbox,
   Prompt,
   AnnouncementEndpoint,
@@ -41,6 +42,8 @@ export interface Directory {
   providedAnnouncementEndpoint: ProvidedAnnouncementEndpoint[];
   /** The organisation's transfer destinations, which a voice block may narrow its bot to by name. */
   transferDestinations: TransferDestination[];
+  /** The organisation's flows, which a go to flow block picks one of and a simulation names. */
+  flows: FlowSummary[];
 }
 
 type Part = Exclude<keyof Directory, "loaded">;
@@ -68,6 +71,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
     return provided ? [provided] : [];
   },
   transferDestinations: async () => (await api.transferDestinations.get()).destinations,
+  flows: api.flows.list,
 };
 
 /**

@@ -3,7 +3,14 @@
 
 import { useId, useState } from "react";
 import { api } from "../api/client";
-import type { AnnouncementEndpoint, ProvidedAnnouncementEndpoint, Toggle, VoiceBot } from "../api/types";
+import type {
+  AnnouncementEndpoint,
+  FlowDirection,
+  FlowSummary,
+  ProvidedAnnouncementEndpoint,
+  Toggle,
+  VoiceBot,
+} from "../api/types";
 import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { OverrideState, stateName } from "../components/OverrideState";
@@ -29,6 +36,7 @@ import {
 } from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
 import { describeSubset, withSubset } from "../transferDestinations";
+import { directionOf, flowChoices, flowTarget } from "../goToFlow";
 import { Link } from "../router";
 import { noBotNamedLabel } from "../voiceBot";
 import { providedEndpointLabel } from "../announcementEndpoint";
@@ -57,10 +65,16 @@ export function BlockForm({
   directory,
   onChange,
   onPick,
+  flowId,
+  onOpenFlow,
 }: {
   node: FlowNode;
   flow: Flow;
   directory: Directory;
+  /** Which of the organisation's flows `flow` is, so a go to flow block is not offered the flow it is in. */
+  flowId?: string;
+  /** Opens another flow in the designer, after saving this one. Without it the block offers no way there. */
+  onOpenFlow?: (flow: string) => void;
   onChange: (node: FlowNode) => void;
   /** Names what the drawer made in this block. It arrives after an await, so it is applied to the flow as it is by then. */
   onPick: (field: ResourceField, id: string) => void;
@@ -100,6 +114,9 @@ export function BlockForm({
       <Settings
         block={node.block}
         directory={directory}
+        editing={flow}
+        flowId={flowId}
+        onOpenFlow={onOpenFlow}
         variables={variables}
         onChange={setBlock}
         onOpen={(field, id) => setOpened({ field, id })}
@@ -236,6 +253,78 @@ function EndpointPicker({
         Asked for audio once, with the call's context, when the call reaches this block; played to the end,
         then the call carries on. If it cannot be had, the call takes the unavailable output. It is stored as
         the endpoint itself rather than its name, so renaming one leaves every flow that names it unchanged.
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Which of the organisation's other flows a go to flow block hands the call to.
+ *
+ * Only flows that go the same way as this one, and never this one: the validator refuses both, so they are
+ * not offered. The names are offered and the id is stored, so renaming a flow leaves the block pointing at
+ * the same one. A flow with no live version is offered with a note, as the validator warns of it: the call
+ * is handed to the live version, so until there is one the block's call takes the unavailable output. A flow
+ * the organisation no longer has stays chosen and says so rather than being quietly repointed.
+ */
+function FlowPicker({
+  flows,
+  direction,
+  own,
+  value,
+  onChange,
+  onOpenFlow,
+}: {
+  flows: FlowSummary[];
+  direction: FlowDirection;
+  own: string | undefined;
+  value: string;
+  onChange: (flow: string) => void;
+  onOpenFlow?: (flow: string) => void;
+}) {
+  const select = useId();
+  const choices = flowChoices(flows, direction, own ?? "");
+  const target = flowTarget(flows, value);
+  const known = target.state !== "missing";
+  return (
+    <div className="field">
+      <label className="label" htmlFor={select}>
+        Flow
+      </label>
+      {choices.length || !known ? (
+        <select id={select} className="select" value={value} onChange={(event) => onChange(event.target.value)}>
+          <option value="">Not set — choose a flow</option>
+          {choices.map((choice) => (
+            <option key={choice.id} value={choice.id}>
+              {choice.live ? choice.name : `${choice.name} (not live)`}
+            </option>
+          ))}
+          {known ? null : <option value={value}>a flow this organisation no longer has</option>}
+        </select>
+      ) : (
+        <span className="hint">
+          No other flow goes {direction === "outbound" ? "out" : "in"} yet. <Link to="/flows">Make one</Link> and it appears here.
+        </span>
+      )}
+      {target.state === "found" && target.flow.live_version === null ? (
+        <span className="hint">Not live: it has no published version, so a call handed to it takes the unavailable output.</span>
+      ) : null}
+      {target.state === "found" && onOpenFlow ? (
+        <a
+          className="hint"
+          href={`/flows/${target.flow.id}`}
+          onClick={(event) => {
+            event.preventDefault();
+            onOpenFlow(target.flow.id);
+          }}
+        >
+          Open {target.flow.name}
+        </a>
+      ) : null}
+      <span className="hint">
+        The call carries on from the start of that flow's live version, and takes the unavailable output if it
+        cannot be had. It is stored as the flow itself rather than its name, so renaming one leaves every flow
+        that names it unchanged.
       </span>
     </div>
   );
@@ -714,12 +803,19 @@ function OverrideControls({ toggle }: { toggle: Toggle }) {
 function Settings({
   block,
   directory,
+  editing,
+  flowId,
+  onOpenFlow,
   variables,
   onChange,
   onOpen,
 }: {
   block: Block;
   directory: Directory;
+  /** The flow being edited, whose direction a go to flow block's target must share. */
+  editing: Flow;
+  flowId?: string;
+  onOpenFlow?: (flow: string) => void;
   variables: FlowVariables;
   onChange: (block: Block) => void;
   /** Opens the drawer on the one `field` names (`id`), or on a new one for it (null). */
@@ -913,9 +1009,14 @@ function Settings({
 
     case "go_to_flow":
       return (
-        <Field label="Flow" hint="The id of another flow of this organisation that goes the same way. The call carries on from that flow's entry; unavailable if it cannot be had.">
-          <input className="input mono" value={block.flow} onChange={(event) => onChange({ ...block, flow: event.target.value })} />
-        </Field>
+        <FlowPicker
+          flows={directory.flows}
+          direction={directionOf(editing)}
+          own={flowId}
+          value={block.flow}
+          onChange={(target) => onChange({ ...block, flow: target })}
+          onOpenFlow={onOpenFlow}
+        />
       );
 
     case "ivr_menu": {

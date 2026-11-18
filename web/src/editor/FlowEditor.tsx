@@ -36,7 +36,7 @@ import { Confirm } from "../components/Modal";
 import { usePageTitle } from "../components/Page";
 import { type Account, AccountMenu } from "../components/SignedIn";
 import { toast, toastError } from "../components/Toasts";
-import { useDirectory } from "../directory";
+import { refresh, useDirectory } from "../directory";
 import { newBlock } from "../flow/catalogue";
 import { type BlockType, claimed, type Flow, type Position, ports } from "../flow/model";
 import { ago } from "../format";
@@ -52,6 +52,7 @@ import { canvasEdges, canvasNodes, INPUT_JACK_TOP, rememberSizes, type Size } fr
 import { pickResource } from "./drawer";
 import { tidy } from "./layout";
 import { afterBlockChanges, afterCableChanges, type CanvasSelection, NOTHING_SELECTED } from "./selection";
+import { pathThrough } from "./simulationPath";
 import { endSessionSavingFirst } from "./signOut";
 import { SimulationPanel } from "./SimulationPanel";
 
@@ -138,6 +139,12 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
   }, [flow]);
   // Set while an override block waits for its override, so a double click makes one, not two.
   const makingOverride = useRef(false);
+
+  // The organisation's flows as they are now, for a go to flow block's picker and for naming the flow a
+  // simulated call was handed to: the directory was loaded before a flow made since was.
+  useEffect(() => {
+    void refresh("flows");
+  }, []);
 
   useEffect(() => {
     api.flows.get(id).then(
@@ -231,25 +238,13 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
     return map;
   }, [validation]);
 
-  const path = useMemo(() => {
-    if (!simulation) return { steps: new Map<string, number>(), edges: new Set<string>(), ports: new Map<string, string[]>() };
-    const stepOf = new Map<string, number>();
-    const takenPorts = new Map<string, string[]>();
-    const edges = new Set<string>();
-    let index = 0;
-    let last: string | null = null;
-    for (const entry of simulation.trace) {
-      if (entry.step === "entered" && entry.node) {
-        index += 1;
-        if (!stepOf.has(entry.node)) stepOf.set(entry.node, index);
-        last = entry.node;
-      } else if (entry.step === "left" && last) {
-        takenPorts.set(last, [...(takenPorts.get(last) ?? []), entry.port]);
-        edges.add(`${last}:${entry.port}`);
-      }
-    }
-    return { steps: stepOf, edges, ports: takenPorts };
-  }, [simulation]);
+  // Only this flow's blocks are drawn on the path: a call handed to another flow carries on there, and its
+  // block ids mean nothing on this canvas.
+  const path = useMemo(() => pathThrough(simulation?.trace ?? [], id), [simulation, id]);
+
+  // Leaves for another flow once the server has the last change, so what was typed a moment ago is there
+  // when the author comes back. A save that fails keeps them here, with the change still to try again.
+  const openFlow = useCallback((target: string) => void leave(autosave, () => navigate(`/flows/${target}`)), [autosave]);
 
   const rfNodes = useMemo(
     () =>
@@ -622,7 +617,9 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
                 key={selectedNode.id}
                 node={selectedNode}
                 flow={flow}
+                flowId={id}
                 directory={directory}
+                onOpenFlow={openFlow}
                 onChange={(updated) => {
                   // The inspector can change a block after an await (making a new override for it).
                   const current = drawn.current ?? flow;

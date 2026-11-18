@@ -32,6 +32,7 @@ function directoryWith(list: AnnouncementEndpoint[], operators: ProvidedAnnounce
     announcementEndpoints: list,
     providedVoiceBot: [],
     providedAnnouncementEndpoint: operators,
+    flows: [],
     transferDestinations: [],
   };
 }

@@ -11,6 +11,7 @@ import { toastError } from "../components/Toasts";
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
 import type { Flow } from "../flow/model";
+import { flowLabel } from "../goToFlow";
 import { dialledNumbers, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration, offset } from "../format";
 import { blockTitle } from "./summary";
@@ -257,7 +258,7 @@ export function SimulationPanel({
         </div>
       ) : null}
 
-      {result ? <Steps simulation={result} directory={directory} flow={flow} onSelectNode={onSelectNode} /> : <div className="simulation-empty">Run the call to see the path it takes.</div>}
+      {result ? <Steps simulation={result} directory={directory} flow={flow} flowId={flowId} onSelectNode={onSelectNode} /> : <div className="simulation-empty">Run the call to see the path it takes.</div>}
     </section>
   );
 }
@@ -308,11 +309,28 @@ interface StepView {
   until: number | null;
 }
 
-/** The trace as steps: one per block the call entered, with why it left. */
-export function steps(simulation: Simulation, title: (node: string) => { title: string; kind: string; family: string; icon: StepView["icon"] }): StepView[] {
+/**
+ * The trace as steps: one per block the call entered, with why it left.
+ *
+ * `own` says which flow is on the canvas and what to call another. A call handed to another flow carries on
+ * there, and its blocks are not this flow's: the block that handed it over says where it went, and the
+ * blocks after that are left out rather than looked up here by an id that only means something over there.
+ */
+export function steps(
+  simulation: Simulation,
+  title: (node: string) => { title: string; kind: string; family: string; icon: StepView["icon"] },
+  own?: { flow: string; nameOf: (flow: string) => string },
+): StepView[] {
   const list: StepView[] = [];
+  let here = true;
   for (const entry of simulation.trace as TraceEntry[]) {
-    if (entry.step === "entered" && entry.node) {
+    if (entry.step === "entered_flow") {
+      const last = list[list.length - 1];
+      if (own && here && entry.flow !== own.flow && last) last.detail = `continued in ${own.nameOf(entry.flow)}`;
+      here = !own || entry.flow === own.flow;
+    } else if (!here && entry.step !== "finished") {
+      continue;
+    } else if (entry.step === "entered" && entry.node) {
       const named = title(entry.node);
       list.push({ node: entry.node, ...named, detail: "", at: entry.offset_ms, until: null });
     } else if (entry.step === "left") {
@@ -336,11 +354,13 @@ function Steps({
   simulation,
   directory,
   flow,
+  flowId,
   onSelectNode,
 }: {
   simulation: Simulation;
   directory: Directory;
   flow: Flow;
+  flowId: string;
   onSelectNode: (id: string) => void;
 }) {
   const named = (id: string) => {
@@ -354,7 +374,7 @@ function Steps({
       icon: info.icon,
     };
   };
-  const list = steps(simulation, named);
+  const list = steps(simulation, named, { flow: flowId, nameOf: (target) => flowLabel(directory.flows, target) });
   const total = Math.max(simulation.duration_ms, 1);
 
   return (

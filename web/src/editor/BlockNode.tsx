@@ -17,6 +17,8 @@ export interface BlockNodeData extends Record<string, unknown> {
   step?: number;
   /** Ports the simulated call left through. */
   takenPorts: string[];
+  /** The flow the simulated call carried on in from this block, by name, when it was handed over here. */
+  handedTo?: string;
   connected: string[];
 }
 
@@ -29,7 +31,7 @@ export const BlockNode = memo(function BlockNode({
   data: BlockNodeData;
   selected?: boolean;
 }) {
-  const { node, summary, issues, step, takenPorts, connected } = data;
+  const { node, summary, issues, step, takenPorts, handedTo, connected } = data;
   const list = ports(node.block);
   // The canvas hands React Flow the size it measured (see canvas.ts), so React Flow only looks for
   // the jacks again when the card changes size. A port renamed leaves the size alone; tell React
@@ -69,6 +71,11 @@ export const BlockNode = memo(function BlockNode({
           {summary.params.map((line) => (
             <div key={line}>{line}</div>
           ))}
+        </div>
+      ) : null}
+      {handedTo !== undefined ? (
+        <div className="block-handover" title={`The call carried on in ${handedTo}`}>
+          continued in {handedTo}
         </div>
       ) : null}
       {list.length ? (

@@ -75,7 +75,7 @@ export function Flows() {
                       {flow.direction === "outbound" ? <span className="pill idle" style={{ marginLeft: 8 }}>going out</span> : null}
                     </td>
                     <td className="mono muted">
-                      {claimed(flow).length ? claimed(flow).join(", ") : <span className="faint">none live</span>}
+                      {claimed(flow).length ? claimed(flow).join(", ") : <span className="faint">no numbers</span>}
                     </td>
                     <td onClick={(event) => event.stopPropagation()}>
                       {flow.direction === "outbound" ? (
