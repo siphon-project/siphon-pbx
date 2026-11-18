@@ -818,6 +818,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 90,
         sql: include_str!("../migrations/0090_announcement_signing.sql"),
     },
+    // Expanding: it only adds a table (the announcement endpoint the operator provides for every
+    // organisation) that a release which knows nothing about it never reads. `compatible_from` stays at 90.
+    Migration {
+        version: 91,
+        name: "deployment announcement endpoint",
+        compatible_from: 90,
+        sql: include_str!("../migrations/0091_deployment_announcement_endpoint.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

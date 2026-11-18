@@ -14,10 +14,14 @@ use siphon_pbx_core::announcement_endpoints::{
     self, AnnouncementEndpoint, AnnouncementEndpointSettings, TestOutcome,
 };
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::deployment_announcement_endpoint::{
+    self, DeploymentAnnouncementEndpoint, DeploymentAnnouncementEndpointSettings,
+    ProvidedAnnouncementEndpoint,
+};
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{Acting, ApiJson, Destroying};
+use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
 
 fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
@@ -52,6 +56,9 @@ pub async fn create(
 ) -> ApiResult<impl IntoResponse> {
     // As for a provider's key: an operator may not be handed the secret, and creating one makes one.
     acting.may_set_a_secret()?;
+    // The operator's address policy, applied now as it is on every request: an address it would refuse is
+    // refused when it is typed.
+    announcement_endpoints::check_destination(&body.url, &state.announcement_destinations).await?;
     let endpoint = announcement_endpoints::create(
         &state.database,
         acting.audit_actor(),
@@ -71,6 +78,7 @@ pub async fn update(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<AnnouncementEndpointSettings>,
 ) -> ApiResult<impl IntoResponse> {
+    announcement_endpoints::check_destination(&body.url, &state.announcement_destinations).await?;
     let endpoint = announcement_endpoints::update(
         &state.database,
         acting.audit_actor(),
@@ -117,7 +125,8 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Ask the endpoint for audio once, as a call would, and say whether what came back plays.
+/// Ask the endpoint for audio once, as a call would, and say whether what came back plays. The endpoint the
+/// deployment provides can be tested too, by its id: it is asked with this organisation's own context.
 ///
 /// Always answers `200` for an endpoint that exists: whether the endpoint itself was reachable and gave a
 /// WAV is the answer, in `ok` and `error`, not a failure of this route. The request goes out under the
@@ -137,4 +146,76 @@ pub async fn test(
     )
     .await?;
     Ok((no_store(), Json::<TestOutcome>(outcome)))
+}
+
+// ── the endpoint the deployment provides ─────────────────────────────────────────────────────────────
+
+/// The announcement endpoint the deployment provides, or `null` while none is set. Never its signing secret.
+pub async fn operator_get(
+    State(state): State<AppState>,
+    _operator: CurrentOperator,
+) -> ApiResult<impl IntoResponse> {
+    let endpoint = deployment_announcement_endpoint::get(&state.database).await?;
+    Ok((
+        no_store(),
+        Json::<Option<DeploymentAnnouncementEndpoint>>(endpoint),
+    ))
+}
+
+/// Set the announcement endpoint the deployment provides, or change it. The first time, given no signing
+/// secret, one is made and the answer carries it once; a change keeps the stored one. A secret the operator
+/// supplies is used as it is and never echoed. The address is held to the `remote_announcements` policy.
+pub async fn operator_set(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<DeploymentAnnouncementEndpointSettings>,
+) -> ApiResult<impl IntoResponse> {
+    let written = deployment_announcement_endpoint::set(
+        &state.database,
+        &operator,
+        state.master_key.as_deref(),
+        &state.announcement_destinations,
+        &body,
+    )
+    .await?;
+    Ok((no_store(), Json(written)))
+}
+
+/// Make the deployment endpoint's signing secret anew; the answer carries it, once. The old one stops
+/// verifying at the receiver at once.
+pub async fn operator_rotate(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<impl IntoResponse> {
+    let written = deployment_announcement_endpoint::rotate_signing_secret(
+        &state.database,
+        &operator,
+        state.master_key.as_deref(),
+    )
+    .await?;
+    Ok((no_store(), Json(written)))
+}
+
+/// Remove the announcement endpoint the deployment provides. Refused (409) while any organisation's flow
+/// names it, and while organisations may not add endpoints of their own.
+pub async fn operator_delete(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<StatusCode> {
+    deployment_announcement_endpoint::delete(&state.database, &operator).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the organisation sees of the endpoint the deployment provides, or `null` while none is set: its id
+/// (a block has to name it), its name, and whether the organisation may add endpoints of its own. Nothing
+/// about where it is or what it is signed with.
+pub async fn provided(
+    State(state): State<AppState>,
+    _acting: Acting,
+) -> ApiResult<impl IntoResponse> {
+    let provided = deployment_announcement_endpoint::provided(&state.database).await?;
+    Ok((
+        no_store(),
+        Json::<Option<ProvidedAnnouncementEndpoint>>(provided),
+    ))
 }

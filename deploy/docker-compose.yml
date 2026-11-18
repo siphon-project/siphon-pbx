@@ -123,6 +123,11 @@ services:
       # Over ws:// every caller's voice and the bot's secret cross that network in clear text. voice-bot-apply
       # reads the same variable, so it accepts exactly the bots the console does.
       SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS: ${SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS:-}
+      # Where an announcement endpoint's https address may point: `true` lets it be on a private network,
+      # blank keeps the file's value (public addresses only). The CA file is trusted beside the bundled roots,
+      # for an internal endpoint a private authority signed. Blank is unset.
+      SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS: ${SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS:-}
+      SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE: ${SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE:-}
       # How long a recorded call's upload waits after its first failed attempt, in seconds (1 to 3600); it
       # doubles up to an hour and the upload is given up after 8 attempts. Blank keeps 60. Only an end-to-end
       # test sets it short, to watch a retry; production leaves it.

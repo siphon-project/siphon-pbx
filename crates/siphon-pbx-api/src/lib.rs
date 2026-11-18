@@ -552,6 +552,18 @@ pub fn router(state: AppState) -> Router {
             "/operator/recording-delivery/signing-secret",
             post(routes::recording_delivery::operator_rotate),
         )
+        // The announcement endpoint the deployment provides for every organisation. Its signing secret
+        // comes back once, when it is made, and never otherwise.
+        .route(
+            "/operator/announcement-endpoint",
+            get(routes::announcement_endpoints::operator_get)
+                .put(routes::announcement_endpoints::operator_set)
+                .delete(routes::announcement_endpoints::operator_delete),
+        )
+        .route(
+            "/operator/announcement-endpoint/signing-secret",
+            post(routes::announcement_endpoints::operator_rotate),
+        )
         // The deployment's brand. The mark arrives as the raw body, its type read from its bytes.
         .route(
             "/operator/branding",
@@ -920,6 +932,12 @@ pub fn router(state: AppState) -> Router {
         // `/voice-bots`, which lists what the organisation owns, edits, deletes and names in a flow; this one it
         // can do none of that to, and a client walking that list for ids would trip over it.
         .route("/provided-voice-bot", get(routes::voice::provided))
+        // What an organisation sees of the announcement endpoint the deployment provides: id, name, and
+        // whether it may add its own. A block may name that id beside the organisation's own endpoints.
+        .route(
+            "/provided-announcement-endpoint",
+            get(routes::announcement_endpoints::provided),
+        )
         // What each setting of a bot's `context` sends. A catalogue of this build, not of the organisation,
         // so the console says nothing about a setting the server did not.
         .route("/voice-bot-contexts", get(routes::voice::contexts))

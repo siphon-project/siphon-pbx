@@ -26636,7 +26636,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
-            json!({ "name": "Weather", "url": "https://audio.example.com/announce" }),
+            json!({ "name": "Weather", "url": "https://203.0.113.9/announce" }),
         )
         .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
@@ -26649,7 +26649,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
     assert_eq!(secret.len(), 64, "32 random bytes as hex");
     assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(created.body["name"], "Weather");
-    assert_eq!(created.body["url"], "https://audio.example.com/announce");
+    assert_eq!(created.body["url"], "https://203.0.113.9/announce");
     assert_eq!(created.body["has_signing_secret"], true);
     assert_eq!(created.body["context"], "full");
     assert_eq!(
@@ -26675,7 +26675,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
     let kept = put_succeeds(
         &mut office,
         &path,
-        json!({ "name": "Forecast", "url": "https://audio.example.com/forecast" }),
+        json!({ "name": "Forecast", "url": "https://203.0.113.9/forecast" }),
     )
     .await;
     assert_eq!(kept["name"], "Forecast");
@@ -26685,7 +26685,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
         &mut office,
         &path,
         json!({
-            "name": "Forecast", "url": "https://audio.example.com/forecast",
+            "name": "Forecast", "url": "https://203.0.113.9/forecast",
             "context": "organisation",
         }),
     )
@@ -26725,22 +26725,22 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
     // JSON extractor's 422 `bad_request`.
     for (body, why, code) in [
         (
-            json!({ "name": "A", "url": "http://audio.example.com/a" }),
+            json!({ "name": "A", "url": "http://203.0.113.9/a" }),
             "http",
             "invalid",
         ),
         (
-            json!({ "name": "A", "url": "https://user:pw@audio.example.com/a" }),
+            json!({ "name": "A", "url": "https://user:pw@203.0.113.9/a" }),
             "userinfo",
             "invalid",
         ),
         (
-            json!({ "name": "A", "url": "https://audio.example.com/a", "token": "x" }),
+            json!({ "name": "A", "url": "https://203.0.113.9/a", "token": "x" }),
             "an unknown field",
             "bad_request",
         ),
         (
-            json!({ "name": "A", "url": "https://audio.example.com/a", "bearer_token": "x" }),
+            json!({ "name": "A", "url": "https://203.0.113.9/a", "bearer_token": "x" }),
             "the bearer token that signing replaced",
             "bad_request",
         ),
@@ -26765,7 +26765,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
-            json!({ "name": "Forecast", "url": "https://audio.example.com/other" }),
+            json!({ "name": "Forecast", "url": "https://203.0.113.9/other" }),
         )
         .await;
     assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
@@ -26783,7 +26783,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secr
             .json(
                 "PUT",
                 &path,
-                json!({ "name": "Mine", "url": "https://audio.example.com/mine" })
+                json!({ "name": "Mine", "url": "https://203.0.113.9/mine" })
             )
             .await
             .status,
@@ -26841,7 +26841,7 @@ async fn an_operator_acting_as_the_organisation_cannot_make_rotate_or_move_an_an
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
-            json!({ "name": "Weather", "url": "https://audio.example.com/a" }),
+            json!({ "name": "Weather", "url": "https://203.0.113.9/a" }),
         )
         .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
@@ -26851,7 +26851,7 @@ async fn an_operator_acting_as_the_organisation_cannot_make_rotate_or_move_an_an
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
-            json!({ "name": "Weather", "url": "https://audio.example.com/a" }),
+            json!({ "name": "Weather", "url": "https://203.0.113.9/a" }),
         )
         .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
@@ -26862,7 +26862,7 @@ async fn an_operator_acting_as_the_organisation_cannot_make_rotate_or_move_an_an
     put_is_refused_as_a_secret(
         &mut inside,
         &path,
-        json!({ "name": "Weather", "url": "https://collector.example.net/a" }),
+        json!({ "name": "Weather", "url": "https://203.0.113.10/a" }),
     )
     .await;
     // Rotating is refused to the operator too, beside the organisation doing it.
@@ -26876,7 +26876,7 @@ async fn an_operator_acting_as_the_organisation_cannot_make_rotate_or_move_an_an
         .await;
     assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
     let stored = office.get(&path).await;
-    assert_eq!(stored.body["url"], "https://audio.example.com/a");
+    assert_eq!(stored.body["url"], "https://203.0.113.9/a");
     assert_eq!(stored.body["has_signing_secret"], true);
     test.finish().await.expect("cleanup");
 }
@@ -27013,8 +27013,23 @@ async fn testing_an_announcement_endpoint_uses_the_operators_destination_policy(
     .expect("a WAV fixture");
     server.set("/good", Route::Audio(wav));
 
-    // The default policy is public addresses only: a loopback endpoint is refused, and nothing is sent.
-    let created = office
+    // The address policy applies when an endpoint is saved too: a loopback address is refused under the
+    // default policy (public addresses only), beside the same address saved under the operator's widened one.
+    let mut open = office.reaching_announcements();
+    let unsaved = office
+        .json(
+            "POST",
+            "/api/v1/announcement-endpoints",
+            json!({ "name": "Internal", "url": server.url("/good") }),
+        )
+        .await;
+    assert_eq!(
+        unsaved.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unsaved.body
+    );
+    let created = open
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
@@ -27026,16 +27041,223 @@ async fn testing_an_announcement_endpoint_uses_the_operators_destination_policy(
         "/api/v1/announcement-endpoints/{}/test",
         created.body["id"].as_str().expect("id")
     );
+    // Tested under the default policy it is refused, and nothing is sent.
     let refused = office.json("POST", &path, json!({})).await;
     assert_eq!(refused.status, StatusCode::OK, "{}", refused.body);
     assert_eq!(refused.body["ok"], false, "{}", refused.body);
     assert!(server.requests().is_empty());
 
     // THE POSITIVE CONTROL: the same endpoint under a policy the operator widened.
-    let mut open = office.reaching_announcements();
     let admitted = open.json("POST", &path, json!({})).await;
     assert_eq!(admitted.status, StatusCode::OK, "{}", admitted.body);
     assert_eq!(admitted.body["ok"], true, "{}", admitted.body);
     assert_eq!(server.requests().len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+// ── the announcement endpoint the operator provides ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_operator_sets_the_deployment_announcement_endpoint_and_an_organisation_sees_its_id_and_name_only()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let mut operator = operator.reaching_announcements();
+    let mut office = office.reaching_announcements();
+    let body = json!({ "name": "Announcements", "url": "https://203.0.113.9/announce" });
+
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/announcement-endpoint")
+            .await
+            .body,
+        Value::Null
+    );
+    let none = office.get("/api/v1/provided-announcement-endpoint").await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(none.body, Value::Null);
+
+    // The first write makes a signing secret and shows it once.
+    let stored = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/announcement-endpoint",
+            body.clone(),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.cache_control.as_deref(), Some("no-store"));
+    let secret = stored.body["signing_secret"]
+        .as_str()
+        .expect("made and shown once")
+        .to_owned();
+    assert_eq!(secret.len(), 64);
+    assert_eq!(stored.body["has_signing_secret"], true);
+    assert_eq!(stored.body["host"], "203.0.113.9");
+    assert_eq!(stored.body["organisations_may_add_endpoints"], true);
+
+    // Never again.
+    let read = operator.get("/api/v1/operator/announcement-endpoint").await;
+    assert_eq!(read.body["name"], "Announcements");
+    assert!(read.body["signing_secret"].is_null(), "{}", read.body);
+    assert!(!read.body.to_string().contains(&secret));
+
+    // The organisation sees the id, the name and the switch, and nothing about where it is.
+    let seen = office.get("/api/v1/provided-announcement-endpoint").await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.body);
+    assert_eq!(seen.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        seen.body,
+        json!({
+            "id": stored.body["id"],
+            "name": "Announcements",
+            "organisations_may_add_endpoints": true
+        })
+    );
+    assert_eq!(
+        office.get("/api/v1/announcement-endpoints").await.body,
+        json!([]),
+        "it is no row of the organisation's own list"
+    );
+
+    // Operator routes are the operator's: an organisation's hostname gets the unknown-route answer, beside
+    // the operator's own reads above.
+    assert_eq!(
+        office
+            .get("/api/v1/operator/announcement-endpoint")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/operator/announcement-endpoint",
+                body.clone()
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                "/api/v1/operator/announcement-endpoint/signing-secret",
+                json!({})
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .delete("/api/v1/operator/announcement-endpoint")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator
+            .get("/api/v1/provided-announcement-endpoint")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A supplied secret is never echoed, a short one is refused, and rotating shows a new one once.
+    let supplied = "k".repeat(40);
+    let kept = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/announcement-endpoint",
+            json!({ "name": "Announcements", "url": "https://203.0.113.9/announce", "signing_secret": supplied }),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert!(kept.body["signing_secret"].is_null());
+    assert!(!kept.body.to_string().contains(&supplied));
+    let short = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/announcement-endpoint",
+            json!({ "name": "Announcements", "url": "https://203.0.113.9/announce", "signing_secret": "short" }),
+        )
+        .await;
+    assert_eq!(
+        short.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        short.body
+    );
+    let rotated = operator
+        .json(
+            "POST",
+            "/api/v1/operator/announcement-endpoint/signing-secret",
+            json!({}),
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(
+        rotated.body["signing_secret"].as_str().map(str::len),
+        Some(64)
+    );
+
+    assert_eq!(
+        operator
+            .delete("/api/v1/operator/announcement-endpoint")
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/provided-announcement-endpoint")
+            .await
+            .body,
+        Value::Null
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_cannot_add_an_announcement_endpoint_while_the_operator_provides_the_only_one()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, office) = onboard(&test).await;
+    let mut operator = operator.reaching_announcements();
+    let mut office = office.reaching_announcements();
+    let set = |allowed: bool| {
+        json!({
+            "name": "Announcements", "url": "https://203.0.113.9/announce",
+            "organisations_may_add_endpoints": allowed
+        })
+    };
+    let own = json!({ "name": "Weather", "url": "https://203.0.113.9/weather" });
+    assert_eq!(
+        operator
+            .json("PUT", "/api/v1/operator/announcement-endpoint", set(false))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let refused = office
+        .json("POST", "/api/v1/announcement-endpoints", own.clone())
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(error_code(&refused), "organisation_endpoints_not_allowed");
+    // The control: switched on, the same request is accepted.
+    assert_eq!(
+        operator
+            .json("PUT", "/api/v1/operator/announcement-endpoint", set(true))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let created = office
+        .json("POST", "/api/v1/announcement-endpoints", own)
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     test.finish().await.expect("cleanup");
 }

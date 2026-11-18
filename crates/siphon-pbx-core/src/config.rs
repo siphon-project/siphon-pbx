@@ -626,6 +626,43 @@ pub struct RemoteAnnouncementsConfig {
 }
 
 impl RemoteAnnouncementsConfig {
+    /// This policy with the environment on top, as every other setting is read: a variable that is set and
+    /// not blank wins over the file's key. Blank is unset, so a compose variable passed through empty leaves
+    /// the file's value in place. A boolean is `true` or `false` and nothing else, as in the file.
+    pub fn with_environment(
+        mut self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        if let Some(value) = lookup(environment::REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            self.allow_private_networks = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(ConfigError::Environment {
+                        variable: environment::REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS,
+                        reason: format!("{other:?} is not true or false"),
+                    });
+                }
+            };
+        }
+        if let Some(path) = lookup(environment::REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE)
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty())
+        {
+            self.trust_anchors_file = Some(PathBuf::from(path));
+        }
+        Ok(self)
+    }
+
+    /// The policy from the environment alone, over the defaults: what a one-shot command that does not read
+    /// the YAML file builds, so it holds an address to exactly the rule the server does.
+    pub fn from_environment(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Self::default().with_environment(lookup)
+    }
+
     /// The policy every request to a remote announcement's endpoint is screened by. An unreadable or
     /// unparseable trust anchors file is an error naming the file, so the process stops at start rather
     /// than at the first call that needed it.
@@ -892,6 +929,12 @@ pub mod environment {
     /// Comma-separated private networks a voice bot may be reached on over plain `ws://`. See
     /// `crate::voice_bots::PrivateNetworks`.
     pub const VOICE_BOT_PRIVATE_NETWORKS: &str = "SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS";
+    /// `true` or `false`; blank is unset. See `RemoteAnnouncementsConfig::allow_private_networks`.
+    pub const REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS: &str =
+        "SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS";
+    /// A PEM file path; blank is unset. See `RemoteAnnouncementsConfig::trust_anchors_file`.
+    pub const REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE: &str =
+        "SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE";
     /// The directory the geo databases are read from. Blank is unset. See `Config::geoip_dir`.
     pub const GEOIP_DIR: &str = "SIPHON_PBX_GEOIP_DIR";
     /// The TLS proxy's directory. Blank is unset. See `Config::proxy_dir`.
@@ -1087,6 +1130,7 @@ impl Config {
         {
             config.voice_bot_private_networks = networks;
         }
+        config.remote_announcements = config.remote_announcements.with_environment(&lookup)?;
         if let Some(directory) = lookup(environment::GEOIP_DIR)
             .map(|directory| directory.trim().to_owned())
             .filter(|directory| !directory.is_empty())
@@ -2334,6 +2378,92 @@ mod tests {
             Config::load(Some(&path), environment(&[])),
             Err(ConfigError::Parse { .. })
         ));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_files_remote_announcement_policy_and_blank_is_unset() {
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-config-remote-announcements-env-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        let anchors =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/database-tls/ca-rsa.crt");
+        std::fs::write(
+            &path,
+            "remote_announcements:\n  allow_private_networks: false\n  trust_anchors_file: /from/the/file.pem\n",
+        )
+        .expect("write");
+        let from_file = Config::load(Some(&path), environment(&[])).expect("load");
+        assert!(!from_file.remote_announcements.allow_private_networks);
+        let overridden = Config::load(
+            Some(&path),
+            environment(&[
+                (
+                    environment::REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS,
+                    "true",
+                ),
+                (
+                    environment::REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE,
+                    anchors.to_str().expect("a path"),
+                ),
+            ]),
+        )
+        .expect("load");
+        assert!(overridden.remote_announcements.allow_private_networks);
+        assert_eq!(
+            overridden
+                .remote_announcements
+                .trust_anchors_file
+                .as_deref(),
+            Some(anchors.as_path())
+        );
+        // Blank, as a compose variable passed through empty arrives, leaves the file's values.
+        let blank = Config::load(
+            Some(&path),
+            environment(&[
+                (
+                    environment::REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS,
+                    " ",
+                ),
+                (environment::REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE, ""),
+            ]),
+        )
+        .expect("load");
+        assert_eq!(blank.remote_announcements, from_file.remote_announcements);
+        // Neither `yes` nor `1` is a boolean, as in the file, and the refusal names the variable.
+        for value in ["yes", "1", "TRUE"] {
+            let error = Config::load(
+                Some(&path),
+                environment(&[(
+                    environment::REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS,
+                    value,
+                )]),
+            )
+            .expect_err(value);
+            assert!(
+                error
+                    .to_string()
+                    .contains(environment::REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS),
+                "{value}: {error}"
+            );
+        }
+        // The one-shot's helper reads the same variables over the defaults.
+        let policy = RemoteAnnouncementsConfig::from_environment(environment(&[(
+            environment::REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS,
+            "true",
+        )]))
+        .expect("from the environment")
+        .destinations()
+        .expect("policy");
+        assert!(policy.admits("127.0.0.1".parse().expect("address")));
+        let default = RemoteAnnouncementsConfig::from_environment(environment(&[]))
+            .expect("defaults")
+            .destinations()
+            .expect("policy");
+        assert!(!default.admits("127.0.0.1".parse().expect("address")));
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 

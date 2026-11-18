@@ -51,6 +51,12 @@ pub enum Error {
         "the operator lets organisations use only the voice bot it provides (the operator setting \u{201c}organisations may add their own voice bot\u{201d} is off), so this organisation cannot add one"
     )]
     OrganisationBotsNotAllowed,
+    /// An organisation tried to add an announcement endpoint of its own (or move one it has) while the
+    /// deployment's operator lets organisations use only the endpoint it provides.
+    #[error(
+        "the operator lets organisations use only the announcement endpoint it provides (the operator setting \u{201c}organisations may add their own announcement endpoint\u{201d} is off), so this organisation cannot add one or change an address"
+    )]
+    OrganisationEndpointsNotAllowed,
     /// An organisation tried to let its voice bot send a caller to any number while the deployment's operator
     /// forbids it for every organisation.
     #[error(

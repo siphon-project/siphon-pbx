@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator can provide one announcement endpoint for every organisation.** Set at
+  `/api/v1/operator/announcement-endpoint` (name, https address, signing secret made once or supplied, how much
+  of a call it is told, and whether organisations may add endpoints of their own), it is admitted in every
+  organisation's flows beside their own, and an organisation sees its id and name at
+  `/api/v1/provided-announcement-endpoint`. Every endpoint address is now checked against the
+  `remote_announcements` policy when it is saved, and that policy can be set with
+  `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS` and `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE`.
+
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
   and the same "what it is told about a call" setting a voice bot has, shows the

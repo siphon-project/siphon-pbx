@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, and the signing secret that replaced an announcement endpoint's token. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90,
+            89, 90, 91,
         ]
     );
     drop(connection);
@@ -3790,7 +3790,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3798,7 +3798,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90,
+                90, 91,
             ]
         );
     }
@@ -32750,5 +32750,762 @@ async fn an_operator_acting_as_the_organisation_cannot_move_an_announcement_endp
     )
     .await
     .expect("moved while it holds no secret");
+    test.finish().await.expect("cleanup");
+}
+
+// ── the announcement endpoint the deployment provides ────────────────────────────────────────────────
+
+fn deployment_announcement_settings(
+    url: &str,
+) -> siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+    siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+        name: "Announcements".to_owned(),
+        url: url.to_owned(),
+        signing_secret: None,
+        context: None,
+        organisations_may_add_endpoints: None,
+    }
+}
+
+/// The operator's policy a test saves under: private addresses are admitted, so a loopback literal is a
+/// valid address and nothing is resolved over the network.
+fn private_destinations() -> siphon_pbx_core::https::Destinations {
+    siphon_pbx_core::https::Destinations::configured(true, None).expect("a policy")
+}
+
+#[tokio::test]
+async fn every_organisation_reaches_the_operators_announcement_endpoint_and_none_reaches_anothers_own()
+ {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+    use siphon_pbx_core::call_context::BotContext;
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+
+    // None set: nothing is reached, and the directory admits nothing.
+    let unset =
+        siphon_pbx_core::AnnouncementEndpointId::new("00000000-0000-4000-8000-0000000000e1");
+    assert!(
+        endpoints::for_call(database, Some(&key), &tenant, &unset)
+            .await
+            .expect("for a call")
+            .is_none()
+    );
+
+    let written = deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &deployment_announcement_settings("https://127.0.0.1:9/announce"),
+    )
+    .await
+    .expect("set");
+    let provided = written.endpoint.id.clone();
+    let secret = written.signing_secret.clone().expect("made and shown once");
+
+    // Each organisation reaches it by its id, with the secret opened and the operator's context level.
+    for organisation in [&tenant, &other] {
+        let reached = endpoints::for_call(database, Some(&key), organisation, &provided)
+            .await
+            .expect("for a call")
+            .expect("reached from every organisation");
+        assert_eq!(reached.url, "https://127.0.0.1:9/announce");
+        assert_eq!(reached.context, BotContext::Full);
+        assert_eq!(
+            reached
+                .signing_secret
+                .as_ref()
+                .map(|opened| opened.expose()),
+            Some(secret.as_str())
+        );
+    }
+
+    // Another organisation's own endpoint is reached by its own organisation (the control) and by nobody
+    // else, the deployment's fallback notwithstanding.
+    let own = endpoints::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        Some(&key),
+        &announcement_endpoint("Own", "https://audio.example.com/own"),
+    )
+    .await;
+    // An operator acting as the organisation cannot create one that tells it the calls' details, so the
+    // control is made with the organisation's own context level at none.
+    assert!(matches!(own, Err(Error::DisclosureInAView)), "{own:?}");
+    let own = endpoints::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        Some(&key),
+        &siphon_pbx_core::announcement_endpoints::AnnouncementEndpointSettings {
+            context: Some(BotContext::None),
+            ..announcement_endpoint("Own", "https://audio.example.com/own")
+        },
+    )
+    .await
+    .expect("created");
+    assert!(
+        endpoints::for_call(database, Some(&key), &other, &own.endpoint.id)
+            .await
+            .expect("for a call")
+            .is_some()
+    );
+    assert!(
+        endpoints::for_call(database, Some(&key), &tenant, &own.endpoint.id)
+            .await
+            .expect("for a call")
+            .is_none(),
+        "an endpoint of another organisation stays unresolved"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_validator_accepts_the_operators_announcement_endpoint_in_any_organisation_and_still_refuses_an_unknown_one()
+ {
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let provided = deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &deployment_announcement_settings("https://127.0.0.1:9/announce"),
+    )
+    .await
+    .expect("set")
+    .endpoint
+    .id;
+
+    for (organisation, actor, number) in [
+        (&tenant, by, "+15550100"),
+        (&other, Actor::Operator(&operator), "+15550200"),
+    ] {
+        let seen = directory::load(database, organisation, now())
+            .await
+            .expect("directory");
+        let flow = flows::create(
+            database,
+            actor,
+            organisation,
+            "Weather line",
+            FlowDirection::Inbound,
+        )
+        .await
+        .expect("flow")
+        .summary
+        .id;
+        flows::save_draft(
+            database,
+            organisation,
+            &flow,
+            1,
+            &remote_announcement_flow("Weather line", number, provided.as_str()),
+        )
+        .await
+        .expect("save");
+        assert!(
+            matches!(
+                flows::publish(database, actor, organisation, &flow, 2, &seen)
+                    .await
+                    .expect("publish"),
+                PublishOutcome::Published { .. }
+            ),
+            "the operator's endpoint is publishable in every organisation"
+        );
+        // The control: an id nobody has is still refused.
+        let unknown = flows::create(
+            database,
+            actor,
+            organisation,
+            "Broken line",
+            FlowDirection::Inbound,
+        )
+        .await
+        .expect("flow")
+        .summary
+        .id;
+        flows::save_draft(
+            database,
+            organisation,
+            &unknown,
+            1,
+            &remote_announcement_flow(
+                "Broken line",
+                &format!("{number}1"),
+                "00000000-0000-4000-8000-000000000000",
+            ),
+        )
+        .await
+        .expect("save");
+        match flows::publish(database, actor, organisation, &unknown, 2, &seen)
+            .await
+            .expect("publish")
+        {
+            PublishOutcome::Refused { validation } => assert!(
+                validation.issues.iter().any(|issue| issue.code
+                    == siphon_pbx_flow::validate::IssueCode::UnknownAnnouncementEndpoint),
+                "{validation:?}"
+            ),
+            other => panic!("an unknown endpoint was published: {other:?}"),
+        }
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn organisations_may_add_endpoints_off_refuses_a_create_and_a_move_but_not_a_rename_or_a_reach()
+ {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let url = "https://audio.example.com/announce";
+    let existing = endpoints::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &announcement_endpoint("Weather", url),
+    )
+    .await
+    .expect("created before the setting")
+    .endpoint;
+
+    deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+            organisations_may_add_endpoints: Some(false),
+            ..deployment_announcement_settings("https://127.0.0.1:9/announce")
+        },
+    )
+    .await
+    .expect("set, with the switch off");
+
+    match endpoints::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &announcement_endpoint("Forecast", "https://audio.example.com/forecast"),
+    )
+    .await
+    {
+        Err(Error::OrganisationEndpointsNotAllowed) => {}
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    match endpoints::update(
+        database,
+        by,
+        &tenant,
+        &existing.id,
+        &announcement_endpoint("Weather", "https://audio.example.com/moved"),
+    )
+    .await
+    {
+        Err(Error::OrganisationEndpointsNotAllowed) => {}
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // The controls: a rename that moves nothing is fine, and the endpoint it has keeps being reached.
+    let renamed = endpoints::update(
+        database,
+        by,
+        &tenant,
+        &existing.id,
+        &announcement_endpoint("Weather report", url),
+    )
+    .await
+    .expect("a rename moves nothing");
+    assert_eq!(renamed.name, "Weather report");
+    assert_eq!(renamed.url, url);
+    assert!(
+        endpoints::for_call(database, Some(&key), &tenant, &existing.id)
+            .await
+            .expect("for a call")
+            .is_some(),
+        "an endpoint the organisation already had keeps working"
+    );
+
+    // Switched back on, the same create is accepted.
+    deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+            organisations_may_add_endpoints: Some(true),
+            ..deployment_announcement_settings("https://127.0.0.1:9/announce")
+        },
+    )
+    .await
+    .expect("switched on");
+    endpoints::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &announcement_endpoint("Forecast", "https://audio.example.com/forecast"),
+    )
+    .await
+    .expect("created while the switch is on");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_announcement_endpoint_cannot_be_removed_while_any_organisations_flow_names_it_or_the_switch_is_off()
+ {
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let provided = deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &deployment_announcement_settings("https://127.0.0.1:9/announce"),
+    )
+    .await
+    .expect("set")
+    .endpoint
+    .id;
+    // Another organisation's draft names it.
+    let draft = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "Weather line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    flows::save_draft(
+        database,
+        &other,
+        &draft,
+        1,
+        &remote_announcement_flow("Weather line", "+15550100", provided.as_str()),
+    )
+    .await
+    .expect("save");
+    match deployment::delete(database, &operator).await {
+        Err(Error::Conflict(message)) => assert!(
+            message.contains("the draft of flow \u{201c}Weather line\u{201d} of organisation"),
+            "{message}"
+        ),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert!(
+        deployment::get(database).await.expect("read").is_some(),
+        "a refused removal leaves the endpoint where it was"
+    );
+    // Once no flow names it, it goes.
+    flows::delete(database, Actor::Operator(&operator), &other, &draft)
+        .await
+        .expect("delete");
+    deployment::delete(database, &operator)
+        .await
+        .expect("an unused endpoint goes");
+    assert_eq!(deployment::get(database).await.expect("read"), None);
+    assert!(matches!(
+        deployment::delete(database, &operator).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // With the switch off the removal is refused (the control: the same endpoint, unused, goes above).
+    deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+            organisations_may_add_endpoints: Some(false),
+            ..deployment_announcement_settings("https://127.0.0.1:9/announce")
+        },
+    )
+    .await
+    .expect("set again");
+    assert!(matches!(
+        deployment::delete(database, &operator).await,
+        Err(Error::Conflict(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_announcement_secret_is_sealed_made_once_never_echoed_and_rotated_with_an_audit_entry()
+ {
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let url = "https://127.0.0.1:9/announce";
+
+    // Without a master key nothing can be sealed.
+    assert!(matches!(
+        deployment::set(
+            database,
+            &operator,
+            None,
+            &private_destinations(),
+            &deployment_announcement_settings(url)
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    // A secret under 32 characters is refused, beside one of 32, which is accepted and never echoed.
+    let supplied = "s".repeat(32);
+    let short = "s".repeat(31);
+    assert!(matches!(
+        deployment::set(
+            database,
+            &operator,
+            Some(&key),
+            &private_destinations(),
+            &siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+                signing_secret: Some(short),
+                ..deployment_announcement_settings(url)
+            }
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    let first = deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+            signing_secret: Some(supplied.clone()),
+            ..deployment_announcement_settings(url)
+        },
+    )
+    .await
+    .expect("a supplied secret is accepted");
+    assert_eq!(
+        first.signing_secret, None,
+        "a supplied secret is never echoed"
+    );
+    assert!(
+        !serde_json::to_string(&first)
+            .expect("json")
+            .contains(&supplied)
+    );
+    assert!(first.endpoint.has_signing_secret);
+    let id = first.endpoint.id.clone();
+
+    // Stored sealed, to its own row, and opened for a call.
+    let stored: Vec<u8> = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT signing_secret FROM deployment_announcement_endpoint",
+            &[],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert!(
+        !stored
+            .windows(supplied.len())
+            .any(|window| window == supplied.as_bytes())
+    );
+    assert_eq!(
+        seal::open(
+            &key,
+            &Context::new(
+                "deployment_announcement_endpoint",
+                "signing_secret",
+                id.as_str()
+            ),
+            &stored
+        )
+        .expect("opens to its own row"),
+        supplied.as_bytes()
+    );
+    // Saving the same secret again is no rotation: nothing is recorded for it.
+    deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+            signing_secret: Some(supplied.clone()),
+            ..deployment_announcement_settings(url)
+        },
+    )
+    .await
+    .expect("the same again");
+    // A change without a secret keeps it; reading never carries it.
+    let kept = deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &deployment_announcement_settings(url),
+    )
+    .await
+    .expect("a change");
+    assert_eq!(kept.signing_secret, None);
+    let read = deployment::get(database).await.expect("get").expect("set");
+    assert!(
+        !serde_json::to_string(&read)
+            .expect("json")
+            .contains(&supplied)
+    );
+    let provided = deployment::provided(database)
+        .await
+        .expect("provided")
+        .expect("set");
+    assert!(
+        !serde_json::to_string(&provided)
+            .expect("json")
+            .contains("127.0.0.1")
+    );
+
+    // Rotating makes a new one, shown once, which is what a call then gets.
+    let rotated = deployment::rotate_signing_secret(database, &operator, Some(&key))
+        .await
+        .expect("rotated");
+    let fresh = rotated.signing_secret.clone().expect("shown once");
+    assert_eq!(fresh.len(), 64);
+    assert_ne!(fresh, supplied);
+    let reached =
+        siphon_pbx_core::announcement_endpoints::for_call(database, Some(&key), &tenant, &id)
+            .await
+            .expect("for a call")
+            .expect("reached");
+    assert_eq!(
+        reached
+            .signing_secret
+            .as_ref()
+            .map(|opened| opened.expose()),
+        Some(fresh.as_str())
+    );
+
+    // Audit, with no organisation: one `set` per write (the first made the endpoint) and one rotation, which
+    // the second write (the same secret) and the third (none) are not.
+    let mut entries: Vec<_> = audit_entries(database)
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .action
+                .starts_with("deployment_announcement_endpoint.")
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.id);
+    let actions: Vec<&str> = entries.iter().map(|entry| entry.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        [
+            "deployment_announcement_endpoint.set",
+            "deployment_announcement_endpoint.set",
+            "deployment_announcement_endpoint.set",
+            "deployment_announcement_endpoint.rotate_signing_secret",
+        ]
+    );
+    assert!(entries.iter().all(|entry| entry.organisation_id.is_none()));
+    assert!(entries.iter().all(|entry| entry.subject == "Announcements"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_operators_announcement_endpoint_audits_a_switch_change_and_its_removal_with_no_organisation()
+ {
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let settings = |switch: Option<bool>| {
+        siphon_pbx_core::deployment_announcement_endpoint::DeploymentAnnouncementEndpointSettings {
+            organisations_may_add_endpoints: switch,
+            ..deployment_announcement_settings("https://127.0.0.1:9/announce")
+        }
+    };
+    for switch in [None, Some(false), Some(false), Some(true)] {
+        deployment::set(
+            database,
+            &operator,
+            Some(&key),
+            &private_destinations(),
+            &settings(switch),
+        )
+        .await
+        .expect("set");
+    }
+    deployment::delete(database, &operator)
+        .await
+        .expect("removed");
+    let entries: Vec<_> = audit_entries(database)
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .action
+                .starts_with("deployment_announcement_endpoint.")
+        })
+        .collect();
+    let mut by_id = entries.clone();
+    by_id.sort_by_key(|entry| entry.id);
+    let switch: Vec<&str> = by_id
+        .iter()
+        .filter(|entry| entry.action.ends_with("organisations_may_add_endpoints"))
+        .map(|entry| entry.subject.as_str())
+        .collect();
+    assert_eq!(switch, ["off", "on"], "recorded on a change only");
+    assert!(by_id.iter().all(|entry| entry.organisation_id.is_none()));
+    assert_eq!(
+        by_id.last().map(|entry| entry.action.as_str()),
+        Some("deployment_announcement_endpoint.removed")
+    );
+    // An organisation's own log carries none of it.
+    let theirs = audit::list(database, AuditScope::Tenant(&tenant), None, 500)
+        .await
+        .expect("the organisation's log");
+    assert!(
+        !theirs
+            .iter()
+            .any(|entry| entry.action.starts_with("deployment_announcement_endpoint")),
+        "{theirs:#?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_announcement_endpoint_is_checked_against_the_address_policy_when_it_is_saved() {
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+    use siphon_pbx_core::https::Destinations;
+
+    let (test, _tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let settings = deployment_announcement_settings("https://127.0.0.1:9/announce");
+    // Loopback under the public policy is refused and nothing is stored, beside the same address under a
+    // policy that admits private networks, which is saved.
+    assert!(matches!(
+        deployment::set(
+            database,
+            &operator,
+            Some(&key),
+            &Destinations::public(),
+            &settings
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(deployment::get(database).await.expect("read"), None);
+    deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &settings,
+    )
+    .await
+    .expect("admitted under the private policy");
+    assert!(deployment::get(database).await.expect("read").is_some());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_test_of_the_operators_announcement_endpoint_from_an_organisation_sends_that_organisations_context()
+ {
+    use siphon_pbx_core::announcement_endpoints as endpoints;
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+    use siphon_pbx_core::file_server::{FileServer, Route};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([0x5a; 32]);
+    let server = FileServer::start().await;
+    server.set(
+        "/announce",
+        Route::Audio(
+            std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/sine-s16-3ch.wav"),
+            )
+            .expect("the fixture"),
+        ),
+    );
+    let provided = deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &FileServer::destinations(),
+        &deployment_announcement_settings(&server.url("/announce")),
+    )
+    .await
+    .expect("set")
+    .endpoint
+    .id;
+
+    for organisation in [&tenant, &other] {
+        let outcome = endpoints::try_out(
+            database,
+            Some(&key),
+            organisation,
+            &provided,
+            &FileServer::destinations(),
+        )
+        .await
+        .expect("a test of the operator's endpoint");
+        assert!(outcome.ok, "{outcome:?}");
+    }
+    // Each test carried its own organisation, and was signed.
+    let seen = server.requests();
+    assert_eq!(seen.len(), 2);
+    for (request, organisation) in seen.iter().zip([&tenant, &other]) {
+        assert!(request.header("x-siphon-signature").is_some());
+        let body: Value = serde_json::from_slice(&request.body).expect("json");
+        assert_eq!(
+            body["context"]["organisation"]["id"],
+            organisation.as_str(),
+            "{body}"
+        );
+    }
     test.finish().await.expect("cleanup");
 }

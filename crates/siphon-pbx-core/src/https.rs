@@ -577,6 +577,22 @@ async fn admitted_addresses(
     Ok(resolved)
 }
 
+/// Whether `destinations` admits every address `host` resolves to, so a policy can be applied when an address
+/// is saved with exactly the rule a request to it is held to later (`admitted_addresses` is that rule).
+///
+/// A name that does not resolve is refused, as is one that resolves to anything the policy does not admit.
+/// `host` is as a URL writes it, so an IPv6 literal may carry its brackets.
+pub async fn check_destination(
+    host: &str,
+    port: u16,
+    destinations: &Destinations,
+) -> Result<(), HttpError> {
+    let target = host.trim_start_matches('[').trim_end_matches(']');
+    admitted_addresses(host, target, port, destinations)
+        .await
+        .map(|_| ())
+}
+
 /// Send `request` over the unix socket at `socket` instead of a TCP connection to the URL's host, and
 /// read its answer, within `limits`.
 ///
@@ -1251,6 +1267,36 @@ mod tests {
         .await
         .expect_err("localhost resolves to loopback");
         assert!(matches!(error, HttpError::NotPublic { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_saved_address_is_held_to_the_policy_a_request_to_it_is_beside_one_that_admits_it() {
+        let public = Destinations::public();
+        let private = Destinations::configured(true, None).expect("a policy");
+        let refused = check_destination("127.0.0.1", 443, &public)
+            .await
+            .expect_err("loopback under the public policy");
+        assert!(matches!(refused, HttpError::NotPublic { .. }), "{refused}");
+        let bracketed = check_destination("[::1]", 443, &public)
+            .await
+            .expect_err("an IPv6 loopback literal");
+        assert!(
+            matches!(bracketed, HttpError::NotPublic { .. }),
+            "{bracketed}"
+        );
+        // Positive controls: the same hosts under the policy that admits private addresses, and a public
+        // address under the public one.
+        assert!(check_destination("127.0.0.1", 443, &private).await.is_ok());
+        assert!(check_destination("[::1]", 443, &private).await.is_ok());
+        assert!(check_destination("203.0.113.9", 443, &public).await.is_ok());
+        // A name that resolves to nothing is refused rather than saved.
+        let unresolved = check_destination("nothing.invalid", 443, &private)
+            .await
+            .expect_err("an unresolvable name");
+        assert!(
+            matches!(unresolved, HttpError::Connect { .. }),
+            "{unresolved}"
+        );
     }
 
     #[tokio::test]

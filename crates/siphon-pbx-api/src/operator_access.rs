@@ -195,6 +195,17 @@ pub const ROUTES: &[Route] = &[
         "/operator/recording-delivery/signing-secret",
         SESSION,
     ),
+    // The announcement endpoint the deployment provides, and its signing secret: an operator at the console
+    // only, as the recording receiver's is. A token with a scope of its own would be a credential that could
+    // redirect every organisation's announcements.
+    route("GET", "/operator/announcement-endpoint", SESSION),
+    route("PUT", "/operator/announcement-endpoint", SESSION),
+    route("DELETE", "/operator/announcement-endpoint", SESSION),
+    route(
+        "POST",
+        "/operator/announcement-endpoint/signing-secret",
+        SESSION,
+    ),
     // Whether organisations may let their voice bot send a caller to any number, for every organisation at once.
     route("GET", "/operator/transfer-policy", SESSION),
     route("PUT", "/operator/transfer-policy", SESSION),

@@ -35,8 +35,9 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::{
-    TenantId, announcement_endpoints, deployment_voice_bot, organisation, queues, registrations,
-    schedules, teams, transfer_destinations, trunks, voice_bots,
+    TenantId, announcement_endpoints, deployment_announcement_endpoint, deployment_voice_bot,
+    organisation, queues, registrations, schedules, teams, transfer_destinations, trunks,
+    voice_bots,
 };
 
 /// Everything a flow can name, as it stands at `now`.
@@ -144,6 +145,12 @@ pub async fn load(
     // what the validator and the simulator settle is whether it is the organisation's. Where it is, and the
     // token it is asked with, are read on the call's own path.
     for endpoint in announcement_endpoints::ids(database, tenant).await? {
+        directory = directory.with_announcement_endpoint(endpoint);
+    }
+    // The one the operator provides for every organisation, admitted for each of them: a remote announcement
+    // may name it beside its own, and the validator and the simulator need only know that it exists. Where it
+    // is and what it is signed with are read on the call's own path, as an organisation's are.
+    if let Some(endpoint) = deployment_announcement_endpoint::id(database).await? {
         directory = directory.with_announcement_endpoint(endpoint);
     }
     // The operator's bot, beside the organisation's rather than among them: the flow crate decides when a

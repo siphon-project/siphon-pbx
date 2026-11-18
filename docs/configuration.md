@@ -158,17 +158,30 @@ digits and `/._-` only, or siphon-pbx stops at start. init-proxy, which renders 
 Caddy starts, takes the directory as its argument and reads the stored rules from the database itself.
 - Default: unset; `/proxy` in `tls`. Layers: tls. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
-### Remote announcements (YAML only)
-Where an announcement endpoint's HTTPS address may point. These two keys have no environment variable: set
-them in the YAML file named by `SIPHON_PBX_CONFIG`.
+### Remote announcements
+Where an announcement endpoint's HTTPS address may point, for an organisation's endpoints and the one the
+operator provides. Each setting is a key in the YAML file named by `SIPHON_PBX_CONFIG` and a variable; the
+variable wins when it is set and not blank.
 - `remote_announcements.allow_private_networks`: whether an endpoint may be on a private, loopback or
   link-local address. Default `false`, so only public addresses are reached and an address an organisation
   typed cannot reach a service inside your network. Every request is screened against it, including the test
-  of an endpoint in the console.
+  of an endpoint in the console, and so is an address when it is saved: one that resolves to anything the
+  policy does not admit, or does not resolve, is refused then.
 - `remote_announcements.trust_anchors_file`: a PEM file of certificate authorities trusted beside the bundled
   public ones, for an internal endpoint whose certificate a private authority signed. Default unset. An
   unreadable file stops siphon-pbx at start.
 - On change: siphon-pbx restarts.
+
+### `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS`
+`true` or `false` (nothing else), overriding `remote_announcements.allow_private_networks`. Blank is unset.
+- Default: unset (the file's value, which is `false`). Layers: base. Read by: siphon-pbx. On change:
+  siphon-pbx restarts.
+
+### `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE`
+The path of a PEM file of certificate authorities, overriding `remote_announcements.trust_anchors_file`. Blank
+is unset. An unreadable file stops siphon-pbx at start.
+- Default: unset (the file's value, which is none). Layers: base. Read by: siphon-pbx. On change: siphon-pbx
+  restarts.
 
 ## Capture
 

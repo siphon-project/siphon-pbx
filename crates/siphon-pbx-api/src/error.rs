@@ -240,6 +240,11 @@ impl From<Error> for ApiError {
                 "organisation_bots_not_allowed",
                 error.to_string(),
             ),
+            error @ Error::OrganisationEndpointsNotAllowed => Self::new(
+                StatusCode::CONFLICT,
+                "organisation_endpoints_not_allowed",
+                error.to_string(),
+            ),
             error @ Error::AnyNumberNotAllowed => Self::new(
                 StatusCode::CONFLICT,
                 "any_number_not_allowed",

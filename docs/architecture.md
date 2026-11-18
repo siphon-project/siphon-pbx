@@ -2303,6 +2303,37 @@ organisation uses:
 - **Rolling back.** Migration 0071 is expanding: a release before it neither reads nor writes the column, and
   simply does not enforce the setting (organisations add and use their own bots, as before).
 
+## The announcement endpoint the operator provides
+
+A deployment whose operator runs one announcement service for everybody sets it once, at the operator address
+(`/api/v1/operator/announcement-endpoint`), and every organisation's Remote announcement block may name it
+beside the organisation's own endpoints.
+
+- **Reached by id.** The flow directory admits the deployment endpoint's id for every organisation
+  (`deployment_announcement_endpoint::id`), so the validator, the simulator and the live executor accept a block
+  naming it with no new issue code. `announcement_endpoints::for_call` asks the organisation's own endpoints
+  first and falls back to the deployment's for an id that is not one of them, so another organisation's own
+  endpoint stays unresolved. What the endpoint is told is still built for the call's own organisation; only
+  the level (`none`, `organisation`, `full`) is the operator's.
+- **A table of its own.** `deployment_announcement_endpoint` holds one row, not an `announcement_endpoints` row
+  with no organisation, for the reasons the voice bot's is: every organisation-scoped read, name uniqueness and
+  delete guard would otherwise have to learn a row that belongs to nobody. Expanding migration 91.
+- **Always signed.** The signing secret is made on the first write when the operator supplies none and is shown
+  once; a supplied one (at least 32 visible characters) is used as it is and never echoed. It is sealed under the
+  master key, bound to this table, column and the row's id. `POST .../signing-secret` makes a new one, shown
+  once, and is audited. Operator routes are session-only, as the recording receiver's are.
+- **Address policy on save.** Saving an endpoint, the operator's or an organisation's, resolves the host and
+  refuses unless every address it resolves to is admitted by the `remote_announcements` policy
+  (`SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS`, `..._TRUST_ANCHORS_FILE`); a name that does not
+  resolve is refused. Every request is screened by the same rule again.
+- **Organisations may add endpoints** (default on). Off, an organisation cannot create an endpoint or move one's
+  address (409 `organisation_endpoints_not_allowed`); a rename, and calls to endpoints it already has, are
+  unaffected. Removing the deployment endpoint is refused while it is off, and while any organisation's draft or
+  live flow names it (the refusal names the flows and their organisations).
+- **What an organisation sees.** `GET /api/v1/provided-announcement-endpoint`: its id, name and the switch, or
+  `null`. An organisation tests it with `POST /api/v1/announcement-endpoints/{id}/test`, asked with that
+  organisation's own context.
+
 ## First start
 
 1. A one-shot `init` container generates the Postgres and Redis passwords and the master key into a

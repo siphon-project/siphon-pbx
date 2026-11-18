@@ -144,6 +144,53 @@ pub async fn users_of(
     Ok(users)
 }
 
+/// The flows of **every** organisation that name `reference`, each as a sentence naming the flow and its
+/// organisation: what [`users_of`] reads for one organisation, across all of them, with the same rule for
+/// which documents count (a flow's draft, and its live version).
+///
+/// For a thing that is the deployment's and so named from any organisation, such as the announcement
+/// endpoint the operator provides. Only the operator removes it, so naming other organisations' flows in the
+/// refusal tells the operator what stands in the way and nobody else anything.
+pub async fn users_of_in_any_organisation(
+    client: &impl GenericClient,
+    reference: Reference<'_>,
+) -> Result<Vec<String>> {
+    let flows = client
+        .query(
+            "SELECT flows.name, flows.draft::text, flow_versions.document::text, tenants.name
+             FROM flows JOIN tenants ON tenants.id = flows.tenant_id
+             LEFT JOIN flow_versions
+               ON flow_versions.flow_id = flows.id AND flow_versions.version = flows.live_version
+             ORDER BY tenants.name, flows.name",
+            &[],
+        )
+        .await?;
+    let mut users = Vec::new();
+    for row in &flows {
+        let draft: Flow = parse_stored("flow", row.get(1))?;
+        let live: Option<Flow> = row
+            .get::<_, Option<&str>>(2)
+            .map(|document| parse_stored("flow version", document))
+            .transpose()?;
+        let in_draft = draft.references().contains(&reference);
+        let in_live = live
+            .as_ref()
+            .is_some_and(|live| live.references().contains(&reference));
+        let (flow, organisation) = (row.get::<_, String>(0), row.get::<_, String>(3));
+        users.push(match (in_draft, in_live) {
+            (true, true) => format!("flow \u{201c}{flow}\u{201d} of organisation \u{201c}{organisation}\u{201d}"),
+            (false, true) => format!(
+                "the live version of flow \u{201c}{flow}\u{201d} of organisation \u{201c}{organisation}\u{201d}"
+            ),
+            (true, false) => format!(
+                "the draft of flow \u{201c}{flow}\u{201d} of organisation \u{201c}{organisation}\u{201d}"
+            ),
+            (false, false) => continue,
+        });
+    }
+    Ok(users)
+}
+
 /// Refuse with a [`Error::Conflict`] naming the users when anything uses `reference`.
 pub async fn ensure_unused(
     client: &impl GenericClient,

@@ -28,6 +28,7 @@ use crate::audit::{self, Actor};
 use crate::call_context::{BotContext, CONTEXT_VERSION, CallContext, OrganisationContext};
 use crate::config::environment;
 use crate::db::Database;
+use crate::deployment_announcement_endpoint;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::https::Destinations;
 use crate::recording_delivery;
@@ -156,6 +157,25 @@ fn checked(settings: &AnnouncementEndpointSettings) -> Result<Checked> {
     })
 }
 
+/// Refuse an address the operator's `destinations` policy would refuse a request to: resolve its host and
+/// require that **every** address it resolves to is admitted. Applied when an endpoint is saved, organisation's
+/// or operator's, with the rule ([`crate::https::check_destination`]) every request to it is held to later, so
+/// an address that could never be reached is refused when it is typed rather than on every call. A name that
+/// does not resolve is refused too.
+///
+/// The address is checked as [`remote_audio::check_url`] reads it, so a malformed one is refused before
+/// anything is resolved. The refusal names the host, never the whole address.
+pub async fn check_destination(url: &str, destinations: &Destinations) -> Result<()> {
+    let uri = remote_audio::check_url(url).map_err(|error| Error::Invalid(error.to_string()))?;
+    let Some(host) = uri.host() else {
+        return Err(Error::Invalid("the URL names no host".to_owned()));
+    };
+    let port = uri.port_u16().unwrap_or(443);
+    crate::https::check_destination(host, port, destinations)
+        .await
+        .map_err(|error| Error::Invalid(error.to_string()))
+}
+
 /// The organisation's endpoints, by name.
 pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<AnnouncementEndpoint>> {
     let connection = database.get().await?;
@@ -223,6 +243,10 @@ pub async fn create(
             .await?
             .get::<_, String>(0),
     );
+    // Held to the end of this transaction, so the operator cannot turn the setting off between this answer and
+    // the endpoint being committed.
+    deployment_announcement_endpoint::refuse_unless_organisations_may_add_endpoints(&transaction)
+        .await?;
     let sealed = seal_secret(master, &id, &secret)?;
     transaction
         .execute(
@@ -270,7 +294,7 @@ pub async fn update(
     let transaction = connection.transaction().await?;
     let stored = transaction
         .query_opt(
-            "SELECT signing_secret IS NOT NULL, context FROM announcement_endpoints
+            "SELECT signing_secret IS NOT NULL, context, url FROM announcement_endpoints
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -285,6 +309,14 @@ pub async fn update(
     // The address decides where the signed request goes next, so an endpoint that holds a secret is the
     // organisation's alone to change, as a voice bot holding a secret is. Decided against the locked row.
     by.may_change_what_holds_a_secret("the announcement endpoint", has_signing_secret)?;
+    // Where the endpoint is is what an organisation's own endpoint is for, so moving it is refused while the
+    // operator lets organisations use only its own. A rename or a change of context is not: it moves nothing.
+    if checked.url != stored.get::<_, String>(2) {
+        deployment_announcement_endpoint::refuse_unless_organisations_may_add_endpoints(
+            &transaction,
+        )
+        .await?;
+    }
     transaction
         .execute(
             "UPDATE announcement_endpoints SET name = $3, url = $4, context = $5, updated_at = now()
@@ -447,8 +479,12 @@ impl Reached {
 
 /// How one of the organisation's endpoints is to be asked, with its signing secret opened under the master key.
 ///
-/// `None` where the organisation has no such endpoint, which is one deleted between a call starting and
-/// reaching its block. The master key is touched only here and only for an endpoint that holds a secret.
+/// **The endpoint the deployment's operator provides is reached here too**, when the organisation has no
+/// endpoint of that id (the operator's endpoint module's `reach`), with the context level the operator set.
+/// What the endpoint is told is still built for the call's own organisation by the caller.
+///
+/// `None` where neither the organisation nor the operator has such an endpoint, which is one deleted between a
+/// call starting and reaching its block. The master key is touched only here and only for an endpoint that holds a secret.
 pub async fn for_call(
     database: &Database,
     key: Option<&MasterKey>,
@@ -467,7 +503,10 @@ pub async fn for_call(
         )
         .await?
     else {
-        return Ok(None);
+        // Not one of the organisation's: it may be the one the operator provides for everybody. Its id is a
+        // random uuid like every endpoint's, so it can never be mistaken for an organisation's, and another
+        // organisation's endpoint is not reached here at all.
+        return deployment_announcement_endpoint::reach(&*connection, key, id).await;
     };
     let signing_secret = row
         .get::<_, Option<Vec<u8>>>(1)
@@ -760,6 +799,33 @@ mod tests {
             assert_eq!(context.organisation.id, organisation().id);
             assert!(context.called.is_none() && context.caller.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn an_address_is_held_to_the_operators_policy_when_it_is_saved_beside_one_it_admits() {
+        let server = FileServer::start().await;
+        let url = server.url("/announce");
+        let refused = check_destination(&url, &Destinations::public())
+            .await
+            .expect_err("loopback under the public policy");
+        let Error::Invalid(message) = &refused else {
+            panic!("expected a refusal, got {refused:?}");
+        };
+        assert!(message.contains("127.0.0.1"), "{message}");
+        // Positive control: the same address under a policy that admits loopback is saved.
+        check_destination(&url, &FileServer::destinations())
+            .await
+            .expect("admitted");
+        // A name that does not resolve is refused beside one that is a literal address, and a malformed
+        // address is refused before anything is resolved.
+        assert!(matches!(
+            check_destination("https://nothing.invalid/a", &FileServer::destinations()).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            check_destination("http://127.0.0.1/a", &FileServer::destinations()).await,
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[tokio::test]
