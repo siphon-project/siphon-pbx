@@ -814,6 +814,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **The mail client is lettre 0.11.24**, which fixes the SMTP advisories reported against 0.11.23 (among them
+  RUSTSEC-2026-0565). Voicemail-to-email and invitation mail are otherwise unchanged.
+
 - **Hanging up a recorded voice-bot call no longer stalls every other call.** When a bot stopped reading its
   WebSocket, the media engine's delete for that call waited forever, and because the engine served one command
   at a time, every other call's commands timed out until it was restarted. The stack now pins siphon-rtp
