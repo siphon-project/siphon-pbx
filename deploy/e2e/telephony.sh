@@ -1831,6 +1831,7 @@ expected="$(jq -cn --arg run "$run" '[
   ["e2e-voicemail-limit-\($run)@example.invalid", "Voicemail line"],
   ["e2e-menu-\($run)@example.invalid", "Menu line"],
   ["e2e-video-declined-\($run)@example.invalid", "Welcome line"],
+  ["e2e-hand-over-\($run)@example.invalid", "Handing line"],
   ["e2e-200-\($run)@example.invalid", "Welcome line"],
   ["e2e-ext-no-mailbox-\($run)@example.invalid", null],
   ["e2e-ext-\($run)@example.invalid", null],
