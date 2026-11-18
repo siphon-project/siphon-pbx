@@ -10,9 +10,9 @@ import { TeamsView } from "./Teams";
 
 const connection = fixture.organisation as TeamsConnection;
 const extensions: Extension[] = [
-  { number: "201", name: "Sam Carter", mailbox: null, holder: null, outbound_caller_id: null, outbound_flow_id: null },
-  { number: "202", name: "Front desk", mailbox: null, holder: null, outbound_caller_id: null, outbound_flow_id: null },
-  { number: "203", name: "Reception", mailbox: null, holder: null, outbound_caller_id: null, outbound_flow_id: null },
+  { number: "201", name: "Sam Carter", mailbox: null, holder: null, outbound_caller_id: null, outbound_flow_id: null, registration_allowed: true },
+  { number: "202", name: "Front desk", mailbox: null, holder: null, outbound_caller_id: null, outbound_flow_id: null, registration_allowed: true },
+  { number: "203", name: "Reception", mailbox: null, holder: null, outbound_caller_id: null, outbound_flow_id: null, registration_allowed: true },
 ];
 
 function page(shown: TeamsConnection): string {

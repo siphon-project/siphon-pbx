@@ -15187,6 +15187,80 @@ async fn an_extension_is_given_an_outbound_flow_of_the_organisations_own_and_no_
 }
 
 #[tokio::test]
+async fn an_administrator_switches_registration_off_and_on_for_an_extension() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let registration_of = |listed: &Value| {
+        listed
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .find(|extension| extension["number"] == "201")
+            .expect("201")["registration_allowed"]
+            .clone()
+    };
+    // Every extension registers until it is switched off.
+    assert_eq!(
+        registration_of(&office.get("/api/v1/extensions").await.body),
+        true
+    );
+    let asked_before = office.state.credential_cache.raised();
+
+    let path = "/api/v1/extensions/201/registration";
+    let off = office.json("PUT", path, json!({ "allowed": false })).await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(off.body["registration_allowed"], false);
+    assert_eq!(
+        registration_of(&office.get("/api/v1/extensions").await.body),
+        false
+    );
+    assert_eq!(
+        office.state.credential_cache.raised(),
+        asked_before + 1,
+        "switching it off did not ask this node to flush siphon-sip"
+    );
+
+    // A member may not, an unknown field is refused, and an extension that is not there is not found.
+    let refused = member.json("PUT", path, json!({ "allowed": true })).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(
+        registration_of(&office.get("/api/v1/extensions").await.body),
+        false,
+        "a member switched it on"
+    );
+    assert_eq!(
+        office
+            .json("PUT", path, json!({ "allowed": true, "extra": 1 }))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/extensions/299/registration",
+                json!({ "allowed": false })
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    let on = office.json("PUT", path, json!({ "allowed": true })).await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["registration_allowed"], true);
+    assert_eq!(
+        registration_of(&office.get("/api/v1/extensions").await.body),
+        true
+    );
+    let log = office.get("/api/v1/audit").await.body.to_string();
+    assert!(log.contains("extension.registration_set"), "{log}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_member_reads_the_voicemail_of_the_extensions_they_hold_and_nobody_elses() {
     use siphon_pbx_core::voicemail;
     use siphon_pbx_flow::ids::MailboxId;

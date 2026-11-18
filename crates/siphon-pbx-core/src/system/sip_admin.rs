@@ -785,6 +785,33 @@ impl SipAdmin {
         })
     }
 
+    /// Remove every binding this siphon-sip holds for extension `username` in `realm`, whatever spelling of
+    /// the address of record the phone registered under (a phone on TLS registers with the transport port
+    /// in it). Returns the addresses of record it dropped, none when the phone is not registered here.
+    ///
+    /// This is how an extension whose registration was switched off stops being reachable at once, not
+    /// when its binding lapses. It goes through the registration list rather than building the address,
+    /// because the drop route wants the registrar's own key, which only the list prints.
+    pub async fn drop_extension_bindings(
+        &self,
+        username: &str,
+        realm: &str,
+    ) -> Result<Vec<String>, SipAdminError> {
+        let mut dropped: Vec<String> = Vec::new();
+        for binding in self.registrations().await? {
+            let held_for_it = crate::registrations::parse_aor(&binding.aor)
+                .is_some_and(|(user, domain)| user == username && domain.as_str() == realm);
+            if !held_for_it || dropped.contains(&binding.aor) {
+                continue;
+            }
+            self.send_expecting_ok(AdminRequest::DropRegistration(binding.aor.clone()))
+                .await?;
+            tracing::info!(aor = %binding.aor, "dropped the binding of an extension whose registration was switched off");
+            dropped.push(binding.aor);
+        }
+        Ok(dropped)
+    }
+
     /// The sources currently banned, or [`SipAdminError::AutoBanOff`] when siphon-sip is not watching.
     pub async fn bans(&self) -> Result<Bans, SipAdminError> {
         let request = AdminRequest::Bans;
@@ -1254,6 +1281,61 @@ mod tests {
             );
             assert!(head.ends_with(&format!("\r\n\r\n{body}")), "{head}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_bindings_of_one_extension_are_dropped_by_the_key_the_registrar_printed() {
+        // Two bindings of 201 (one on TLS, whose key carries the port), one of 202, and one of a 201 in
+        // another realm: only the first two go, by the strings the list printed.
+        let (base_url, heads) = serving(vec![
+            (
+                200,
+                r#"[{"aor":"sip:201@office.example.com"},
+                    {"aor":"sip:201@office.example.com:5061"},
+                    {"aor":"sip:202@office.example.com"},
+                    {"aor":"sip:201@other.example.com"}]"#,
+            ),
+            (200, r#"{"status":"ok"}"#),
+            (200, r#"{"status":"ok"}"#),
+        ]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        let dropped = admin
+            .drop_extension_bindings("201", "office.example.com")
+            .await
+            .expect("the drop");
+        assert_eq!(
+            dropped,
+            vec![
+                "sip:201@office.example.com".to_owned(),
+                "sip:201@office.example.com:5061".to_owned()
+            ]
+        );
+        let heads = heads.lock().expect("the recorded heads").clone();
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert!(heads[0].starts_with("GET /admin/registrations HTTP/1.1"));
+        assert!(
+            heads[1]
+                .starts_with("DELETE /admin/registrations/sip%3A201%40office.example.com HTTP/1.1"),
+            "{}",
+            heads[1]
+        );
+        assert!(
+            heads[2].contains("201%40office.example.com%3A5061"),
+            "{}",
+            heads[2]
+        );
+
+        // The positive control: an extension nobody registered drops nothing and sends no DELETE.
+        let (base_url, heads) = serving(vec![(200, r#"[{"aor":"sip:202@office.example.com"}]"#)]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        assert!(
+            admin
+                .drop_extension_bindings("201", "office.example.com")
+                .await
+                .expect("the drop")
+                .is_empty()
+        );
+        assert_eq!(heads.lock().expect("heads").len(), 1);
     }
 
     #[tokio::test]

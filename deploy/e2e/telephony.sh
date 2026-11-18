@@ -79,6 +79,10 @@
 #                                      carrier once the extension names a flow that rejects international
 #                                      numbers, while the extension's national call and another extension's
 #                                      international call still reach it, and it reaches it again once cleared
+#   an extension with registration   its binding is dropped, its REGISTER with the password that worked is
+#     off                              refused, and a call to it ends 480 with no leg while the phone that
+#                                      listens where it registered sees no INVITE; switched back on, the same
+#                                      password registers and the same phone is rung and answers
 #   a block of consecutive numbers    480 from the flow that claims the block, for a number inside it that
 #                                      no row names, delivered with the + and without it. The numbers
 #                                      either side of the block get 404, which is what stops a block from
@@ -6263,6 +6267,123 @@ printf '   (201 still calls nationally; extension %s still calls abroad)\n' "$fr
 api_call PUT /extensions/201/outbound-flow '{"outbound_flow_id":null}' |
   jq -e '.outbound_flow_id == null' >/dev/null || fail "201's outbound flow would not clear"
 call_out_from 201 "$password_201" 5079 abroad-after "$international"
+
+step "an extension with registration off: its phone is dropped, refused and not rung, and registers again with the same password once it is on"
+# The phone of an extension an administrator switches registration off for must stop receiving calls at once
+# (not when its binding would have lapsed) and must not be able to register again, and switching it back on
+# must restore it with the password it already has. Each refusal has the same thing succeeding beside it, so a
+# phone that was never registered, a port that was never listening or a password that was never right cannot
+# pass for the switch:
+#   - before: it registers, and a call to it is rung and answered by that phone;
+#   - off: siphon-pbx drops the binding it holds on siphon-sip (read back from the log, the drop being the
+#     admin API's DELETE of the registrar's own key), the REGISTER with the very password that worked is refused
+#     (siphon-sip's credential cache is on, so this is also siphon-pbx's flush: a digest that matches a cached
+#     hash is never re-read), and a call to it ends 480 with no leg while the phone listening on the port it
+#     registered from sees no INVITE;
+#   - on again: the same password registers, and the call is rung and answered again.
+registration_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$registration_extension" ] || fail "no numeric extension to derive a free one from"
+api_call POST /extensions "$(jq -cn --arg number "$registration_extension" \
+  '{number: $number, name: "Registration switch", voicemail: false}')" >/dev/null
+registration_password="$(api_call POST "/extensions/$registration_extension/credential" | jq -r .password)"
+[ -n "$registration_password" ] && [ "$registration_password" != null ] ||
+  fail "no credential was issued for extension $registration_extension"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+# The answered call, dialled to the organisation's SIP domain as an internal call to the extension is, which the
+# scenario written for a number a flow claims addresses to the stack's own address.
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@office.test/' -e 's/@\[remote_ip\]/@office.test/' \
+  "$here/invite_ring_answered_uac.xml" >"$work/scenarios/invite_ring_answered_office_uac.xml"
+grep -q 'sip:\[service\]@office.test SIP/2.0' "$work/scenarios/invite_ring_answered_office_uac.xml" ||
+  fail "the answered-call scenario was not addressed to the organisation's SIP domain"
+cp "$here/invite_auto_ring_uac.xml" "$work/scenarios/invite_auto_ring_uac.xml"
+registration_registers() {
+  register_phone office.test "$registration_extension" "$registration_password" 10s 5190 || {
+    tail -n 40 "$work/sipp-register-$registration_extension-5190.log" >&2
+    fail "extension $registration_extension did not register ($1)"
+  }
+  wait_for_binding_from "$registration_extension" 5190
+}
+# A call to the extension that its phone answers. Ports 6290-6293 are the phone's media and 6295-6298 the
+# caller's, four apart as the ring-group step explains.
+registration_rings() {
+  local name="$1"
+  phone_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/phone_answers_uas.xml \
+    -i "$stack_address" -p 5190 -mi "$stack_address" -mp 6290 \
+    -m 1 -timeout 120s)"
+  call_id="e2e-registration-$name-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_ring_answered_office_uac.xml \
+    -i "$stack_address" -p 5191 -mi "$stack_address" -mp 6295 \
+    -s "$registration_extension" -cid_str "$call_id" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+    docker rm --force "$phone_container" >/dev/null 2>&1 || true
+    fail "the call to extension $registration_extension was not answered by its phone ($name)"
+  fi
+  phone_passed "$phone_container" "extension $registration_extension rung while its registration is $name"
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  [ "$(jq -r '.legs | length' <<<"$(call_record "$call_id")")" = 1 ] ||
+    fail "the call to extension $registration_extension ($name) did not ring its one phone"
+}
+registration_registers "before it is switched off"
+registration_rings on
+printf '   (it registers, and its phone is rung and answers)\n'
+
+drops_before="$(logged siphon-pbx "dropped the binding of an extension whose registration was switched off")"
+[ "$(api_call PUT "/extensions/$registration_extension/registration" '{"allowed":false}' |
+  jq -r .registration_allowed)" = false ] || fail "registration was not switched off for $registration_extension"
+[ "$(api_call GET /extensions |
+  jq -r --arg number "$registration_extension" '.[] | select(.number == $number) | .registration_allowed')" = false ] ||
+  fail "the extension list does not say registration is off for $registration_extension"
+for _ in $(seq 40); do
+  [ "$(logged siphon-pbx "dropped the binding of an extension whose registration was switched off")" -gt "$drops_before" ] &&
+    break
+  sleep 0.5
+done
+[ "$(logged siphon-pbx "dropped the binding of an extension whose registration was switched off")" -gt "$drops_before" ] ||
+  fail "siphon-pbx never dropped the binding siphon-sip held for extension $registration_extension"
+if register_phone office.test "$registration_extension" "$registration_password" 5s 5190; then
+  fail "extension $registration_extension registered with registration switched off"
+fi
+# Nothing is rung. The phone listens on the port it registered from and logs what reaches it, so an INVITE that
+# was placed to it anyway is on record rather than inferred from a timeout.
+rm -rf "$work/registration-phone"
+mkdir -p "$work/registration-phone"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/registration-phone:/phone" --workdir /phone \
+  "$sipp_image" -sf /scenarios/phone_answers_uas.xml \
+  -i "$stack_address" -p 5190 -mi "$stack_address" -mp 6290 \
+  -m 1 -timeout 120s -trace_msg)"
+call_id="e2e-registration-off-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_auto_ring_uac.xml -i "$stack_address" -p 5191 -s "$registration_extension" \
+  -cid_str "$call_id" -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "the call to extension $registration_extension, registration off, did not end in 480"
+fi
+# Give an INVITE that was wrongly sent the time it would have taken to arrive before reading the log.
+sleep 2
+if cat "$work"/registration-phone/*_messages.log 2>/dev/null | grep -q '^INVITE sip:'; then
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "the phone of extension $registration_extension was rung with its registration switched off"
+fi
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+jq -e '.final_code == 480 and (.legs | length) == 0' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the call to extension $registration_extension, registration off, was kept as $(call_record "$call_id")"
+printf '   (dropped, refused, and not rung: 480 with no leg)\n'
+
+[ "$(api_call PUT "/extensions/$registration_extension/registration" '{"allowed":true}' |
+  jq -r .registration_allowed)" = true ] || fail "registration was not switched back on for $registration_extension"
+registration_registers "switched back on, with the password it had"
+registration_rings "on again"
+printf '   (switched back on: the same password registers and the phone is rung again)\n'
 
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain

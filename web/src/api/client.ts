@@ -622,6 +622,10 @@ export const api = {
      *  the organisation's own. */
     setOutboundFlow: (number: string, outboundFlowId: string | null) =>
       put<Extension>(`/extensions/${segment(number)}/outbound-flow`, { outbound_flow_id: outboundFlowId }),
+    /** Switch registration off or on for the extension. Off, its phone is refused and the bindings it holds are
+     *  dropped; its password is kept, so on again it registers with the one it has. */
+    setRegistration: (number: string, allowed: boolean) =>
+      put<Extension>(`/extensions/${segment(number)}/registration`, { allowed }),
   },
 
   /** The organisation's Microsoft Teams connection and the extensions that ring a Teams user. Binding is

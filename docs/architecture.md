@@ -1680,6 +1680,18 @@ and its own hostnames.
   falls back, since that would lift the restriction. An emergency number takes the organisation's flow
   whoever dials it, so a restriction cannot stand between a caller and the emergency services. Deleting the
   flow nulls the column (`ON DELETE SET NULL`), as it does for the organisation's own setting.
+- **Registration off for an extension.** `extensions.registration_allowed` (default true) is set with
+  `PUT /extensions/{number}/registration`. The `sip_credentials` view, which siphon-sip authenticates a REGISTER
+  against, leaves out the credential of an extension with it off, so the phone is challenged and refused; the
+  credential row stays, so switching it on restores the same password. The write records a credential change
+  with `drops_registration` set, so every node flushes siphon-sip's cached hash and then removes the bindings
+  its own siphon-sip holds for the extension (the admin API's registrations list, then a DELETE of each address
+  of record by the key the registrar printed): a registrar is a node's own, and so is the drop. A node that
+  could not say what changed does not guess and lets the binding lapse. Independently of that drop, the readers
+  of `extension_registrations` (the ring's address and targets, the connection a call is tied to, the
+  registrations list and so the directory snapshot's available/unavailable state) leave an extension with
+  registration off out, so a binding that outlives the switch counts for nothing and the extension is simply
+  unavailable to a flow.
 - **Default-deny, by type.** Who reaches a handler is decided by the extractor it takes
   (`crates/siphon-pbx-api/src/session.rs`). Every organisation extractor refuses a member with 403
   `admin_only`, so a handler, including one added later, is an administrator's unless its extractor is

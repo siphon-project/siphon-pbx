@@ -44,6 +44,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   it only over trunks that carry extensions, and takes its "no route" port when it names none. Creating an
   extension longer than the dialling plan's longest extension number is now refused, naming the limit.
 
+- **Registration can be switched off for an extension.** A switch in the extension's details (or
+  `PUT /api/v1/extensions/{number}/registration`, `{"allowed": false}`) for a desk phone that is retired, an
+  account that is suspended, or an extension that exists only as a forward target. Off, the phone's REGISTER is
+  refused, the bindings its siphon-sip holds are dropped on every node so it stops receiving calls at once, and
+  nothing is rung or accepted for it; a flow can still name the extension, where it reads as unavailable. The
+  password is kept, so switching it back on registers the phone with the one it has. The extension list marks
+  an extension whose registration is off.
+
 - **An extension can run its own outbound flow.** Chosen in the extension's details (or
   `PUT /api/v1/extensions/{number}/outbound-flow`) from the organisation's outbound flows, in place of the
   organisation's own: a flow that sends international numbers to a Reject block keeps that extension from

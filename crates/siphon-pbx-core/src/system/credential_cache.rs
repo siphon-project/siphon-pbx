@@ -106,7 +106,10 @@ pub fn scopes(pending: &Pending) -> Vec<CachedCredentials> {
         .map(|changed| changed.realm.as_str())
         .collect();
     let mut scopes: BTreeSet<CachedCredentials> = BTreeSet::new();
-    for Changed { realm, username } in &pending.changes {
+    for Changed {
+        realm, username, ..
+    } in &pending.changes
+    {
         match username {
             None => {
                 scopes.insert(CachedCredentials::Realm(realm.clone()));
@@ -151,19 +154,21 @@ pub async fn sync_once(database: &Database, admin: &SipAdmin, flushed: Flushed) 
         };
         return (Flushed(Some(pending.generation)), pass);
     }
-    let scopes = scopes(&pending);
-    for scope in &scopes {
+    let requested = scopes(&pending);
+    let mut dropped = requested.clone();
+    for scope in &requested {
         match admin.invalidate_credentials(scope).await {
             Ok(()) => {}
-            // Nothing cached, so nothing stale: done, though it says this siphon-sip is not running the
-            // configuration this siphon-pbx renders.
+            // Nothing cached, so nothing stale, though it says this siphon-sip is not running the
+            // configuration this siphon-pbx renders. What it holds in its registrar still goes below.
             Err(SipAdminError::NoCredentialCache { detail }) => {
                 tracing::warn!(
                     %detail,
                     "siphon-sip caches no credentials, so there was nothing to drop; it is not running \
                      the configuration siphon-pbx renders, which caches them, until it is restarted"
                 );
-                return (Flushed(Some(pending.generation)), Pass::Flushed(Vec::new()));
+                dropped.clear();
+                break;
             }
             Err(error) => {
                 return (
@@ -176,7 +181,39 @@ pub async fn sync_once(database: &Database, admin: &SipAdmin, flushed: Flushed) 
             }
         }
     }
-    (Flushed(Some(pending.generation)), Pass::Flushed(scopes))
+    // After the flush, so the phone cannot register again on a hash cached from before: an extension
+    // whose registration was switched off loses the bindings this siphon-sip holds for it. A node that
+    // could not say what changed (never flushed, or behind pruned changes) cannot name those, and does not
+    // guess: what it holds lapses with its expiry, and nothing is rung for the extension meanwhile.
+    for (realm, username) in withdrawn(&pending) {
+        match admin.drop_extension_bindings(&username, &realm).await {
+            Ok(_) => {}
+            Err(error) => {
+                return (
+                    flushed,
+                    Pass::Failed {
+                        reason: format!("dropping the bindings of {username}@{realm}: {error}"),
+                        through: Some(pending.generation),
+                    },
+                );
+            }
+        }
+    }
+    (Flushed(Some(pending.generation)), Pass::Flushed(dropped))
+}
+
+/// The extensions whose registration was switched off in `pending`, by realm and number: the ones whose
+/// bindings every node removes from its own siphon-sip. Empty for a pass that cannot say what changed.
+pub fn withdrawn(pending: &Pending) -> BTreeSet<(String, String)> {
+    if !pending.complete {
+        return BTreeSet::new();
+    }
+    pending
+        .changes
+        .iter()
+        .filter(|changed| changed.drops_registration)
+        .filter_map(|changed| Some((changed.realm.clone(), changed.username.clone()?)))
+        .collect()
 }
 
 /// Flush this node's siphon-sip of every credential that changes, for as long as this runs: whenever this
@@ -260,6 +297,7 @@ mod tests {
         Changed {
             realm: realm.to_owned(),
             username: Some(username.to_owned()),
+            drops_registration: false,
         }
     }
 
@@ -267,6 +305,7 @@ mod tests {
         Changed {
             realm: realm.to_owned(),
             username: None,
+            drops_registration: false,
         }
     }
 
@@ -331,6 +370,19 @@ mod tests {
             scopes(&pending(true, many[1..].to_vec())).len(),
             MOST_ENTRIES_PER_PASS
         );
+    }
+
+    #[test]
+    fn only_a_switched_off_registration_names_bindings_to_drop() {
+        let mut off = user("a.test", "201");
+        off.drops_registration = true;
+        let changes = vec![off, user("a.test", "202"), realm("b.test")];
+        assert_eq!(
+            withdrawn(&pending(true, changes.clone())),
+            BTreeSet::from([("a.test".to_owned(), "201".to_owned())])
+        );
+        // A node that cannot say what changed names none, which is what it does not guess.
+        assert!(withdrawn(&pending(false, changes)).is_empty());
     }
 
     #[tokio::test]

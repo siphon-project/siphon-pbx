@@ -179,6 +179,18 @@ pub fn parse_aor(aor: &str) -> Option<(String, Hostname)> {
     Some((user.to_owned(), domain))
 }
 
+/// The condition that leaves out the bindings of an extension whose registration was switched off, for a
+/// query over `extension_registrations` under `alias`. A switched-off extension is rung, called from and
+/// listed as registered by nobody, whatever its siphon-sip still holds: a binding that outlives the switch
+/// (a node that was down when it was dropped, a refresh in flight) counts for nothing.
+fn registration_allowed(alias: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM extensions
+                     WHERE extensions.tenant_id = {alias}.tenant_id AND extensions.number = {alias}.number
+                       AND NOT extensions.registration_allowed)"
+    )
+}
+
 /// Store `bindings`' AoR as `node`'s registrar now holds it, replacing what that node held for it before,
 /// in one transaction. No bindings (a deregister or an expiry) leaves it with none, so its extension reads
 /// as offline unless another node holds a binding of it. An AoR for a SIP domain no organisation claims
@@ -277,10 +289,11 @@ pub async fn dial_aor(
             &format!(
                 "SELECT aor FROM extension_registrations
                  WHERE tenant_id = $1::text::uuid AND number = $2 AND expires_at > now()
-                   AND node_id IN ({})
+                   AND node_id IN ({}) AND {}
                  ORDER BY updated_at DESC
                  LIMIT 1",
-                instances::live_nodes()
+                instances::live_nodes(),
+                registration_allowed("extension_registrations")
             ),
             &[&tenant.as_str(), &number],
         )
@@ -314,6 +327,7 @@ pub async fn bindings_by_node(
 ) -> Result<Vec<NodeBinding>> {
     let connection = database.get().await?;
     let live = instances::live_nodes();
+    let allowed = registration_allowed("registrations");
     let rows = connection
         .query(
             &format!(
@@ -327,6 +341,7 @@ pub async fn bindings_by_node(
                  FROM extension_registrations AS registrations
                  WHERE registrations.tenant_id = $1::text::uuid AND registrations.number = $2
                    AND registrations.expires_at > now() AND registrations.node_id IN ({live})
+                   AND {allowed}
                  ORDER BY registrations.node_id, registrations.aor"
             ),
             &[&tenant.as_str(), &number],
@@ -359,10 +374,11 @@ pub async fn extension_by_source(
         .query_opt(
             &format!(
                 "SELECT tenant_id::text, number FROM extension_registrations
-                 WHERE source = $1 AND expires_at > now() AND node_id IN ({})
+                 WHERE source = $1 AND expires_at > now() AND node_id IN ({}) AND {}
                  ORDER BY updated_at DESC
                  LIMIT 1",
-                instances::live_nodes()
+                instances::live_nodes(),
+                registration_allowed("extension_registrations")
             ),
             &[&source],
         )
@@ -387,9 +403,10 @@ pub async fn list_extensions(
             &format!(
                 "SELECT number, contact, source, expires_at, updated_at, node_id
                  FROM extension_registrations
-                 WHERE tenant_id = $1::text::uuid AND expires_at > now() AND node_id IN ({})
+                 WHERE tenant_id = $1::text::uuid AND expires_at > now() AND node_id IN ({}) AND {}
                  ORDER BY length(number), number, contact, node_id",
-                instances::live_nodes()
+                instances::live_nodes(),
+                registration_allowed("extension_registrations")
             ),
             &[&tenant.as_str()],
         )

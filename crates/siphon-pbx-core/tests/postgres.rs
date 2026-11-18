@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94,
+            89, 90, 91, 92, 93, 94, 95,
         ]
     );
     drop(connection);
@@ -3790,7 +3790,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3798,7 +3798,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94,
+                90, 91, 92, 93, 94, 95,
             ]
         );
     }
@@ -30486,7 +30486,8 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
         pending.changes,
         vec![siphon_pbx_core::credential_changes::Changed {
             realm: "office.test".to_owned(),
-            username: None
+            username: None,
+            drops_registration: false
         }]
     );
     let generation = pending.generation;
@@ -30556,6 +30557,35 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
     sip_credentials::issue(database, by, &tenant, &ExtensionId::from("252"))
         .await
         .expect("issue");
+    let generation = credential_generation(&test).await;
+    for (allowed, what) in [
+        (false, "switching registration off"),
+        (true, "switching it on"),
+    ] {
+        let before = the_credential_view(&test).await;
+        extensions::set_registration_allowed(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from("252"),
+            allowed,
+        )
+        .await
+        .expect("registration");
+        let after_generation = every_change_is_recorded(&test, what, &before, generation).await;
+        assert!(after_generation > generation);
+        // Saying what it already is changes nothing for siphon-sip, and records nothing.
+        extensions::set_registration_allowed(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from("252"),
+            allowed,
+        )
+        .await
+        .expect("registration, unchanged");
+        assert_eq!(credential_generation(&test).await, after_generation);
+    }
     let generation = credential_generation(&test).await;
     let before = the_credential_view(&test).await;
     tenants::set_sip_domain(
@@ -30644,13 +30674,25 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
 fn a_siphon_sip_admin(
     answers: Vec<u16>,
 ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    a_siphon_sip_admin_replying(
+        answers
+            .into_iter()
+            .map(|status| (status, String::new()))
+            .collect(),
+    )
+}
+
+/// The same, with a body in each answer.
+fn a_siphon_sip_admin_replying(
+    answers: Vec<(u16, String)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
     let base_url = format!("http://{}", listener.local_addr().expect("its address"));
     let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
     let recorded = std::sync::Arc::clone(&seen);
     std::thread::spawn(move || {
-        for status in answers {
+        for (status, reply) in answers {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
@@ -30680,8 +30722,11 @@ fn a_siphon_sip_admin(
                 .unwrap()
                 .push(format!("{path} {}", String::from_utf8_lossy(&body)));
             let _ = stream.write_all(
-                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
             );
             let _ = stream.flush();
         }
@@ -34391,5 +34436,275 @@ async fn a_test_of_the_operators_announcement_endpoint_from_an_organisation_send
             "{body}"
         );
     }
+    test.finish().await.expect("cleanup");
+}
+
+/// Switching an extension's registration off takes its credential out of what siphon-sip reads, and
+/// switching it on puts back the same one: the password the phone has keeps working, and nothing is issued.
+///
+/// The positive control is the other extension, whose credential stays in the view throughout, and the view
+/// before the switch, in which the credential is present: without those, "the credential is absent" would
+/// pass identically for an extension that never had one.
+#[tokio::test]
+async fn registration_off_takes_the_credential_out_of_the_view_and_on_restores_the_same_one() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    registering(&test, &tenant).await;
+    let desk = ExtensionId::from("201");
+    let other = ExtensionId::from("202");
+    for number in [&desk, &other] {
+        sip_credentials::issue(database, by, &tenant, number)
+            .await
+            .expect("issue");
+    }
+    let key = |number: &str| ("sip.office.test".to_owned(), number.to_owned());
+    let before = the_credential_view(&test).await;
+    assert!(before.contains_key(&key("201")) && before.contains_key(&key("202")));
+    let generation = credential_generation(&test).await;
+
+    let off = extensions::set_registration_allowed(database, by, &tenant, &desk, false)
+        .await
+        .expect("off");
+    assert!(!off.registration_allowed);
+    let during = the_credential_view(&test).await;
+    assert!(
+        !during.contains_key(&key("201")),
+        "the phone can still register"
+    );
+    assert_eq!(during.get(&key("202")), before.get(&key("202")));
+    // The credential is kept, only not offered: the state an administrator sees is unchanged.
+    let kept = sip_credentials::list(database, &tenant)
+        .await
+        .expect("list");
+    assert!(
+        kept.iter()
+            .any(|credential| credential.number == desk && credential.current),
+        "{kept:?}"
+    );
+    // Every node is told, and told that it is the bindings to drop, not just a hash gone stale.
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+        .await
+        .expect("changes");
+    assert_eq!(pending.changes.len(), 1, "{:?}", pending.changes);
+    assert_eq!(pending.changes[0].username.as_deref(), Some("201"));
+    assert!(pending.changes[0].drops_registration);
+    let generation = pending.generation;
+
+    // Saying what it already is changes nothing and records nothing.
+    extensions::set_registration_allowed(database, by, &tenant, &desk, false)
+        .await
+        .expect("off again");
+    assert_eq!(credential_generation(&test).await, generation);
+
+    let on = extensions::set_registration_allowed(database, by, &tenant, &desk, true)
+        .await
+        .expect("on");
+    assert!(on.registration_allowed);
+    assert_eq!(
+        the_credential_view(&test).await,
+        before,
+        "switching it back on did not restore the same credential"
+    );
+    let pending = siphon_pbx_core::credential_changes::since(database, Some(generation))
+        .await
+        .expect("changes");
+    assert_eq!(pending.changes.len(), 1, "{:?}", pending.changes);
+    assert!(
+        !pending.changes[0].drops_registration,
+        "switching it on drops no bindings"
+    );
+    // The list says which extensions are switched off.
+    extensions::set_registration_allowed(database, by, &tenant, &other, false)
+        .await
+        .expect("off");
+    let listed = extensions::list(database, &tenant).await.expect("list");
+    let allowed = |number: &str| {
+        listed
+            .iter()
+            .find(|extension| extension.number.as_str() == number)
+            .expect("listed")
+            .registration_allowed
+    };
+    assert!(allowed("201") && !allowed("202"));
+    // An extension that is not there is not found.
+    assert!(matches!(
+        extensions::set_registration_allowed(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from("299"),
+            false
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+/// What each reader of the stored bindings says of extension 201: the address a ring dials, how many
+/// targets it would ring, the extension a connection vouches for, how many extensions are listed as
+/// registered, and the state the directory gives it.
+async fn what_the_bindings_say(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    label: &'static str,
+) -> (
+    Option<String>,
+    usize,
+    Option<(TenantId, ExtensionId)>,
+    usize,
+    ExtensionState,
+) {
+    let database = &test.database;
+    (
+        registrations::dial_aor(database, tenant, "201")
+            .await
+            .expect(label),
+        registrations::bindings_by_node(database, tenant, "201")
+            .await
+            .expect(label)
+            .len(),
+        registrations::extension_by_source(database, TLS_SOURCE)
+            .await
+            .expect(label),
+        registrations::list_extensions(database, tenant)
+            .await
+            .expect(label)
+            .len(),
+        directory::load(database, tenant, now())
+            .await
+            .expect(label)
+            .extension_state(&ExtensionId::from("201")),
+    )
+}
+
+/// A phone registered a moment ago, then switched off, is not rung, not called from, not listed as
+/// registered and reads as unavailable, though its binding is still stored: the readers leave it out. It is
+/// still a valid extension (a flow may name it), and switching it back on makes the same binding count again.
+#[tokio::test]
+async fn an_extension_with_registration_off_is_unavailable_and_is_not_rung_even_with_a_binding() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let node = registering(&test, &tenant).await;
+    let desk = ExtensionId::from("201");
+    registrations::record_extension(
+        database,
+        &node,
+        &aor_bindings(TLS_AOR, &[(TLS_CONTACT, Some(TLS_SOURCE), 3600)]),
+    )
+    .await
+    .expect("record");
+    // The control: registered and allowed, every reader sees the phone.
+    let (aor, targets, source, listed, state) =
+        what_the_bindings_say(&test, &tenant, "allowed").await;
+    assert_eq!(aor.as_deref(), Some(TLS_AOR));
+    assert_eq!(targets, 1);
+    assert_eq!(source, Some((tenant.clone(), desk.clone())));
+    assert_eq!(listed, 1);
+    assert_eq!(state, ExtensionState::Available);
+
+    extensions::set_registration_allowed(database, by, &tenant, &desk, false)
+        .await
+        .expect("off");
+    let (aor, targets, source, listed, state) = what_the_bindings_say(&test, &tenant, "off").await;
+    assert_eq!(aor, None, "a ring would dial it");
+    assert_eq!(targets, 0, "a ring would find a target");
+    assert_eq!(source, None, "its binding still vouches for a call");
+    assert_eq!(listed, 0);
+    assert_eq!(state, ExtensionState::Unavailable);
+    // Still an extension a flow can name.
+    assert!(
+        extensions::exists(database, &tenant, "201")
+            .await
+            .expect("exists")
+    );
+
+    extensions::set_registration_allowed(database, by, &tenant, &desk, true)
+        .await
+        .expect("on");
+    let (aor, targets, source, listed, state) =
+        what_the_bindings_say(&test, &tenant, "on again").await;
+    assert_eq!(aor.as_deref(), Some(TLS_AOR));
+    assert_eq!((targets, listed), (1, 1));
+    assert_eq!(source, Some((tenant.clone(), desk)));
+    assert_eq!(state, ExtensionState::Available);
+    test.finish().await.expect("cleanup");
+}
+
+/// Every node, on reading that an extension's registration was switched off, asks its own siphon-sip to drop
+/// the cached credential and then the bindings it holds: the first by the user, the second by the address of
+/// record the registrar printed. A node whose siphon-sip cannot answer is left where it was and tries again,
+/// and switching registration back on drops no binding.
+#[tokio::test]
+async fn each_node_drops_the_bindings_of_an_extension_whose_registration_was_switched_off() {
+    use siphon_pbx_core::system::credential_cache::{Flushed, Pass, sync_once};
+    use siphon_pbx_core::system::sip_admin::SipAdmin;
+
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    registering(&test, &tenant).await;
+    let desk = ExtensionId::from("201");
+    sip_credentials::issue(database, by, &tenant, &desk)
+        .await
+        .expect("issue");
+
+    // A node that has flushed up to now.
+    let (caught_up_url, _) = a_siphon_sip_admin(vec![204]);
+    let caught_up = SipAdmin::new(&caught_up_url, "s3cret").expect("a client");
+    let (at, _) = sync_once(database, &caught_up, Flushed::default()).await;
+
+    extensions::set_registration_allowed(database, by, &tenant, &desk, false)
+        .await
+        .expect("off");
+    // Its siphon-sip holds two bindings of 201 (one over TLS) and one of 202, and the first node cannot
+    // reach it at first.
+    let listing = r#"[{"aor":"sip:201@sip.office.test"},{"aor":"sip:201@sip.office.test:5061"},{"aor":"sip:202@sip.office.test"}]"#;
+    let nobody = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = listener.local_addr().expect("its address");
+        drop(listener);
+        SipAdmin::new(&format!("http://{address}"), "s3cret").expect("a client")
+    };
+    let (still_at, pass) = sync_once(database, &nobody, at).await;
+    assert!(matches!(pass, Pass::Failed { .. }), "{pass:?}");
+    assert_eq!(still_at, at);
+
+    let (url, seen) = a_siphon_sip_admin_replying(vec![
+        (204, String::new()),
+        (200, listing.to_owned()),
+        (200, "{}".to_owned()),
+        (200, "{}".to_owned()),
+    ]);
+    let admin = SipAdmin::new(&url, "s3cret").expect("a client");
+    let (at, pass) = sync_once(database, &admin, at).await;
+    assert!(matches!(pass, Pass::Flushed(_)), "{pass:?}");
+    let seen_now = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen_now,
+        vec![
+            r#"/admin/auth/cache/invalidate {"realm":"sip.office.test","username":"201"}"#
+                .to_owned(),
+            "/admin/registrations ".to_owned(),
+            "/admin/registrations/sip%3A201%40sip.office.test ".to_owned(),
+            "/admin/registrations/sip%3A201%40sip.office.test%3A5061 ".to_owned(),
+        ],
+        "the 202 binding must be left alone"
+    );
+
+    // On again: the cache is flushed for the user and no binding is touched (the fake answers one request).
+    extensions::set_registration_allowed(database, by, &tenant, &desk, true)
+        .await
+        .expect("on");
+    let (url, seen) = a_siphon_sip_admin(vec![204]);
+    let admin = SipAdmin::new(&url, "s3cret").expect("a client");
+    let (_, pass) = sync_once(database, &admin, at).await;
+    assert!(matches!(pass, Pass::Flushed(_)), "{pass:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
     test.finish().await.expect("cleanup");
 }

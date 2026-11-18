@@ -22,6 +22,9 @@
 //! * an extension is deleted, its credential with it ([`crate::extensions::delete`]): one user;
 //! * an organisation's SIP domain changes ([`crate::tenants::set_sip_domain`], and creating one with a SIP
 //!   domain through [`crate::tenants::provision`]): every user of the realm it had and of the one it has;
+//! * an extension's registration is switched on or off ([`crate::extensions::set_registration_allowed`]):
+//!   one user. Switching it off is recorded as a change that also drops the bindings
+//!   ([`Change::RegistrationWithdrawn`]);
 //! * an organisation is deleted, its credentials with it ([`crate::tenants::delete`]): its whole realm.
 //!
 //! An extension's number never changes (there is no such write), and disabling an organisation leaves
@@ -44,6 +47,12 @@ pub enum Change<'a> {
         tenant: &'a TenantId,
         number: &'a str,
     },
+    /// One extension's registration was switched off: its credential leaves the view, and every node also
+    /// removes the bindings its siphon-sip holds, so the phone stops receiving calls at once.
+    RegistrationWithdrawn {
+        tenant: &'a TenantId,
+        number: &'a str,
+    },
     /// Every credential in one realm.
     Realm(&'a str),
 }
@@ -54,6 +63,8 @@ pub struct Changed {
     pub realm: String,
     /// `None` for the whole realm.
     pub username: Option<String>,
+    /// Whether the user's registration was switched off, so the bindings of it are removed as well.
+    pub drops_registration: bool,
 }
 
 /// What changed after a generation a node has already flushed for.
@@ -78,19 +89,10 @@ pub struct Pending {
 pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>) -> Result<()> {
     match change {
         Change::Extension { tenant, number } => {
-            transaction
-                .execute(
-                    "WITH bumped AS (
-                         UPDATE credential_generation SET generation = generation + 1
-                         RETURNING generation
-                     )
-                     INSERT INTO credential_changes (generation, realm, username)
-                     SELECT bumped.generation, tenants.sip_domain, $2
-                     FROM bumped
-                     JOIN tenants ON tenants.id = $1::text::uuid AND tenants.sip_domain IS NOT NULL",
-                    &[&tenant.as_str(), &number],
-                )
-                .await?;
+            record_extension(transaction, tenant, number, false).await?;
+        }
+        Change::RegistrationWithdrawn { tenant, number } => {
+            record_extension(transaction, tenant, number, true).await?;
         }
         Change::Realm(realm) => {
             transaction
@@ -106,6 +108,28 @@ pub(crate) async fn record(transaction: &impl GenericClient, change: Change<'_>)
                 .await?;
         }
     }
+    Ok(())
+}
+
+async fn record_extension(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &str,
+    drops_registration: bool,
+) -> Result<()> {
+    transaction
+        .execute(
+            "WITH bumped AS (
+                 UPDATE credential_generation SET generation = generation + 1
+                 RETURNING generation
+             )
+             INSERT INTO credential_changes (generation, realm, username, drops_registration)
+             SELECT bumped.generation, tenants.sip_domain, $2, $3
+             FROM bumped
+             JOIN tenants ON tenants.id = $1::text::uuid AND tenants.sip_domain IS NOT NULL",
+            &[&tenant.as_str(), &number, &drops_registration],
+        )
+        .await?;
     Ok(())
 }
 
@@ -140,7 +164,7 @@ pub async fn since(database: &Database, after: Option<i64>) -> Result<Pending> {
     };
     let changes = transaction
         .query(
-            "SELECT realm, username FROM credential_changes
+            "SELECT realm, username, drops_registration FROM credential_changes
              WHERE generation > $1 AND generation <= $2
              ORDER BY generation, realm, username NULLS FIRST",
             &[&after, &generation],
@@ -150,6 +174,7 @@ pub async fn since(database: &Database, after: Option<i64>) -> Result<Pending> {
         .map(|row| Changed {
             realm: row.get(0),
             username: row.get(1),
+            drops_registration: row.get(2),
         })
         .collect();
     transaction.commit().await?;

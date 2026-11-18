@@ -11,7 +11,7 @@ import type {
   OrganisationUser,
 } from "../api/types";
 import { SipTrace } from "../components/Capture";
-import { Field, SwitchRow } from "../components/Fields";
+import { Field, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
@@ -23,6 +23,7 @@ import { refresh, useDirectory } from "../directory";
 import { Link } from "../router";
 import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
+import { registrationOff } from "../extensionRegistration";
 import { accessLabel, deviceLabel, registeredDevices } from "../imsRegistration";
 import { unavailable, useViewing } from "../view";
 
@@ -69,6 +70,20 @@ export function Extensions() {
         flowId
           ? `Calls from extension ${extension.number} run their own outbound flow`
           : `Calls from extension ${extension.number} run the organisation's outbound flow`,
+      );
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  const setRegistration = async (extension: Extension, allowed: boolean) => {
+    try {
+      await api.extensions.setRegistration(extension.number, allowed);
+      await refresh("extensions");
+      toast(
+        allowed
+          ? `The phone of extension ${extension.number} can register again`
+          : `The phone of extension ${extension.number} can no longer register`,
       );
     } catch (error) {
       toastError(error);
@@ -278,6 +293,7 @@ export function Extensions() {
                       </td>
                       <td>
                         <RegistrationCell
+                          extension={extension}
                           registration={registrations.get(extension.number)}
                           ims={imsLines.get(extension.number)}
                         />
@@ -349,6 +365,7 @@ export function Extensions() {
           extension={directory.extensions.find((extension) => extension.number === detail.number) ?? detail}
           onOutboundCallerId={(number) => void setOutboundCallerId(detail, number)}
           onOutboundFlow={(flowId) => void setOutboundFlow(detail, flowId)}
+          onRegistration={(allowed) => void setRegistration(detail, allowed)}
           credential={credentials.get(detail.number)}
           registration={registrations.get(detail.number)}
           ims={imsLines.get(detail.number)}
@@ -421,9 +438,12 @@ function ExtensionDetail({
   onRemoveMailbox,
   onOutboundCallerId,
   onOutboundFlow,
+  onRegistration,
   onClose,
 }: {
   extension: Extension;
+  /** Switch registration off or on. */
+  onRegistration: (allowed: boolean) => void;
   /** Choose the number its calls out show; empty for the trunk's own. */
   onOutboundCallerId: (number: string) => void;
   /** Choose the outbound flow its calls out run; empty for the organisation's own. */
@@ -454,7 +474,13 @@ function ExtensionDetail({
             <span className="faint mono">{extension.number}</span>
           </span>
           <span style={{ marginLeft: "auto" }}>
-            {registered ? <span className="pill ok">registered</span> : <span className="pill idle">offline</span>}
+            {registrationOff(extension) ? (
+              <span className="pill warn">registration off</span>
+            ) : registered ? (
+              <span className="pill ok">registered</span>
+            ) : (
+              <span className="pill idle">offline</span>
+            )}
           </span>
         </div>
 
@@ -508,6 +534,19 @@ function ExtensionDetail({
             ) : null}
             <dt>Registrar</dt>
             <dd className="mono">port 5061, TLS</dd>
+            <dt>Registration</dt>
+            <dd>
+              <Switch
+                on={extension.registration_allowed}
+                onChange={onRegistration}
+                label={`Allow extension ${extension.number} to register`}
+              />
+              <span className="hint">
+                Off, its phone is refused when it registers and a registered phone is dropped, so it is not rung. The
+                extension still works as a destination in a flow, where it reads as unavailable, and its password is
+                kept for when you switch it back on.
+              </span>
+            </dd>
             <dt>Phone</dt>
             <dd>
               {credential?.current ? (
@@ -707,12 +746,22 @@ function ImsRegistration({ line }: { line: ImsLineRegistrations }) {
 }
 
 function RegistrationCell({
+  extension,
   registration,
   ims,
 }: {
+  extension: Extension;
   registration: ExtensionRegistration | undefined;
   ims: ImsLineRegistrations | undefined;
 }) {
+  const off = registrationOff(extension);
+  if (off) {
+    return (
+      <span className="pill warn" title={off.title}>
+        {off.text}
+      </span>
+    );
+  }
   if (ims && (!registration || registration.contacts.length === 0)) {
     const devices = registeredDevices(ims);
     if (devices.length === 0) return <span className="faint">offline</span>;

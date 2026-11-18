@@ -258,3 +258,32 @@ pub async fn set_outbound_flow(
         .await?,
     ))
 }
+
+/// Whether an extension's phone may register, as set.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationBody {
+    allowed: bool,
+}
+
+/// Switch registration off or on for an extension. Off, its phone's REGISTER is refused and the bindings it
+/// holds are dropped on every node; the extension stays a valid target (it reads as unavailable) and its
+/// credential is kept, so on again it registers with the password it has.
+pub async fn set_registration(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<RegistrationBody>,
+) -> ApiResult<Json<Extension>> {
+    let extension = extensions::set_registration_allowed(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &ExtensionId::from(number),
+        body.allowed,
+    )
+    .await?;
+    // Recorded with the write; this only makes this node act on it now rather than within a few seconds.
+    state.credential_cache.changed();
+    Ok(Json(extension))
+}

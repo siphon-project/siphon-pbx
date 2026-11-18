@@ -36,6 +36,7 @@ use siphon_pbx_core::trunks::{
 };
 use siphon_pbx_core::users::Role;
 use siphon_pbx_core::{TenantId, UserId, flows, instances, tenants};
+use siphon_pbx_flow::directory::{Directory, ExtensionState};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId};
 use siphon_pbx_flow::model::{
     Block, Edge, Flow, FlowDirection, Inbound, Node, Position, ToggleSetting, port,
@@ -5772,5 +5773,93 @@ async fn an_ims_line_dials_out_through_its_extensions_own_outbound_flow() {
     .await
     .expect("set");
     enters_flow(&resolve().await, &tenant, &own_flow);
+    test.finish().await.expect("cleanup");
+}
+
+/// **A phone whose registration was switched off is not rung, though its binding is still stored.**
+///
+/// The resolver a ring goes through finds the phone's address of record and its targets while registration is
+/// on (the positive control, and the same again once it is switched back on), and finds neither while it is
+/// off: a call to the extension then has nobody to ring, and falls through as it does for an extension nobody
+/// has registered. The extension itself stays one a flow can name, and reads as unavailable.
+#[tokio::test]
+async fn a_ring_finds_no_phone_for_an_extension_whose_registration_is_off() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let node = instances::NodeId::default();
+    registrations::record_extension(
+        database,
+        &node,
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@192.0.2.50:5061;transport=tls".to_owned(),
+                source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("binding");
+    let resolver = resolver_for(database);
+    let number = ExtensionId::from("202");
+    let by = Actor::Operator(&operator);
+
+    let targets = resolver
+        .registered_targets(&tenant, "202", now())
+        .await
+        .expect("targets");
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(
+        resolver
+            .registered_aor(&tenant, "202")
+            .await
+            .expect("registered address of record"),
+        Some("sip:202@office.test:5061".to_owned())
+    );
+
+    extensions::set_registration_allowed(database, by, &tenant, &number, false)
+        .await
+        .expect("off");
+    assert!(
+        resolver
+            .registered_targets(&tenant, "202", now())
+            .await
+            .expect("targets")
+            .is_empty(),
+        "a ring would still find the phone"
+    );
+    assert_eq!(
+        resolver
+            .registered_aor(&tenant, "202")
+            .await
+            .expect("registered address of record"),
+        None
+    );
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        Directory::extension_state(&seen, &number),
+        ExtensionState::Unavailable
+    );
+    // Still an extension, so a flow that rings it validates and falls through rather than being refused.
+    assert!(
+        extensions::exists(database, &tenant, "202")
+            .await
+            .expect("exists")
+    );
+
+    extensions::set_registration_allowed(database, by, &tenant, &number, true)
+        .await
+        .expect("on");
+    assert_eq!(
+        resolver
+            .registered_targets(&tenant, "202", now())
+            .await
+            .expect("targets")
+            .len(),
+        1
+    );
     test.finish().await.expect("cleanup");
 }

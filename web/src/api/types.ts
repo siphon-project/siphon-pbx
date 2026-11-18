@@ -773,6 +773,9 @@ export interface Extension {
   /** The outbound flow a call placed from it runs, or null for the organisation's own. A flow that refuses what
    *  the extension may not call is how it is kept from calling abroad. */
   outbound_flow_id: string | null;
+  /** Whether its phone may register. Off, the phone's REGISTER is refused and it is rung by nobody; the
+   *  extension stays a valid target (unavailable) and its password is kept. */
+  registration_allowed: boolean;
 }
 
 /** An extension as created. It gets a mailbox of its own unless `voicemail` says otherwise. */

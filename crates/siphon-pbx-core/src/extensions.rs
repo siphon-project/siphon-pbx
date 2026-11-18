@@ -43,6 +43,16 @@ pub struct Extension {
     /// is no second set of rules beside the flows.
     #[serde(default)]
     pub outbound_flow_id: Option<FlowId>,
+    /// Whether its phone may register. Off, siphon-sip finds no credential for it, so its REGISTER is
+    /// refused; the bindings it held are removed and nothing is rung or accepted for it, though the
+    /// extension stays a valid target (it reads as unavailable) and its credential is kept, so switching
+    /// it back on restores the phone with the password it has.
+    #[serde(default = "registration_allowed_by_default")]
+    pub registration_allowed: bool,
+}
+
+fn registration_allowed_by_default() -> bool {
+    true
 }
 
 /// An extension as created.
@@ -175,7 +185,8 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
     let rows = connection
         .query(
             "SELECT extensions.number, extensions.name, mailboxes.id::text, extensions.user_id::text,
-                    extensions.outbound_caller_id, extensions.outbound_flow_id::text
+                    extensions.outbound_caller_id, extensions.outbound_flow_id::text,
+                    extensions.registration_allowed
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -193,6 +204,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
             holder: row.get::<_, Option<String>>(3).map(UserId::new),
             outbound_caller_id: row.get(4),
             outbound_flow_id: row.get::<_, Option<String>>(5).map(FlowId::new),
+            registration_allowed: row.get(6),
         })
         .collect())
 }
@@ -242,6 +254,7 @@ pub async fn create(
         holder: None,
         outbound_caller_id: None,
         outbound_flow_id: None,
+        registration_allowed: true,
     })
 }
 
@@ -275,7 +288,8 @@ pub async fn update(
     let updated = transaction
         .query_opt(
             "UPDATE extensions SET name = $3 WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING user_id::text, outbound_caller_id, outbound_flow_id::text",
+             RETURNING user_id::text, outbound_caller_id, outbound_flow_id::text,
+                       registration_allowed",
             &[&tenant.as_str(), &number.as_str(), &name],
         )
         .await?
@@ -299,6 +313,7 @@ pub async fn update(
         holder,
         outbound_caller_id: updated.get(1),
         outbound_flow_id: updated.get::<_, Option<String>>(2).map(FlowId::new),
+        registration_allowed: updated.get(3),
     })
 }
 
@@ -340,7 +355,7 @@ pub async fn set_holder(
         .query_opt(
             "UPDATE extensions SET user_id = $3::text::uuid
              WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING name, outbound_caller_id, outbound_flow_id::text",
+             RETURNING name, outbound_caller_id, outbound_flow_id::text, registration_allowed",
             &[
                 &tenant.as_str(),
                 &number.as_str(),
@@ -369,6 +384,7 @@ pub async fn set_holder(
         holder: holder.cloned(),
         outbound_caller_id: row.get(1),
         outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
+        registration_allowed: row.get(3),
     })
 }
 
@@ -414,7 +430,7 @@ pub async fn set_outbound_caller_id(
         .query_opt(
             "UPDATE extensions SET outbound_caller_id = $3
              WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING name, user_id::text, outbound_flow_id::text",
+             RETURNING name, user_id::text, outbound_flow_id::text, registration_allowed",
             &[&tenant.as_str(), &number.as_str(), &caller_id],
         )
         .await?
@@ -436,6 +452,7 @@ pub async fn set_outbound_caller_id(
         holder: row.get::<_, Option<String>>(1).map(UserId::new),
         outbound_caller_id: caller_id.map(str::to_owned),
         outbound_flow_id: row.get::<_, Option<String>>(2).map(FlowId::new),
+        registration_allowed: row.get(3),
     })
 }
 
@@ -474,7 +491,7 @@ pub async fn set_outbound_flow(
         .query_opt(
             "UPDATE extensions SET outbound_flow_id = $3::text::uuid
              WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING name, user_id::text, outbound_caller_id",
+             RETURNING name, user_id::text, outbound_caller_id, registration_allowed",
             &[
                 &tenant.as_str(),
                 &number.as_str(),
@@ -503,6 +520,86 @@ pub async fn set_outbound_flow(
         holder: row.get::<_, Option<String>>(1).map(UserId::new),
         outbound_caller_id: row.get(2),
         outbound_flow_id: flow.cloned(),
+        registration_allowed: row.get(3),
+    })
+}
+
+/// Say whether `number`'s phone may register.
+///
+/// **Off: the credential is not offered to siphon-sip** (the `sip_credentials` view leaves it out), so the
+/// phone's REGISTER is refused; every node is told to drop what its siphon-sip cached of it and the bindings
+/// it holds ([`crate::credential_changes::Change::RegistrationWithdrawn`]), so a phone registered a moment
+/// ago stops receiving calls now rather than when its binding would have lapsed. Nothing is rung for it
+/// either way, because the readers of the bindings leave a switched-off extension out, but it stays a valid
+/// target of a flow: it reads as unavailable.
+///
+/// **The credential is kept**: switching registration back on restores the phone with the password it has.
+/// Setting what it already is records nothing and is not audited.
+pub async fn set_registration_allowed(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    allowed: bool,
+) -> Result<Extension> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let before = transaction
+        .query_opt(
+            "SELECT registration_allowed FROM extensions
+             WHERE tenant_id = $1::text::uuid AND number = $2 FOR UPDATE",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?
+        .get::<_, bool>(0);
+    let row = transaction
+        .query_one(
+            "UPDATE extensions SET registration_allowed = $3
+             WHERE tenant_id = $1::text::uuid AND number = $2
+             RETURNING name, user_id::text, outbound_caller_id, outbound_flow_id::text",
+            &[&tenant.as_str(), &number.as_str(), &allowed],
+        )
+        .await?;
+    let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    if before != allowed {
+        // Recorded last, with the audit record, so the generation's lock is held for as little as it can be.
+        crate::credential_changes::record(
+            &transaction,
+            if allowed {
+                crate::credential_changes::Change::Extension {
+                    tenant,
+                    number: number.as_str(),
+                }
+            } else {
+                crate::credential_changes::Change::RegistrationWithdrawn {
+                    tenant,
+                    number: number.as_str(),
+                }
+            },
+        )
+        .await?;
+        audit::record(
+            &transaction,
+            Some(tenant),
+            by,
+            "extension.registration_set",
+            &format!(
+                "{number} {}",
+                if allowed { "allowed" } else { "not allowed" }
+            ),
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(Extension {
+        number: number.clone(),
+        name: row.get(0),
+        mailbox,
+        holder: row.get::<_, Option<String>>(1).map(UserId::new),
+        outbound_caller_id: row.get(2),
+        outbound_flow_id: row.get::<_, Option<String>>(3).map(FlowId::new),
+        registration_allowed: allowed,
     })
 }
 

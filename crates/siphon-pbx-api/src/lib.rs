@@ -743,6 +743,10 @@ pub fn router(state: AppState) -> Router {
             put(routes::extensions::set_outbound_flow),
         )
         .route(
+            "/extensions/{number}/registration",
+            put(routes::extensions::set_registration),
+        )
+        .route(
             "/extensions/{number}/mailbox",
             post(routes::extensions::create_mailbox),
         )
