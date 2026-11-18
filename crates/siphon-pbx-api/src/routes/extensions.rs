@@ -202,3 +202,31 @@ pub async fn set_holder(
         .await?,
     ))
 }
+
+/// The number an extension shows when it calls out, as set: one of the organisation's own, or null for the
+/// trunk's own.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundCallerIdBody {
+    outbound_caller_id: Option<String>,
+}
+
+/// Say which of the organisation's own numbers calls from the extension show the called party, or that they
+/// show the trunk's own. A number the organisation's flows do not claim is refused.
+pub async fn set_outbound_caller_id(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<OutboundCallerIdBody>,
+) -> ApiResult<Json<Extension>> {
+    Ok(Json(
+        extensions::set_outbound_caller_id(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &ExtensionId::from(number),
+            body.outbound_caller_id.as_deref(),
+        )
+        .await?,
+    ))
+}

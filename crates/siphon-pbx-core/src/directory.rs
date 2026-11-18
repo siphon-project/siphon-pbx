@@ -58,12 +58,28 @@ pub async fn load(
 
     for row in connection
         .query(
-            "SELECT number FROM extensions WHERE tenant_id = $1::text::uuid",
+            "SELECT number, outbound_caller_id FROM extensions WHERE tenant_id = $1::text::uuid",
             &[&tenant_param],
         )
         .await?
     {
         let extension = ExtensionId::from(row.get::<_, String>(0));
+        // The number is shown to a carrier as the organisation's own, so it is read only while it still is:
+        // a flow republished without it, or a number since handed to another organisation, is no longer one
+        // this extension may present, and the call then shows the trunk's own number instead.
+        if let Some(caller_id) = row.get::<_, Option<String>>(1) {
+            if crate::flows::claims_number(&*connection, tenant, &caller_id).await? {
+                directory =
+                    directory.with_extension_outbound_caller_id(extension.clone(), caller_id);
+            } else {
+                tracing::warn!(
+                    organisation = %tenant,
+                    %extension,
+                    "an extension's outbound caller id is no longer one of the organisation's numbers; \
+                     its calls show the trunk's number instead"
+                );
+            }
+        }
         let state = if registered.contains(&extension) {
             ExtensionState::Available
         } else {

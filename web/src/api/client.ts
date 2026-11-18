@@ -615,6 +615,9 @@ export const api = {
     /** Who holds the extension, or null for nobody. */
     setHolder: (number: string, holder: string | null) =>
       put<Extension>(`/extensions/${segment(number)}/holder`, { holder }),
+    /** The number calls from the extension show, one of the organisation's own, or null for the trunk's own. */
+    setOutboundCallerId: (number: string, outboundCallerId: string | null) =>
+      put<Extension>(`/extensions/${segment(number)}/outbound-caller-id`, { outbound_caller_id: outboundCallerId }),
   },
 
   /** The organisation's Microsoft Teams connection and the extensions that ring a Teams user. Binding is

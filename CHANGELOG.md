@@ -44,6 +44,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   it only over trunks that carry extensions, and takes its "no route" port when it names none. Creating an
   extension longer than the dialling plan's longest extension number is now refused, naming the limit.
 
+- **An extension can have an outbound caller ID.** One of the organisation's own numbers, set in the
+  extension's details (or `PUT /api/v1/extensions/{number}/outbound-caller-id`) and refused unless a live flow
+  claims it. A dial-out block that shows "whoever is calling" now presents it for a call from that extension,
+  and the trunk's own number when the extension has none, where it used to present the bare extension a carrier
+  cannot place. The dial-out and divert blocks' fixed caller ID is a picker over the organisation's numbers.
+
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
   and the same "what it is told about a call" setting a voice bot has, shows the

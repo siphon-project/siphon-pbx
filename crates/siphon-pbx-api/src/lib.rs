@@ -735,6 +735,10 @@ pub fn router(state: AppState) -> Router {
             put(routes::extensions::set_holder),
         )
         .route(
+            "/extensions/{number}/outbound-caller-id",
+            put(routes::extensions::set_outbound_caller_id),
+        )
+        .route(
             "/extensions/{number}/mailbox",
             post(routes::extensions::create_mailbox),
         )

@@ -50,8 +50,8 @@ const sam: OrganisationUser = {
 };
 const kim: OrganisationUser = { ...sam, id: "u2", name: "Kim Lee", email: "kim@example.com", extensions: [] };
 const extensions: Extension[] = [
-  { number: "201", name: "Sam Carter", mailbox: "vm-201", holder: "u1" },
-  { number: "202", name: "Front desk", mailbox: "vm-202", holder: null },
+  { number: "201", name: "Sam Carter", mailbox: "vm-201", holder: "u1", outbound_caller_id: null },
+  { number: "202", name: "Front desk", mailbox: "vm-202", holder: null, outbound_caller_id: null },
 ];
 const serverSet: OrganisationMail = { own: null, instance_default: null, leaves_through: "instance" };
 const noServer: OrganisationMail = { own: null, instance_default: null, leaves_through: null };

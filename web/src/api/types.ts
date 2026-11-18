@@ -767,6 +767,9 @@ export interface Extension {
   mailbox: string | null;
   /** The user who holds it, or null when nobody does. */
   holder: string | null;
+  /** The number a call placed from it shows the called party: one of the organisation's own, or null for the
+   *  trunk's own. */
+  outbound_caller_id: string | null;
 }
 
 /** An extension as created. It gets a mailbox of its own unless `voicemail` says otherwise. */

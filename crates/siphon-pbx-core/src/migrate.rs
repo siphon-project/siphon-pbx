@@ -827,12 +827,20 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0091_deployment_announcement_endpoint.sql"),
     },
     // Expanding: it only adds a defaulted column, which a release that does not know it never reads or
-    // writes. `compatible_from` stays at 85.
+    // writes. `compatible_from` stays at 90.
     Migration {
         version: 92,
         name: "trunk carries extensions",
-        compatible_from: 85,
+        compatible_from: 90,
         sql: include_str!("../migrations/0092_trunk_carries_extensions.sql"),
+    },
+    // Expanding: it only adds a nullable column, which a release that does not know it never reads or
+    // writes. `compatible_from` stays at 90.
+    Migration {
+        version: 93,
+        name: "extension outbound caller id",
+        compatible_from: 90,
+        sql: include_str!("../migrations/0093_extension_outbound_caller_id.sql"),
     },
 ];
 

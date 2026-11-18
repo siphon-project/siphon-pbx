@@ -14996,6 +14996,106 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
 }
 
 #[tokio::test]
+async fn an_extension_is_given_an_outbound_caller_id_from_the_organisations_own_numbers() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    // +15550100 is the office's own, claimed by its live flow; +15550166 is the other organisation's.
+    publish_closed_line(&mut office).await;
+    let theirs = other
+        .json("POST", "/api/v1/flows", json!({ "name": "Their line" }))
+        .await;
+    let their_id = theirs.body["id"].as_str().expect("id").to_owned();
+    let mut their_line = closed_line();
+    their_line["nodes"][0]["block"]["numbers"] = json!(["+15550166"]);
+    other
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{their_id}/draft"),
+            json!({ "revision": 1, "flow": their_line }),
+        )
+        .await;
+    let published = other
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{their_id}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+
+    let path = "/api/v1/extensions/201/outbound-caller-id";
+    // Its own number is accepted, and the extensions list says so.
+    let set = office
+        .json("PUT", path, json!({ "outbound_caller_id": "+15550100" }))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["outbound_caller_id"], "+15550100");
+    let listed = office.get("/api/v1/extensions").await.body;
+    let extension = listed
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .find(|extension| extension["number"] == "201")
+        .expect("201");
+    assert_eq!(extension["outbound_caller_id"], "+15550100");
+    // The other organisation's number, which is claimed and real, is refused, and the setting stays.
+    for refused in ["+15550166", "+15550177", "201"] {
+        let reply = office
+            .json("PUT", path, json!({ "outbound_caller_id": refused }))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}: {}",
+            reply.body
+        );
+    }
+    let still = office.get("/api/v1/extensions").await.body;
+    assert_eq!(
+        still
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .find(|extension| extension["number"] == "201")
+            .expect("201")["outbound_caller_id"],
+        "+15550100"
+    );
+    // An extension that is not the organisation's, and an unknown field.
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/extensions/299/outbound-caller-id",
+                json!({ "outbound_caller_id": "+15550100" })
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                path,
+                json!({ "outbound_caller_id": null, "extra": 1 })
+            )
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Cleared.
+    let cleared = office
+        .json("PUT", path, json!({ "outbound_caller_id": null }))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["outbound_caller_id"], Value::Null);
+    let log = office.get("/api/v1/audit").await.body.to_string();
+    assert!(log.contains("extension.outbound_caller_id_set"), "{log}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_member_reads_the_voicemail_of_the_extensions_they_hold_and_nobody_elses() {
     use siphon_pbx_core::voicemail;
     use siphon_pbx_flow::ids::MailboxId;

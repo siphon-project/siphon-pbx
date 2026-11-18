@@ -7,6 +7,7 @@ import type { AnnouncementEndpoint, ProvidedAnnouncementEndpoint, Toggle, VoiceB
 import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { OverrideState, stateName } from "../components/OverrideState";
+import { OwnNumberSelect } from "../components/OwnNumberSelect";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
@@ -1052,16 +1053,15 @@ function Settings({
               </Field>
               {target.caller_id.from === "fixed" ? (
                 <Field label="The number to show">
-                  <input
-                    className="input mono"
+                  <OwnNumberSelect
+                    label="The number to show"
                     value={target.caller_id.number}
-                    placeholder="+15550100"
-                    onChange={(event) =>
+                    onChange={(number) =>
                       onChange({
                         ...block,
                         target: {
                           ...target,
-                          caller_id: { from: "fixed", number: event.target.value },
+                          caller_id: { from: "fixed", number },
                         },
                       })
                     }
@@ -1292,7 +1292,7 @@ function Settings({
               </Field>
             </>
           ) : null}
-          <Field label="Show the far end" hint="A carrier will not present a number it did not assign; anything else may arrive withheld.">
+          <Field label="Show the far end" hint="A carrier will not present a number it did not assign; anything else may arrive withheld. Whoever is calling shows the calling extension's own caller ID, or the trunk's number when it has none.">
             <select
               className="select"
               value={block.caller_id.from}
@@ -1310,11 +1310,10 @@ function Settings({
           </Field>
           {block.caller_id.from === "fixed" ? (
             <Field label="The number to show">
-              <input
-                className="input mono"
+              <OwnNumberSelect
+                label="The number to show"
                 value={block.caller_id.number}
-                placeholder="+15550100"
-                onChange={(event) => onChange({ ...block, caller_id: { from: "fixed", number: event.target.value } })}
+                onChange={(number) => onChange({ ...block, caller_id: { from: "fixed", number } })}
               />
             </Field>
           ) : null}

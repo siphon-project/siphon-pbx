@@ -3968,6 +3968,7 @@ impl Calling<'_> {
                 timeout_ms,
                 beside_the_bot,
             } => {
+                let caller_id = caller_id_for_the_caller(caller_id, caller_extension, directory);
                 // An IMS line calling out leaves through the IMS, not through the block's trunks: the
                 // S-CSCF and its BGCF own the breakout, and the flow's part is the caller-ID policy the
                 // leg asserts. Only an originating session places a call out of its served user's own.
@@ -7270,6 +7271,35 @@ pub(crate) fn caller_id_of(call: &siphon_pbx_core::cluster_hop::TrunkCall) -> Ca
     }
 }
 
+/// The caller-ID policy a call out is placed with, once it is known which of the organisation's extensions
+/// placed the call.
+///
+/// "Show the caller" means the extension's outbound caller ID, one of the organisation's own numbers, when
+/// one of its extensions is the caller; the INVITE's `From` user is the bare extension, which no carrier can
+/// place. An extension with none presents the trunk's own number, exactly as [`CallerId::Trunk`] does, and
+/// never the extension. Every other policy, and a caller that is no extension of the organisation (a call a
+/// carrier delivered, which a flow may send straight back out), is left as the flow wrote it.
+///
+/// Decided here, once, before [`outbound_leg`], so a call out that leaves from another node is signed with
+/// what this node decided and presents the same there.
+pub(crate) fn caller_id_for_the_caller(
+    caller_id: CallerId,
+    caller_extension: Option<&ExtensionId>,
+    directory: &dyn siphon_pbx_flow::directory::Directory,
+) -> CallerId {
+    match (&caller_id, caller_extension) {
+        (CallerId::Caller, Some(extension)) => {
+            match directory.extension_outbound_caller_id(extension) {
+                Some(number) => CallerId::Fixed {
+                    number: number.to_owned(),
+                },
+                None => CallerId::Trunk,
+            }
+        }
+        _ => caller_id,
+    }
+}
+
 /// The number a branch presents as the caller, for the caller-ID policy the flow chose. `None` where
 /// the flow names none, and the trunk's own account is presented instead.
 fn presented_number<'a>(caller_id: &'a CallerId, caller_number: &'a str) -> Option<&'a str> {
@@ -9328,6 +9358,8 @@ mod tests {
         context_asks: Arc<Mutex<Vec<Option<std::net::IpAddr>>>>,
         /// What a bot's transfer reads: the destinations, any number and the hold prompt. `None` fails.
         transfer_settings: Option<siphon_pbx_core::transfer_destinations::ForATransfer>,
+        /// The outbound caller ID each extension has been given, in the directory the call runs against.
+        outbound_caller_ids: Vec<(&'static str, &'static str)>,
     }
 
     impl FakeResolver {
@@ -9360,7 +9392,18 @@ mod tests {
                 inbound_trunk_fails: false,
                 context_asks: Arc::default(),
                 transfer_settings: Some(Default::default()),
+                outbound_caller_ids: Vec::new(),
             }
+        }
+
+        /// This extension has been given this number to show when it calls out.
+        fn with_outbound_caller_id(
+            mut self,
+            extension: &'static str,
+            number: &'static str,
+        ) -> Self {
+            self.outbound_caller_ids.push((extension, number));
+            self
         }
 
         /// An S-CSCF handed the call over on ISC for this session.
@@ -9399,10 +9442,16 @@ mod tests {
 
         /// The directory the call runs against: the fixture's, with this organisation's Teams lines.
         fn directory(&self) -> StaticDirectory {
-            self.teams_lines
+            let directory = self
+                .teams_lines
                 .iter()
                 .fold(directory(), |directory, (extension, _)| {
                     directory.with_teams_line(*extension)
+                });
+            self.outbound_caller_ids
+                .iter()
+                .fold(directory, |directory, (extension, number)| {
+                    directory.with_extension_outbound_caller_id(*extension, *number)
                 })
         }
 
@@ -14316,6 +14365,159 @@ mod tests {
                 "{identification:?}: the number to present is asserted either way"
             );
             assert_eq!(legs[0].uri, "sip:+15550100@carrier.test:5060");
+        }
+    }
+
+    /// What the one leg a call out places carried, for a flow that presents the caller.
+    async fn legs_a_call_out_placed_with(resolver: FakeResolver) -> Vec<OutboundLeg> {
+        let finished = run_call_with(
+            resolver,
+            handover(Some("0015550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        finished
+            .dials_out
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no call out was placed"))
+    }
+
+    #[tokio::test]
+    async fn a_call_out_from_an_extension_presents_that_extensions_outbound_caller_id() {
+        // The extension's own number is on the INVITE's From user, which is what a carrier reading the
+        // presented number takes, and asserted beside it. The bare extension is on neither.
+        let legs = legs_a_call_out_placed_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Caller)))
+                .placed_by("201")
+                .with_outbound_caller_id("201", "+15550123"),
+        )
+        .await;
+        assert_eq!(legs.len(), 1);
+        assert_eq!(legs[0].from.as_deref(), Some("sip:+15550123@office.test"));
+        assert_eq!(
+            legs[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test")
+        );
+        assert!(legs[0].headers.is_empty(), "{:?}", legs[0].headers);
+    }
+
+    #[tokio::test]
+    async fn a_call_out_from_an_extension_with_no_outbound_caller_id_presents_the_trunks_own_number()
+     {
+        // The control for the test above: the same call from an extension that was given none shows the
+        // trunk's own account, as "use the trunk's number" does, and never the bare extension.
+        let legs = legs_a_call_out_placed_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Caller)))
+                .placed_by("201")
+                .with_outbound_caller_id("202", "+15550124"),
+        )
+        .await;
+        assert_eq!(legs[0].from.as_deref(), Some("sip:account@carrier.test"));
+        assert_eq!(legs[0].p_asserted_identity, None);
+        let trunk = legs_a_call_out_placed_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk))).placed_by("201"),
+        )
+        .await;
+        assert_eq!(legs, trunk, "the same leg as the trunk's own number");
+    }
+
+    #[tokio::test]
+    async fn an_extensions_outbound_caller_id_does_not_replace_what_the_flow_chose_to_present() {
+        // A flow that names a number, or withholds, still decides: the extension's setting is only what
+        // "show the caller" means.
+        let fixed = legs_a_call_out_placed_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Fixed {
+                number: "+15550199".to_owned(),
+            })))
+            .placed_by("201")
+            .with_outbound_caller_id("201", "+15550123"),
+        )
+        .await;
+        assert_eq!(
+            fixed[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550199@office.test")
+        );
+        let withheld = legs_a_call_out_placed_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Withheld)))
+                .placed_by("201")
+                .with_outbound_caller_id("201", "+15550123"),
+        )
+        .await;
+        assert_eq!(withheld[0].p_asserted_identity, None);
+        assert_eq!(
+            withheld[0].headers,
+            vec![("Privacy".to_owned(), "id".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_a_carrier_delivered_and_the_flow_sends_back_out_still_presents_its_caller() {
+        // No extension of the organisation is the caller, so there is no outbound caller ID to show: the
+        // flow's "show the caller" is the number the call came in with, as it always was.
+        let legs = legs_a_call_out_placed_with(
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Caller)))
+                .called_in_from_elsewhere()
+                .with_outbound_caller_id("201", "+15550123"),
+        )
+        .await;
+        assert_eq!(
+            legs[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550142@office.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_divert_out_of_a_call_from_an_extension_keeps_presenting_the_original_caller() {
+        // Unchanged by an outbound caller ID: a diverted call presents who the call really came from.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_out_flow(
+                siphon_pbx_flow::model::DivertReason::Unconditional,
+            )))
+            .placed_by("201")
+            .with_outbound_caller_id("201", "+15550123"),
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs = finished.dials_out.first().expect("the divert went out");
+        assert_eq!(
+            legs[0].p_asserted_identity.as_deref(),
+            Some("sip:+15550142@office.test")
+        );
+    }
+
+    #[test]
+    fn only_a_show_the_caller_policy_from_one_of_our_extensions_is_resolved_to_a_number() {
+        let directory = StaticDirectory::new()
+            .with_extension("201", true)
+            .with_extension("202", true)
+            .with_extension_outbound_caller_id("201", "+15550123");
+        let resolved = |caller_id: CallerId, extension: Option<&str>| {
+            caller_id_for_the_caller(
+                caller_id,
+                extension.map(ExtensionId::from).as_ref(),
+                &directory,
+            )
+        };
+        assert_eq!(
+            resolved(CallerId::Caller, Some("201")),
+            CallerId::Fixed {
+                number: "+15550123".to_owned()
+            }
+        );
+        assert_eq!(resolved(CallerId::Caller, Some("202")), CallerId::Trunk);
+        assert_eq!(resolved(CallerId::Caller, None), CallerId::Caller);
+        for unchanged in [CallerId::Trunk, CallerId::Withheld] {
+            assert_eq!(resolved(unchanged.clone(), Some("201")), unchanged);
         }
     }
 

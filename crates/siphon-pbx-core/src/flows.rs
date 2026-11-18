@@ -909,6 +909,32 @@ pub async fn live_for_number(database: &Database, number: &str) -> Result<Option
     live_flow(row)
 }
 
+/// Whether `number` is one of `tenant`'s own numbers: a number one of its live flows names, or one inside a
+/// block of consecutive numbers one of them claims, under either E.164 spelling (see
+/// [`dialled_number_forms`]).
+///
+/// **The organisation's catch-all does not count.** It says what happens to every other number a carrier
+/// offers, so it names nothing a caller could be shown as: an organisation whose only claim is the
+/// catch-all has no number of its own to present, and answering yes would let it present anybody's.
+pub async fn claims_number(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &str,
+) -> Result<bool> {
+    let forms = dialled_number_forms(number);
+    let value = NumericNumber::parse(number).map(|number| number.value);
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM flow_numbers
+                            WHERE tenant_id = $1::text::uuid AND number = ANY($2))
+                 OR EXISTS (SELECT 1 FROM flow_number_ranges
+                            WHERE tenant_id = $1::text::uuid AND span @> $3::bigint)",
+            &[&tenant.as_str(), &forms, &value],
+        )
+        .await?
+        .get(0))
+}
+
 /// The flow every other number of `tenant` enters, if one of its flows claims them: the least specific
 /// claim there is, taken only once nothing else has claimed the dialled number.
 ///

@@ -1456,6 +1456,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.has_announcement_endpoint(endpoint)
     }
 
+    fn extension_outbound_caller_id(&self, extension: &ExtensionId) -> Option<&str> {
+        self.inner.extension_outbound_caller_id(extension)
+    }
+
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         match self.queue_logins {
             Some(logins) => logins

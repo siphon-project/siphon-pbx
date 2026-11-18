@@ -1660,6 +1660,15 @@ and its own hostnames.
   organisation's own, and the one asking is checked to still be an administrator under the same lock,
   so two administrators demoting each other at once leave one. Removing a user ends their sessions and
   leaves the extensions they held in place, held by nobody.
+- **An extension's outbound caller ID.** An extension may be given one of the organisation's own numbers
+  (`PUT /extensions/{number}/outbound-caller-id`), refused unless one of its live flows names the number or
+  holds it in a claimed block (the catch-all names nothing, so it does not count). A dial-out block that
+  shows "whoever is calling" presents that number, in the `From` and asserted beside it, for a call placed
+  by one of the organisation's extensions; an extension with none presents the trunk's own number, never
+  the bare extension. A call a carrier delivered and a flow sends back out, and a diverted call, keep
+  presenting the original caller. The number reaches the call through the directory snapshot the call runs
+  against, which holds it only while a flow still claims it, so a number given up, or handed to another
+  organisation, is not presented from then on.
 - **Default-deny, by type.** Who reaches a handler is decided by the extractor it takes
   (`crates/siphon-pbx-api/src/session.rs`). Every organisation extractor refuses a member with 403
   `admin_only`, so a handler, including one added later, is an administrator's unless its extractor is

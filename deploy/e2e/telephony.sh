@@ -69,6 +69,11 @@
 #                                      From and the same caller asserted
 #   a carrier that takes one header   the same call with the trunk narrowed to History-Info only: the
 #                                      carrier gets that one and no Diversion
+#   an extension's outbound caller    the carrier's own INVITE for a call out whose flow shows the caller: with
+#     ID                               none set it carries no number of the organisation's and not the bare
+#                                      extension; with one of the organisation's own numbers set it carries
+#                                      that number in the From and the P-Asserted-Identity, and a number the
+#                                      organisation does not own is refused when it is set
 #   a block of consecutive numbers    480 from the flow that claims the block, for a number inside it that
 #                                      no row names, delivered with the + and without it. The numbers
 #                                      either side of the block get 404, which is what stops a block from
@@ -6071,6 +6076,100 @@ if grep -q '^Diversion: ' <<<"$invite"; then
   fail "the narrowed trunk still sent Diversion: $invite"
 fi
 printf '   (the carrier was sent History-Info alone)\n'
+
+step "an extension's outbound caller ID is the number its call out presents, and never the bare extension"
+# What the carrier receives is what this asserts, read from the INVITE the SIPp carrier itself logged. A flow
+# whose dial out says "whoever is calling" used to send the INVITE's From user, which for a desk phone is its
+# extension (201): a number no carrier can place. Now an extension that was given one of the organisation's own
+# numbers presents it, in the From and asserted beside it, and an extension with none presents the trunk's own.
+#
+# The same call twice, so the second is not passing for a reason the first does not share: once with 201 given
+# no caller ID, which must carry no number of ours at all, then with it set to a number the divert flow above
+# claims, which must carry that number in both places and not the extension.
+showing_caller_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Calls going out showing the caller",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "caller"}, ring_secs: 30}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$showing_caller_flow" '{flow_id: $flow}')" >/dev/null
+cp "$here/invite_out_nat_uac.xml" "$work/scenarios/invite_out_nat_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+# call_out_from_201 <name>: 201's phone dials an external number through the carrier, which logs the INVITE it
+# receives; that INVITE is left in `invite`. The phone registers from the port it calls out from, so the call is
+# tied to it. Not a command substitution: a `fail` inside one would end only the subshell, and the caller would
+# then be asserting the absence of a number from an empty INVITE, which is always true.
+call_out_from_201() {
+  local name="$1"
+  register_phone office.test 201 "$password_201" 30s 5079 || {
+    tail -n 40 "$work/sipp-register-201-5079.log" >&2
+    fail "extension 201 did not register from the port it calls out from"
+  }
+  local source=""
+  for _ in $(seq 40); do
+    source="$(api_call GET /extensions/registrations |
+      jq -r '[.[] | select(.number == "201") | .contacts[] | .source // empty |
+        select(test(":5079;"))] | first // empty')"
+    if [ -n "$source" ]; then
+      break
+    fi
+    sleep 0.5
+  done
+  [ -n "$source" ] || fail "extension 201's binding from port 5079 never reached siphon-pbx with a source"
+  rm -f "$work"/carrier/carrier_uas_*_messages.log
+  carrier_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+    "$sipp_image" -sf /carrier/carrier_uas.xml \
+    -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+  call_id="e2e-caller-id-$name-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_out_nat_uac.xml \
+    -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
+    -s +15550188 -cid_str "$call_id" -key caller_extension 201 \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    fail "the call out from 201 ($name) did not complete"
+  fi
+  invite="$(diverted_invite)"
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  grep -qE '^INVITE sip:\+15550188@' <<<"$invite" && grep -qE '^From: ' <<<"$invite" ||
+    fail "the carrier's log holds no INVITE for the call out from 201 ($name): ${invite:-nothing}"
+}
+# Neither the extension's own number nor a number of the organisation's may be taken for granted on the first
+# call: 201 has no outbound caller ID yet, and the number the second call will show is not on this INVITE.
+call_out_from_201 without
+if grep -qE '^P-Asserted-Identity: .*sip:\+15550166@' <<<"$invite"; then
+  fail "an extension with no outbound caller ID presented a number of the organisation's: $invite"
+fi
+if grep -qE '^P-Asserted-Identity: .*sip:201@' <<<"$invite"; then
+  fail "an extension with no outbound caller ID presented its own bare extension: $invite"
+fi
+# The organisation's own number is the one this extension may choose, and no other: a number another
+# organisation could hold, or nobody does, is refused with the setting left as it was.
+[ "$(api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":"+15550142"}' 2>/dev/null |
+  jq -r '.outbound_caller_id // "refused"')" = refused ] ||
+  fail "a number the organisation does not own was accepted as an outbound caller ID"
+api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":"+15550166"}' |
+  jq -e '.outbound_caller_id == "+15550166"' >/dev/null ||
+  fail "the organisation's own number was refused as extension 201's outbound caller ID"
+call_out_from_201 with
+grep -qE '^From: .*<sip:\+15550166@' <<<"$invite" ||
+  fail "the call out from 201 did not carry its outbound caller ID in the From: $invite"
+grep -qE '^P-Asserted-Identity: <sip:\+15550166@' <<<"$invite" ||
+  fail "the call out from 201 did not assert its outbound caller ID: $invite"
+if grep -qE '^(From|P-Asserted-Identity): .*sip:201@' <<<"$invite"; then
+  fail "the call out from 201 still presents the bare extension: $invite"
+fi
+printf '   (the carrier was shown +15550166, and nothing of the extension)\n'
+api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":null}' |
+  jq -e '.outbound_caller_id == null' >/dev/null || fail "201's outbound caller ID would not clear"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain

@@ -15,6 +15,7 @@ import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
+import { OwnNumberSelect } from "../components/OwnNumberSelect";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
@@ -54,6 +55,20 @@ export function Extensions() {
       await refresh("extensions");
       const who = users.find((user) => user.id === holder);
       toast(who ? `${who.name} holds extension ${extension.number}` : `Nobody holds extension ${extension.number}`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  const setOutboundCallerId = async (extension: Extension, number: string) => {
+    try {
+      await api.extensions.setOutboundCallerId(extension.number, number || null);
+      await refresh("extensions");
+      toast(
+        number
+          ? `Calls from extension ${extension.number} show ${number}`
+          : `Calls from extension ${extension.number} show the trunk's own number`,
+      );
     } catch (error) {
       toastError(error);
     }
@@ -316,7 +331,8 @@ export function Extensions() {
       </div>
       {detail ? (
         <ExtensionDetail
-          extension={detail}
+          extension={directory.extensions.find((extension) => extension.number === detail.number) ?? detail}
+          onOutboundCallerId={(number) => void setOutboundCallerId(detail, number)}
           credential={credentials.get(detail.number)}
           registration={registrations.get(detail.number)}
           ims={imsLines.get(detail.number)}
@@ -387,9 +403,12 @@ function ExtensionDetail({
   onProvision,
   onAddMailbox,
   onRemoveMailbox,
+  onOutboundCallerId,
   onClose,
 }: {
   extension: Extension;
+  /** Choose the number its calls out show; empty for the trunk's own. */
+  onOutboundCallerId: (number: string) => void;
   credential: CredentialState | undefined;
   registration: ExtensionRegistration | undefined;
   ims: ImsLineRegistrations | undefined;
@@ -418,6 +437,24 @@ function ExtensionDetail({
           <span style={{ marginLeft: "auto" }}>
             {registered ? <span className="pill ok">registered</span> : <span className="pill idle">offline</span>}
           </span>
+        </div>
+
+        <div className="stack-tight">
+          <span className="section-title">Calls out</span>
+          <dl className="review">
+            <dt>Caller ID</dt>
+            <dd>
+              <OwnNumberSelect
+                label={`Caller ID for calls from extension ${extension.number}`}
+                value={extension.outbound_caller_id ?? ""}
+                none="The trunk's own number"
+                onChange={onOutboundCallerId}
+              />
+              <span className="hint">
+                One of the organisation's own numbers, shown to whoever is called where a call out presents the caller.
+              </span>
+            </dd>
+          </dl>
         </div>
 
         <div className="stack-tight">

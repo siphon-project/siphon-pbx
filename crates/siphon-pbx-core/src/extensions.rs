@@ -12,6 +12,7 @@ use tokio_postgres::GenericClient;
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, parse_stored};
+use crate::flows;
 use crate::mailboxes;
 use crate::references::ensure_unused;
 use crate::{TenantId, UserId, clean_name, is_uuid};
@@ -33,6 +34,10 @@ pub struct Extension {
     /// The user who holds it, if anybody does: a member sees the voicemail of the extensions they hold.
     #[serde(default)]
     pub holder: Option<UserId>,
+    /// The number a call placed from this extension shows the called party: one of the organisation's own
+    /// numbers, or `None` for the trunk's own. Never the bare extension, which a carrier cannot place.
+    #[serde(default)]
+    pub outbound_caller_id: Option<String>,
 }
 
 /// An extension as created.
@@ -164,7 +169,8 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT extensions.number, extensions.name, mailboxes.id::text, extensions.user_id::text
+            "SELECT extensions.number, extensions.name, mailboxes.id::text, extensions.user_id::text,
+                    extensions.outbound_caller_id
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -180,6 +186,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
             name: row.get(1),
             mailbox: row.get::<_, Option<String>>(2).map(MailboxId::from),
             holder: row.get::<_, Option<String>>(3).map(UserId::new),
+            outbound_caller_id: row.get(4),
         })
         .collect())
 }
@@ -227,6 +234,7 @@ pub async fn create(
         name,
         mailbox,
         holder: None,
+        outbound_caller_id: None,
     })
 }
 
@@ -257,16 +265,15 @@ pub async fn update(
     let name = clean_name("extension", &update.name)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let holder = transaction
+    let updated = transaction
         .query_opt(
             "UPDATE extensions SET name = $3 WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING user_id::text",
+             RETURNING user_id::text, outbound_caller_id",
             &[&tenant.as_str(), &number.as_str(), &name],
         )
         .await?
-        .ok_or(Error::NotFound("extension"))?
-        .get::<_, Option<String>>(0)
-        .map(UserId::new);
+        .ok_or(Error::NotFound("extension"))?;
+    let holder = updated.get::<_, Option<String>>(0).map(UserId::new);
     mailboxes::rename_personal(&transaction, tenant, number, &name).await?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
     audit::record(
@@ -283,6 +290,7 @@ pub async fn update(
         name,
         mailbox,
         holder,
+        outbound_caller_id: updated.get(1),
     })
 }
 
@@ -324,7 +332,7 @@ pub async fn set_holder(
         .query_opt(
             "UPDATE extensions SET user_id = $3::text::uuid
              WHERE tenant_id = $1::text::uuid AND number = $2
-             RETURNING name",
+             RETURNING name, outbound_caller_id",
             &[
                 &tenant.as_str(),
                 &number.as_str(),
@@ -351,7 +359,90 @@ pub async fn set_holder(
         name: row.get(0),
         mailbox,
         holder: holder.cloned(),
+        outbound_caller_id: row.get(1),
     })
+}
+
+/// Say which of the organisation's own numbers a call placed from `number` shows the called party, or with
+/// `None` that it shows the trunk's own.
+///
+/// **Refused unless the organisation owns the number** (see [`flows::claims_number`]): a call presenting a
+/// number is a claim to the carrier that the caller may, and a number another organisation holds, or nobody
+/// does, is somebody else's to show. The number is kept as written, digits with an optional leading `+`, and
+/// any spelling the organisation's flows claim it under is accepted.
+///
+/// The organisation's row is locked `FOR SHARE` for the check, as the emergency-number check does, so a flow
+/// publish racing it is waited for rather than slipped past.
+pub async fn set_outbound_caller_id(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    caller_id: Option<&str>,
+) -> Result<Extension> {
+    let caller_id = caller_id.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(caller_id) = caller_id {
+        check_caller_id_shape(caller_id)?;
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    transaction
+        .query_opt(
+            "SELECT 1 FROM tenants WHERE id = $1::text::uuid FOR SHARE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    if let Some(caller_id) = caller_id
+        && !flows::claims_number(&transaction, tenant, caller_id).await?
+    {
+        return Err(Error::Invalid(format!(
+            "{caller_id} is not one of the organisation's own numbers: choose a number one of its flows \
+             claims"
+        )));
+    }
+    let row = transaction
+        .query_opt(
+            "UPDATE extensions SET outbound_caller_id = $3
+             WHERE tenant_id = $1::text::uuid AND number = $2
+             RETURNING name, user_id::text",
+            &[&tenant.as_str(), &number.as_str(), &caller_id],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?;
+    let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.outbound_caller_id_set",
+        &format!("{number} to {}", caller_id.unwrap_or("the trunk's own")),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(Extension {
+        number: number.clone(),
+        name: row.get(0),
+        mailbox,
+        holder: row.get::<_, Option<String>>(1).map(UserId::new),
+        outbound_caller_id: caller_id.map(str::to_owned),
+    })
+}
+
+/// Whether `caller_id` is written as a number: digits with an optional leading `+`, long enough that it
+/// cannot be an extension (an extension is never an outside number).
+fn check_caller_id_shape(caller_id: &str) -> Result<()> {
+    let digits = caller_id.strip_prefix('+').unwrap_or(caller_id);
+    let is_number = digits.bytes().all(|byte| byte.is_ascii_digit())
+        && digits.len() > *NUMBER_DIGITS.end()
+        && digits.len() <= 15;
+    if is_number {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "{caller_id:?} is not a number: use digits with an optional leading +, 7 to 15 of them"
+        )))
+    }
 }
 
 /// Delete an extension no flow or queue uses. Its own mailbox goes with it, messages and all; a

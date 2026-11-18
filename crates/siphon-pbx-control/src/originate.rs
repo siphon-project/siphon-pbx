@@ -730,6 +730,13 @@ impl Run<'_> {
                     return Err(Ending::failed(why));
                 }
             };
+        // A call placed from one of the organisation's extensions shows that extension's outbound caller ID
+        // where the flow says to show the caller, exactly as the call its phone dials out itself would.
+        let caller_id = crate::actor::caller_id_for_the_caller(
+            caller_id,
+            self.caller_extension.as_ref(),
+            flow.directory.as_ref(),
+        );
         let local_domain = services
             .resolver
             .sip_domain(self.tenant())

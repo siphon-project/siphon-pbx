@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92,
+            89, 90, 91, 92, 93,
         ]
     );
     drop(connection);
@@ -3790,7 +3790,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3798,7 +3798,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92,
+                90, 91, 92, 93,
             ]
         );
     }
@@ -19236,6 +19236,211 @@ async fn an_extension_is_held_only_by_a_user_of_its_own_organisation() {
         .await
         .expect("clear");
     assert_eq!(cleared.holder, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extension_shows_one_of_its_organisations_own_numbers_and_no_other() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let operator = the_operator(&test).await;
+    let ours = ExtensionId::from("201");
+    publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550123".to_owned()],
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish");
+    // Another organisation's number, claimed by its own flow: the number is real and claimed, just not ours.
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    publish_claiming(
+        &test,
+        &other,
+        Actor::Operator(&operator),
+        "Their line",
+        Inbound {
+            numbers: vec!["+15550166".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish theirs");
+
+    // A number named outright, one inside a block, and one under the other E.164 spelling are all ours,
+    // and each is kept as written. These are the positive controls for every refusal below.
+    for (written, kept) in [
+        ("+15550123", "+15550123"),
+        ("15550123", "15550123"),
+        ("+15550143", "+15550143"),
+        ("  +15550123  ", "+15550123"),
+    ] {
+        let set = extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some(written))
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{written:?} is one of the organisation's numbers: {error}")
+            });
+        assert_eq!(set.outbound_caller_id.as_deref(), Some(kept), "{written:?}");
+        let listed = extensions::list(database, &tenant).await.expect("list");
+        let listed = listed.iter().find(|extension| extension.number == ours);
+        assert_eq!(
+            listed.and_then(|extension| extension.outbound_caller_id.as_deref()),
+            Some(kept)
+        );
+    }
+
+    // Refused, and the stored value is untouched by each refusal.
+    extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some("+15550123"))
+        .await
+        .expect("set");
+    for refused in [
+        // Another organisation's, a number nobody claims, the number just outside our block, an extension,
+        // and things that are not numbers.
+        "+15550166",
+        "+15550199",
+        "+15550150",
+        "201",
+        "not a number",
+        "+1555 0123",
+    ] {
+        assert!(
+            matches!(
+                extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some(refused))
+                    .await,
+                Err(Error::Invalid(_))
+            ),
+            "{refused:?}"
+        );
+    }
+    let kept = extensions::list(database, &tenant).await.expect("list");
+    assert_eq!(
+        kept.iter()
+            .find(|extension| extension.number == ours)
+            .and_then(|extension| extension.outbound_caller_id.as_deref()),
+        Some("+15550123")
+    );
+    assert!(matches!(
+        extensions::set_outbound_caller_id(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from("299"),
+            Some("+15550123")
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Cleared with none, or with a blank one.
+    let cleared = extensions::set_outbound_caller_id(database, by, &tenant, &ours, None)
+        .await
+        .expect("clear");
+    assert_eq!(cleared.outbound_caller_id, None);
+    extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some("+15550123"))
+        .await
+        .expect("set again");
+    let blank = extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some(" "))
+        .await
+        .expect("blank clears");
+    assert_eq!(blank.outbound_caller_id, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_with_only_a_catch_all_has_no_number_of_its_own_to_show() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish");
+    assert!(matches!(
+        extensions::set_outbound_caller_id(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from("201"),
+            Some("+15550123")
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_directory_a_call_runs_against_holds_an_outbound_caller_id_only_while_the_organisation_owns_it()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let line = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550123".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish");
+    extensions::set_outbound_caller_id(
+        database,
+        by,
+        &tenant,
+        &ExtensionId::from("201"),
+        Some("+15550123"),
+    )
+    .await
+    .expect("set");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.extension_outbound_caller_id(&ExtensionId::from("201")),
+        Some("+15550123")
+    );
+    // The control: an extension that was given none has none.
+    assert_eq!(
+        seen.extension_outbound_caller_id(&ExtensionId::from("202")),
+        None
+    );
+
+    // The flow that claimed the number goes, and the number is nobody's of ours any more: the extension
+    // may not keep presenting it, though its row still says so.
+    flows::delete(database, by, &tenant, &line)
+        .await
+        .expect("delete the flow");
+    let later = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        later.extension_outbound_caller_id(&ExtensionId::from("201")),
+        None
+    );
     test.finish().await.expect("cleanup");
 }
 

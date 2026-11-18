@@ -146,6 +146,13 @@ pub trait Directory {
     /// the rest and forgot this would answer "no such endpoint" for every id, and every remote announcement
     /// would be refused although the organisation has what it names.
     fn has_announcement_endpoint(&self, endpoint: &AnnouncementEndpointId) -> bool;
+    /// The number a call placed from this extension shows the called party, when the organisation has set
+    /// one: one of its own numbers. `None` is an extension with none, whose calls show the trunk's own.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer "none" for every extension, and every call a phone placed
+    /// would show the trunk's number while the extension's page says otherwise.
+    fn extension_outbound_caller_id(&self, extension: &ExtensionId) -> Option<&str>;
 }
 
 /// Which bot a voice block hands the caller to, or why it hands them to none.
@@ -257,6 +264,7 @@ pub struct StaticDirectory {
     teams_lines: BTreeSet<ExtensionId>,
     transfer_destinations: BTreeSet<TransferDestinationName>,
     announcement_endpoints: BTreeSet<AnnouncementEndpointId>,
+    extension_outbound_caller_ids: BTreeMap<ExtensionId, String>,
 }
 
 impl StaticDirectory {
@@ -404,6 +412,17 @@ impl StaticDirectory {
         self
     }
 
+    /// Give an extension the number its calls out show the called party.
+    pub fn with_extension_outbound_caller_id(
+        mut self,
+        extension: impl Into<ExtensionId>,
+        caller_id: impl Into<String>,
+    ) -> Self {
+        self.extension_outbound_caller_ids
+            .insert(extension.into(), caller_id.into());
+        self
+    }
+
     /// List one of the organisation's transfer destinations, by name.
     pub fn with_transfer_destination(mut self, name: impl Into<TransferDestinationName>) -> Self {
         self.transfer_destinations.insert(name.into());
@@ -508,6 +527,12 @@ impl Directory for StaticDirectory {
     fn has_announcement_endpoint(&self, endpoint: &AnnouncementEndpointId) -> bool {
         self.announcement_endpoints.contains(endpoint)
     }
+
+    fn extension_outbound_caller_id(&self, extension: &ExtensionId) -> Option<&str> {
+        self.extension_outbound_caller_ids
+            .get(extension)
+            .map(String::as_str)
+    }
 }
 
 #[cfg(test)]
@@ -524,6 +549,23 @@ mod tests {
         // The control: an extension of the same organisation with no Teams user rings its phone.
         assert!(!directory.rings_teams(&ExtensionId::from("201")));
         assert!(!directory.rings_teams(&ExtensionId::from("299")));
+    }
+
+    #[test]
+    fn only_an_extension_given_a_caller_id_has_one() {
+        let directory = StaticDirectory::new()
+            .with_extension("201", true)
+            .with_extension("202", true)
+            .with_extension_outbound_caller_id("201", "+15550123");
+        assert_eq!(
+            directory.extension_outbound_caller_id(&ExtensionId::from("201")),
+            Some("+15550123")
+        );
+        // The control: an extension of the same organisation that was given none has none.
+        assert_eq!(
+            directory.extension_outbound_caller_id(&ExtensionId::from("202")),
+            None
+        );
     }
 
     #[test]
