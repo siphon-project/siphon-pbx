@@ -52,6 +52,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/build_once.sh"
 deploy="$(dirname "$here")"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-cluster-e2e}"
 second_project="$project-b"
@@ -271,7 +272,8 @@ step "the first node: its own stack on $first_address, as $first_node"
 first down --volumes --remove-orphans >/dev/null 2>&1 || true
 second down --volumes --remove-orphans >/dev/null 2>&1 || true
 first pull --ignore-buildable --quiet-pull 2>/dev/null || true
-first up --detach --build
+build_each_image_once first || fail "could not build the first node's images"
+first up --detach --no-build
 first run --rm --no-deps telephony-ready || fail "the first node's stack did not come up"
 
 step "an organisation, set up through the first node"

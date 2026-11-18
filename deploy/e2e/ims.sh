@@ -54,6 +54,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/build_once.sh"
 deploy="$(dirname "$here")"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-ims-e2e}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -238,7 +239,8 @@ engine_log() {
 step "starting the telephony stack, trusting an S-CSCF at $stack_address"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose pull --ignore-buildable --quiet-pull 2>/dev/null || true
-compose up --detach --build
+build_each_image_once compose || fail "could not build the stack's images"
+compose up --detach --no-build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
 published="$(compose port telephony-net 8080)"
 port="${published##*:}"

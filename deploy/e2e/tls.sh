@@ -46,6 +46,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/build_once.sh"
 deploy="$(dirname "$here")"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
 # HOST_NETWORK=1 runs the stack the way the deployment does: every service on the host's own network
@@ -256,7 +257,8 @@ compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 # names the image but not why it is missing. --ignore-buildable leaves the locally built siphon-pbx
 # image alone, which CI loads rather than pulls.
 compose pull --ignore-buildable || fail "could not pull the stack's images"
-compose up --detach --build
+build_each_image_once compose || fail "could not build the stack's images"
+compose up --detach --no-build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
 if [ "$host_network" = 1 ]; then
   # Bound, not published: the proxy owns the machine's own 80, 443 and 5061.

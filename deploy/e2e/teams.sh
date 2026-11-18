@@ -57,6 +57,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/build_once.sh"
 deploy="$(dirname "$here")"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-teams-e2e}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -314,7 +315,8 @@ for service in json.load(sys.stdin)["services"].values():
   [ "${#missing[@]}" -eq 0 ] || fail "could not pull the stack's images, and these are not here: ${missing[*]}"
   echo "the pull failed, but every image the stack does not build is already here; carrying on"
 fi
-compose up --detach --build
+build_each_image_once compose || fail "could not build the stack's images"
+compose up --detach --no-build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
 published="$(compose port telephony-net 8080)"
 port="${published##*:}"

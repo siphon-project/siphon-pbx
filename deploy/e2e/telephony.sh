@@ -280,6 +280,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/build_once.sh"
 deploy="$(dirname "$here")"
 # HOST_NETWORK=1 runs the stack the way the deployment does: every service on the host's own network
 # namespace, nothing published (deploy/docker-compose.host.yml). That shape binds the machine's own
@@ -1059,7 +1060,7 @@ compose pull --ignore-buildable || fail "could not pull the stack's images"
 # `up`, which sees every such container as out of date and recreates it, siphon-pbx included: measured, and
 # not every time. The brand step below runs `up` again and asserts what it restarts, so it needs a stack
 # whose containers agree with their image.
-compose build || fail "could not build the stack's images"
+build_each_image_once compose || fail "could not build the stack's images"
 if [ "$host_network" != 1 ]; then
   # The DNS server first, because the stack is pointed at its address and Docker only names that once it
   # runs (docker-compose.srv-dns.yml). The variable stays exported for every later compose command, so each
