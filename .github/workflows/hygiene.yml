@@ -32,7 +32,7 @@ permissions:
 jobs:
   no-stray-references:
     name: no stray local-tooling or product references
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - uses: actions/checkout@v7
       - name: Scan for local-tooling references

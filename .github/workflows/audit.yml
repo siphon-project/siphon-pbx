@@ -19,7 +19,7 @@ permissions:
 jobs:
   advisories:
     name: cargo-deny advisories
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

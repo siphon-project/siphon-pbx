@@ -25,7 +25,7 @@ env:
 jobs:
   fmt:
     name: rustfmt
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -39,27 +39,26 @@ jobs:
   # resolves them as `up` would and starts nothing (test_compose_layers.py).
   script:
     name: sip script
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - uses: actions/checkout@v7
       - run: python3 -m unittest discover -s deploy/e2e -p 'test_*.py' --verbose
 
   clippy:
     name: clippy (-D warnings)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
       # The house gate: clippy clean across every target and feature. The workspace lint table
       # also denies unwrap/expect outside tests and forbids unsafe, so this job enforces both.
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
   test:
     name: test
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     # The storage and API tests run against a real Postgres, never a mock: the schema, the
     # migrations and every query are part of what is under test.
     services:
@@ -79,13 +78,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       # The Wireshark-validated tests fail without tshark and text2pcap rather than skipping, so the
       # decoder has to be here. Installed only when it is not already runnable; the preseed answers the
       # capture-permission prompt that otherwise stops a non-interactive install. `sed -n 1p` rather
-      # than `head`, which would close the pipe early and fail the step under pipefail. The runner runs
-      # jobs as root, where tshark loads no `-X lua_script:`; the tests that need one run tshark as nobody
-      # through setpriv (util-linux), so that has to be here too.
+      # than `head`, which would close the pipe early and fail the step under pipefail. A runner that runs
+      # jobs as root gets a tshark that loads no `-X lua_script:`, so the tests that need one drop to nobody
+      # through setpriv (util-linux), which has to be here too; the lab runners run as an unprivileged user
+      # and need neither the drop nor the install.
       - name: Wireshark (tshark, text2pcap)
         run: |
           if ! tshark --version >/dev/null 2>&1 || ! text2pcap --version >/dev/null 2>&1; then
@@ -104,7 +103,7 @@ jobs:
 
   web:
     name: web (types, tests, build)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     defaults:
       run:
         working-directory: web
@@ -113,8 +112,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
       - run: npm ci
       # The editor carries its own copy of the port rules; this checks it against the fixture the
       # Rust model writes, so the two cannot drift apart unnoticed.
@@ -123,18 +120,17 @@ jobs:
 
   docs:
     name: doc
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --all-features --locked
 
   deny:
     name: cargo-deny (bans, licenses, sources)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -151,16 +147,13 @@ jobs:
   # UI is built into the binary rather than served beside it.
   sbom:
     name: SBOM (SPDX + CycloneDX)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
       # Pinned like cargo-deny: the component list a scanner ingests should not change because a
       # tool shipped a new version overnight.
       - name: Install cargo-sbom (pinned)
@@ -190,7 +183,7 @@ jobs:
   # the script asserts the final responses, the call history and the capture.
   telephony:
     name: telephony stack (siphon-sip, siphon-rtp, SIPp)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -218,7 +211,7 @@ jobs:
   # (a second TLS listener, a client certificate) and the telephony job proves the stack without it.
   teams:
     name: teams direct routing (fake Microsoft, SIPp)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -234,7 +227,7 @@ jobs:
   # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
   tls:
     name: tls proxy (Caddy, on-demand certificates)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -261,7 +254,7 @@ jobs:
   # init-telephony reads are the whole of it.
   telephony-host:
     name: telephony stack (host namespace)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -288,7 +281,7 @@ jobs:
   # break. Its own job because it brings up two stacks, and the jobs above prove one.
   cluster:
     name: two nodes on one database (trunk ownership)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -320,7 +313,7 @@ jobs:
   # lockfile and installed with no install scripts; it runs here only and is never shipped.
   mcp-client:
     name: mcp endpoint (official client)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     services:
       postgres:
         image: postgres:17
@@ -338,13 +331,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - run: cargo build -p siphon-pbx --locked
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: deploy/e2e/mcp-client/package-lock.json
       - run: npm ci --ignore-scripts
         working-directory: deploy/e2e/mcp-client
       - run: deploy/e2e/mcp.sh
@@ -373,7 +363,7 @@ jobs:
         tls,
         mcp-client,
       ]
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, pbx-lab]
     steps:
       - name: All jobs succeeded
         run: |
