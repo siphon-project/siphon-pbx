@@ -477,6 +477,12 @@ export const api = {
       accessRules: (id: string) => get<AccessRule[]>(`/operator/organisations/${segment(id)}/access`),
       /** Remove every one of its access rules, which opens it to every address again. */
       clearAccessRules: (id: string) => remove(`/operator/organisations/${segment(id)}/access`),
+      /** Which ways in it allows, as its own sign-in page reads them. */
+      signInMethods: (id: string) => get<SignInMethods>(`/operator/organisations/${segment(id)}/sign-in-methods`),
+      /** The way back for one that allows its identity provider only while the provider is down: allow every way
+       *  in again. Changes that setting and nothing else; changed is false when there was nothing to undo. */
+      allowEveryWayIn: (id: string) =>
+        post<{ changed: boolean }>(`/operator/organisations/${segment(id)}/sign-in-methods/reset`, {}),
       /** Its transfer destinations, read and set as the organisation's administrator would, recorded in its own
        *  audit log as the operator. */
       transferDestinations: (id: string) =>

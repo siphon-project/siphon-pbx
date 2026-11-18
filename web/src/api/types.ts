@@ -347,6 +347,14 @@ export interface OrganisationUser {
   role: Role;
   extensions: string[];
   created_at: string;
+  /** Linked to a person at the organisation's identity provider, so they can sign in through it. */
+  identity_provider: boolean;
+  /** Made an administrator by the provider's groups: the next sign-in takes that back if the provider stops
+   *  saying so. False for a role an administrator set by hand, which no sign-in touches. */
+  admin_from_identity_provider: boolean;
+  /** The names of the permission groups the provider put them in, taken back the same way. A group an
+   *  administrator put them in by hand is not listed and is never taken back. */
+  identity_provider_groups: string[];
 }
 
 /** An invite to join the organisation that nobody has used yet. Its link is never shown again. */

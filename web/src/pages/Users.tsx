@@ -19,6 +19,19 @@ const EMAIL = /^[^@\s]+@[^@\s]+$/;
 
 const ROLE_NAMES: Record<Role, string> = { admin: "Administrator", member: "Member" };
 
+/** What the identity provider owns of a person, said under their name, so an administrator knows why a hand
+ *  edit of it is undone by the next sign-in. A group or the role set by hand is none of it: a sign-in never
+ *  changes those. */
+export function providerNotes(user: OrganisationUser): string[] {
+  const notes: string[] = [];
+  if (user.identity_provider) notes.push("Signs in through your identity provider");
+  if (user.admin_from_identity_provider) notes.push("Administrator from your identity provider: the next sign-in takes it back if the provider stops saying so");
+  if (user.identity_provider_groups.length > 0) {
+    notes.push(`Groups from your identity provider: ${user.identity_provider_groups.join(", ")}. The next sign-in sets them again`);
+  }
+  return notes;
+}
+
 export function Users({ me }: { me: Me }) {
   const viewing = useViewing();
   const [people, setPeople] = useState<People | null>(null);
@@ -115,6 +128,11 @@ export function Users({ me }: { me: Me }) {
                             <span className="mono faint" style={{ fontSize: 12 }}>
                               {user.email}
                             </span>
+                            {providerNotes(user).map((note) => (
+                              <span key={note} className="faint" style={{ fontSize: 12, display: "block" }}>
+                                {note}
+                              </span>
+                            ))}
                           </span>
                         </span>
                       </td>

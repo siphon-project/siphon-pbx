@@ -36527,6 +36527,113 @@ mod identity_provider_sign_in {
     }
 
     #[tokio::test]
+    async fn the_way_back_allows_every_way_in_from_the_provider_only_and_touches_nothing_else() {
+        let f = federation(Signer::rsa()).await;
+        let by = Actor::User(&f.administrator);
+
+        // Negative controls first: all and passwords-only are left as they were.
+        for kept in [Methods::All, Methods::PasswordAndPasskey] {
+            f.save(kept, false).await;
+            assert!(
+                !identity_providers::allow_every_way_in(&f.test.database, by, &f.tenant)
+                    .await
+                    .unwrap(),
+                "{kept:?} is not undone"
+            );
+            assert_eq!(
+                identity_providers::get(&f.test.database, &f.tenant)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .methods,
+                kept
+            );
+        }
+
+        // The provider only, with a mapping and administrator groups: all of it survives the way back.
+        let group = f.group("Reception").await;
+        let mut locked = settings(&f.double.issuer(), Methods::Oidc, true);
+        locked.admin_groups = vec!["Admins".to_owned()];
+        locked.group_mappings = vec![GroupMapping {
+            idp_group: "Front desk".to_owned(),
+            permission_group_id: group,
+        }];
+        f.save_settings(&locked).await.expect("save");
+        let before = identity_providers::get(&f.test.database, &f.tenant)
+            .await
+            .unwrap()
+            .unwrap();
+        let sealed = || async {
+            f.test
+                .database
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT client_secret FROM identity_providers WHERE tenant_id = $1::text::uuid",
+                    &[&f.tenant.as_str()],
+                )
+                .await
+                .unwrap()
+                .get::<_, Vec<u8>>(0)
+        };
+        let secret_before = sealed().await;
+        assert!(
+            identity_providers::allow_every_way_in(&f.test.database, by, &f.tenant)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            sealed().await,
+            secret_before,
+            "the secret is the same sealed value"
+        );
+        let after = identity_providers::get(&f.test.database, &f.tenant)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.methods, Methods::All);
+        assert!(after.has_client_secret);
+        assert_eq!(after.issuer, before.issuer);
+        assert_eq!(after.client_id, before.client_id);
+        assert_eq!(after.auto_create_users, before.auto_create_users);
+        assert_eq!(after.groups_claim, before.groups_claim);
+        assert_eq!(after.admin_groups, before.admin_groups);
+        assert_eq!(after.group_mappings, before.group_mappings);
+        assert!(
+            identity_providers::sign_in_methods(&f.test.database, &f.tenant)
+                .await
+                .unwrap()
+                .password
+        );
+        let actions: Vec<String> =
+            audit::list(&f.test.database, AuditScope::Tenant(&f.tenant), None, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.action)
+                .collect();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "identity_provider.sign_in_methods_reset")
+                .count(),
+            1,
+            "only the change that happened is recorded: {actions:?}"
+        );
+
+        // An organisation without a provider has nothing to reset.
+        identity_providers::remove(&f.test.database, &f.runtime, by, &f.tenant)
+            .await
+            .unwrap();
+        assert!(matches!(
+            identity_providers::allow_every_way_in(&f.test.database, by, &f.tenant).await,
+            Err(Error::NotFound(_))
+        ));
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
     async fn a_provider_on_a_private_address_is_refused_unless_the_operator_allows_it() {
         let double =
             IdentityProviderDouble::start(Arc::new(Signer::elliptic_curve()), CLIENT_ID, None)
@@ -37386,6 +37493,64 @@ mod identity_provider_sign_in {
                 .collect::<Vec<_>>(),
             vec![Section::Prompts]
         );
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_list_of_users_says_who_is_linked_and_what_the_provider_gave() {
+        let f = federation(Signer::rsa()).await;
+        let desk = f.group("Desk").await;
+        let mut mapped = settings(&f.double.issuer(), Methods::All, true);
+        mapped.admin_groups = vec!["admins".to_owned()];
+        mapped.group_mappings = vec![GroupMapping {
+            idp_group: "desk".to_owned(),
+            permission_group_id: desk.clone(),
+        }];
+        f.save_settings(&mapped).await.unwrap();
+        let groups = |groups: Value| move |claims: &mut Value| claims["groups"] = groups;
+        let linked = f
+            .finish_for_session(
+                f.sign_in_as(
+                    "list-1",
+                    "list1@example.com",
+                    groups(serde_json::json!(["desk", "admins"])),
+                )
+                .await,
+            )
+            .await;
+        let entry = |people: &users::People, email: &str| {
+            people
+                .users
+                .iter()
+                .find(|user| user.email == email)
+                .cloned()
+                .expect("listed")
+        };
+        let people = users::list(&f.test.database, &f.tenant).await.unwrap();
+        let given = entry(&people, "list1@example.com");
+        assert!(given.identity_provider);
+        assert!(given.admin_from_identity_provider);
+        assert_eq!(given.identity_provider_groups, vec!["Desk".to_owned()]);
+        // THE CONTROL: the administrator who signs in with a password is none of it.
+        let own = entry(&people, &f.administrator.email);
+        assert!(!own.identity_provider);
+        assert!(!own.admin_from_identity_provider);
+        assert!(own.identity_provider_groups.is_empty());
+
+        // A hand edit takes the mark off: the group is now the administrator's and no sign-in takes it back.
+        permissions::set_members(
+            &f.test.database,
+            Actor::User(&f.administrator),
+            &f.tenant,
+            &desk,
+            std::slice::from_ref(&linked.user_id),
+        )
+        .await
+        .unwrap();
+        let people = users::list(&f.test.database, &f.tenant).await.unwrap();
+        let edited = entry(&people, "list1@example.com");
+        assert!(edited.identity_provider);
+        assert!(edited.identity_provider_groups.is_empty());
         f.test.finish().await.expect("cleanup");
     }
 

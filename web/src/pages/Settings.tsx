@@ -6,6 +6,7 @@ import { useBrand } from "../brand";
 import { Confirm } from "../components/Modal";
 import { DiallingPlan } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
+import { IdentityProviderCard } from "../components/IdentityProviderCard";
 import { Icon } from "../components/Icon";
 import { MailServer } from "../components/MailServer";
 import { Topbar } from "../components/Page";
@@ -83,6 +84,8 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
             {/* The access rules are an administrator's, and transfer destinations the integrations section's:
                 this page is the settings section's, which holds neither. */}
             {access.administrator ? <AccessCard /> : null}
+
+            {access.administrator ? <IdentityProviderCard /> : null}
 
             {holds(access, "integrations") ? <TransferDestinationsCard /> : null}
 

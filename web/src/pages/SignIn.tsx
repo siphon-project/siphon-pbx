@@ -4,10 +4,11 @@
 // in on its own instead of both.
 
 import { type FormEvent, useState } from "react";
-import type { AssertionCredentialJSON, PendingSignIn, RequestOptionsJSON, SecondStep } from "../api/types";
+import type { AssertionCredentialJSON, PendingSignIn, RequestOptionsJSON, SecondStep, SignInMethods } from "../api/types";
 import { Field } from "../components/Fields";
 import { Brand } from "../components/Brand";
 import { Icon } from "../components/Icon";
+import { DEFAULT_METHODS, offers, oidcErrorMessage, oidcStartUrl } from "../oidc";
 import { answerWithPasskey, passkeyFailure, passkeysAvailable } from "../passkeys";
 import { afterSecondStepFailed, codeProblem, recoveryCodeProblem, type SecondStepMethod, secondStep } from "../secondFactor";
 
@@ -18,6 +19,9 @@ export function SignIn({
   completeSignIn,
   passkeyOptions,
   signInWithPasskey,
+  methods,
+  oidcError,
+  returnTo,
 }: {
   title: string;
   note: string;
@@ -28,7 +32,16 @@ export function SignIn({
   passkeyOptions: () => Promise<RequestOptionsJSON>;
   /** Signs in with a passkey's answer. */
   signInWithPasskey: (credential: AssertionCredentialJSON) => Promise<void>;
+  /** Which ways in this organisation allows: a button for its identity provider where it offers one, and no
+   *  password or passkey where it offers nothing else. Null (and the operator's own page) is passwords and
+   *  passkeys, as before any provider. */
+  methods?: SignInMethods | null;
+  /** Why the browser came back from the identity provider refused: the `oidc_error` code of the address. */
+  oidcError?: string | null;
+  /** The path on this site to go on to once signed in through the identity provider. */
+  returnTo?: string;
 }) {
+  const offered = offers(methods ?? DEFAULT_METHODS);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [pending, setPending] = useState<string | null>(null);
@@ -129,7 +142,7 @@ export function SignIn({
               required
             />
           </Field>
-        ) : (
+        ) : offered.form ? (
           <>
             <Field label="E-mail address">
               <input className="input" type="email" autoComplete="username webauthn" value={email} onChange={(event) => setEmail(event.target.value)} autoFocus required />
@@ -138,17 +151,25 @@ export function SignIn({
               <input className="input" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required />
             </Field>
           </>
-        )}
-        {error ? (
+        ) : null}
+        {error || (oidcError && !pending) ? (
           <div className="notice crit">
             <Icon name="warning" />
-            {error}
+            {error ?? oidcErrorMessage(oidcError ?? "")}
           </div>
         ) : null}
-        <button className="btn primary" type="submit" disabled={busy || (pending !== null && problem !== null)}>
-          {busy ? "Signing in…" : pending ? "Continue" : "Sign in"}
-        </button>
-        {!pending && passkeysAvailable(window) ? (
+        {pending || offered.form ? (
+          <button className="btn primary" type="submit" disabled={busy || (pending !== null && problem !== null)}>
+            {busy ? "Signing in…" : pending ? "Continue" : "Sign in"}
+          </button>
+        ) : null}
+        {!pending && offered.provider ? (
+          <a className={offered.providerIsPrimary ? "btn primary" : "btn"} href={oidcStartUrl(returnTo ?? "/")}>
+            <Icon name="key" />
+            Sign in with your organisation's account
+          </a>
+        ) : null}
+        {!pending && offered.passkey && passkeysAvailable(window) ? (
           <button className="btn" type="button" disabled={busy} onClick={() => void submitPasskey()}>
             <Icon name="passkey" />
             Sign in with a passkey

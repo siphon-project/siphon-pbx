@@ -72,6 +72,15 @@ docker compose run --rm --no-deps siphon-pbx reset-password --organisation offic
 
 It prints a new password once and ends every session of the account. Two-step sign-in and passkeys stay.
 
+An organisation that allows its identity provider only, while the provider is down, has no way in: it refuses
+passwords. An operator undoes that from the organisation's page in the console, or where siphon-pbx runs:
+
+```sh
+docker compose run --rm --no-deps siphon-pbx reset-sign-in-methods --organisation office.example.com --as operator@example.com
+```
+
+It allows every way in again, changes nothing else of the provider's setup, and is recorded against that operator.
+
 The deployment's brand can be set from a directory instead of the console, for configuration management:
 `docker compose run --rm brand-apply` applies `brand.yaml` and its files (format in
 [docs/architecture.md](docs/architecture.md), under Branding) and says whether anything changed.

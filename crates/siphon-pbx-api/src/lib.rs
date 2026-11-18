@@ -518,6 +518,16 @@ pub fn router(state: AppState) -> Router {
             "/operator/transfer-policy",
             get(routes::transfer::operator_policy).put(routes::transfer::operator_set_policy),
         )
+        // How an organisation allows its people to sign in, read-only, and the way back for one that allows
+        // its identity provider only while the provider is down: every way in again, nothing else changed.
+        .route(
+            "/operator/organisations/{id}/sign-in-methods",
+            get(routes::identity_providers::operator_methods),
+        )
+        .route(
+            "/operator/organisations/{id}/sign-in-methods/reset",
+            post(routes::identity_providers::operator_reset_methods),
+        )
         .route(
             "/operator/organisations/{id}/invite",
             post(routes::operator::invite),

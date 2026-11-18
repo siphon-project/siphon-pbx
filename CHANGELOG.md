@@ -119,7 +119,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   not ask for the authenticator-app code. With the provider only, the password and passkey routes answer 403
   `sign_in_method_not_allowed`. Where a provider may be is the operator's setting
   (`identity_providers.allow_private_networks`, `trust_anchors_file`; public addresses only by default). No new
-  crates. The console page and the sign-in button follow.
+  crates. The console follows the API: the sign-in page offers the provider (and hides the password and
+  passkey where it is the only way in, with a sentence for each refusal the provider's return can carry),
+  Settings has an Identity provider card (redirect addresses to copy, write-only secret, ways in with a
+  lock-out warning, group mappings; a refused save shows the server's reason), and Users marks who is linked
+  to the provider and which administrator role and permission groups it gave.
+  - **An operator can undo a lock-out.** An organisation that allows its provider only has no way in while the
+    provider is down. The operator's organisation page, `POST /api/v1/operator/organisations/{id}/sign-in-methods/reset`
+    and `siphon-pbx reset-sign-in-methods --organisation <hostname> --as <operator email>` set it back to all
+    ways in, change nothing else (the secret and mappings are untouched) and are audited as the operator.
   - **Migration 0099 is CONTRACTING** (`compatible_from: 99`). An account the provider creates has no
     password, which the release before reads as a `String`, and that release ignores which ways in an
     organisation allows. So a release that needs it cannot be rolled back by swapping the image: rolling back

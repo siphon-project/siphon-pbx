@@ -17,6 +17,7 @@ import { serviceActions } from "../organisationState";
 import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
 import { AccessCard } from "./AccessCard";
+import { SignInCard } from "./SignInCard";
 import { DiallingPlanCard } from "./DiallingPlanCard";
 import { ImsCard } from "./ImsCard";
 import { TeamsCard } from "./TeamsCard";
@@ -397,6 +398,7 @@ export function OrganisationPage({ id }: { id: string }) {
             <ImsCard id={id} record={record} onRecord={show} />
             <TeamsCard id={id} record={record} onRecord={show} />
             <AccessCard id={id} />
+            <SignInCard id={id} />
           </div>
 
           <div className="stack">

@@ -47,6 +47,9 @@ const sam: OrganisationUser = {
   role: "member",
   extensions: ["201"],
   created_at: "2026-09-29T09:00:00Z",
+  identity_provider: false,
+  admin_from_identity_provider: false,
+  identity_provider_groups: [],
 };
 const kim: OrganisationUser = { ...sam, id: "u2", name: "Kim Lee", email: "kim@example.com", extensions: [] };
 const extensions: Extension[] = [

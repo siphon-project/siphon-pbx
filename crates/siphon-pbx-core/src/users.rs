@@ -73,6 +73,15 @@ pub struct User {
     /// The extensions they hold, by number.
     pub extensions: Vec<ExtensionId>,
     pub created_at: jiff::Timestamp,
+    /// Linked to a person at the organisation's identity provider, so they can sign in through it.
+    pub identity_provider: bool,
+    /// The administrator role was given by the identity provider's groups, so the next sign-in takes it back
+    /// if the provider no longer says so. False for a role an administrator set by hand, which no sign-in
+    /// touches.
+    pub admin_from_identity_provider: bool,
+    /// The names of the permission groups the identity provider put them in, which the next sign-in takes
+    /// back the same way. A group an administrator put them in by hand is not listed and is never taken back.
+    pub identity_provider_groups: Vec<String>,
 }
 
 /// An invite that has not been used yet and has not expired. The link itself is never kept.
@@ -144,7 +153,13 @@ pub async fn held_extensions(
 
 const USER_COLUMNS: &str = "users.id::text, users.name, users.email, users.role, users.created_at,
      COALESCE(array_agg(extensions.number ORDER BY length(extensions.number), extensions.number)
-              FILTER (WHERE extensions.number IS NOT NULL), '{}')";
+              FILTER (WHERE extensions.number IS NOT NULL), '{}'),
+     users.oidc_subject IS NOT NULL, users.admin_from_identity_provider,
+     COALESCE((SELECT array_agg(permission_groups.name ORDER BY permission_groups.name)
+               FROM permission_group_members
+               JOIN permission_groups ON permission_groups.id = permission_group_members.group_id
+               WHERE permission_group_members.user_id = users.id
+                 AND permission_group_members.from_identity_provider), '{}')";
 
 const USER_FROM: &str = "users LEFT JOIN extensions
        ON extensions.tenant_id = users.tenant_id AND extensions.user_id = users.id";
@@ -161,6 +176,9 @@ fn user_from_row(row: &tokio_postgres::Row) -> Result<User> {
             .into_iter()
             .map(ExtensionId::from)
             .collect(),
+        identity_provider: row.get(6),
+        admin_from_identity_provider: row.get(7),
+        identity_provider_groups: row.get(8),
     })
 }
 

@@ -17,6 +17,9 @@
 //! siphon-pbx reset-password --operator <email>
 //! siphon-pbx reset-password --organisation <hostname> <email>
 //!                                            reset a forgotten password and end the account's sessions
+//! siphon-pbx reset-sign-in-methods --organisation <hostname> --as <operator email>
+//!                                            allow every way in again for an organisation that allows
+//!                                            its identity provider only, which is down
 //! siphon-pbx brand apply <dir> --as <operator email> [--check]
 //!                                            apply the deployment's brand from <dir>/brand.yaml
 //! siphon-pbx voice-bot apply <dir> --as <operator email> [--check]
@@ -53,6 +56,7 @@ mod proxy;
 mod recording_delivery;
 mod recording_retention;
 mod reset;
+mod reset_sign_in;
 mod secrets;
 mod telephony;
 mod telephony_apply;
@@ -136,6 +140,12 @@ usage:
                                              give a forgotten password up for a new one, shown once,
                                              and end the account's sessions; reads the server's
                                              configuration
+  siphon-pbx reset-sign-in-methods --organisation <hostname> --as <operator email>
+                                             for an organisation that allows its identity provider only
+                                             while the provider is down, allow every way in again
+                                             (passwords and passkeys work once more); changes that one
+                                             setting only, recorded against that operator; reads the
+                                             server's configuration
   siphon-pbx brand apply <dir> --as <operator email> [--check]
                                              apply the deployment's brand from <dir>/brand.yaml and
                                              the files it names, recorded against that operator;
@@ -192,6 +202,7 @@ enum Command {
     ProxyReset { operator: String },
     Probe { wait: Duration, urls: Vec<String> },
     ResetPassword(reset::Account),
+    ResetSignInMethods(reset_sign_in::Reset),
     BrandApply(brand::Apply),
     VoiceBotApply(voice_bot::Apply),
     AnnouncementEndpointApply(announcement_endpoint::Apply),
@@ -286,6 +297,9 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
                 })?,
                 email: email.clone(),
             }))
+        }
+        [command, rest @ ..] if command == "reset-sign-in-methods" => {
+            Ok(Command::ResetSignInMethods(reset_sign_in::parse(rest)?))
         }
         [command, subcommand, rest @ ..] if command == "brand" && subcommand == "apply" => {
             Ok(Command::BrandApply(brand::parse_apply(rest)?))
@@ -578,6 +592,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::ResetSignInMethods(reset) => print_lines(reset_sign_in::run(&reset)),
         Command::BrandApply(apply) => print_lines(brand::run(&apply)),
         Command::VoiceBotApply(apply) => print_lines(voice_bot::run(&apply)),
         Command::AnnouncementEndpointApply(apply) => {
@@ -1767,6 +1782,24 @@ mod tests {
         ] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn reset_sign_in_methods_is_its_own_command_and_needs_an_operator() {
+        match parse(&arguments(&[
+            "reset-sign-in-methods",
+            "--organisation",
+            "office.example.com",
+            "--as",
+            "operator@example.com",
+        ])) {
+            Ok(Command::ResetSignInMethods(reset)) => {
+                assert_eq!(reset.hostname.to_string(), "office.example.com");
+                assert_eq!(reset.operator, "operator@example.com");
+            }
+            other => panic!("expected a sign-in methods reset, got {other:?}"),
+        }
+        assert!(parse(&arguments(&["reset-sign-in-methods", "office.example.com"])).is_err());
     }
 
     #[test]

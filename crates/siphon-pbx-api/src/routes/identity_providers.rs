@@ -20,7 +20,7 @@
 //! has redirected, and a callback once it has signed somebody in, so what stays counted is what failed.
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -32,11 +32,15 @@ use siphon_pbx_core::identity_providers::{
     self, Callback, Finished, IdentityProvider, Settings, SignInMethods, Start,
 };
 use siphon_pbx_core::sessions::SESSION_LIFETIME;
+use siphon_pbx_core::tenants;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::operator::organisation_id;
 use crate::section;
-use crate::session::{Acting, ApiJson, Destroying, HandlingASecret, session_cookie, start_cookie};
+use crate::session::{
+    Acting, ApiJson, CurrentOperator, Destroying, HandlingASecret, session_cookie, start_cookie,
+};
 use crate::site::{RequestHost, TenantSite};
 use crate::{ClientAddress, sign_in_throttle};
 
@@ -116,6 +120,48 @@ pub async fn methods(
 ) -> ApiResult<Response> {
     let methods = identity_providers::sign_in_methods(&state.database, &tenant).await?;
     Ok(not_cached((StatusCode::OK, Json(methods))).into_response())
+}
+
+/// What the operator's console needs to know to offer the way back: which ways in an organisation allows.
+/// The same three flags its own sign-in page reads, and nothing of the provider.
+pub async fn operator_methods(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SignInMethods>> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    Ok(Json(
+        identity_providers::sign_in_methods(&state.database, &tenant).await?,
+    ))
+}
+
+/// What allowing every way in again did.
+#[derive(Serialize)]
+pub struct Reset {
+    /// False when the organisation did not allow its identity provider only, so there was nothing to undo.
+    changed: bool,
+}
+
+/// The way back for an organisation that allows its identity provider only while the provider is down:
+/// allow every way in again. This changes that one setting and nothing else (the client secret and the
+/// group mappings are not read), and only from the provider-only setting, so it can never turn the
+/// provider on. Recorded in the organisation's own audit log as the operator. 404 for an organisation
+/// without a provider.
+pub async fn operator_reset_methods(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Reset>> {
+    let tenant = organisation_id(&id)?;
+    let changed = identity_providers::allow_every_way_in(
+        &state.database,
+        Actor::Operator(&operator),
+        &tenant,
+    )
+    .await?;
+    tracing::warn!(organisation = %tenant, operator = %operator.operator_id, changed, "an organisation's sign-in methods were reset to all from the operator console");
+    Ok(Json(Reset { changed }))
 }
 
 /// Refuse a password or passkey sign-in, or a password change, when the organisation allows its identity

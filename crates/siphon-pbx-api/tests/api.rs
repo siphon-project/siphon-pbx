@@ -29806,6 +29806,124 @@ async fn the_identity_provider_is_an_administrators_to_configure_and_a_private_a
     test.finish().await.expect("cleanup");
 }
 
+/// **The operator's way back for an organisation locked out by its own provider-only setting.** It sets the
+/// methods back to all and nothing else, and only from the provider-only setting.
+#[tokio::test]
+async fn an_operator_lets_an_organisation_locked_out_of_passwords_back_in_and_changes_nothing_else()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let id = tenant_of(&test, "office.test").await;
+    let mut office = office.signing_in_through_a_local_provider();
+    let double =
+        IdentityProviderDouble::start(Arc::new(Signer::rsa()), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let methods_path = format!("/api/v1/operator/organisations/{id}/sign-in-methods");
+    let reset_path = format!("{methods_path}/reset");
+    let sign_in = json!({ "email": "admin@example.com", "password": PASSWORD });
+
+    // No provider yet: the operator reads the way it always was, and there is nothing to reset.
+    let read = operator.get(&methods_path).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(
+        read.body,
+        json!({ "password": true, "passkey": true, "oidc": false })
+    );
+    assert_eq!(
+        operator.post(&reset_path).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/organisations/00000000-0000-4000-8000-000000000000/sign-in-methods")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // THE NEGATIVE CONTROL: an organisation that allows passwords only is not switched to all, so the
+    // provider stays off where an administrator had it off.
+    let mut body = provider_json(&double, "password_and_passkey", false);
+    body["group_mappings"] = json!([]);
+    body["admin_groups"] = json!(["Staff"]);
+    body["groups_claim"] = json!("roles");
+    assert_eq!(
+        office
+            .json("PUT", "/api/v1/identity-provider", body.clone())
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let untouched = operator.post(&reset_path).await;
+    assert_eq!(untouched.status, StatusCode::OK, "{}", untouched.body);
+    assert_eq!(untouched.body, json!({ "changed": false }));
+    assert_eq!(
+        operator.get(&methods_path).await.body,
+        json!({ "password": true, "passkey": true, "oidc": false })
+    );
+
+    // The provider only: nobody signs in with a password, and an organisation's user cannot undo that.
+    body["methods"] = json!("oidc");
+    assert_eq!(
+        office
+            .json("PUT", "/api/v1/identity-provider", body)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let before = office.get("/api/v1/identity-provider").await.body;
+    let mut browser = office.at("office.test");
+    let locked = browser
+        .json("POST", "/api/v1/session", sign_in.clone())
+        .await;
+    assert_eq!(locked.status, StatusCode::FORBIDDEN, "{}", locked.body);
+    assert_eq!(
+        operator.get(&methods_path).await.body,
+        json!({ "password": false, "passkey": false, "oidc": true })
+    );
+    let by_user = office.post(&reset_path).await;
+    assert_eq!(by_user.status, StatusCode::NOT_FOUND, "{}", by_user.body);
+    let by_nobody = office.at("office.test").post(&reset_path).await;
+    assert!(by_nobody.status.is_client_error(), "{}", by_nobody.body);
+    assert_eq!(
+        operator.get(&methods_path).await.body,
+        json!({ "password": false, "passkey": false, "oidc": true }),
+        "neither refusal changed anything"
+    );
+
+    // The operator's way back: everything allowed again, the password works, and nothing else moved.
+    let reset = operator.post(&reset_path).await;
+    assert_eq!(reset.status, StatusCode::OK, "{}", reset.body);
+    assert_eq!(reset.body, json!({ "changed": true }));
+    let mut browser = office.at("office.test");
+    let back = browser.json("POST", "/api/v1/session", sign_in).await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+    let after = office.get("/api/v1/identity-provider").await.body;
+    assert_eq!(after["identity_provider"]["methods"], "all");
+    let mut expected = before["identity_provider"].clone();
+    expected["methods"] = json!("all");
+    let mut actual = after["identity_provider"].clone();
+    for value in [&mut expected, &mut actual] {
+        value.as_object_mut().expect("object").remove("updated_at");
+    }
+    assert_eq!(actual, expected, "only the methods changed");
+    assert_eq!(after["identity_provider"]["has_client_secret"], true);
+
+    // Recorded in the organisation's audit log as the operator.
+    let audit = office.get("/api/v1/audit").await;
+    let entries = audit.body["entries"]
+        .as_array()
+        .or_else(|| audit.body.as_array())
+        .expect("entries");
+    assert!(
+        entries.iter().any(
+            |entry| entry["action"] == "identity_provider.sign_in_methods_reset"
+                && entry["actor_kind"] == "operator"
+        ),
+        "{entries:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_disabled_organisation_signs_nobody_in_through_its_provider_and_too_many_failures_are_throttled()
  {

@@ -135,6 +135,14 @@ pub const ROUTES: &[Route] = &[
     // itself out.
     route("GET", "/operator/organisations/{id}/access", READ),
     route("DELETE", "/operator/organisations/{id}/access", WRITE),
+    // Which ways in an organisation allows, and the way back for one that allows its identity provider only
+    // while the provider is down.
+    route("GET", "/operator/organisations/{id}/sign-in-methods", READ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/sign-in-methods/reset",
+        WRITE,
+    ),
     route("PUT", "/operator/organisations/{id}/ims-domain", WRITE),
     route("PUT", "/operator/organisations/{id}/ims-pcscf", WRITE),
     route("GET", "/operator/organisations/{id}/ims-lines", READ),

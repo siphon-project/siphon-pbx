@@ -5,7 +5,7 @@
 
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, api, whenUnauthorized } from "./api/client";
-import type { Me, Operator } from "./api/types";
+import type { Me, Operator, SignInMethods } from "./api/types";
 import { startFor } from "./boot";
 import { setBrand, useBrand } from "./brand";
 import { Brand } from "./components/Brand";
@@ -52,6 +52,7 @@ import { VoiceBots } from "./pages/VoiceBots";
 import { AnnouncementEndpoints } from "./pages/AnnouncementEndpoints";
 import { You } from "./pages/You";
 import { Link, match, navigate, useLocation } from "./router";
+import { oidcReturn } from "./oidc";
 import { isSecondFactorAsked } from "./secondFactor";
 import { setViewing } from "./view";
 
@@ -89,6 +90,36 @@ async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
     if (error instanceof ApiError && error.status === 401) return null;
     throw error;
   }
+}
+
+/** An organisation's sign-in: the ways in it allows, and why somebody sent back from its identity provider
+ *  was refused. The refusal is read once and taken off the address, so a reload does not say it again. */
+function OrganisationSignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
+  const [methods, setMethods] = useState<SignInMethods | null>(null);
+  const [coming] = useState(() => oidcReturn(window.location));
+  useEffect(() => {
+    if (coming.error) window.history.replaceState(null, "", coming.returnTo);
+    // A hostname that cannot say offers the way it always was: the server refuses what it does not allow.
+    api.signInMethods().then(setMethods, () => setMethods(null));
+  }, [coming]);
+  return (
+    <SignIn
+      title="Sign in"
+      note="With your account for this organisation."
+      signIn={async (email, password) => {
+        const answer = await api.signIn(email, password);
+        if (isSecondFactorAsked(answer)) return answer.second_factor;
+        onSignedIn(answer);
+        return null;
+      }}
+      completeSignIn={async (pending, step) => onSignedIn(await api.completeSignIn(pending, step))}
+      passkeyOptions={api.passkeySignInOptions}
+      signInWithPasskey={async (credential) => onSignedIn(await api.signInWithPasskey(credential))}
+      methods={methods}
+      oidcError={coming.error}
+      returnTo={coming.returnTo}
+    />
+  );
 }
 
 export function App() {
@@ -306,21 +337,7 @@ export function App() {
       body = <Join token={boot.token} onDone={signedIn} onSignIn={() => setBoot({ state: "signed-out" })} />;
       break;
     case "signed-out":
-      body = (
-        <SignIn
-          title="Sign in"
-          note="With your account for this organisation."
-          signIn={async (email, password) => {
-            const answer = await api.signIn(email, password);
-            if (isSecondFactorAsked(answer)) return answer.second_factor;
-            signedIn(answer);
-            return null;
-          }}
-          completeSignIn={async (pending, step) => signedIn(await api.completeSignIn(pending, step))}
-          passkeyOptions={api.passkeySignInOptions}
-          signInWithPasskey={async (credential) => signedIn(await api.signInWithPasskey(credential))}
-        />
-      );
+      body = <OrganisationSignIn onSignedIn={signedIn} />;
       break;
     case "signed-in":
       body = (

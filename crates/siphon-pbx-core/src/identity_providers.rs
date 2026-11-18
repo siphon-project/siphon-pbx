@@ -721,6 +721,50 @@ pub async fn remove(
     Ok(())
 }
 
+/// The way back for an organisation that allows its identity provider only while that provider is down:
+/// allow every way in again, which is all the operator's break-glass does. It changes `methods` from the
+/// provider only to all and nothing else: the client secret, the issuer, the mappings and the administrator
+/// groups are neither read nor written, and an organisation that already allows passwords is left as it was
+/// (so this can never switch the provider on where an administrator had it off). Recorded in the
+/// organisation's audit log against `by`. Returns whether anything changed; an organisation without a
+/// provider is `NotFound`.
+pub async fn allow_every_way_in(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+) -> Result<bool> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let current: String = transaction
+        .query_opt(
+            "SELECT methods FROM identity_providers WHERE tenant_id = $1::text::uuid FOR UPDATE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("identity provider"))?
+        .get(0);
+    if Methods::parse(&current)? != Methods::Oidc {
+        return Ok(false);
+    }
+    transaction
+        .execute(
+            "UPDATE identity_providers SET methods = 'all', updated_at = now()
+             WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "identity_provider.sign_in_methods_reset",
+        "oidc -> all",
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
 /// The redirect URI of the organisation's hostname `host`: where this provider has to be told to send the
 /// browser back.
 pub fn redirect_uri(public_address: &PublicAddress, host: &Hostname) -> String {

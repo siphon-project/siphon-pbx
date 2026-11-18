@@ -1898,9 +1898,25 @@ A.3 and RFC 7517 appendix A), the protocol is `oidc`, and every request to a pro
   `sign_in_method_not_allowed`; with `password_and_passkey` the provider is configured but not offered.
   `GET /api/v1/session/methods` (no session) tells the sign-in page which to show. An account an identity
   provider made has no password (`users.password_hash` is nullable, which is why migration 99 is contracting),
-  so no password opens it whatever the methods are. There is no way back in for an organisation whose
-  provider is down and which allows nothing else: the break-glass is a database change, so keep `all` until
-  the provider is trusted.
+  so no password opens it whatever the methods are. The console warns that `oidc` alone locks everybody out
+  when the provider is down and recommends `all` until the provider is trusted.
+- **The way back** for an organisation locked out that way is the operator's, never the organisation's
+  (`identity_providers::allow_every_way_in`): `POST /api/v1/operator/organisations/{id}/sign-in-methods/reset`
+  (the button on the operator's organisation page; `GET .../sign-in-methods` says what the page offers) and
+  `siphon-pbx reset-sign-in-methods --organisation <hostname> --as <operator email>`. Both set `methods` from
+  `oidc` to `all` and **nothing else**: the client secret and the mappings are neither read nor written, and an
+  organisation on `all` or `password_and_passkey` is left as it was, so the provider is never switched on where
+  an administrator had it off. Each change is recorded in the organisation's audit log
+  (`identity_provider.sign_in_methods_reset`) against the operator, `--as` naming which; an organisation's own
+  user is refused (the route is the operator site's), and the answer says whether anything changed.
+- **The console.** Settings has the administrator's Identity provider card (issuer, client id, write-only
+  secret, the redirect URIs to register, the ways in with the lock-out warning, account creation, groups claim,
+  administrator groups and the mapping editor; a refused save shows the server's reason), beside Access, which
+  is the other sign-in policy. The sign-in page reads `/session/methods`: a button for the provider where it is
+  offered (a navigation to `/session/oidc/start`, the primary action only where it is the one way in), no
+  password or passkey where the organisation allows the provider only, and one sentence for each `oidc_error`
+  code. The Users page marks who is linked to the provider and which administrator role and permission groups it
+  gave, as `identity_provider`, `admin_from_identity_provider` and `identity_provider_groups` in the users API.
 - **Where a provider may be is the operator's to say** (`identity_providers.allow_private_networks` and
   `trust_anchors_file` in the YAML, the same two keys as `remote_announcements` and a setting of their own).
   Every request (metadata, keys, token endpoint) is screened by it, redirects are not followed, and the
