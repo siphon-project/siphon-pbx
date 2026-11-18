@@ -3,18 +3,14 @@ import { CALLS_NOTICE, describeRules, ordered, warningFor, wouldRefuseYou } from
 import { api } from "../api/client";
 import type { AccessRule, Me, NewAccessRule, Organisation, OrganisationMail, OrganisationSystem } from "../api/types";
 import { useBrand } from "../brand";
-import { ChangePassword } from "../components/ChangePassword";
 import { Confirm } from "../components/Modal";
 import { DiallingPlan } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { MailServer } from "../components/MailServer";
 import { Topbar } from "../components/Page";
-import { Passkeys } from "../components/Passkeys";
 import { toast, toastError } from "../components/Toasts";
 import { TransferDestinationsCard } from "../components/TransferDestinationsCard";
-import { TwoStepSignIn } from "../components/TwoStepSignIn";
-import { avatarTint, initials } from "../format";
 import { type Locale, LOCALES, isLocale, t } from "../i18n";
 import { describeInstanceDefault } from "../mail";
 import { timeZones } from "../timezones";
@@ -25,9 +21,6 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
   const [saved, setSaved] = useState<Organisation>(me.organisation);
   const [system, setSystem] = useState<OrganisationSystem | null>(null);
   const [busy, setBusy] = useState(false);
-  const [changingPassword, setChangingPassword] = useState(false);
-  const [twoStep, setTwoStep] = useState(false);
-  const [managingPasskeys, setManagingPasskeys] = useState(false);
   const brand = useBrand();
 
   useEffect(() => {
@@ -54,7 +47,7 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
     <>
       <Topbar title="Settings" note={system && brand.show_release ? `${brand.product_name} ${system.release}` : undefined} />
       <div className="page">
-        <div className="split">
+        <div>
           <div className="stack">
             <div className="card panel stack">
               <div className="panel-head">
@@ -108,45 +101,8 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
             </div>
           </div>
 
-          {/* No account panel for an operator acting as the organisation: a password, a second factor and
-              passkeys all belong to a user, and every one of those calls is refused here. */}
-          {me.user ? (
-            <div className="stack">
-              <div className="card panel stack">
-                <div className="panel-head">
-                  <h2>You</h2>
-                </div>
-                <div className="row" style={{ gap: 10 }}>
-                  <span className="avatar" style={avatarTint(me.user.email)}>
-                    {initials(me.user.name)}
-                  </span>
-                  <span className="stack-tight" style={{ gap: 0 }}>
-                    <span style={{ fontWeight: 500 }}>{me.user.name}</span>
-                    <span className="faint">{me.user.email}</span>
-                  </span>
-                </div>
-                <div className="row" style={{ flexWrap: "wrap" }}>
-                  <button className="btn" type="button" onClick={() => setChangingPassword(true)}>
-                    <Icon name="key" />
-                    Change password
-                  </button>
-                  <button className="btn" type="button" onClick={() => setTwoStep(true)}>
-                    <Icon name="shield" />
-                    Two-step sign-in
-                  </button>
-                  <button className="btn" type="button" onClick={() => setManagingPasskeys(true)}>
-                    <Icon name="passkey" />
-                    Passkeys
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : null}
         </div>
       </div>
-      {changingPassword ? <ChangePassword change={api.changePassword} onClose={() => setChangingPassword(false)} /> : null}
-      {twoStep ? <TwoStepSignIn secondFactor={api.secondFactor} onClose={() => setTwoStep(false)} /> : null}
-      {managingPasskeys ? <Passkeys passkeys={api.passkeys} onClose={() => setManagingPasskeys(false)} /> : null}
     </>
   );
 }

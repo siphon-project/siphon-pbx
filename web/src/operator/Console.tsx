@@ -8,7 +8,8 @@ import type { Operator } from "../api/types";
 import { Brand } from "../components/Brand";
 import type { Locale } from "../i18n";
 import { Icon, type IconName } from "../components/Icon";
-import { SignedIn } from "../components/SignedIn";
+import { AccountContext } from "../components/Page";
+import type { Account } from "../components/SignedIn";
 import { Link, match, navigate, useLocation } from "../router";
 import { BrandingPage } from "./Branding";
 import { Captures } from "./Captures";
@@ -72,6 +73,21 @@ export function Console({
   else if (path.startsWith("/system")) page = <SystemPage />;
   else page = <Organisations />;
 
+  const account: Account = {
+    name: operator.name,
+    email: operator.email,
+    signOut: api.operator.signOut,
+    changePassword: api.operator.changePassword,
+    secondFactor: api.operator.secondFactor,
+    passkeys: api.operator.passkeys,
+    language: {
+      chosen: locale,
+      automatic: "operator",
+      choose: async (chosen) => onLocale((await api.operator.setLocale(chosen)).locale),
+    },
+    onSignedOut,
+  };
+
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -86,24 +102,12 @@ export function Console({
           ))}
         </nav>
         <div className="sidebar-foot">
-          <SignedIn
-            name={operator.name}
-            email={operator.email}
-            signOut={api.operator.signOut}
-            changePassword={api.operator.changePassword}
-            secondFactor={api.operator.secondFactor}
-            passkeys={api.operator.passkeys}
-            language={{
-              chosen: locale,
-              automatic: "operator",
-              choose: async (chosen) => onLocale((await api.operator.setLocale(chosen)).locale),
-            }}
-            onSignedOut={onSignedOut}
-          />
           <span>siphon-pbx {release}</span>
         </div>
       </aside>
-      <div className="content">{page}</div>
+      <div className="content">
+        <AccountContext.Provider value={account}>{page}</AccountContext.Provider>
+      </div>
     </div>
   );
 }

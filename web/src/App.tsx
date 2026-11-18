@@ -13,7 +13,8 @@ import { Icon } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
 import { MissingDiallingPlan } from "./components/MissingDiallingPlan";
 import { HelpLinks } from "./components/HelpLinks";
-import { type Account, SignedIn, endSession } from "./components/SignedIn";
+import { AccountContext } from "./components/Page";
+import { type Account, endSession } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
 import { ViewBanner } from "./components/ViewBanner";
 import { allowDirectory, clearDirectory, useDirectory } from "./directory";
@@ -464,7 +465,6 @@ function Shell({
           ))}
         </nav>
         <div className="sidebar-foot">
-          {account ? <SignedIn {...account} /> : null}
           <HelpLinks />
           <LiveStatus />
           {brand.show_release ? (
@@ -477,7 +477,7 @@ function Shell({
       <div className="content">
         {banner}
         <MissingDiallingPlan role={role} path={path} />
-        {page}
+        <AccountContext.Provider value={account}>{page}</AccountContext.Provider>
       </div>
     </div>
   );

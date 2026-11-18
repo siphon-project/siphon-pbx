@@ -1,5 +1,9 @@
-import { type ReactNode, useEffect } from "react";
+import { type ReactNode, createContext, useContext, useEffect } from "react";
 import { setPageTitle } from "../brand";
+import { AccountMenu, type Account } from "./SignedIn";
+
+/** The signed-in account supplied by either console shell. */
+export const AccountContext = createContext<Account | null>(null);
 
 /** A page's title, which also names the browser tab while the page is shown: `<title> - <product>`. */
 export function usePageTitle(title: string | undefined): void {
@@ -11,6 +15,7 @@ export function usePageTitle(title: string | undefined): void {
 
 export function Topbar({ title, note, actions }: { title: string; note?: ReactNode; actions?: ReactNode }) {
   usePageTitle(title);
+  const account = useContext(AccountContext);
   return (
     <header className="topbar">
       <h1>{title}</h1>
@@ -20,6 +25,7 @@ export function Topbar({ title, note, actions }: { title: string; note?: ReactNo
         </span>
       ) : null}
       {actions ? <div className="actions">{actions}</div> : null}
+      {account ? <AccountMenu {...account} /> : null}
     </header>
   );
 }

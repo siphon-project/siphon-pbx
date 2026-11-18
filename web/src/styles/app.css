@@ -1299,55 +1299,7 @@ button.chip:hover {
   gap: 4px;
 }
 
-/* Who is signed in, and the ways to change the password, set up two-step sign-in or leave, at the foot of
-   every sidebar. */
-.signed-in {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-  font: 13px/1.35 var(--sans);
-}
-
-.signed-in .who {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.signed-in .name,
-.signed-in .email {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.signed-in .name {
-  color: var(--text);
-  font-weight: 500;
-}
-
-.signed-in .email {
-  color: var(--text-3);
-  font-size: 11.5px;
-}
-
-/* Three buttons beside the name in a 232px sidebar: smaller than elsewhere, so the name and address
-   keep room. */
-.signed-in .actions {
-  flex: none;
-  display: flex;
-  margin-right: -6px;
-}
-
-.signed-in .ghost {
-  width: 26px;
-  height: 28px;
-}
-
-/* The same in a top bar with no sidebar (the flow editor's): the name on a button, and the address and
-   actions in the menu it opens. */
+/* The shared account dropdown in console and editor top bars. */
 .account-menu {
   position: relative;
   flex: none;
@@ -1589,23 +1541,38 @@ a.account-action:hover {
 }
 
 .topbar {
-  height: 56px;
+  min-height: 56px;
+  flex-wrap: wrap;
   flex: none;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 22px;
+  padding: 10px 22px;
   border-bottom: 1px solid var(--border);
   background: var(--topbar-bg);
 }
 
 .topbar h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--display);
   font-size: 15px;
   font-weight: 650;
 }
 
+.topbar > .faint {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.topbar > .account-menu {
+  margin-left: auto;
+}
+
 .topbar .actions {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
   margin-left: auto;
   display: flex;
   align-items: center;
@@ -2426,18 +2393,9 @@ a.account-action:hover {
   overflow-wrap: anywhere;
 }
 
-/* The theme's three choices: labelled in the account menu, icons only under the sidebar's account. */
+/* The theme's three choices in the account menu. */
 .theme-picker {
   margin: 4px 2px;
-}
-
-.theme-picker.compact {
-  margin: 0 0 8px;
-  padding: 2px;
-}
-
-.theme-picker.compact > button {
-  height: 24px;
 }
 
 /* The two tabs of a voice-bot form, General and Advanced: drawn like the flow inspector's, so a tab looks
@@ -2529,4 +2487,33 @@ a.account-action:hover {
 .audio-row-control .input,
 .audio-row-control .select {
   width: 100%;
+}
+
+@media (max-width: 600px) {
+  .topbar h1 {
+    flex: 1;
+  }
+
+  .topbar > .account-menu {
+    order: 1;
+  }
+
+  .topbar > .faint,
+  .topbar > .actions {
+    order: 2;
+    flex-basis: 100%;
+  }
+
+  .topbar .account-button .name {
+    max-width: 90px;
+  }
+
+  .topbar .account-menu-list {
+    max-width: calc(100vw - 44px);
+  }
+
+  .topbar .actions > * {
+    max-width: 100%;
+    min-width: 0;
+  }
 }

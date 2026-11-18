@@ -21,6 +21,13 @@ function shellBody(): string[] {
 }
 
 describe("the shell", () => {
+  it("supplies the account to page top bars and keeps it out of the sidebar", () => {
+    expect(source).toContain("<AccountContext.Provider value={account}>{page}</AccountContext.Provider>");
+    const sidebar = source.match(/<aside className="sidebar">.*?<\/aside>/s)?.[0];
+    expect(sidebar).toBeDefined();
+    expect(sidebar).not.toMatch(/SignedIn|AccountMenu/);
+  });
+
   it("runs every hook before it hands over to the full-screen editor", () => {
     const body = shellBody();
     const returnsEditor = body.findIndex((line) => line.includes("return <FlowEditor"));
@@ -57,7 +64,8 @@ describe("a session opened from the operator console", () => {
 
   it("offers no account panel to an operator, who has none in the organisation", () => {
     // Every call behind it is refused with no_account_in_a_view, so offering it would only ever fail.
-    expect(source).toContain("{account ? <SignedIn {...account} /> : null}");
+    expect(source).toContain("const account: Account | null = user");
+    expect(source).toContain("<AccountContext.Provider value={account}>");
   });
 
   it("spends the one-time link at once and keeps it out of the history", () => {

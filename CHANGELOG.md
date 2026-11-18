@@ -804,6 +804,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   with an error in the log, and its test says so, until a secret is made for it and given to the receiver.
   Migration 90 drops the stored token, so it cannot be rolled back below it without a dump restore.
 
+- **The account menu is in the top bar on every page**, where the flow editor already had it, in both the
+  organisation console and the operator console. The sidebar no longer has an account block, and Settings no
+  longer repeats the password, two-step and passkey buttons: they are in the menu and on the You page.
+
 - **A recorded call is now stereo Ogg Opus, caller on the left and the other side (the bot, or the party the
   call was joined to) on the right**, about 240 KB a minute where the mono WAV of the caller alone was
   960 KB. The store measures a part from the file (last granule position less the pre-skip) and counts its
