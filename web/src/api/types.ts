@@ -198,6 +198,56 @@ export interface PermissionGroupSettings {
   sections: Section[];
 }
 
+/** Which ways in an organisation allows: its identity provider only, passwords and passkeys only, or all. */
+export type SignInMethodsSetting = "password_and_passkey" | "oidc" | "all";
+
+/** How people may sign in on this hostname, as the sign-in page needs it. Needs no session. */
+export interface SignInMethods {
+  password: boolean;
+  passkey: boolean;
+  oidc: boolean;
+}
+
+/** An identity-provider group mapped to a permission group. */
+export interface IdentityProviderGroupMapping {
+  idp_group: string;
+  permission_group_id: string;
+}
+
+/** The organisation's identity provider. The client secret is never returned, only whether there is one. */
+export interface IdentityProvider {
+  issuer: string;
+  client_id: string;
+  has_client_secret: boolean;
+  methods: SignInMethodsSetting;
+  auto_create_users: boolean;
+  groups_claim: string;
+  /** Groups at the provider whose members are administrators here. */
+  admin_groups: string[];
+  group_mappings: IdentityProviderGroupMapping[];
+  created_at: string;
+  updated_at: string;
+}
+
+/** The identity provider, if configured, with the redirect URI each of the organisation's hostnames has to be
+ *  registered under at the provider. */
+export interface IdentityProviderState {
+  identity_provider: IdentityProvider | null;
+  redirect_uris: string[];
+}
+
+/** An identity provider as saved. The secret is write-only: absent keeps it, null removes it, a value replaces it. */
+export interface IdentityProviderSettings {
+  issuer: string;
+  client_id: string;
+  client_secret?: string | null;
+  methods: SignInMethodsSetting;
+  auto_create_users?: boolean;
+  groups_claim?: string;
+  admin_groups?: string[];
+  group_mappings?: IdentityProviderGroupMapping[];
+}
+
 /** What the flow designer picks from, by id and name only: no setting, address or secret. */
 export interface Named {
   id: string;

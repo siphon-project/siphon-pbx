@@ -35,6 +35,36 @@ pub enum Route {
     Status(u16),
     /// Read the request and never answer, for a deadline.
     Silent,
+    /// 200 with `body` as `application/json`.
+    Json(Vec<u8>),
+    /// Whatever the function makes of the request, for an endpoint whose answer depends on what it was
+    /// asked (an identity provider's token endpoint).
+    Respond(Responder),
+}
+
+/// What a [`Route::Respond`] sends back: a status, a content type and a body.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+/// A function from the request to its [`Reply`], shared between the connections that call it.
+#[derive(Clone)]
+pub struct Responder(Arc<dyn Fn(&SeenRequest) -> Reply + Send + Sync>);
+
+impl Responder {
+    /// A responder that answers every request with `function`'s reply.
+    pub fn new(function: impl Fn(&SeenRequest) -> Reply + Send + Sync + 'static) -> Self {
+        Self(Arc::new(function))
+    }
+}
+
+impl std::fmt::Debug for Responder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Responder(..)")
+    }
 }
 
 /// One request the server read: its method, path, headers (names lowercased) and body.
@@ -207,6 +237,21 @@ where
         Some(Route::Audio(body)) => {
             let mut bytes = head(200, &[("Content-Type", "audio/wav")], body.len());
             bytes.extend_from_slice(&body);
+            bytes
+        }
+        Some(Route::Json(body)) => {
+            let mut bytes = head(200, &[("Content-Type", "application/json")], body.len());
+            bytes.extend_from_slice(&body);
+            bytes
+        }
+        Some(Route::Respond(responder)) => {
+            let reply = (responder.0)(&request);
+            let mut bytes = head(
+                reply.status,
+                &[("Content-Type", reply.content_type)],
+                reply.body.len(),
+            );
+            bytes.extend_from_slice(&reply.body);
             bytes
         }
         Some(Route::Silent) => {

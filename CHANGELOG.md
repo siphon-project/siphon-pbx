@@ -108,6 +108,23 @@ All notable changes to siphon-pbx are documented here. The format follows
   name, and the inspector opens the flow after saving this one. A simulated call lights up only the blocks of the
   flow being edited and marks the Go to flow block with where it carried on.
 
+- **An organisation's people can sign in through its own identity provider (OpenID Connect).** An administrator
+  configures one provider (`/api/v1/identity-provider`, administrators only, audited) with its issuer, client and
+  a write-only client secret, and chooses which ways in the organisation allows: passwords and passkeys only,
+  the provider only, or all. Signing in is the authorization code flow with PKCE and a nonce; the ID token is
+  checked (RS256 or ES256, issuer, audience, expiry, nonce) and a person is found by their subject, linked by a
+  verified e-mail address, or created as a member when the organisation allows it. The provider's groups map to
+  permission groups and to the administrator role on every sign-in, taking back only what a provider gave and
+  never touching what an administrator set by hand or the last administrator. An identity-provider sign-in does
+  not ask for the authenticator-app code. With the provider only, the password and passkey routes answer 403
+  `sign_in_method_not_allowed`. Where a provider may be is the operator's setting
+  (`identity_providers.allow_private_networks`, `trust_anchors_file`; public addresses only by default). No new
+  crates. The console page and the sign-in button follow.
+  - **Migration 0099 is CONTRACTING** (`compatible_from: 99`). An account the provider creates has no
+    password, which the release before reads as a `String`, and that release ignores which ways in an
+    organisation allows. So a release that needs it cannot be rolled back by swapping the image: rolling back
+    below 99 is a dump restore.
+
 - **Permission groups let an administrator hand a member part of the console.** A group names a set of
   sections (flows, schedules, prompts, queues, extensions, mailboxes, calls, feature codes, trunks,
   settings, integrations, data sharing) and has members; a member holds the union of their groups' sections on top of

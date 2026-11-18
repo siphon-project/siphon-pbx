@@ -134,7 +134,9 @@ pub(crate) async fn locked_password_hash(
                 .await?
         }
     };
-    Ok(row.map(|row| row.get::<_, String>(0)))
+    // An account an identity provider made has no password, and so no password to prove: the same answer as
+    // a session that is not the account's.
+    Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
 }
 
 /// Whose forgotten password to reset: an operator, or a user of one organisation, by the address they

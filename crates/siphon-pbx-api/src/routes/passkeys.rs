@@ -43,7 +43,7 @@ use siphon_pbx_core::second_factor::PasswordChecked;
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor::{PasswordBody, not_cached};
-use crate::routes::{operator, system};
+use crate::routes::{identity_providers, operator, system};
 use crate::session::{ApiJson, CurrentOperator, SignedIn, operator_cookie, session_cookie, token};
 use crate::site::{OperatorSite, RequestHost, TenantSite};
 
@@ -328,6 +328,7 @@ pub async fn start_sign_in(
     TenantSite(tenant): TenantSite,
     RequestHost(host): RequestHost,
 ) -> ApiResult<Response> {
+    identity_providers::require_password_and_passkey(&state, &tenant).await?;
     let start = passkeys::start_user_sign_in(
         &state.database,
         &tenant,
@@ -372,6 +373,7 @@ pub async fn sign_in(
     RequestHost(host): RequestHost,
     ApiJson(credential): ApiJson<AssertionCredential>,
 ) -> ApiResult<Response> {
+    identity_providers::require_password_and_passkey(&state, &tenant).await?;
     let finished = passkeys::finish_user_sign_in(
         &state.database,
         &tenant,

@@ -25,6 +25,7 @@ use siphon_pbx_core::base64url;
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::file_server::{FileServer, Route};
 use siphon_pbx_core::hostnames::PublicAddress;
+use siphon_pbx_core::oidc_double::{Authorization, IdentityProviderDouble, Signer};
 use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::smtp_sink::{self, SinkBehaviour, SmtpSink};
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
@@ -128,6 +129,9 @@ impl App {
             // The public policy: an endpoint on loopback is refused, as in a deployment that set nothing.
             // The tests that reach a stub endpoint build the server with `reaching_announcements`.
             announcement_destinations: Arc::new(siphon_pbx_core::https::Destinations::public()),
+            // The public policy: a provider on loopback is refused, as in a deployment that set nothing.
+            // The tests that sign in through one build the server with `signing_in_through`.
+            identity_providers: Arc::default(),
             recording_upload_wake: Default::default(),
             // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
             // server configures none of them: every panel then reports "not configured", which is one of
@@ -222,6 +226,23 @@ impl App {
     fn reaching_announcements(&self) -> Self {
         let state = AppState {
             announcement_destinations: Arc::new(FileServer::destinations()),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, at a server whose operator lets an identity provider be on loopback and trusts the
+    /// stub provider's certificate authority.
+    fn signing_in_through_a_local_provider(&self) -> Self {
+        let state = AppState {
+            identity_providers: Arc::new(siphon_pbx_core::identity_providers::Runtime::new(
+                IdentityProviderDouble::destinations(),
+            )),
             ..self.state.clone()
         };
         Self {
@@ -14981,6 +15002,7 @@ fn route_section(path: &str) -> &'static str {
                 "/settings/access",
                 "/audit",
                 "/captures",
+                "/identity-provider",
             ],
             "admin",
         ),
@@ -29136,5 +29158,718 @@ async fn a_flow_handing_calls_to_another_is_simulated_into_it_and_keeps_it_from_
             .status,
         StatusCode::NO_CONTENT
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// The `Location` a redirect answers with.
+fn location(reply: &Reply) -> String {
+    assert_eq!(reply.status, StatusCode::FOUND, "{}", reply.body);
+    reply
+        .headers
+        .get(header::LOCATION)
+        .expect("a Location")
+        .to_str()
+        .expect("ascii")
+        .to_owned()
+}
+
+const IDP_CLIENT: &str = "pbx-client";
+const IDP_SECRET: &str = "client-secret-1";
+
+/// The settings of an identity provider at `double`, in the JSON the API takes.
+fn provider_json(double: &IdentityProviderDouble, methods: &str, auto_create: bool) -> Value {
+    json!({
+        "issuer": double.issuer(),
+        "client_id": IDP_CLIENT,
+        "client_secret": IDP_SECRET,
+        "methods": methods,
+        "auto_create_users": auto_create,
+    })
+}
+
+/// `text` as a query value: everything but letters, digits and `-._~` as `%XX`.
+fn query_escaped(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+/// A browser asking the organisation to start a sign-in, and what the provider saw of it.
+async fn start_oidc(browser: &mut App, return_to: &str) -> (Reply, Option<Authorization>) {
+    let started = browser
+        .get(&format!(
+            "/api/v1/session/oidc/start?return={}",
+            query_escaped(return_to)
+        ))
+        .await;
+    let authorization = started
+        .headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.starts_with("https://"))
+        .map(Authorization::from_location);
+    (started, authorization)
+}
+
+/// The URL the provider sends the browser back to, with a code for `claims` signed by `signer`.
+fn callback_url(
+    double: &IdentityProviderDouble,
+    authorization: &Authorization,
+    signer: &Signer,
+    claims: &Value,
+) -> String {
+    let code = double.grant_signed(authorization, signer, claims);
+    format!(
+        "/api/v1/session/oidc/callback?code={code}&state={}",
+        authorization.state
+    )
+}
+
+#[tokio::test]
+async fn a_person_signs_in_through_the_organisations_identity_provider_under_either_algorithm() {
+    for signer in [Signer::rsa(), Signer::elliptic_curve()] {
+        let test = TestDatabase::migrated().await.expect("test database");
+        let (_operator, office) = onboard(&test).await;
+        let mut office = office.signing_in_through_a_local_provider();
+        let signer = Arc::new(signer);
+        let double =
+            IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+
+        // Nothing is offered before the administrator configures it.
+        let mut visitor = office.at("office.test");
+        let before = visitor.get("/api/v1/session/methods").await;
+        assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+        assert_eq!(before.cache_control.as_deref(), Some("no-store"));
+        assert_eq!(
+            before.body,
+            json!({ "password": true, "passkey": true, "oidc": false })
+        );
+        let (nothing, _) = start_oidc(&mut visitor, "/").await;
+        assert_eq!(location(&nothing), "/?oidc_error=oidc_not_allowed");
+
+        let saved = office
+            .json(
+                "PUT",
+                "/api/v1/identity-provider",
+                provider_json(&double, "all", true),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        let provider = &saved.body["identity_provider"];
+        assert_eq!(provider["issuer"], double.issuer());
+        assert_eq!(provider["has_client_secret"], true);
+        assert_eq!(provider["methods"], "all");
+        assert!(
+            !saved.body.to_string().contains(IDP_SECRET),
+            "the secret is never shown"
+        );
+        assert_eq!(
+            saved.body["redirect_uris"],
+            json!(["http://office.test/api/v1/session/oidc/callback"])
+        );
+        assert!(
+            !office
+                .get("/api/v1/identity-provider")
+                .await
+                .body
+                .to_string()
+                .contains(IDP_SECRET)
+        );
+
+        let methods = visitor.get("/api/v1/session/methods").await;
+        assert_eq!(
+            methods.body,
+            json!({ "password": true, "passkey": true, "oidc": true })
+        );
+
+        // The browser is sent to the provider with the PKCE and nonce an authorization code flow carries.
+        let (started, authorization) = start_oidc(&mut visitor, "/extensions").await;
+        let authorization = authorization.expect("a redirect to the provider");
+        assert_eq!(started.cache_control.as_deref(), Some("no-store"));
+        assert!(location(&started).starts_with(&format!("{}/authorize?", double.issuer())));
+        assert_eq!(authorization.response_type, "code");
+        assert_eq!(authorization.client_id, IDP_CLIENT);
+        assert_eq!(authorization.code_challenge_method, "S256");
+        assert_eq!(
+            authorization.redirect_uri,
+            "http://office.test/api/v1/session/oidc/callback"
+        );
+        assert!(authorization.scope.contains("openid") && authorization.scope.contains("email"));
+
+        // The provider sends it back: a session cookie and the page it asked for. No second factor.
+        let claims = double.claims(&authorization, "api-subject", "river@example.com");
+        let returned = visitor
+            .get(&callback_url(&double, &authorization, &signer, &claims))
+            .await;
+        assert_eq!(location(&returned), "/extensions");
+        let cookie = returned.set_cookie.expect("a session cookie");
+        assert!(
+            cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"),
+            "{cookie}"
+        );
+        assert_eq!(returned.cache_control.as_deref(), Some("no-store"));
+        let session = visitor.get("/api/v1/session").await;
+        assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+        assert_eq!(session.body["user"]["email"], "river@example.com");
+        assert_eq!(session.body["user"]["role"], "member");
+
+        // Created and audited.
+        let log = office.get("/api/v1/audit").await;
+        let actions = actions(&log);
+        assert!(
+            actions
+                .iter()
+                .any(|action| action == "identity_provider.added"),
+            "{actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| action == "user.created_by_identity_provider"),
+            "{actions:?}"
+        );
+        // The same person again is the same account.
+        let (_, again) = start_oidc(&mut office.at("office.test"), "/").await;
+        let again = again.expect("started");
+        let claims = double.claims(&again, "api-subject", "river@example.com");
+        let mut second = office.at("office.test");
+        let returned = second
+            .get(&callback_url(&double, &again, &signer, &claims))
+            .await;
+        assert_eq!(location(&returned), "/");
+        assert_eq!(
+            count(
+                &test,
+                "SELECT count(*) FROM users WHERE email = 'river@example.com'"
+            )
+            .await,
+            1
+        );
+        test.finish().await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn a_callback_that_is_replayed_forged_or_on_another_hostname_signs_nobody_in() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let added = operator
+        .json(
+            "POST",
+            &format!("/api/v1/operator/organisations/{office_id}/hostnames"),
+            json!({ "hostname": "annex.test" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let mut office = office.signing_in_through_a_local_provider();
+    let signer = Arc::new(Signer::elliptic_curve());
+    let double =
+        IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let saved = office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "all", true),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        saved.body["redirect_uris"],
+        json!([
+            "http://office.test/api/v1/session/oidc/callback",
+            "http://annex.test/api/v1/session/oidc/callback"
+        ])
+    );
+
+    let mut browser = office.at("office.test");
+    let (_, authorization) = start_oidc(&mut browser, "/").await;
+    let authorization = authorization.expect("started");
+    let claims = double.claims(&authorization, "sub-1", "kai@example.com");
+    let url = callback_url(&double, &authorization, &signer, &claims);
+    // Sent to the organisation's other hostname: no ceremony there, no cookie.
+    let mut elsewhere = office.at("annex.test");
+    let refused = elsewhere.get(&url).await;
+    assert_eq!(location(&refused), "/?oidc_error=oidc_expired");
+    assert_eq!(refused.set_cookie, None);
+    assert_eq!(
+        count(
+            &test,
+            "SELECT count(*) FROM users WHERE email = 'kai@example.com'"
+        )
+        .await,
+        0
+    );
+    // THE POSITIVE CONTROL: it still waits on the hostname it started on, and signs in there.
+    let signed_in = browser.get(&url).await;
+    assert_eq!(location(&signed_in), "/");
+    assert!(signed_in.set_cookie.is_some());
+    // Replayed: the state is spent.
+    let mut replayer = office.at("office.test");
+    let replayed = replayer.get(&url).await;
+    assert_eq!(location(&replayed), "/?oidc_error=oidc_expired");
+    assert_eq!(replayed.set_cookie, None);
+    // Forged: a state nobody started, and a callback with no state at all.
+    let forged = replayer
+        .get("/api/v1/session/oidc/callback?code=x&state=forged")
+        .await;
+    assert_eq!(location(&forged), "/?oidc_error=oidc_expired");
+    let stateless = replayer.get("/api/v1/session/oidc/callback?code=x").await;
+    assert_eq!(location(&stateless), "/?oidc_error=oidc_expired");
+    // The person declining at the provider comes back with an error and no code.
+    let (_, declined) = start_oidc(&mut replayer, "/").await;
+    let declined = declined.expect("started");
+    let back = replayer
+        .get(&format!(
+            "/api/v1/session/oidc/callback?error=access_denied&state={}",
+            declined.state
+        ))
+        .await;
+    assert_eq!(location(&back), "/?oidc_error=oidc_denied");
+    assert_eq!(back.set_cookie, None);
+    // A token with a flipped signature bit is refused as failed; the callback on a hostname that is not a
+    // site of the organisation, such as the operator's, is not a route at all.
+    let (_, tampered) = start_oidc(&mut replayer, "/").await;
+    let tampered = tampered.expect("started");
+    let claims = double.claims(&tampered, "sub-2", "lee@example.com");
+    let code = double.grant(
+        &tampered,
+        Signer::with_flipped_signature_bit(&signer.sign(&claims)),
+    );
+    let failed = replayer
+        .get(&format!(
+            "/api/v1/session/oidc/callback?code={code}&state={}",
+            tampered.state
+        ))
+        .await;
+    assert_eq!(location(&failed), "/?oidc_error=oidc_failed");
+    assert_eq!(
+        count(
+            &test,
+            "SELECT count(*) FROM users WHERE email = 'lee@example.com'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        operator
+            .at("pbx.test")
+            .get("/api/v1/session/oidc/callback?code=x&state=y")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_return_path_is_a_path_on_the_site_and_nothing_else() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let mut office = office.signing_in_through_a_local_provider();
+    let signer = Arc::new(Signer::rsa());
+    let double =
+        IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+    office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "all", true),
+        )
+        .await;
+    for (asked, followed) in [
+        ("/calls?tab=missed", "/calls?tab=missed"),
+        ("//evil.example.com", "/"),
+        ("https://evil.example.com/", "/"),
+        ("/\\evil.example.com", "/"),
+        ("evil", "/"),
+    ] {
+        let mut browser = office.at("office.test");
+        let (_, authorization) = start_oidc(&mut browser, asked).await;
+        let authorization = authorization.expect("started");
+        let claims = double.claims(&authorization, "ret-1", "ret@example.com");
+        let returned = browser
+            .get(&callback_url(&double, &authorization, &signer, &claims))
+            .await;
+        assert_eq!(location(&returned), followed, "asked for {asked:?}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_that_signs_in_through_its_provider_only_refuses_a_password_and_a_passkey()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let mut office = office.signing_in_through_a_local_provider();
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &mut office,
+        "/api/v1/session",
+        "http://office.test",
+        &mut authenticator,
+        Algorithm::Es256,
+        "Laptop",
+    )
+    .await;
+    let signer = Arc::new(Signer::elliptic_curve());
+    let double =
+        IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let sign_in = json!({ "email": "admin@example.com", "password": PASSWORD });
+
+    // Allowed: all three ways work, and the positive controls for everything refused below.
+    let saved = office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "all", false),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let mut browser = office.at("office.test");
+    assert_eq!(
+        browser
+            .json("POST", "/api/v1/session", sign_in.clone())
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let options = options_from(
+        &office
+            .at("office.test")
+            .post("/api/v1/session/passkey/options")
+            .await,
+    );
+    let answer = authenticator
+        .sign_in(&options, "http://office.test")
+        .expect("an answer");
+    assert_eq!(
+        office
+            .at("office.test")
+            .json("POST", "/api/v1/session/passkey", answer)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let change = password_change(PASSWORD, "another correct horse battery");
+    // An answer to options asked for while passkeys are allowed, kept for the route that will refuse it.
+    let waiting = options_from(
+        &office
+            .at("office.test")
+            .post("/api/v1/session/passkey/options")
+            .await,
+    );
+    let answer = authenticator
+        .sign_in(&waiting, "http://office.test")
+        .expect("an answer");
+
+    // The provider only: refused, with the reason, and a 403 that signs nobody out.
+    let saved = office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "oidc", false),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let methods = office
+        .at("office.test")
+        .get("/api/v1/session/methods")
+        .await;
+    assert_eq!(
+        methods.body,
+        json!({ "password": false, "passkey": false, "oidc": true })
+    );
+    let mut fresh = office.at("office.test");
+    let password = fresh.json("POST", "/api/v1/session", sign_in.clone()).await;
+    assert_eq!(password.status, StatusCode::FORBIDDEN, "{}", password.body);
+    assert_eq!(error_code(&password), "sign_in_method_not_allowed");
+    assert!(
+        password.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("identity provider")
+    );
+    assert_eq!(password.set_cookie, None);
+    let options = fresh.post("/api/v1/session/passkey/options").await;
+    assert_eq!(options.status, StatusCode::FORBIDDEN, "{}", options.body);
+    assert_eq!(error_code(&options), "sign_in_method_not_allowed");
+    let passkey = fresh
+        .json("POST", "/api/v1/session/passkey", answer.clone())
+        .await;
+    assert_eq!(passkey.status, StatusCode::FORBIDDEN, "{}", passkey.body);
+    assert_eq!(error_code(&passkey), "sign_in_method_not_allowed");
+    assert_eq!(passkey.set_cookie, None);
+    let changed = office
+        .json("PUT", "/api/v1/session/password", change.clone())
+        .await;
+    assert_eq!(changed.status, StatusCode::FORBIDDEN, "{}", changed.body);
+    assert_eq!(error_code(&changed), "sign_in_method_not_allowed");
+    // The administrator's own session still works: nothing signed them out.
+    assert_eq!(office.get("/api/v1/session").await.status, StatusCode::OK);
+    // And the provider is the way in.
+    let (_, authorization) = start_oidc(&mut fresh, "/").await;
+    let authorization = authorization.expect("offered");
+    assert_eq!(authorization.client_id, IDP_CLIENT);
+
+    // THE POSITIVE CONTROL: allowed again, each of them works, the kept passkey answer included: the refusal
+    // spent nothing.
+    office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "all", false),
+        )
+        .await;
+    let passkey = office
+        .at("office.test")
+        .json("POST", "/api/v1/session/passkey", answer)
+        .await;
+    assert_eq!(passkey.status, StatusCode::OK, "{}", passkey.body);
+    assert_eq!(
+        office
+            .json("PUT", "/api/v1/session/password", change)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let mut fresh = office.at("office.test");
+    assert_eq!(
+        fresh
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "admin@example.com", "password": "another correct horse battery" })
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Passwords and passkeys only: the provider is configured and not offered.
+    office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "password_and_passkey", false),
+        )
+        .await;
+    let mut fresh = office.at("office.test");
+    let (hidden, none) = start_oidc(&mut fresh, "/").await;
+    assert!(none.is_none());
+    assert_eq!(location(&hidden), "/?oidc_error=oidc_not_allowed");
+    assert_eq!(
+        fresh.get("/api/v1/session/methods").await.body,
+        json!({ "password": true, "passkey": true, "oidc": false })
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_identity_provider_is_an_administrators_to_configure_and_a_private_address_is_the_operators_to_allow()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = tenant_of(&test, "office.test").await;
+    let double =
+        IdentityProviderDouble::start(Arc::new(Signer::rsa()), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let body = provider_json(&double, "all", false);
+
+    // A deployment that set nothing reaches public addresses only: a provider on loopback is refused with
+    // the reason, and nothing is stored.
+    let refused = office
+        .json("PUT", "/api/v1/identity-provider", body.clone())
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not on the public internet"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(
+        office.get("/api/v1/identity-provider").await.body["identity_provider"],
+        Value::Null
+    );
+    // THE POSITIVE CONTROL: the same request where the operator allows it.
+    let mut office = office.signing_in_through_a_local_provider();
+    assert_eq!(
+        office
+            .json("PUT", "/api/v1/identity-provider", body.clone())
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Bad settings say why.
+    for (broken, field) in [
+        (
+            json!({ "issuer": "http://idp.example.com", "client_id": "c", "methods": "all" }),
+            "https",
+        ),
+        (
+            json!({ "issuer": double.issuer(), "client_id": "", "methods": "all" }),
+            "client id",
+        ),
+        (
+            json!({ "issuer": double.issuer(), "client_id": "c", "methods": "neither" }),
+            "methods",
+        ),
+        (
+            json!({ "issuer": double.issuer(), "client_id": "c", "methods": "all", "surprise": 1 }),
+            "surprise",
+        ),
+    ] {
+        let reply = office
+            .json("PUT", "/api/v1/identity-provider", broken)
+            .await;
+        assert!(
+            reply.status.is_client_error(),
+            "{field}: {} {}",
+            reply.status,
+            reply.body
+        );
+    }
+
+    // A member reaches none of it, and nobody signed out does either.
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    for (method, body) in [
+        ("GET", Value::Null),
+        ("PUT", body.clone()),
+        ("DELETE", Value::Null),
+    ] {
+        let reply = if method == "GET" {
+            member.get("/api/v1/identity-provider").await
+        } else {
+            member.json(method, "/api/v1/identity-provider", body).await
+        };
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{method}: {}",
+            reply.body
+        );
+        assert_eq!(error_code(&reply), "admin_only", "{method}");
+    }
+    assert_eq!(
+        office
+            .at("office.test")
+            .get("/api/v1/identity-provider")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // An operator acting as the organisation reads it, and cannot change it or remove it: the record
+    // decides where the stored client secret is sent.
+    let mut inside = enter_as_the_operator(&mut operator, &id.to_string(), "office.test").await;
+    let read = inside.get("/api/v1/identity-provider").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["identity_provider"]["has_client_secret"], true);
+    let put = inside.json("PUT", "/api/v1/identity-provider", body).await;
+    assert_eq!(put.status, StatusCode::FORBIDDEN, "{}", put.body);
+    assert_eq!(error_code(&put), "secret_in_a_view");
+    let deleted = inside.delete("/api/v1/identity-provider").await;
+    assert_eq!(deleted.status, StatusCode::FORBIDDEN, "{}", deleted.body);
+    assert_eq!(error_code(&deleted), "destructive_in_a_view");
+
+    // The administrator removes it, and the methods come back to what they were.
+    assert_eq!(
+        office.delete("/api/v1/identity-provider").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.delete("/api/v1/identity-provider").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .at("office.test")
+            .get("/api/v1/session/methods")
+            .await
+            .body,
+        json!({ "password": true, "passkey": true, "oidc": false })
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_disabled_organisation_signs_nobody_in_through_its_provider_and_too_many_failures_are_throttled()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let id = tenant_of(&test, "office.test").await;
+    let mut office = office.signing_in_through_a_local_provider();
+    let signer = Arc::new(Signer::elliptic_curve());
+    let double =
+        IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+    office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "all", true),
+        )
+        .await;
+    let mut browser = office.at("office.test");
+    let (_, authorization) = start_oidc(&mut browser, "/").await;
+    let authorization = authorization.expect("started");
+    let claims = double.claims(&authorization, "dis-1", "dis@example.com");
+    let url = callback_url(&double, &authorization, &signer, &claims);
+
+    let disabled = operator
+        .post(&format!("/api/v1/operator/organisations/{id}/disable"))
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    let refused = browser.get(&url).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "organisation_disabled");
+    assert_eq!(refused.set_cookie, None);
+    assert_eq!(
+        start_oidc(&mut browser, "/").await.0.status,
+        StatusCode::FORBIDDEN
+    );
+    // THE POSITIVE CONTROL: enabled again, the same callback signs in.
+    let enabled = operator
+        .post(&format!("/api/v1/operator/organisations/{id}/enable"))
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{}", enabled.body);
+    let signed_in = browser.get(&url).await;
+    assert_eq!(location(&signed_in), "/");
+    assert!(signed_in.set_cookie.is_some());
+
+    // Failed callbacks count against the address like wrong passwords; the limit refuses everything from
+    // it afterwards, a good callback included, and another address is unaffected.
+    let mut guesser = office.at("office.test");
+    for _ in 0..siphon_pbx_api::SIGN_IN_FAILURES {
+        let failed = guesser
+            .get("/api/v1/session/oidc/callback?code=x&state=nothing")
+            .await;
+        assert_eq!(location(&failed), "/?oidc_error=oidc_expired");
+    }
+    let throttled = guesser
+        .get("/api/v1/session/oidc/callback?code=x&state=nothing")
+        .await;
+    assert_eq!(
+        throttled.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        throttled.body
+    );
+    assert_eq!(error_code(&throttled), "too_many_sign_ins");
+    let (blocked, _) = start_oidc(&mut guesser, "/").await;
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
     test.finish().await.expect("cleanup");
 }

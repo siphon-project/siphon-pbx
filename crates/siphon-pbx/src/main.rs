@@ -714,6 +714,20 @@ async fn serve(
             "a remote announcement's endpoint may be on a private network (remote_announcements.allow_private_networks)"
         );
     }
+    // Where an organisation's identity provider may be, built once here for the same reason: an unreadable
+    // trust anchors file stops the process now, not at the first sign-in. Every request to a provider is
+    // screened by it.
+    let identity_providers = Arc::new(siphon_pbx_core::identity_providers::Runtime::new(
+        config
+            .identity_providers
+            .destinations()
+            .map_err(|error| format!("cannot use the identity provider settings: {error}"))?,
+    ));
+    if config.identity_providers.allow_private_networks {
+        tracing::warn!(
+            "an organisation's identity provider may be on a private network (identity_providers.allow_private_networks)"
+        );
+    }
     // How a mailbox that changed reaches the phones watching it: the route siphon-sip's script serves to
     // send a NOTIFY, presenting the same shared token. Without the token there is no telephony stack and
     // nothing can have subscribed, so there is nothing to push either. A URL that is not an address and
@@ -1243,6 +1257,7 @@ async fn serve(
         voice_runtime,
         voice_bot_private_networks,
         announcement_destinations,
+        identity_providers,
         recording_upload_wake: recording_upload_wake.clone(),
         sip_admin,
         provisioning_refresh,

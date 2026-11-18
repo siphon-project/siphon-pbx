@@ -184,6 +184,23 @@ needs no CA file.
 - Default: unset (the file's value, which is none). Layers: base. Read by: siphon-pbx. On change:
   siphon-pbx restarts.
 
+### Identity providers (YAML only)
+Where an organisation's identity provider (OpenID Connect sign-in) may be. Like the remote announcements these
+two keys have no environment variable: set them in the YAML file named by `SIPHON_PBX_CONFIG`, and they are
+separate settings, so allowing one does not allow the other.
+- `identity_providers.allow_private_networks`: whether a provider may be on a private, loopback or link-local
+  address. Default `false`, so only public addresses are reached and an issuer an administrator typed cannot
+  reach a service inside your network. Every request to a provider (its metadata, its keys and its token
+  endpoint) is screened against it, including the check when an administrator saves one in the console. Turn it
+  on for a provider that runs inside your own network.
+- `identity_providers.trust_anchors_file`: a PEM file of certificate authorities trusted beside the bundled
+  public ones, for a provider whose certificate a private authority signed. Default unset. An unreadable file
+  stops siphon-pbx at start.
+- Signing in through a provider needs the master key (`SIPHON_PBX_MASTER_KEY_FILE`): its client secret and each
+  sign-in's verifier are sealed under it. An organisation registers the redirect URI the console shows for each
+  of its hostnames at the provider.
+- On change: siphon-pbx restarts.
+
 ## Capture
 
 ### `SIPHON_PBX_HEP_LISTEN`

@@ -190,6 +190,11 @@ pub struct AppState {
     /// request under. The default is public addresses only; the operator may widen it for an internal
     /// endpoint.
     pub announcement_destinations: Arc<siphon_pbx_core::https::Destinations>,
+    /// What reaches an organisation's identity provider (`identity_providers` in the configuration): the
+    /// policy every request to one is screened by, and the metadata and keys fetched from each, kept for a
+    /// while. The default is public addresses only; the operator may widen it for a provider inside the
+    /// deployment's network.
+    pub identity_providers: Arc<siphon_pbx_core::identity_providers::Runtime>,
     /// Wakes the recording upload worker, so a resend is sent now rather than at its next poll.
     pub recording_upload_wake: siphon_pbx_core::outbox::Wake,
     /// siphon-sip's admin API, when this deployment configured one, which is how the operator console's
@@ -315,6 +320,17 @@ pub fn router(state: AppState) -> Router {
             post(routes::passkeys::start_sign_in),
         )
         .route("/session/passkey", post(routes::passkeys::sign_in))
+        // How people may sign in on this hostname, and the two routes a browser takes through the
+        // organisation's identity provider. No session: they are what signing in is made of.
+        .route("/session/methods", get(routes::identity_providers::methods))
+        .route(
+            "/session/oidc/start",
+            get(routes::identity_providers::start),
+        )
+        .route(
+            "/session/oidc/callback",
+            get(routes::identity_providers::callback),
+        )
         // Where an operator's one-time link is exchanged for a session inside the organisation, on that
         // organisation's own hostname. No session of any kind is needed: the token in the body is the
         // whole authorisation, and it works once.
@@ -992,6 +1008,13 @@ pub fn router(state: AppState) -> Router {
         // each preset runs it at. From the same build-wide catalogue, so a console offers what this server
         // checks.
         .route("/voice-bot-audio", get(routes::voice::audio))
+        // The organisation's identity provider, which an administrator alone configures.
+        .route(
+            "/identity-provider",
+            get(routes::identity_providers::get)
+                .put(routes::identity_providers::put)
+                .delete(routes::identity_providers::delete),
+        )
         // The organisation's announcement endpoints: the HTTPS addresses a remote announcement asks for audio.
         // Requests are signed: the signing secret comes back once, when it is made (create) or rotated, and
         // never again. The test sends one real request under the operator's

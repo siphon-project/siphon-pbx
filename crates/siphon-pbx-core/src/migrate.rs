@@ -884,6 +884,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 97,
         sql: include_str!("../migrations/0098_permission_groups.sql"),
     },
+    // Contracting: `users.password_hash` may be NULL, for an account an identity provider made, and the
+    // release before this reads it as a bare `String`, which fails on NULL in the password sign-in and in the
+    // checks that prove a password; and it knows nothing of an organisation that allows its provider only.
+    // `compatible_from` is therefore 99.
+    Migration {
+        version: 99,
+        name: "identity providers",
+        compatible_from: 99,
+        sql: include_str!("../migrations/0099_identity_providers.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

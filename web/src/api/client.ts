@@ -100,8 +100,11 @@ import type {
   RecoveryCodes,
   RegistrationCredentialJSON,
   RequestOptionsJSON,
+  IdentityProviderSettings,
+  IdentityProviderState,
   PermissionGroup,
   PermissionGroupSettings,
+  SignInMethods,
   Role,
   Section,
   Schedule,
@@ -328,6 +331,10 @@ export const api = {
   },
   secondFactor: secondFactor("/session"),
   passkeys: passkeys("/session"),
+  /** Which ways in this hostname offers. Needs no session. Where the provider is offered, the sign-in page
+   *  links to \`/api/v1/session/oidc/start?return=/path\`, a navigation rather than a call; a refusal comes
+   *  back to the page as \`?oidc_error=<code>\`. */
+  signInMethods: () => get<SignInMethods>("/session/methods"),
   /** Ends every other session of the account; this one goes on. A wrong current password is a 403. */
   changePassword: (currentPassword: string, newPassword: string) =>
     put<null>("/session/password", { current_password: currentPassword, new_password: newPassword }),
@@ -861,6 +868,13 @@ export const api = {
     remove: (code: string) => remove(`/feature-codes/${segment(code)}`),
   },
   directory: () => get<Choices>("/directory"),
+  /** The organisation's identity provider. An administrator's; saving it fetches the provider's metadata first,
+   *  and one that cannot be used is a 422 saying why. */
+  identityProvider: {
+    get: () => get<IdentityProviderState>("/identity-provider"),
+    set: (settings: IdentityProviderSettings) => put<IdentityProviderState>("/identity-provider", settings),
+    remove: () => remove("/identity-provider"),
+  },
   permissionGroups: {
     sections: () => get<Section[]>("/permission-groups/sections"),
     list: () => get<PermissionGroup[]>("/permission-groups"),

@@ -223,7 +223,10 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<People> {
 
 /// Take the lock that serialises changes to the organisation's administrators, in `transaction`. Held
 /// until it commits or rolls back.
-async fn lock_administrators(client: &impl GenericClient, tenant: &TenantId) -> Result<()> {
+pub(crate) async fn lock_administrators(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<()> {
     client
         .execute(
             "SELECT pg_advisory_xact_lock($1, hashtext($2))",
@@ -264,7 +267,7 @@ async fn still_an_administrator(
 
 /// Refuse taking `user` out of the organisation's administrators when nobody else is one, checked under
 /// the lock.
-async fn another_administrator_remains(
+pub(crate) async fn another_administrator_remains(
     client: &impl GenericClient,
     tenant: &TenantId,
     user: &UserId,
@@ -517,6 +520,16 @@ pub async fn set_role(
     still_an_administrator(&transaction, tenant, by).await?;
     let current = user_in(&transaction, tenant, user).await?;
     if current.role == role {
+        // Confirming a role by hand still takes it out of an identity provider's hands.
+        transaction
+            .execute(
+                "UPDATE users SET admin_from_identity_provider = false
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+                   AND admin_from_identity_provider",
+                &[&tenant.as_str(), &user.as_str()],
+            )
+            .await?;
+        transaction.commit().await?;
         return Ok(current);
     }
     if current.role == Role::Admin {
@@ -524,7 +537,10 @@ pub async fn set_role(
     }
     transaction
         .execute(
-            "UPDATE users SET role = $3 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            // A role set by hand is the administrator's decision, so it is no longer one an identity
+            // provider's groups gave and the provider's next sign-in does not take it back.
+            "UPDATE users SET role = $3, admin_from_identity_provider = false
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &user.as_str(), &role.as_str()],
         )
         .await?;

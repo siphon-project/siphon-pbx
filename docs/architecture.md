@@ -1877,6 +1877,68 @@ and its own hostnames.
   one. Link and session are both tied by foreign key to the operator session they were made in, so signing
   out of the console ends them. `SECURITY.md` has the rest.
 
+### Signing in through an identity provider
+
+An organisation may let its people sign in through its own OpenID Connect provider, instead of or beside a
+password and a passkey (`siphon_pbx_core::identity_providers`, `oidc`, `jose`; migration 99). **No new crates:**
+the JWS and JWK handling is `jose` (RS256 and ES256 over `ring`, checked against RFC 7515 appendix A.2 and
+A.3 and RFC 7517 appendix A), the protocol is `oidc`, and every request to a provider goes through
+`https::send` like any other outbound call.
+
+- **One provider per organisation** (`identity_providers`), configured by an administrator and not
+  grantable (`AdminOnly`; saving takes the organisation's own administrator, since the record decides where
+  the stored client secret is sent). The issuer, the client id, a client secret sealed under the master key
+  (bound to the organisation, write-only: the API says `has_client_secret`; none means a public client that
+  proves itself by PKCE alone), `methods`, `auto_create_users`, the groups claim and the group mappings.
+  `GET/PUT/DELETE /api/v1/identity-provider` is one document: a save replaces the mappings with it, and
+  carries the redirect URI each hostname has to be registered under at the provider. A save fetches the
+  provider's metadata first through the policy below and is refused, storing nothing, when it cannot be used.
+- **`methods` is `password_and_passkey`, `oidc` or `all`**, an enum so that none of its values leaves nobody
+  able to sign in. With `oidc` the password sign-in, a password change and the passkey sign-in answer 403
+  `sign_in_method_not_allowed`; with `password_and_passkey` the provider is configured but not offered.
+  `GET /api/v1/session/methods` (no session) tells the sign-in page which to show. An account an identity
+  provider made has no password (`users.password_hash` is nullable, which is why migration 99 is contracting),
+  so no password opens it whatever the methods are. There is no way back in for an organisation whose
+  provider is down and which allows nothing else: the break-glass is a database change, so keep `all` until
+  the provider is trusted.
+- **Where a provider may be is the operator's to say** (`identity_providers.allow_private_networks` and
+  `trust_anchors_file` in the YAML, the same two keys as `remote_announcements` and a setting of their own).
+  Every request (metadata, keys, token endpoint) is screened by it, redirects are not followed, and the
+  default is public addresses only.
+- **The ceremony.** `GET /api/v1/session/oidc/start?return=/path` makes a state, a nonce and a PKCE verifier
+  (S256), keeps them server-side for ten minutes (`oidc_sign_ins`: the state and nonce as SHA-256 hashes, the
+  verifier sealed to its row, so reading the table completes no sign-in), and redirects to the provider. At
+  most 1000 wait per organisation. The ceremony records the hostname it started on and the callback must
+  arrive on it: the redirect URI is that hostname's origin, so one registered at the provider per hostname.
+  State lives in the database because the redirect back is cross-site and a `SameSite=Strict` cookie would
+  not be sent with it. `GET /api/v1/session/oidc/callback` ends the ceremony first (it works once, whatever
+  follows), exchanges the code (client_secret_basic, or client_secret_post when that is all the provider
+  offers), verifies the ID token and starts the session; every outcome is a redirect, success to the return
+  path (a path on the site and nothing else, otherwise `/`) with the cookie set, failure to `/?oidc_error=<code>`
+  (`oidc_expired`, `oidc_denied`, `oidc_failed`, `oidc_unavailable`, `oidc_not_allowed`, `oidc_no_account`,
+  `oidc_unverified_email`, `oidc_email_missing`, `oidc_linked_elsewhere`, `oidc_busy`) with the reason in the
+  log. Both routes count against the sign-in throttle like a password sign-in.
+- **The ID token** is checked as OpenID Connect Core 3.1.3.7 says: the signature by a key of the provider's own
+  key set matching `kid` (an unknown `kid` fetches the set again once; metadata and keys are otherwise kept
+  ten minutes per organisation), `alg` one of RS256 and ES256 (never `none`, never HMAC, `crit` refused), `iss`
+  the exact issuer the metadata names (which must be the configured one), `aud` holds the client and `azp` is the
+  client where there are several audiences or where it is present, `exp`, `iat` and `nbf` within a 60 second
+  skew and `iat` not older than 15 minutes, and `nonce` this sign-in's. The userinfo endpoint is not called:
+  what is needed has to be in the token.
+- **Who the token is.** Linked by (issuer, subject) signs in. Otherwise an existing account with the same
+  address is linked, **only when `email_verified` is true**; an account linked to another subject is refused.
+  Otherwise, with `auto_create_users`, a member is created with no password. Otherwise it is refused. A
+  disabled organisation signs nobody in this way. **No authenticator-app code is asked for**: the provider owns
+  the person's authentication, multi-factor included.
+- **Groups.** On every sign-in the groups claim (an array of strings or one string) is mapped: `admin_groups`
+  make an administrator, and each mapping adds a permission group. What the provider gave is marked
+  (`permission_group_members.from_identity_provider`, `users.admin_from_identity_provider`) and is all the
+  next sign-in takes back; a membership or a role an administrator set by hand, a role confirmed by hand
+  included, is never touched. The organisation's last administrator is never demoted: the demotion is
+  refused, logged, and the sign-in goes on. When anything is mapped the `groups` scope is asked for as well.
+- **Removing the provider** keeps the accounts linked (putting the same provider back lets them in again) and
+  ends the sign-ins waiting on it; an account with no password has no way in meanwhile.
+
 ### Recordings across calls
 
 A call is recorded where its flow has a Record step, and its audio is kept in `call_recordings`, one row per

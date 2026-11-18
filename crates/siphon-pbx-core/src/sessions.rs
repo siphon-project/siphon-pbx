@@ -79,11 +79,13 @@ pub async fn sign_in(
                 &[&tenant.as_str(), &email.trim()],
             )
             .await?
-            .map(|row| {
-                (
+            // An account an identity provider made has no password, so no password opens it: checked like
+            // an address with no account, which takes as long and says nothing more.
+            .and_then(|row| {
+                Some((
                     UserId::new(row.get::<_, String>(0)),
-                    row.get::<_, String>(1),
-                )
+                    row.get::<_, Option<String>>(1)?,
+                ))
             })
     };
     match check_password(stored, secret).await? {

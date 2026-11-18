@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
         ]
     );
     drop(connection);
@@ -3795,7 +3795,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3803,7 +3803,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
             ]
         );
     }
@@ -36002,4 +36002,1559 @@ async fn a_granted_member_reads_everything_of_that_section_through_the_store() {
         1
     );
     test.finish().await.expect("cleanup");
+}
+
+/// Signing in through an organisation's identity provider, against a provider that is a real HTTPS server
+/// signing real tokens ([`siphon_pbx_core::oidc_double`]).
+mod identity_provider_sign_in {
+    use super::*;
+    use serde_json::Value;
+    use siphon_pbx_core::PermissionGroupId;
+    use siphon_pbx_core::identity_providers::{
+        self, Callback, Finished, GroupMapping, Methods, Refusal, Runtime, Settings, Start,
+    };
+    use siphon_pbx_core::oidc_double::{Authorization, IdentityProviderDouble, Signer};
+    use siphon_pbx_core::permissions::{self, GroupSettings, Section};
+    use std::sync::Arc;
+
+    const CLIENT_ID: &str = "pbx-client";
+    const CLIENT_SECRET: &str = "client-secret-1";
+
+    struct Federation {
+        /// The key the provider publishes, which signs the tokens a test sends unless it says otherwise.
+        signer: Arc<Signer>,
+        test: TestDatabase,
+        tenant: TenantId,
+        administrator: sessions::SessionUser,
+        double: IdentityProviderDouble,
+        runtime: Runtime,
+        key: MasterKey,
+        address: PublicAddress,
+        host: Hostname,
+    }
+
+    fn real_now() -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
+
+    fn settings(issuer: &str, methods: Methods, auto_create: bool) -> Settings {
+        Settings {
+            issuer: issuer.to_owned(),
+            client_id: CLIENT_ID.to_owned(),
+            client_secret: Some(Some(CLIENT_SECRET.to_owned())),
+            methods,
+            auto_create_users: auto_create,
+            groups_claim: None,
+            admin_groups: Vec::new(),
+            group_mappings: Vec::new(),
+        }
+    }
+
+    /// An organisation with an identity provider that allows all three ways in and creates no accounts.
+    async fn federation(signer: Signer) -> Federation {
+        let (test, tenant, _) = set_up().await;
+        let administrator = the_administrator(&test, &tenant).await;
+        let signer = Arc::new(signer);
+        let double =
+            IdentityProviderDouble::start(Arc::clone(&signer), CLIENT_ID, Some(CLIENT_SECRET))
+                .await;
+        let runtime = Runtime::new(IdentityProviderDouble::destinations());
+        let federation = Federation {
+            signer,
+            test,
+            tenant,
+            administrator,
+            double,
+            runtime,
+            key: MasterKey::new([0x33; 32]),
+            address: PublicAddress::parse("http://pbx.test").unwrap(),
+            host: Hostname::parse("office.test").unwrap(),
+        };
+        federation.save(Methods::All, false).await;
+        federation
+    }
+
+    impl Federation {
+        async fn save(&self, methods: Methods, auto_create: bool) {
+            self.save_settings(&settings(&self.double.issuer(), methods, auto_create))
+                .await
+                .expect("save the provider");
+        }
+
+        async fn save_settings(&self, settings: &Settings) -> Result<(), Error> {
+            identity_providers::set(
+                &self.test.database,
+                &self.runtime,
+                Some(&self.key),
+                Actor::User(&self.administrator),
+                &self.tenant,
+                settings,
+                real_now(),
+            )
+            .await
+            .map(|_| ())
+        }
+
+        async fn begin_on(&self, host: &Hostname, return_path: &str) -> Start {
+            identity_providers::start(
+                &self.test.database,
+                &self.runtime,
+                Some(&self.key),
+                &self.address,
+                &self.tenant,
+                host,
+                return_path,
+                real_now(),
+            )
+            .await
+            .expect("start")
+        }
+
+        /// A started sign-in on the organisation's hostname, as the provider saw its authorization request.
+        async fn begin(&self) -> Authorization {
+            match self.begin_on(&self.host, "/").await {
+                Start::Redirect(url) => Authorization::from_location(&url),
+                other => panic!("the sign-in did not start: {other:?}"),
+            }
+        }
+
+        async fn finish_on(
+            &self,
+            host: &Hostname,
+            authorization: &Authorization,
+            code: Option<String>,
+            error: Option<&str>,
+            at: jiff::Timestamp,
+        ) -> Finished {
+            identity_providers::finish(
+                &self.test.database,
+                &self.runtime,
+                Some(&self.key),
+                &self.address,
+                &self.tenant,
+                host,
+                &Callback {
+                    state: authorization.state.clone(),
+                    code,
+                    error: error.map(str::to_owned),
+                },
+                at,
+            )
+            .await
+            .expect("finish")
+        }
+
+        /// A full sign-in: start, the provider signs the claims (as `edit` changed them) with its key, finish.
+        async fn sign_in_as(
+            &self,
+            subject: &str,
+            email: &str,
+            edit: impl FnOnce(&mut Value),
+        ) -> Finished {
+            let authorization = self.begin().await;
+            let mut claims = self.double.claims(&authorization, subject, email);
+            edit(&mut claims);
+            let code = self
+                .double
+                .grant_signed(&authorization, &self.signer, &claims);
+            self.finish_on(&self.host, &authorization, Some(code), None, real_now())
+                .await
+        }
+
+        async fn user_by_email(&self, email: &str) -> Option<sessions::SessionUser> {
+            let connection = self.test.database.get().await.unwrap();
+            let row = connection
+                .query_opt(
+                    "SELECT id::text, name, email, role FROM users
+                     WHERE tenant_id = $1::text::uuid AND lower(email) = lower($2)",
+                    &[&self.tenant.as_str(), &email],
+                )
+                .await
+                .unwrap()?;
+            Some(sessions::SessionUser {
+                user_id: UserId::new(row.get::<_, String>(0)),
+                tenant_id: self.tenant.clone(),
+                name: row.get(1),
+                email: row.get(2),
+                role: if row.get::<_, String>(3) == "admin" {
+                    users::Role::Admin
+                } else {
+                    users::Role::Member
+                },
+            })
+        }
+
+        async fn execute(
+            &self,
+            statement: &str,
+            parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+        ) {
+            self.test
+                .database
+                .get()
+                .await
+                .unwrap()
+                .execute(statement, parameters)
+                .await
+                .unwrap();
+        }
+
+        /// The groups a user is in by name, and whether the provider put them there.
+        async fn memberships(&self, user: &UserId) -> Vec<(String, bool)> {
+            self.test
+                .database
+                .get()
+                .await
+                .unwrap()
+                .query(
+                    "SELECT permission_groups.name, permission_group_members.from_identity_provider
+                     FROM permission_group_members JOIN permission_groups
+                       ON permission_groups.id = permission_group_members.group_id
+                     WHERE permission_group_members.user_id = $1::text::uuid ORDER BY 1",
+                    &[&user.as_str()],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect()
+        }
+
+        async fn group(&self, name: &str) -> PermissionGroupId {
+            permissions::create(
+                &self.test.database,
+                Actor::User(&self.administrator),
+                &self.tenant,
+                &GroupSettings {
+                    name: name.to_owned(),
+                    sections: vec![Section::Prompts],
+                },
+            )
+            .await
+            .expect("group")
+            .id
+        }
+
+        async fn finish_for_session(&self, finished: Finished) -> sessions::SessionUser {
+            let Finished::Done { session, .. } = finished else {
+                panic!("the sign-in was refused: {finished:?}");
+            };
+            sessions::user(&self.test.database, &self.tenant, &session.token)
+                .await
+                .expect("session")
+                .expect("a session that works")
+        }
+    }
+
+    /// A change a test makes to the claims before the provider signs them.
+    type Edit = Box<dyn Fn(&mut Value)>;
+    /// What a test signs for the provider to hand back, from the authorization and the claims.
+    type TokenMaker = Box<dyn Fn(&Authorization, &Value) -> String>;
+
+    fn refused(finished: &Finished) -> Option<Refusal> {
+        match finished {
+            Finished::Refused(refusal) => Some(*refusal),
+            Finished::Done { .. } => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_identity_provider_migration_is_contracting_and_makes_a_password_optional() {
+        let last = MIGRATIONS.last().unwrap();
+        assert_eq!((last.version, last.name), (90, "identity providers"));
+        assert_eq!(
+            last.compatible_from, 90,
+            "an older release reads the password as a String"
+        );
+        let before = &MIGRATIONS[MIGRATIONS.len() - 2];
+        assert_eq!((before.version, before.compatible_from), (89, 85));
+
+        let (test, tenant, _) = set_up().await;
+        let connection = test.database.get().await.unwrap();
+        let insert = |email: &str, hash: Option<&str>, subject: Option<&str>| {
+            let (tenant, email, hash, subject) = (
+                tenant.as_str().to_owned(),
+                email.to_owned(),
+                hash.map(str::to_owned),
+                subject.map(str::to_owned),
+            );
+            let connection = &connection;
+            async move {
+                connection
+                    .execute(
+                        "INSERT INTO users (tenant_id, email, name, password_hash, role, oidc_issuer, oidc_subject)
+                         VALUES ($1::text::uuid, $2, 'N', $3, 'member',
+                                 CASE WHEN $4::text IS NULL THEN NULL ELSE 'https://i.example.com' END, $4)",
+                        &[&tenant, &email, &hash, &subject],
+                    )
+                    .await
+            }
+        };
+        // A person with a subject and no password is fine; the same subject again, in this organisation, is not.
+        insert("a@example.com", None, Some("s1"))
+            .await
+            .expect("no password, a subject");
+        let duplicate = insert("b@example.com", None, Some("s1"))
+            .await
+            .expect_err("one subject, one account");
+        assert_eq!(duplicate.code(), Some(&SqlState::UNIQUE_VIOLATION));
+        // Neither a password nor a subject is no way in at all.
+        let none = insert("c@example.com", None, None)
+            .await
+            .expect_err("no way in");
+        assert_eq!(none.code(), Some(&SqlState::CHECK_VIOLATION));
+        // The positive controls: a password alone, and the same subject in another organisation.
+        insert("d@example.com", Some("hash"), None)
+            .await
+            .expect("a password alone");
+        let other = other_organisation(&test, &the_operator(&test).await).await;
+        connection
+            .execute(
+                "INSERT INTO users (tenant_id, email, name, password_hash, role, oidc_issuer, oidc_subject)
+                 VALUES ($1::text::uuid, 'a@example.com', 'N', NULL, 'member', 'https://i.example.com', 's1')",
+                &[&other.as_str()],
+            )
+            .await
+            .expect("the same subject elsewhere");
+        // An issuer without a subject is half a link.
+        let half = connection
+            .execute(
+                "INSERT INTO users (tenant_id, email, name, password_hash, role, oidc_issuer)
+                 VALUES ($1::text::uuid, 'e@example.com', 'N', 'hash', 'member', 'https://i.example.com')",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect_err("half a link");
+        assert_eq!(half.code(), Some(&SqlState::CHECK_VIOLATION));
+        drop(connection);
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_client_secret_is_sealed_to_the_organisation_and_never_read_back() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let saved = identity_providers::get(&f.test.database, &f.tenant)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.has_client_secret);
+        assert_eq!(saved.methods, Methods::All);
+        assert_eq!(saved.groups_claim, "groups");
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains(CLIENT_SECRET)
+        );
+
+        let stored: Vec<u8> = f
+            .test
+            .database
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT client_secret FROM identity_providers WHERE tenant_id = $1::text::uuid",
+                &[&f.tenant.as_str()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            !stored
+                .windows(CLIENT_SECRET.len())
+                .any(|window| window == CLIENT_SECRET.as_bytes())
+        );
+        let context = Context::new("identity_providers", "client_secret", f.tenant.as_str());
+        assert_eq!(
+            seal::open(&f.key, &context, &stored).unwrap(),
+            CLIENT_SECRET.as_bytes()
+        );
+        // Bound to the organisation: opened as another's, it does not open.
+        let other = Context::new(
+            "identity_providers",
+            "client_secret",
+            "another organisation",
+        );
+        assert!(seal::open(&f.key, &other, &stored).is_err());
+
+        // Absent keeps it, null removes it, a value replaces it.
+        let mut change = settings(&f.double.issuer(), Methods::All, false);
+        change.client_secret = None;
+        f.save_settings(&change).await.unwrap();
+        assert!(
+            identity_providers::get(&f.test.database, &f.tenant)
+                .await
+                .unwrap()
+                .unwrap()
+                .has_client_secret
+        );
+        change.client_secret = Some(None);
+        f.save_settings(&change).await.unwrap();
+        assert!(
+            !identity_providers::get(&f.test.database, &f.tenant)
+                .await
+                .unwrap()
+                .unwrap()
+                .has_client_secret
+        );
+        change.client_secret = Some(Some("a-new-secret".to_owned()));
+        f.save_settings(&change).await.unwrap();
+        assert!(
+            identity_providers::get(&f.test.database, &f.tenant)
+                .await
+                .unwrap()
+                .unwrap()
+                .has_client_secret
+        );
+
+        // Without a master key nothing is stored.
+        let refused = identity_providers::set(
+            &f.test.database,
+            &f.runtime,
+            None,
+            Actor::User(&f.administrator),
+            &f.tenant,
+            &change,
+            real_now(),
+        )
+        .await;
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn saving_and_removing_a_provider_is_audited_and_a_provider_that_cannot_be_used_is_not_saved()
+     {
+        let f = federation(Signer::rsa()).await;
+        // The metadata names another issuer than the one asked about: nothing changes.
+        f.double.claim_to_be("https://evil.example.com");
+        let mut other = settings(&f.double.issuer(), Methods::Oidc, true);
+        other.client_id = "changed".to_owned();
+        let refused = f.save_settings(&other).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        let kept = identity_providers::get(&f.test.database, &f.tenant)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.client_id.as_str(), kept.methods),
+            (CLIENT_ID, Methods::All)
+        );
+        // THE POSITIVE CONTROL: with the metadata right, the same change is saved.
+        f.double.claim_to_be(&f.double.issuer());
+        f.save_settings(&other).await.unwrap();
+        assert_eq!(
+            identity_providers::get(&f.test.database, &f.tenant)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_id,
+            "changed"
+        );
+
+        // A group mapped to another organisation's permission group is refused.
+        let operator = the_operator(&f.test).await;
+        let elsewhere = other_organisation(&f.test, &operator).await;
+        let foreign = permissions::create(
+            &f.test.database,
+            Actor::Operator(&operator),
+            &elsewhere,
+            &GroupSettings {
+                name: "Theirs".to_owned(),
+                sections: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let mut mapped = settings(&f.double.issuer(), Methods::All, false);
+        mapped.group_mappings = vec![GroupMapping {
+            idp_group: "x".to_owned(),
+            permission_group_id: foreign.id,
+        }];
+        assert!(matches!(
+            f.save_settings(&mapped).await,
+            Err(Error::Invalid(_))
+        ));
+        mapped.group_mappings = vec![GroupMapping {
+            idp_group: "x".to_owned(),
+            permission_group_id: f.group("Ours").await,
+        }];
+        f.save_settings(&mapped).await.unwrap();
+
+        identity_providers::remove(
+            &f.test.database,
+            &f.runtime,
+            Actor::User(&f.administrator),
+            &f.tenant,
+        )
+        .await
+        .unwrap();
+        assert!(
+            identity_providers::get(&f.test.database, &f.tenant)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            identity_providers::remove(
+                &f.test.database,
+                &f.runtime,
+                Actor::User(&f.administrator),
+                &f.tenant
+            )
+            .await,
+            Err(Error::NotFound(_))
+        ));
+        let actions: Vec<String> =
+            audit::list(&f.test.database, AuditScope::Tenant(&f.tenant), None, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.action)
+                .filter(|action| action.starts_with("identity_provider."))
+                .collect();
+        for expected in [
+            "identity_provider.added",
+            "identity_provider.changed",
+            "identity_provider.removed",
+        ] {
+            assert!(
+                actions.iter().any(|action| action == expected),
+                "{expected} in {actions:?}"
+            );
+        }
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_provider_on_a_private_address_is_refused_unless_the_operator_allows_it() {
+        let double =
+            IdentityProviderDouble::start(Arc::new(Signer::elliptic_curve()), CLIENT_ID, None)
+                .await;
+        let (test, tenant, _) = set_up().await;
+        let administrator = the_administrator(&test, &tenant).await;
+        let key = MasterKey::new([0x33; 32]);
+        let mut public_only = settings(&double.issuer(), Methods::All, false);
+        public_only.client_secret = None;
+        let save = |runtime: Runtime| {
+            let (database, key, administrator, tenant, settings) =
+                (&test.database, &key, &administrator, &tenant, &public_only);
+            async move {
+                identity_providers::set(
+                    database,
+                    &runtime,
+                    Some(key),
+                    Actor::User(administrator),
+                    tenant,
+                    settings,
+                    real_now(),
+                )
+                .await
+            }
+        };
+        let refused = save(Runtime::default()).await;
+        assert!(
+            matches!(&refused, Err(Error::Invalid(message)) if message.contains("not on the public internet")),
+            "{refused:?}"
+        );
+        assert!(
+            identity_providers::get(&test.database, &tenant)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // THE POSITIVE CONTROL: the same provider under the operator's policy that allows private networks.
+        save(Runtime::new(IdentityProviderDouble::destinations()))
+            .await
+            .expect("allowed");
+        assert!(
+            identity_providers::get(&test.database, &tenant)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_person_is_created_signed_in_and_found_again_by_their_subject_under_either_algorithm()
+    {
+        for signer in [Signer::rsa(), Signer::elliptic_curve()] {
+            let algorithm = signer.algorithm();
+            let f = federation(signer).await;
+            f.save(Methods::All, false).await;
+            // Auto-create is off: nobody here is this person.
+            let finished = f.sign_in_as("subject-1", "new@example.com", |_| {}).await;
+            assert_eq!(refused(&finished), Some(Refusal::NoAccount), "{algorithm}");
+            assert!(f.user_by_email("new@example.com").await.is_none());
+            // THE POSITIVE CONTROL: with auto-create on the same token makes a member.
+            f.save(Methods::All, true).await;
+            let user = f
+                .finish_for_session(f.sign_in_as("subject-1", "new@example.com", |_| {}).await)
+                .await;
+            assert_eq!(user.email, "new@example.com", "{algorithm}");
+            assert_eq!(user.role, users::Role::Member);
+            assert_eq!(user.name, "Test Person");
+            // No password: the stored hash is NULL, and a password sign-in finds nothing.
+            let hash: Option<String> = f
+                .test
+                .database
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT password_hash FROM users WHERE id = $1::text::uuid",
+                    &[&user.user_id.as_str()],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(hash.is_none());
+            for attempt in ["", PASSWORD, "anything at all"] {
+                assert!(
+                    sessions::sign_in(
+                        &f.test.database,
+                        &f.tenant,
+                        "new@example.com",
+                        attempt,
+                        now()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none(),
+                    "a passwordless account takes no password: {attempt:?}"
+                );
+            }
+            // The same subject with another address signs the same person in: the subject is the identity.
+            let again = f
+                .finish_for_session(
+                    f.sign_in_as("subject-1", "renamed@example.com", |_| {})
+                        .await,
+                )
+                .await;
+            assert_eq!(again.user_id, user.user_id);
+            assert!(f.user_by_email("renamed@example.com").await.is_none());
+            // The audit log says who was created.
+            let actions: Vec<String> =
+                audit::list(&f.test.database, AuditScope::Tenant(&f.tenant), None, 100)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect();
+            assert!(
+                actions
+                    .iter()
+                    .any(|action| action == "user.created_by_identity_provider")
+            );
+            f.test.finish().await.expect("cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_token_that_fails_a_check_signs_nobody_in_and_the_good_one_beside_it_does() {
+        for signer in [Signer::rsa(), Signer::elliptic_curve()] {
+            let algorithm = signer.algorithm();
+            let f = federation(signer).await;
+            f.save(Methods::All, true).await;
+            let now_seconds = real_now().as_second();
+            let failing: Vec<(&str, Edit)> = vec![
+                (
+                    "another issuer",
+                    Box::new(|claims| claims["iss"] = "https://evil.example.com".into()),
+                ),
+                (
+                    "another audience",
+                    Box::new(|claims| claims["aud"] = "someone-else".into()),
+                ),
+                (
+                    "a wrong nonce",
+                    Box::new(|claims| claims["nonce"] = "not-the-nonce".into()),
+                ),
+                (
+                    "expired",
+                    Box::new(move |claims| claims["exp"] = (now_seconds - 3600).into()),
+                ),
+                (
+                    "issued in the future",
+                    Box::new(move |claims| claims["iat"] = (now_seconds + 3600).into()),
+                ),
+                (
+                    "no subject",
+                    Box::new(|claims| {
+                        claims.as_object_mut().unwrap().remove("sub");
+                    }),
+                ),
+            ];
+            for (reason, edit) in failing {
+                let finished = f.sign_in_as("subject-x", "x@example.com", edit).await;
+                assert_eq!(
+                    refused(&finished),
+                    Some(Refusal::Failed),
+                    "{algorithm}: {reason}"
+                );
+            }
+            assert!(
+                f.user_by_email("x@example.com").await.is_none(),
+                "{algorithm}: nothing was created"
+            );
+            // THE POSITIVE CONTROL: the same sign-in with nothing wrong with the token.
+            let user = f
+                .finish_for_session(f.sign_in_as("subject-x", "x@example.com", |_| {}).await)
+                .await;
+            assert_eq!(user.email, "x@example.com", "{algorithm}");
+            f.test.finish().await.expect("cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tampered_or_unsigned_token_and_a_key_nobody_published_are_refused() {
+        let f = federation(Signer::elliptic_curve()).await;
+        f.save(Methods::All, true).await;
+        let sign_in = |token: TokenMaker| {
+            let f = &f;
+            async move {
+                let authorization = f.begin().await;
+                let claims = f
+                    .double
+                    .claims(&authorization, "subject-y", "y@example.com");
+                let code = f
+                    .double
+                    .grant(&authorization, token(&authorization, &claims));
+                f.finish_on(&f.host, &authorization, Some(code), None, real_now())
+                    .await
+            }
+        };
+        let signer = Arc::clone(&f.signer);
+        let tampered = {
+            let signer = Arc::clone(&signer);
+            sign_in(Box::new(move |_, claims| {
+                Signer::with_flipped_signature_bit(&signer.sign(claims))
+            }))
+            .await
+        };
+        assert_eq!(
+            refused(&tampered),
+            Some(Refusal::Failed),
+            "one bit of the signature"
+        );
+        let unsigned = sign_in(Box::new(|_, claims| Signer::unsigned(claims))).await;
+        assert_eq!(refused(&unsigned), Some(Refusal::Failed), "alg none");
+        let stranger = Signer::elliptic_curve();
+        let unknown = sign_in(Box::new(move |_, claims| stranger.sign(claims))).await;
+        assert_eq!(
+            refused(&unknown),
+            Some(Refusal::Failed),
+            "a key the provider never published"
+        );
+        // The keys were fetched again once for the unknown one, and not for the others.
+        assert!(f.user_by_email("y@example.com").await.is_none());
+        // THE POSITIVE CONTROL: the published key's signature.
+        let good = {
+            let signer = Arc::clone(&signer);
+            sign_in(Box::new(move |_, claims| signer.sign(claims))).await
+        };
+        assert!(refused(&good).is_none());
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_rotated_key_is_fetched_once_and_what_is_kept_is_dropped_when_the_provider_changes() {
+        let f = federation(Signer::elliptic_curve()).await;
+        f.save(Methods::All, true).await;
+        let signed_in = f.sign_in_as("rot-1", "rot1@example.com", |_| {}).await;
+        assert!(refused(&signed_in).is_none());
+        let metadata_fetches = f.double.metadata_fetches();
+        let key_fetches = f.double.key_set_fetches();
+        // A second sign-in reads the cache: no new fetch of either.
+        assert!(refused(&f.sign_in_as("rot-1", "rot1@example.com", |_| {}).await).is_none());
+        assert_eq!(
+            f.double.metadata_fetches(),
+            metadata_fetches,
+            "the metadata is kept"
+        );
+        assert_eq!(f.double.key_set_fetches(), key_fetches, "the keys are kept");
+
+        // The provider rotates: a new key is published and signs. Its kid is not in what is kept, so the keys
+        // are fetched again, once, and the sign-in succeeds.
+        let rotated = Arc::new(Signer::elliptic_curve());
+        f.double.publish(Arc::clone(&rotated));
+        let authorization = f.begin().await;
+        let claims = f.double.claims(&authorization, "rot-2", "rot2@example.com");
+        let code = f.double.grant_signed(&authorization, &rotated, &claims);
+        let finished = f
+            .finish_on(&f.host, &authorization, Some(code), None, real_now())
+            .await;
+        assert!(refused(&finished).is_none(), "{finished:?}");
+        assert_eq!(
+            f.double.key_set_fetches(),
+            key_fetches + 1,
+            "fetched again exactly once"
+        );
+
+        // A key that was never published is refused after one fetch, not a loop of them.
+        let before = f.double.key_set_fetches();
+        let stranger = Signer::elliptic_curve();
+        let authorization = f.begin().await;
+        let claims = f.double.claims(&authorization, "rot-3", "rot3@example.com");
+        let code = f.double.grant_signed(&authorization, &stranger, &claims);
+        let finished = f
+            .finish_on(&f.host, &authorization, Some(code), None, real_now())
+            .await;
+        assert_eq!(refused(&finished), Some(Refusal::Failed));
+        assert_eq!(f.double.key_set_fetches(), before + 1);
+        // The cache is per organisation and bounded: one entry, and a changed provider drops it.
+        assert_eq!(f.runtime.kept(), 1);
+        f.save(Methods::All, true).await;
+        assert_eq!(
+            f.runtime.kept(),
+            0,
+            "saving drops what was kept, so the next sign-in reads the new provider"
+        );
+        assert!(refused(&f.sign_in_as("rot-1", "rot1@example.com", |_| {}).await).is_none());
+        assert_eq!(f.runtime.kept(), 1);
+        identity_providers::remove(
+            &f.test.database,
+            &f.runtime,
+            Actor::User(&f.administrator),
+            &f.tenant,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.runtime.kept(),
+            0,
+            "removing the provider forgets what was kept"
+        );
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_state_works_once_and_only_on_the_hostname_it_started_on_before_it_expires() {
+        let f = federation(Signer::rsa()).await;
+        f.save(Methods::All, true).await;
+        let operator = the_operator(&f.test).await;
+        let second = Hostname::parse("second.test").unwrap();
+        hostnames::add(
+            &f.test.database,
+            &operator,
+            &f.tenant,
+            &second,
+            &Hostname::parse("pbx.test").unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Started on the first hostname, answered on the second: no ceremony there, and the real one is left.
+        let authorization = f.begin().await;
+        let claims = f
+            .double
+            .claims(&authorization, "host-1", "host1@example.com");
+        let code = f.double.grant_signed(&authorization, &f.signer, &claims);
+        let elsewhere = f
+            .finish_on(
+                &second,
+                &authorization,
+                Some(code.clone()),
+                None,
+                real_now(),
+            )
+            .await;
+        assert_eq!(refused(&elsewhere), Some(Refusal::Expired));
+        assert!(f.user_by_email("host1@example.com").await.is_none());
+        // THE POSITIVE CONTROL: the same answer on the hostname it started on signs in, and the redirect URI
+        // the token request carried is that hostname's, which the provider checked.
+        let user = f
+            .finish_for_session(
+                f.finish_on(&f.host, &authorization, Some(code), None, real_now())
+                    .await,
+            )
+            .await;
+        assert_eq!(user.email, "host1@example.com");
+        assert_eq!(
+            authorization.redirect_uri,
+            "http://office.test/api/v1/session/oidc/callback"
+        );
+
+        // Used: the same state again finds nothing, even with a fresh code.
+        let code = f.double.grant_signed(&authorization, &f.signer, &claims);
+        let replayed = f
+            .finish_on(&f.host, &authorization, Some(code), None, real_now())
+            .await;
+        assert_eq!(refused(&replayed), Some(Refusal::Expired));
+
+        // A state nobody started finds nothing.
+        let mut invented = authorization.clone();
+        invented.state = "made-up".to_owned();
+        let code = f.double.grant_signed(&authorization, &f.signer, &claims);
+        assert_eq!(
+            refused(
+                &f.finish_on(&f.host, &invented, Some(code), None, real_now())
+                    .await
+            ),
+            Some(Refusal::Expired)
+        );
+
+        // Expired: answered after the ten minutes, refused; the same ceremony a minute in is fine.
+        let late = f.begin().await;
+        let claims = f.double.claims(&late, "late-1", "late1@example.com");
+        let code = f.double.grant_signed(&late, &f.signer, &claims);
+        let after = real_now() + jiff::SignedDuration::from_secs(11 * 60);
+        assert_eq!(
+            refused(&f.finish_on(&f.host, &late, Some(code), None, after).await),
+            Some(Refusal::Expired)
+        );
+        let timely = f.begin().await;
+        let claims = f.double.claims(&timely, "late-2", "late2@example.com");
+        let code = f.double.grant_signed(&timely, &f.signer, &claims);
+        let within = real_now() + jiff::SignedDuration::from_secs(60);
+        assert!(
+            refused(
+                &f.finish_on(&f.host, &timely, Some(code), None, within)
+                    .await
+            )
+            .is_none()
+        );
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_ceremony_keeps_no_secret_a_read_could_replay_and_waiting_sign_ins_are_capped() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let authorization = f.begin().await;
+        let rows = f
+            .test
+            .database
+            .get()
+            .await
+            .unwrap()
+            .query(
+                "SELECT state_hash, nonce_hash, code_verifier FROM oidc_sign_ins",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (state_hash, nonce_hash, sealed): (Vec<u8>, Vec<u8>, Vec<u8>) =
+            (rows[0].get(0), rows[0].get(1), rows[0].get(2));
+        // Hashes of the state and the nonce, and a sealed verifier: none of the three values is stored.
+        assert_eq!(state_hash.len(), 32);
+        assert_eq!(nonce_hash.len(), 32);
+        for secret in [&authorization.state, &authorization.nonce] {
+            assert!(
+                !sealed
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes())
+            );
+        }
+        assert_ne!(state_hash, authorization.state.as_bytes());
+        assert!(
+            sealed.len() > 43,
+            "the verifier is sealed: nonce, tag and key id come with it"
+        );
+
+        // The cap: with as many waiting as the limit, a start writes nothing and says so.
+        f.execute(
+            "INSERT INTO oidc_sign_ins (state_hash, tenant_id, hostname, nonce_hash, code_verifier, return_path, expires_at)
+             SELECT sha256(i::text::bytea), $1::text::uuid, 'office.test', sha256('n'), 'x', '/', now() + interval '5 minutes'
+             FROM generate_series(1, $2::int - 1) AS i",
+            &[&f.tenant.as_str(), &(identity_providers::CEREMONY_LIMIT as i32)],
+        )
+        .await;
+        assert_eq!(f.begin_on(&f.host, "/").await, Start::TooMany);
+        let waiting: i64 = f
+            .test
+            .database
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT count(*) FROM oidc_sign_ins", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            waiting,
+            identity_providers::CEREMONY_LIMIT as i64,
+            "nothing was written past the cap"
+        );
+        // THE POSITIVE CONTROL: once they have expired, a start works again.
+        f.execute(
+            "UPDATE oidc_sign_ins SET expires_at = now() - interval '1 minute'",
+            &[],
+        )
+        .await;
+        assert!(matches!(f.begin_on(&f.host, "/").await, Start::Redirect(_)));
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_account_with_the_same_address_is_linked_only_when_the_provider_vouches_for_it() {
+        let f = federation(Signer::rsa()).await;
+        f.save(Methods::All, false).await;
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Member,
+        )
+        .await;
+
+        let unverified = f
+            .sign_in_as("sam-subject", "sam@example.com", |claims| {
+                claims["email_verified"] = false.into()
+            })
+            .await;
+        assert_eq!(refused(&unverified), Some(Refusal::UnverifiedEmail));
+        let missing = f
+            .sign_in_as("sam-subject", "sam@example.com", |claims| {
+                claims.as_object_mut().unwrap().remove("email_verified");
+            })
+            .await;
+        assert_eq!(
+            refused(&missing),
+            Some(Refusal::UnverifiedEmail),
+            "absent is not verified"
+        );
+        let linked: Option<String> = f
+            .test
+            .database
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT oidc_subject FROM users WHERE id = $1::text::uuid",
+                &[&sam.user_id.as_str()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(linked.is_none(), "nothing was linked");
+        // THE POSITIVE CONTROL: the same token with a verified address signs Sam in, and links them.
+        let user = f
+            .finish_for_session(f.sign_in_as("sam-subject", "SAM@example.com", |_| {}).await)
+            .await;
+        assert_eq!(user.user_id, sam.user_id);
+        // Sam still has their password: linking added a way in and took none away.
+        assert!(
+            sessions::sign_in(
+                &f.test.database,
+                &f.tenant,
+                "sam@example.com",
+                PASSWORD,
+                now()
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        // Another person at the provider with Sam's address is not Sam: the account is linked already.
+        let other = f
+            .sign_in_as("someone-else", "sam@example.com", |_| {})
+            .await;
+        assert_eq!(refused(&other), Some(Refusal::LinkedElsewhere));
+        // No address at all, for somebody not linked yet, is refused as such.
+        let nameless = f
+            .sign_in_as("nobody", "ignored@example.com", |claims| {
+                claims.as_object_mut().unwrap().remove("email");
+            })
+            .await;
+        assert_eq!(refused(&nameless), Some(Refusal::EmailMissing));
+        // And the link shows in the audit log.
+        let actions: Vec<String> =
+            audit::list(&f.test.database, AuditScope::Tenant(&f.tenant), None, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.action)
+                .collect();
+        assert!(
+            actions
+                .iter()
+                .any(|action| action == "user.linked_to_identity_provider"),
+            "{actions:?}"
+        );
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_organisation_that_does_not_offer_the_provider_or_is_disabled_signs_nobody_in_through_it()
+     {
+        let f = federation(Signer::elliptic_curve()).await;
+        f.save(Methods::All, true).await;
+        // Started while it was offered, finished after it no longer is.
+        let authorization = f.begin().await;
+        let claims = f.double.claims(&authorization, "off-1", "off1@example.com");
+        let code = f.double.grant_signed(&authorization, &f.signer, &claims);
+        f.save(Methods::PasswordAndPasskey, true).await;
+        assert_eq!(
+            refused(
+                &f.finish_on(&f.host, &authorization, Some(code), None, real_now())
+                    .await
+            ),
+            Some(Refusal::NotAllowed)
+        );
+        assert_eq!(f.begin_on(&f.host, "/").await, Start::NotAvailable);
+        assert!(f.user_by_email("off1@example.com").await.is_none());
+        // THE POSITIVE CONTROL: offered again, the same flow signs in.
+        f.save(Methods::Oidc, true).await;
+        assert!(refused(&f.sign_in_as("off-1", "off1@example.com", |_| {}).await).is_none());
+
+        // Disabled by the operator: refused; enabled again: fine.
+        let operator = the_operator(&f.test).await;
+        tenants::disable(&f.test.database, &operator, &f.tenant)
+            .await
+            .unwrap();
+        let disabled = f.sign_in_as("off-2", "off2@example.com", |_| {}).await;
+        assert_eq!(refused(&disabled), Some(Refusal::NotAllowed));
+        assert!(f.user_by_email("off2@example.com").await.is_none());
+        tenants::enable(&f.test.database, &operator, &f.tenant)
+            .await
+            .unwrap();
+        assert!(refused(&f.sign_in_as("off-2", "off2@example.com", |_| {}).await).is_none());
+
+        // An organisation with no provider at all has nothing to start.
+        identity_providers::remove(
+            &f.test.database,
+            &f.runtime,
+            Actor::User(&f.administrator),
+            &f.tenant,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.begin_on(&f.host, "/").await, Start::NotAvailable);
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn the_provider_declining_or_the_client_failing_to_authenticate_signs_nobody_in() {
+        let f = federation(Signer::rsa()).await;
+        f.save(Methods::All, true).await;
+        // The person declined at the provider: an error, no code.
+        let authorization = f.begin().await;
+        let declined = f
+            .finish_on(
+                &f.host,
+                &authorization,
+                None,
+                Some("access_denied"),
+                real_now(),
+            )
+            .await;
+        assert_eq!(refused(&declined), Some(Refusal::Denied));
+        // Neither: nothing to exchange.
+        let authorization = f.begin().await;
+        assert_eq!(
+            refused(
+                &f.finish_on(&f.host, &authorization, None, None, real_now())
+                    .await
+            ),
+            Some(Refusal::Failed)
+        );
+        // A code the provider does not know.
+        let authorization = f.begin().await;
+        assert_eq!(
+            refused(
+                &f.finish_on(
+                    &f.host,
+                    &authorization,
+                    Some("forged".to_owned()),
+                    None,
+                    real_now()
+                )
+                .await
+            ),
+            Some(Refusal::Failed)
+        );
+        // A wrong client secret: the provider answers invalid_client.
+        let mut wrong = settings(&f.double.issuer(), Methods::All, true);
+        wrong.client_secret = Some(Some("not-the-secret".to_owned()));
+        f.save_settings(&wrong).await.unwrap();
+        assert_eq!(
+            refused(&f.sign_in_as("sec-1", "sec1@example.com", |_| {}).await),
+            Some(Refusal::Failed)
+        );
+        // THE POSITIVE CONTROL: the right one, and the token request carried it by Basic.
+        f.save(Methods::All, true).await;
+        assert!(refused(&f.sign_in_as("sec-1", "sec1@example.com", |_| {}).await).is_none());
+        let requests = f.double.token_requests();
+        let last = requests.last().unwrap();
+        assert!(
+            last.header("authorization")
+                .is_some_and(|value| value.starts_with("Basic "))
+        );
+        assert!(
+            !String::from_utf8_lossy(&last.body).contains(CLIENT_SECRET),
+            "the secret is not in the body"
+        );
+        let body = String::from_utf8_lossy(&last.body).into_owned();
+        for part in [
+            "grant_type=authorization_code",
+            "code_verifier=",
+            "redirect_uri=http%3A%2F%2Foffice.test",
+        ] {
+            assert!(body.contains(part), "{part} in {body}");
+        }
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_public_client_authenticates_by_pkce_alone() {
+        let (test, tenant, _) = set_up().await;
+        let administrator = the_administrator(&test, &tenant).await;
+        let signer = Arc::new(Signer::elliptic_curve());
+        let double = IdentityProviderDouble::start(Arc::clone(&signer), CLIENT_ID, None).await;
+        let runtime = Runtime::new(IdentityProviderDouble::destinations());
+        let key = MasterKey::new([0x33; 32]);
+        let mut open = settings(&double.issuer(), Methods::All, true);
+        open.client_secret = None;
+        identity_providers::set(
+            &test.database,
+            &runtime,
+            Some(&key),
+            Actor::User(&administrator),
+            &tenant,
+            &open,
+            real_now(),
+        )
+        .await
+        .unwrap();
+        let address = PublicAddress::parse("http://pbx.test").unwrap();
+        let host = Hostname::parse("office.test").unwrap();
+        let Start::Redirect(url) = identity_providers::start(
+            &test.database,
+            &runtime,
+            Some(&key),
+            &address,
+            &tenant,
+            &host,
+            "/",
+            real_now(),
+        )
+        .await
+        .unwrap() else {
+            panic!("no redirect");
+        };
+        let authorization = Authorization::from_location(&url);
+        let claims = double.claims(&authorization, "pub-1", "pub1@example.com");
+        let code = double.grant_signed(&authorization, &signer, &claims);
+        let finished = identity_providers::finish(
+            &test.database,
+            &runtime,
+            Some(&key),
+            &address,
+            &tenant,
+            &host,
+            &Callback {
+                state: authorization.state.clone(),
+                code: Some(code),
+                error: None,
+            },
+            real_now(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(finished, Finished::Done { .. }), "{finished:?}");
+        let sent = double.token_requests();
+        assert!(sent[0].header("authorization").is_none());
+        assert!(String::from_utf8_lossy(&sent[0].body).contains("client_id=pbx-client"));
+        test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn groups_set_what_the_provider_gave_and_leave_what_an_administrator_set_alone() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let desk = f.group("Desk").await;
+        let editors = f.group("Editors").await;
+        let mut mapped = settings(&f.double.issuer(), Methods::All, true);
+        mapped.group_mappings = vec![
+            GroupMapping {
+                idp_group: "desk".to_owned(),
+                permission_group_id: desk.clone(),
+            },
+            GroupMapping {
+                idp_group: "writers".to_owned(),
+                permission_group_id: editors.clone(),
+            },
+            GroupMapping {
+                idp_group: "writers".to_owned(),
+                permission_group_id: desk.clone(),
+            },
+        ];
+        f.save_settings(&mapped).await.unwrap();
+        // The authorization asks for the groups scope now that something is mapped.
+        let authorization = f.begin().await;
+        assert!(
+            authorization
+                .scope
+                .split(' ')
+                .any(|scope| scope == "groups"),
+            "{}",
+            authorization.scope
+        );
+
+        let claims_with = |groups: Value| move |claims: &mut Value| claims["groups"] = groups;
+        let user = f
+            .finish_for_session(
+                f.sign_in_as(
+                    "grp-1",
+                    "grp1@example.com",
+                    claims_with(serde_json::json!(["desk", "unmapped"])),
+                )
+                .await,
+            )
+            .await;
+        assert_eq!(
+            f.memberships(&user.user_id).await,
+            vec![("Desk".to_owned(), true)]
+        );
+        // More groups at the provider: more here. One mapped to two permission groups gives both.
+        f.sign_in_as(
+            "grp-1",
+            "grp1@example.com",
+            claims_with(serde_json::json!(["writers"])),
+        )
+        .await;
+        assert_eq!(
+            f.memberships(&user.user_id).await,
+            vec![("Desk".to_owned(), true), ("Editors".to_owned(), true)]
+        );
+        // Fewer: what the provider gave is taken back.
+        f.sign_in_as(
+            "grp-1",
+            "grp1@example.com",
+            claims_with(serde_json::json!([])),
+        )
+        .await;
+        assert!(f.memberships(&user.user_id).await.is_empty());
+        // The claim missing altogether is the same as empty.
+        f.sign_in_as(
+            "grp-1",
+            "grp1@example.com",
+            claims_with(serde_json::json!(["writers"])),
+        )
+        .await;
+        f.sign_in_as("grp-1", "grp1@example.com", |claims| {
+            claims.as_object_mut().unwrap().remove("groups");
+        })
+        .await;
+        assert!(f.memberships(&user.user_id).await.is_empty());
+
+        // A membership an administrator set by hand is never touched: kept when the provider says it too
+        // (and stays theirs), and kept when it says nothing.
+        permissions::set_members(
+            &f.test.database,
+            Actor::User(&f.administrator),
+            &f.tenant,
+            &desk,
+            std::slice::from_ref(&user.user_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.memberships(&user.user_id).await,
+            vec![("Desk".to_owned(), false)]
+        );
+        f.sign_in_as(
+            "grp-1",
+            "grp1@example.com",
+            claims_with(serde_json::json!(["desk", "writers"])),
+        )
+        .await;
+        assert_eq!(
+            f.memberships(&user.user_id).await,
+            vec![("Desk".to_owned(), false), ("Editors".to_owned(), true)],
+            "Desk stays the administrator's; Editors is the provider's"
+        );
+        f.sign_in_as(
+            "grp-1",
+            "grp1@example.com",
+            claims_with(serde_json::json!([])),
+        )
+        .await;
+        assert_eq!(
+            f.memberships(&user.user_id).await,
+            vec![("Desk".to_owned(), false)],
+            "the provider's is taken back, the administrator's stays"
+        );
+        // The sections follow the groups.
+        assert_eq!(
+            permissions::sections_of(&f.test.database, &f.tenant, &user.user_id)
+                .await
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Section::Prompts]
+        );
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_administrator_group_makes_an_administrator_and_never_takes_the_last_one_away() {
+        let f = federation(Signer::rsa()).await;
+        let mut mapped = settings(&f.double.issuer(), Methods::All, true);
+        mapped.admin_groups = vec!["admins".to_owned()];
+        f.save_settings(&mapped).await.unwrap();
+        let groups = |groups: Value| move |claims: &mut Value| claims["groups"] = groups;
+
+        // A member made an administrator by the provider's group.
+        let ivy = f
+            .finish_for_session(
+                f.sign_in_as(
+                    "ivy",
+                    "ivy@example.com",
+                    groups(serde_json::json!(["staff"])),
+                )
+                .await,
+            )
+            .await;
+        assert_eq!(ivy.role, users::Role::Member);
+        let promoted = f
+            .finish_for_session(
+                f.sign_in_as(
+                    "ivy",
+                    "ivy@example.com",
+                    groups(serde_json::json!(["admins"])),
+                )
+                .await,
+            )
+            .await;
+        // The role is read afresh with the next request: the session is of an administrator now.
+        assert_eq!(promoted.role, users::Role::Admin);
+        // Taken back when the group goes, while another administrator remains (Alex).
+        let demoted = f
+            .finish_for_session(
+                f.sign_in_as("ivy", "ivy@example.com", groups(serde_json::json!([])))
+                    .await,
+            )
+            .await;
+        assert_eq!(demoted.role, users::Role::Member);
+
+        // An administrator an administrator made is not the provider's to take back.
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Admin,
+        )
+        .await;
+        let signed = f
+            .finish_for_session(
+                f.sign_in_as("sam", "sam@example.com", groups(serde_json::json!([])))
+                    .await,
+            )
+            .await;
+        assert_eq!(signed.user_id, sam.user_id);
+        assert_eq!(signed.role, users::Role::Admin, "set by hand, so it stays");
+        // And setting a role by hand takes it out of the provider's hands: Ivy made an administrator through
+        // the provider, then by hand, is not demoted when the group goes.
+        f.sign_in_as(
+            "ivy",
+            "ivy@example.com",
+            groups(serde_json::json!(["admins"])),
+        )
+        .await;
+        users::set_role(
+            &f.test.database,
+            Actor::User(&f.administrator),
+            &f.tenant,
+            &ivy.user_id,
+            users::Role::Admin,
+        )
+        .await
+        .unwrap();
+        let kept = f
+            .finish_for_session(
+                f.sign_in_as("ivy", "ivy@example.com", groups(serde_json::json!([])))
+                    .await,
+            )
+            .await;
+        assert_eq!(kept.role, users::Role::Admin);
+
+        // The last administrator is never demoted. Make Ivy the provider's only one: every other
+        // administrator is a member now.
+        f.execute(
+            "UPDATE users SET role = 'member', admin_from_identity_provider = false
+             WHERE tenant_id = $1::text::uuid AND email <> 'ivy@example.com'",
+            &[&f.tenant.as_str()],
+        )
+        .await;
+        f.execute(
+            "UPDATE users SET admin_from_identity_provider = true WHERE email = 'ivy@example.com'",
+            &[],
+        )
+        .await;
+        assert_eq!(administrators(&f.test, &f.tenant).await, 1);
+        let last = f
+            .finish_for_session(
+                f.sign_in_as("ivy", "ivy@example.com", groups(serde_json::json!([])))
+                    .await,
+            )
+            .await;
+        assert_eq!(
+            last.role,
+            users::Role::Admin,
+            "the demotion was refused, and they still signed in"
+        );
+        assert_eq!(administrators(&f.test, &f.tenant).await, 1);
+        // THE POSITIVE CONTROL: with another administrator the same sign-in demotes.
+        f.execute(
+            "UPDATE users SET role = 'admin' WHERE email = 'admin@example.com'",
+            &[],
+        )
+        .await;
+        let demoted = f
+            .finish_for_session(
+                f.sign_in_as("ivy", "ivy@example.com", groups(serde_json::json!([])))
+                    .await,
+            )
+            .await;
+        assert_eq!(demoted.role, users::Role::Member);
+        assert_eq!(administrators(&f.test, &f.tenant).await, 1);
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_password_is_not_needed_to_sign_in_and_is_no_way_into_an_account_without_one() {
+        let f = federation(Signer::elliptic_curve()).await;
+        f.save(Methods::All, true).await;
+        let user = f
+            .finish_for_session(f.sign_in_as("pw-1", "pw1@example.com", |_| {}).await)
+            .await;
+        // Changing a password needs the current one, which this account does not have.
+        let session = sessions::start(&f.test.database, &user.user_id)
+            .await
+            .unwrap();
+        let changed = accounts::change_password(
+            &f.test.database,
+            Actor::User(&user),
+            &session.token,
+            &PasswordChange {
+                current_password: PASSWORD.to_owned(),
+                new_password: "another correct horse battery".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed, PasswordChanged::WrongCurrentPassword);
+        // THE POSITIVE CONTROL: the same change by an account that has the password works.
+        let alex = the_administrator(&f.test, &f.tenant).await;
+        let session = sessions::start(&f.test.database, &alex.user_id)
+            .await
+            .unwrap();
+        let changed = accounts::change_password(
+            &f.test.database,
+            Actor::User(&alex),
+            &session.token,
+            &PasswordChange {
+                current_password: PASSWORD.to_owned(),
+                new_password: "another correct horse battery".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed, PasswordChanged::Changed);
+        f.test.finish().await.expect("cleanup");
+    }
 }

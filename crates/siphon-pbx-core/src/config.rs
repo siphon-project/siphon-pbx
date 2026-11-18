@@ -291,6 +291,10 @@ pub struct Config {
     /// which networks that address may reach.
     #[serde(default)]
     pub remote_announcements: RemoteAnnouncementsConfig,
+    /// Where an organisation's identity provider may be, beyond the public internet. The operator's alone,
+    /// for the reason above: an administrator types the provider's address.
+    #[serde(default)]
+    pub identity_providers: IdentityProvidersConfig,
     /// The networks of the proxies in front of the HTTP server, whose `X-Forwarded-For` is believed.
     ///
     /// A request is from the address that connected unless that address is in one of these networks;
@@ -683,6 +687,46 @@ impl RemoteAnnouncementsConfig {
     }
 }
 
+/// Which destinations an organisation's identity provider may be at. See [`crate::identity_providers`]:
+/// every request to one (its metadata, its keys, its token endpoint) is screened by the [`Destinations`]
+/// this builds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityProvidersConfig {
+    /// Whether a provider may be on a private network, a loopback or a link-local address. Off, as it is by
+    /// default, only public addresses are reached, which keeps an address an administrator typed from
+    /// reaching a service inside the operator's network. Turn it on for a provider that runs inside the
+    /// deployment's own network.
+    #[serde(default)]
+    pub allow_private_networks: bool,
+    /// A PEM file of certificate authorities trusted beside the bundled public ones, for a provider whose
+    /// certificate a private authority signed. Unset, as it is by default, only the bundled roots are
+    /// trusted.
+    #[serde(default)]
+    pub trust_anchors_file: Option<PathBuf>,
+}
+
+impl IdentityProvidersConfig {
+    /// The policy every request to an identity provider is screened by. An unreadable or unparseable trust
+    /// anchors file is an error naming the file, so the process stops at start rather than at the first
+    /// sign-in that needed it.
+    pub fn destinations(&self) -> Result<Destinations, ConfigError> {
+        Destinations::configured(
+            self.allow_private_networks,
+            self.trust_anchors_file.as_deref(),
+        )
+        .map_err(|error| {
+            ConfigError::Invalid(match &self.trust_anchors_file {
+                Some(path) => format!(
+                    "identity_providers.trust_anchors_file {}: {error}",
+                    path.display()
+                ),
+                None => format!("identity_providers: {error}"),
+            })
+        })
+    }
+}
+
 /// What a call for a served user no organisation has an IMS line for becomes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -846,6 +890,7 @@ impl Default for Config {
             cluster_network: Vec::new(),
             teams: TeamsConfig::default(),
             remote_announcements: RemoteAnnouncementsConfig::default(),
+            identity_providers: IdentityProvidersConfig::default(),
             trusted_proxies: default_trusted_proxies(),
         }
     }
@@ -2481,6 +2526,63 @@ mod tests {
             "{error}"
         );
         assert!(matches!(error, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn identity_providers_reach_only_public_addresses_until_the_operator_says_otherwise() {
+        let default = Config::load(None, environment(&[])).expect("config");
+        assert!(!default.identity_providers.allow_private_networks);
+        assert_eq!(default.identity_providers.trust_anchors_file, None);
+        let policy = default.identity_providers.destinations().expect("policy");
+        assert!(!policy.admits("127.0.0.1".parse().expect("address")));
+        assert!(policy.admits("203.0.113.9".parse().expect("address")));
+
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-config-identity-providers-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        let anchors =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/database-tls/ca-rsa.crt");
+        std::fs::write(
+            &path,
+            format!(
+                "identity_providers:\n  allow_private_networks: true\n  trust_anchors_file: {}\n",
+                anchors.display()
+            ),
+        )
+        .expect("write");
+        let configured = Config::load(Some(&path), environment(&[])).expect("load");
+        assert!(configured.identity_providers.allow_private_networks);
+        // The announcements' own setting is a different one: allowing one does not allow the other.
+        assert!(!configured.remote_announcements.allow_private_networks);
+        let policy = configured
+            .identity_providers
+            .destinations()
+            .expect("policy");
+        assert!(policy.admits("127.0.0.1".parse().expect("address")));
+
+        std::fs::write(
+            &path,
+            "identity_providers:\n  allow_private_network: true\n",
+        )
+        .expect("write");
+        assert!(matches!(
+            Config::load(Some(&path), environment(&[])),
+            Err(ConfigError::Parse { .. })
+        ));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+
+        let missing = IdentityProvidersConfig {
+            allow_private_networks: false,
+            trust_anchors_file: Some(PathBuf::from("/nonexistent/idp-ca.pem")),
+        };
+        let error = missing.destinations().expect_err("a missing file");
+        assert!(
+            error.to_string().contains("/nonexistent/idp-ca.pem"),
+            "{error}"
+        );
     }
 
     #[test]
