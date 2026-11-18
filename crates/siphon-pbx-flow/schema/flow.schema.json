@@ -59,6 +59,7 @@
         { "$ref": "#/$defs/TimeSchedule" },
         { "$ref": "#/$defs/Override" },
         { "$ref": "#/$defs/SetOverride" },
+        { "$ref": "#/$defs/SetCallHandling" },
         { "$ref": "#/$defs/SetVariable" },
         { "$ref": "#/$defs/MatchVariable" },
         { "$ref": "#/$defs/ExtensionStatus" },
@@ -161,6 +162,54 @@
         "state": {
           "enum": ["on", "off", "flip"],
           "description": "What to put the toggle in. \"flip\" sets it to the opposite of what it is, which two callers running it at once leave where it started, so \"on\" and \"off\" on two blocks are the safer pair."
+        }
+      }
+    },
+    "SetCallHandling": {
+      "type": "object",
+      "description": "Change how the extension that placed the call is handled: do not disturb, or where its calls forward. It acts on the calling extension and no other, so a call that is not from one of the organisation's phones leaves by failed. Output ports: next, failed.",
+      "required": ["type", "change"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "set_call_handling" },
+        "change": {
+          "description": "What to change.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["kind", "state"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "do_not_disturb" },
+                "state": { "enum": ["on", "off", "flip"] }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "when", "target"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "forward" },
+                "when": {
+                  "enum": ["always", "busy", "no_answer"],
+                  "description": "Which forward: every call, a call that finds the phone busy, or one it rings without an answer."
+                },
+                "target": {
+                  "type": "string",
+                  "description": "An extension number of the organisation, or a number outside written as it is dialled, which is read against the organisation's dialling plan. An emergency number is refused when it is written."
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "when"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "cancel_forward" },
+                "when": { "enum": ["always", "busy", "no_answer", "all"] }
+              }
+            }
+          ]
         }
       }
     },

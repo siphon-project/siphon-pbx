@@ -1875,10 +1875,20 @@ export interface FlowUse {
  * A pickup carries no settings: `*8` takes whatever is ringing and `*8201` takes 201's call, so whose
  * call is taken comes from the digits dialled after the code rather than from the row. One code
  * therefore serves every extension of the organisation.
+ *
+ * The last three change the extension of the phone that dialled the code, and name no extension: a
+ * forward takes its target from the digits dialled after it (`*72201`), and none of them can reach a
+ * colleague's settings.
  */
 export type FeatureAction =
   | { kind: "set_toggle"; toggle: string; state: "on" | "off" | "flip" }
-  | { kind: "pick_up" };
+  | { kind: "pick_up" }
+  | { kind: "set_do_not_disturb"; state: "on" | "off" | "flip" }
+  | { kind: "forward"; when: ForwardWhen }
+  | { kind: "cancel_forward"; when: ForwardWhen | "all" };
+
+/** Which of an extension's three forwards: every call, a call that finds the phone busy, one it rings unanswered. */
+export type ForwardWhen = "always" | "busy" | "no_answer";
 
 /**
  * A dialled string that is a feature rather than a destination.

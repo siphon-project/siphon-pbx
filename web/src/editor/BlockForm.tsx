@@ -11,7 +11,7 @@ import { OwnNumberSelect } from "../components/OwnNumberSelect";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, CallerId, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
+import type { Block, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
 import {
   CALLER_ID_LABELS,
   DIVERT_REASON_LABELS,
@@ -461,6 +461,102 @@ function OverrideSettings({
 }
 
 /**
+ * What a Set call handling block does to the extension that placed the call.
+ *
+ * There is no extension to pick, deliberately: the block changes the settings of whichever phone placed
+ * the call, so it is reached from a feature code or another flow an own phone dials, and a call that is
+ * not from one of the organisation's phones leaves it by `failed`.
+ */
+function SetCallHandlingSettings({
+  block,
+  onChange,
+}: {
+  block: Extract<Block, { type: "set_call_handling" }>;
+  onChange: (block: Block) => void;
+}) {
+  const change = block.change;
+  const set = (next: CallHandlingChange) => onChange({ ...block, change: next });
+  const starts: { kind: CallHandlingChange["kind"]; label: string; start: CallHandlingChange }[] = [
+    { kind: "do_not_disturb", label: "Do not disturb", start: { kind: "do_not_disturb", state: "on" } },
+    { kind: "forward", label: "Forward calls", start: { kind: "forward", when: "always", target: "" } },
+    { kind: "cancel_forward", label: "Cancel a forward", start: { kind: "cancel_forward", when: "always" } },
+  ];
+  const whens = ["always", "busy", "no_answer"] as const;
+  return (
+    <>
+      <Field
+        label="What it changes"
+        hint="Only the extension that placed the call. A call from a carrier has none and takes the failed port."
+      >
+        <select
+          className="select"
+          value={change.kind}
+          onChange={(event) => {
+            const chosen = starts.find((candidate) => candidate.kind === event.target.value);
+            if (chosen) set(chosen.start);
+          }}
+        >
+          {starts.map((candidate) => (
+            <option key={candidate.kind} value={candidate.kind}>
+              {candidate.label}
+            </option>
+          ))}
+        </select>
+      </Field>
+      {change.kind === "do_not_disturb" ? (
+        <Field label="Which way">
+          <div className="seg">
+            {(["on", "off", "flip"] as const).map((state) => (
+              <button
+                key={state}
+                type="button"
+                className={change.state === state ? "on" : ""}
+                onClick={() => set({ kind: "do_not_disturb", state })}
+              >
+                {state === "flip" ? "Flip it" : `Turn it ${state}`}
+              </button>
+            ))}
+          </div>
+        </Field>
+      ) : null}
+      {change.kind === "forward" || change.kind === "cancel_forward" ? (
+        <Field label="Which forward" hint="Every call, a call that finds the phone busy, or one it rings without an answer.">
+          <div className="seg">
+            {[...whens, ...(change.kind === "cancel_forward" ? (["all"] as const) : [])].map((when) => (
+              <button
+                key={when}
+                type="button"
+                className={change.when === when ? "on" : ""}
+                onClick={() =>
+                  change.kind === "forward"
+                    ? set({ ...change, when: when as (typeof whens)[number] })
+                    : set({ kind: "cancel_forward", when })
+                }
+              >
+                {when === "no_answer" ? "No answer" : when === "all" ? "All three" : when === "busy" ? "Busy" : "Always"}
+              </button>
+            ))}
+          </div>
+        </Field>
+      ) : null}
+      {change.kind === "forward" ? (
+        <Field
+          label="Forward to"
+          hint="An extension number, or a number outside as the phone dials it. It is read with your dialling plan, and an emergency number is refused."
+        >
+          <input
+            className="input mono"
+            value={change.target}
+            placeholder="201"
+            onChange={(event) => set({ ...change, target: event.target.value })}
+          />
+        </Field>
+      ) : null}
+    </>
+  );
+}
+
+/**
  * Which switch to flip and which way.
  *
  * Deliberately NOT the Override block's form. That one shows where the switch is now and lets an
@@ -655,6 +751,9 @@ function Settings({
 
     case "set_override":
       return <SetOverrideSettings block={block} directory={directory} onChange={onChange} />;
+
+    case "set_call_handling":
+      return <SetCallHandlingSettings block={block} onChange={onChange} />;
 
     case "set_variable":
       return (

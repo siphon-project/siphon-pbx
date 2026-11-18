@@ -22,9 +22,9 @@ use crate::ids::{
     TransferDestinationName, TrunkId, VoiceBotId,
 };
 use crate::model::{
-    Block, BlockKind, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner,
-    OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource,
-    VoicemailTarget, port, variable,
+    Block, BlockKind, CallHandlingChange, CallerId, DivertReason, DivertTarget, Flow, IvrMenu,
+    MailboxOwner, OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting,
+    ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 use crate::queue::FailoverReason;
@@ -306,6 +306,11 @@ pub const TRANSCRIPTION_START_MS: u64 = 2_000;
 /// flow that wires it says what the caller hears when the switch did not move.
 pub const OVERRIDE_SET_MS: u64 = 2_000;
 
+/// How long the flow waits for an extension's call handling to be changed before taking the block's
+/// `failed` port. One transaction in the organisation's own storage, so the same reasoning and the same
+/// number as [`OVERRIDE_SET_MS`].
+pub const CALL_HANDLING_MS: u64 = 2_000;
+
 /// How long the flow waits for the call's recording to be started before carrying on without it.
 ///
 /// The same reasoning as [`TRANSCRIPTION_START_MS`], and deliberately the same number: starting a
@@ -409,6 +414,14 @@ pub enum Command {
         toggle: ToggleId,
         state: ToggleSetting,
     },
+    /// Change how the extension that is calling is handled. Answered with
+    /// [`Event::CallHandlingChanged`], or with [`Event::CommandFailed`] when it could not be: an invalid
+    /// target, an emergency number, a call that is not from one of the organisation's phones, or storage
+    /// that would not take it.
+    ///
+    /// **Never names an extension.** The adapter applies it to the extension the call came from, which it
+    /// knows from the checked registration, so a flow cannot aim it at somebody else's.
+    ChangeCallHandling { change: CallHandlingChange },
     /// Take over a call that is ringing elsewhere in the organisation and join this caller to it.
     ///
     /// Answered with [`Event::CallPickedUp`] naming whose call was taken, with
@@ -688,6 +701,11 @@ pub enum Event {
     /// difference that matters for a flip: the trace then says what the switch became.
     OverrideSet {
         on: bool,
+    },
+    /// The extension's call handling was changed. `now` says in words what it is now (for the trace), as
+    /// [`Self::OverrideSet`] says what the switch became.
+    CallHandlingChanged {
+        now: String,
     },
     /// The ringing call was taken over, and this caller is now talking to whoever was calling `from`.
     ///
@@ -975,6 +993,11 @@ enum Phase {
     /// Waiting for the transcription to be attached. The call is up and the two parties can talk; this
     /// only holds the flow's next step, and only for [`TRANSCRIPTION_START_MS`].
     SettingAnOverride {
+        node: NodeId,
+        timer: TimerId,
+    },
+    /// Waiting for the calling extension's call handling to be changed, for at most [`CALL_HANDLING_MS`].
+    ChangingCallHandling {
         node: NodeId,
         timer: TimerId,
     },
@@ -1460,6 +1483,9 @@ impl CallExecutor {
                     Phase::SettingAnOverride { node, timer } => {
                         self.setting_an_override_event(node, timer, event, now, directory, out);
                     }
+                    Phase::ChangingCallHandling { node, timer } => {
+                        self.changing_call_handling_event(node, timer, event, now, directory, out);
+                    }
                     Phase::PickingUpACall { node, timer } => {
                         self.picking_up_event(node, timer, event, now, directory, out);
                     }
@@ -1691,6 +1717,20 @@ impl CallExecutor {
                     });
                     let timer = self.start_timer(OVERRIDE_SET_MS, out);
                     self.phase = Phase::SettingAnOverride {
+                        node: node.id.clone(),
+                        timer,
+                    };
+                    return;
+                }
+                Block::SetCallHandling(block) => {
+                    // No `ensure_answered`, for the reason Set override gives: this writes the
+                    // extension's settings and says nothing to the caller, and a flow that wants the
+                    // caller to hear a confirmation puts an announcement after it.
+                    out.push(Command::ChangeCallHandling {
+                        change: block.change.clone(),
+                    });
+                    let timer = self.start_timer(CALL_HANDLING_MS, out);
+                    self.phase = Phase::ChangingCallHandling {
                         node: node.id.clone(),
                         timer,
                     };
@@ -2392,6 +2432,44 @@ impl CallExecutor {
                 self.exit(&node, port::FAILED, reason, now, directory, out);
             }
             _ => self.phase = Phase::SettingAnOverride { node, timer },
+        }
+    }
+
+    /// Waiting for the calling extension's call handling to be changed.
+    fn changing_call_handling_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::CallHandlingChanged { now: handling } => {
+                out.push(Command::CancelTimer { timer });
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("call handling changed: {handling}"),
+                    },
+                );
+                self.exit(&node, port::NEXT, handling, now, directory, out);
+            }
+            // Nothing answered: the same exit as a refusal, for the reason the override's phase gives.
+            Event::TimerFired { timer: fired } if fired == timer => {
+                let reason = format!("nothing answered within {CALL_HANDLING_MS} ms");
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("call handling was not changed: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::ChangingCallHandling { node, timer },
         }
     }
 
@@ -4364,6 +4442,9 @@ impl CallExecutor {
             // with the adapter, and whoever dialled the code meant it. Hanging up before the
             // confirmation arrives does not withdraw the intent, so the switch still moves.
             | Phase::SettingAnOverride { node, .. }
+            // The same for a change to the extension's call handling: dialling it and hanging up does not
+            // withdraw it.
+            | Phase::ChangingCallHandling { node, .. }
             // Nothing to undo and nothing to cancel either: the pickup is already with the adapter, and
             // a phone that hung up the instant after pressing the code has not withdrawn it. If the
             // pickup lands, the ringing call finds itself joined to a party that has gone — which the
@@ -4450,6 +4531,19 @@ impl CallExecutor {
                     Some(&node),
                     Step::Note {
                         text: format!("the override was not set: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+                return;
+            }
+            // The same as the override's: whoever dialled is waiting on exactly this, so a change that did
+            // not happen takes `failed` and never carries on as though it had.
+            Phase::ChangingCallHandling { node, .. } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("call handling was not changed: {reason}"),
                     },
                 );
                 self.exit(&node, port::FAILED, reason, now, directory, out);
@@ -4644,6 +4738,7 @@ impl CallExecutor {
             | Phase::PickingUpACall { timer, .. }
             | Phase::PreparingABot { timer, .. }
             | Phase::SettingAnOverride { timer, .. }
+            | Phase::ChangingCallHandling { timer, .. }
             | Phase::StartingTheRecording { timer, .. } => Some(*timer),
             Phase::Voice(state) => state
                 .timer

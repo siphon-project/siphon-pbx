@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { FeatureCode, Toggle } from "./api/types";
-import { describeFeatureCode, isFeatureCode } from "./featureCodes";
+import {
+  canAnnounce,
+  describeFeatureCode,
+  isFeatureCode,
+  SUGGESTED_CODES,
+  unclaimedSuggestions,
+} from "./featureCodes";
 
 /**
  * The same table the Rust test
@@ -77,5 +83,53 @@ describe("what a feature code does, in words", () => {
     // And it reads nothing about an override, which is the mistake a shared sentence would make.
     expect(words).not.toContain("Night service");
     expect(words).not.toContain("no longer exists");
+  });
+});
+
+describe("the codes that change the dialling phone's own settings", () => {
+  it("says whose settings they change, and that a forward takes the number dialled after it", () => {
+    const dnd = code({ code: "*78", action: { kind: "set_do_not_disturb", state: "on" } });
+    expect(describeFeatureCode(dnd, [NIGHT])).toBe("sets do not disturb on for the phone that dials it");
+    const flip = code({ code: "*80", action: { kind: "set_do_not_disturb", state: "flip" } });
+    expect(describeFeatureCode(flip, [NIGHT])).toBe("flips do not disturb for the phone that dials it");
+    const forward = code({ code: "*90", action: { kind: "forward", when: "busy" } });
+    expect(describeFeatureCode(forward, [NIGHT])).toBe(
+      "forwards calls that find the phone busy of the phone that dials it to the number dialled after the code",
+    );
+    const cancel = code({ code: "*74", action: { kind: "cancel_forward", when: "all" } });
+    expect(describeFeatureCode(cancel, [NIGHT])).toBe("cancels every forward of the phone that dials it");
+    const cancelOne = code({ code: "*93", action: { kind: "cancel_forward", when: "no_answer" } });
+    expect(describeFeatureCode(cancelOne, [NIGHT])).toBe(
+      "cancels the forward of calls the phone does not answer of the phone that dials it",
+    );
+    // None of them reads about an override, which is the mistake a shared sentence would make.
+    for (const action of [dnd, flip, forward, cancel, cancelOne]) {
+      expect(describeFeatureCode(action, [NIGHT])).not.toContain("override");
+    }
+  });
+
+  it("lets every kind announce except a pickup", () => {
+    expect(canAnnounce({ kind: "pick_up" })).toBe(false);
+    for (const action of [
+      { kind: "set_toggle", toggle: "t1", state: "on" },
+      { kind: "set_do_not_disturb", state: "off" },
+      { kind: "forward", when: "always" },
+      { kind: "cancel_forward", when: "all" },
+    ] as const) {
+      expect(canAnnounce(action), action.kind).toBe(true);
+    }
+  });
+
+  it("suggests the conventional codes, all of them valid, and not one already claimed", () => {
+    expect(SUGGESTED_CODES.map((suggestion) => suggestion.code)).toEqual([
+      "*72", "*73", "*90", "*91", "*92", "*93", "*78", "*79",
+    ]);
+    for (const suggestion of SUGGESTED_CODES) expect(isFeatureCode(suggestion.code), suggestion.code).toBe(true);
+    const claimed = code({ code: "*72", action: { kind: "forward", when: "always" } });
+    const offered = unclaimedSuggestions([claimed]).map((suggestion) => suggestion.code);
+    expect(offered).not.toContain("*72");
+    // The control: the others are still offered, so the filter is by code and not a blanket refusal.
+    expect(offered).toContain("*73");
+    expect(offered).toHaveLength(SUGGESTED_CODES.length - 1);
   });
 });

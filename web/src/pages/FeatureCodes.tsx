@@ -7,7 +7,23 @@ import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
-import { describeFeatureCode, isFeatureCode } from "../featureCodes";
+import type { FeatureAction } from "../api/types";
+import {
+  canAnnounce,
+  describeFeatureCode,
+  FORWARD_WORDS,
+  isFeatureCode,
+  unclaimedSuggestions,
+} from "../featureCodes";
+
+/** The kinds of code, in the order the picker lists them, with the action each starts as. */
+const KINDS: { kind: FeatureAction["kind"]; label: string; start: FeatureAction }[] = [
+  { kind: "set_toggle", label: "Set an override", start: { kind: "set_toggle", toggle: "", state: "on" } },
+  { kind: "pick_up", label: "Pick up a call", start: { kind: "pick_up" } },
+  { kind: "set_do_not_disturb", label: "Do not disturb", start: { kind: "set_do_not_disturb", state: "on" } },
+  { kind: "forward", label: "Forward calls", start: { kind: "forward", when: "always" } },
+  { kind: "cancel_forward", label: "Cancel a forward", start: { kind: "cancel_forward", when: "always" } },
+];
 
 /** A blank code, with the safer of the three states already picked. */
 function blank(): FeatureCodeSettings {
@@ -73,6 +89,10 @@ export function FeatureCodes() {
   // The action, narrowed once, so the fields below it can read the settings an override code has and a
   // pickup code does not. Narrowing inside each handler instead would not survive the closure.
   const setsAToggle = editing !== null && editing.action.kind === "set_toggle" ? editing.action : null;
+  const silences = editing !== null && editing.action.kind === "set_do_not_disturb" ? editing.action : null;
+  const forwards = editing !== null && editing.action.kind === "forward" ? editing.action : null;
+  const cancels = editing !== null && editing.action.kind === "cancel_forward" ? editing.action : null;
+  const suggestions = claimed === null ? unclaimedSuggestions(directory.featureCodes) : [];
 
   // What the save button is allowed to be pressed for. The server checks all of this again; this is so
   // the operator is not told about it by a toast after a round trip.
@@ -81,7 +101,7 @@ export function FeatureCodes() {
     isFeatureCode(editing.code) &&
     editing.name.trim() !== "" &&
     // A pickup names nobody: whose call it takes comes from the digits dialled after the code.
-    (editing.action.kind === "pick_up" || editing.action.toggle !== "");
+    (editing.action.kind !== "set_toggle" || editing.action.toggle !== "");
 
   return (
     <>
@@ -147,23 +167,55 @@ export function FeatureCodes() {
                 onChange={(event) => setEditing({ ...editing, name: event.target.value })}
               />
             </Field>
-            <Field label="What it does" hint="A code either sets one of your switches or picks up a ringing call.">
-              <div className="seg">
-                <button
-                  type="button"
-                  className={editing.action.kind === "set_toggle" ? "on" : ""}
-                  onClick={() => setEditing({ ...editing, action: { kind: "set_toggle", toggle: "", state: "on" } })}
-                >
-                  Set an override
-                </button>
-                <button
-                  type="button"
-                  className={editing.action.kind === "pick_up" ? "on" : ""}
-                  onClick={() => setEditing({ ...editing, action: { kind: "pick_up" }, confirmation: null })}
-                >
-                  Pick up a call
-                </button>
-              </div>
+            {suggestions.length ? (
+              <Field
+                label="Suggestions"
+                hint="The usual codes for a desk phone's own forwarding and do not disturb. Pressing one fills the form in; nothing is claimed until you save."
+              >
+                <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                  {suggestions.map((suggestion) => (
+                    <button
+                      key={suggestion.code}
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        setEditing({
+                          code: suggestion.code,
+                          name: suggestion.name,
+                          action: suggestion.action,
+                          confirmation: editing.confirmation,
+                        })
+                      }
+                    >
+                      <span className="mono">{suggestion.code}</span> {suggestion.name}
+                    </button>
+                  ))}
+                </div>
+              </Field>
+            ) : null}
+            <Field
+              label="What it does"
+              hint="A code sets one of your switches, picks up a ringing call, or changes the do not disturb or forwarding of the phone that dials it."
+            >
+              <select
+                className="select"
+                value={editing.action.kind}
+                onChange={(event) => {
+                  const kind = KINDS.find((candidate) => candidate.kind === event.target.value);
+                  if (!kind) return;
+                  setEditing({
+                    ...editing,
+                    action: kind.start,
+                    confirmation: canAnnounce(kind.start) ? editing.confirmation : null,
+                  });
+                }}
+              >
+                {KINDS.map((kind) => (
+                  <option key={kind.kind} value={kind.kind}>
+                    {kind.label}
+                  </option>
+                ))}
+              </select>
             </Field>
             {editing.action.kind === "pick_up" ? (
               <div className="notice info">
@@ -173,6 +225,67 @@ export function FeatureCodes() {
                   it — <span className="mono">{editing.code || "*8"}201</span> — it takes the call ringing at that
                   extension, which is what a busy-lamp key sends. It cannot announce anything: taking the call puts the
                   two people straight through to each other.
+                </span>
+              </div>
+            ) : null}
+            {silences ? (
+              <Field
+                label="Which way"
+                hint="Changes only the phone that dials it. Its forwards are kept and apply again when it is switched off."
+              >
+                <div className="seg">
+                  {(["on", "off", "flip"] as const).map((state) => (
+                    <button
+                      key={state}
+                      type="button"
+                      className={silences.state === state ? "on" : ""}
+                      onClick={() => setEditing({ ...editing, action: { ...silences, state } })}
+                    >
+                      {state === "flip" ? "Flip it" : `Turn it ${state}`}
+                    </button>
+                  ))}
+                </div>
+              </Field>
+            ) : null}
+            {forwards || cancels ? (
+              <Field
+                label="Which forward"
+                hint={
+                  forwards
+                    ? "Changes only the phone that dials it."
+                    : "Changes only the phone that dials it. Cancelling one that is not set does nothing."
+                }
+              >
+                <div className="seg">
+                  {([...(["always", "busy", "no_answer"] as const), ...(cancels ? (["all"] as const) : [])] as const).map(
+                    (when) => (
+                      <button
+                        key={when}
+                        type="button"
+                        className={(forwards ?? cancels)?.when === when ? "on" : ""}
+                        onClick={() =>
+                          setEditing({
+                            ...editing,
+                            action: forwards
+                              ? { kind: "forward", when: when as "always" | "busy" | "no_answer" }
+                              : { kind: "cancel_forward", when },
+                          })
+                        }
+                      >
+                        {when === "all" ? "All three" : FORWARD_WORDS[when]}
+                      </button>
+                    ),
+                  )}
+                </div>
+              </Field>
+            ) : null}
+            {forwards ? (
+              <div className="notice info">
+                <Icon name="keypad" />
+                <span>
+                  The phone dials the number after the code: <span className="mono">{editing.code || "*72"}201</span>{" "}
+                  forwards to extension 201, and a number outside is dialled the way the phone dials it, with its area
+                  code. Dialled with no number, it does nothing. An emergency number is refused.
                 </span>
               </div>
             ) : null}
@@ -222,6 +335,9 @@ export function FeatureCodes() {
                 ))}
               </div>
             </Field>
+              </>
+            ) : null}
+            {canAnnounce(editing.action) ? (
             <Field
               label="Confirmation"
               hint="Played when the code did what it says. With none, the call simply ends, which is the usual sign that it took. Nothing is played when it did not work."
@@ -239,7 +355,6 @@ export function FeatureCodes() {
                 ))}
               </select>
             </Field>
-              </>
             ) : null}
             <div className="row">
               <button className="btn primary" type="button" disabled={!ready || saving} onClick={() => void save()}>
@@ -266,8 +381,8 @@ export function FeatureCodes() {
           ) : directory.featureCodes.length === 0 ? (
             <Empty title="No feature codes yet">
               <span>
-                Claim one and your phones can dial it to flip an override, or to grab a call ringing on somebody
-                else's desk, without opening the console.
+                Claim one and your phones can dial it to flip an override, to grab a call ringing on somebody
+                else's desk, or to switch their own forwarding and do not disturb, without opening the console.
               </span>
             </Empty>
           ) : (
@@ -315,7 +430,7 @@ export function FeatureCodes() {
       {removing ? (
         <Confirm
           title={`Give up ${removing.code}?`}
-          message="Dialling it will reach nothing afterwards. The override it sets is left exactly as it is."
+          message="Dialling it will reach nothing afterwards. Anything it already changed is left exactly as it is."
           confirm="Give it up"
           onConfirm={() => void remove(removing)}
           onClose={() => setRemoving(null)}

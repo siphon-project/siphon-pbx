@@ -865,6 +865,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 90,
         sql: include_str!("../migrations/0096_extension_call_handling.sql"),
     },
+    Migration {
+        version: 97,
+        name: "call handling codes",
+        // **Contracting**, for the reason 62 is: it widens `feature_codes.action`, which the release before
+        // reads through `feature_codes::from_row`, and that turns a kind it does not know into
+        // `Error::Corrupt`. One `forward` row would stop an older release listing the organisation's
+        // feature codes at all. It follows 62's verdict rather than reaching a different one.
+        compatible_from: 97,
+        sql: include_str!("../migrations/0097_call_handling_codes.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

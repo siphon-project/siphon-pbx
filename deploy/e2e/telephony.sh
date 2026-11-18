@@ -6690,6 +6690,159 @@ api_call PUT "/extensions/$handling_a/forwarding" '{}' >/dev/null
     or (.forwarding.busy != null) or (.forwarding.no_answer != null))')" = false ] ||
   fail "extension $handling_a was left with call handling set"
 
+step "a desk phone switches its own do not disturb and forwarding with feature codes, and nothing else's"
+# The same two extensions and phones as the steps above, now driven from the keypad rather than the API. Phone A
+# dials the codes from the port it registered from (5192): a feature code is only ever found for a registered
+# phone, and the binding that says so is the one `handling_register` already waited for. The effect is read back
+# through the API and from the wire (the phone rung or not, the mailbox reached or not), never from the call that
+# dialled the code, because a code that answered and changed nothing would pass every assertion about the ladder.
+#
+# Codes of their own (`*78`, `*79`, `*82`, `*83`), because `*72` and `*73` belong to the override step further on
+# and are claimed there. They are given up again at the end.
+wav_file "$work/handling-done.wav" 700 8000 1
+handling_prompt="$(upload_prompt "Call handling changed" "$work/handling-done.wav")"
+[ -n "$handling_prompt" ] && [ "$handling_prompt" != null ] || fail "no confirmation prompt was uploaded"
+api_call POST /feature-codes "$(jq -cn --arg prompt "$handling_prompt" '{
+  code: "*78", name: "Do not disturb on", confirmation: $prompt,
+  action: { kind: "set_do_not_disturb", state: "on" }
+}')" >/dev/null || fail "*78 was not claimed"
+api_call POST /feature-codes '{"code": "*79", "name": "Do not disturb off",
+  "action": {"kind": "set_do_not_disturb", "state": "off"}}' >/dev/null || fail "*79 was not claimed"
+api_call POST /feature-codes '{"code": "*82", "name": "Forward every call",
+  "action": {"kind": "forward", "when": "always"}}' >/dev/null || fail "*82 was not claimed"
+api_call POST /feature-codes '{"code": "*83", "name": "Cancel the forward of every call",
+  "action": {"kind": "cancel_forward", "when": "always"}}' >/dev/null || fail "*83 was not claimed"
+sed 's/EXPECTED_STATUS/480/' "$here/invite_final_uac.xml" >"$work/scenarios/invite_code_hung_up.xml"
+cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+# handling_code <name> <dialled> <scenario>: phone A dials a code from its own registered port. The scenario is
+# the answered one for a code that has a confirmation to play, and the 480 a hang-up before an answer sends for
+# one that does not; a code that could not do what it says is the second kind too, which is why every refusal
+# below is read from the extension and not from this status.
+handling_code() {
+  local call="e2e-handling-code-$1-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$3" -i "$stack_address" -p 5192 -s "$2" -cid_str "$call" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$call.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call.log" >&2
+    fail "dialling $2 from extension $handling_a's own phone did not complete"
+  fi
+  code_call_id="$call"
+}
+# handling_extension <number> <jq expression>: what the extension list says about it, polled for a few seconds
+# because the call that changed it has ended before its write is read back.
+handling_extension_is() {
+  for _ in $(seq 20); do
+    if api_call GET /extensions | jq -e --arg number "$1" ".[] | select(.number == \$number) | $2" >/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# ── Do not disturb on, from the phone. Answered, the confirmation played, then hung up on.
+handling_code dnd-on '*78' invite_answered_uac.xml
+handling_extension_is "$handling_a" '.do_not_disturb == true' ||
+  fail "dialling *78 answered the call but left extension $handling_a off do not disturb"
+record="$(call_record "$code_call_id")"
+jq -e --arg a "$handling_a" '.caller_extension == $a and .dialled_number == "*78" and .final_code == 200
+  and any(.trace[]; .step == "note" and (.text | test("call handling changed: do not disturb on")))' \
+  <<<"$record" >/dev/null || fail "the call that put extension $handling_a on do not disturb was kept as $record"
+# The control: nobody else's moved. The code acts on the phone that dialled and on no other.
+handling_extension_is "$handling_b" '.do_not_disturb == false' ||
+  fail "extension $handling_a dialling *78 put extension $handling_b on do not disturb"
+# **The wire proves it, not the flag**: a caller to A reaches A's mailbox and A's phone sees no INVITE.
+handling_phone phone_answers_uas.xml 5192 6300 a-code-dnd
+handling_call code-dnd "$handling_a" invite_auto_ring_voicemail_uac.xml
+if handling_rung a-code-dnd; then
+  handling_stop "$phone_container"
+  fail "the phone of extension $handling_a was rung after it dialled *78"
+fi
+handling_stop "$phone_container"
+jq -e --arg mailbox "$handling_a_mailbox" '.outcome.outcome == "voicemail_left" and .outcome.mailbox == $mailbox' \
+  <<<"$(call_record "$call_id")" >/dev/null || fail "a call to extension $handling_a after *78 did not reach its mailbox"
+handling_delete_messages
+printf '   (*78: the phone dialled it, its extension is on do not disturb, a caller reached the mailbox and nobody was rung)\n'
+
+# ── A stranger dialling the off code changes nothing. Beside it, while the extension is still on do not disturb,
+# so a change would show as it going off; the positive control is the phone's own *79 below.
+place_call '*79' 404 "e2e-handling-code-stranger-$run@example.invalid"
+handling_extension_is "$handling_a" '.do_not_disturb == true' ||
+  fail "an unregistered source switched do not disturb off by dialling the code"
+
+# ── Do not disturb off, from the phone: it is rung again (the positive control for the steps above).
+handling_code dnd-off '*79' invite_code_hung_up.xml
+handling_extension_is "$handling_a" '.do_not_disturb == false' ||
+  fail "dialling *79 did not take extension $handling_a off do not disturb"
+handling_phone phone_answers_uas.xml 5192 6300 a-code-dnd-off
+handling_call code-dnd-off "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$phone_container" "extension $handling_a rung once *79 took it off do not disturb"
+handling_stop "$phone_container"
+printf '   (*79: off again, and the phone is rung)\n'
+
+# ── A forward dialled with no number forwards nowhere, and says so by not forwarding at all. Beside it, the
+# same code with an extension after it, which does.
+handling_code forward-bare '*82' invite_code_hung_up.xml
+handling_extension_is "$handling_a" '.forwarding.always == null' ||
+  fail "dialling *82 with no number forwarded extension $handling_a's calls somewhere"
+handling_code forward-nobody "*82${handling_b}9" invite_code_hung_up.xml
+handling_extension_is "$handling_a" '.forwarding.always == null' ||
+  fail "a forward to an extension that does not exist was stored for extension $handling_a"
+handling_code forward "*82${handling_b}" invite_code_hung_up.xml
+handling_extension_is "$handling_a" ".forwarding.always == \"$handling_b\"" ||
+  fail "dialling *82 and extension $handling_b did not forward extension $handling_a's calls to it"
+jq -e --arg a "$handling_a" --arg b "$handling_b" '.caller_extension == $a
+  and any(.trace[]; .step == "note" and (.text | test("call handling changed: forward always to " + $b)))' \
+  <<<"$(call_record "$code_call_id")" >/dev/null || fail "the call that set the forward was not kept as the phone's own"
+handling_extension_is "$handling_b" '.forwarding.always == null' ||
+  fail "extension $handling_a's code set a forward on extension $handling_b"
+# On the wire: a caller to A rings B, and A's phone is not rung.
+handling_phone phone_answers_uas.xml 5192 6300 a-code-always
+a_phone="$phone_container"
+handling_phone phone_answers_uas.xml 5193 6310 b-code-always
+b_phone="$phone_container"
+handling_call code-always "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$b_phone" "extension $handling_b rung for a call forwarded to it from the keypad"
+handling_stop "$b_phone"
+if handling_rung a-code-always; then
+  handling_stop "$a_phone"
+  fail "the phone of extension $handling_a was rung although it forwarded every call with *82"
+fi
+handling_stop "$a_phone"
+jq -e --arg b "$handling_b" '.outcome.outcome == "answered" and .outcome.by == $b' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the call forwarded from the keypad was not answered by extension $handling_b"
+printf '   (*82 and an extension: a caller to extension %s rang extension %s, and not the phone that dialled)\n' \
+  "$handling_a" "$handling_b"
+
+# ── Cancelled, from the phone: the phone that dialled is rung again.
+handling_code forward-cancel '*83' invite_code_hung_up.xml
+handling_extension_is "$handling_a" '.forwarding.always == null' ||
+  fail "dialling *83 did not cancel extension $handling_a's forward"
+handling_phone phone_answers_uas.xml 5192 6300 a-code-cancelled
+a_phone="$phone_container"
+handling_phone phone_answers_uas.xml 5193 6310 b-code-cancelled
+b_phone="$phone_container"
+handling_call code-cancelled "$handling_a" invite_ring_answered_office_uac.xml
+phone_passed "$a_phone" "extension $handling_a rung once *83 cancelled its forward"
+handling_stop "$a_phone"
+if handling_rung b-code-cancelled; then
+  handling_stop "$b_phone"
+  fail "extension $handling_b was rung for a call extension $handling_a no longer forwards"
+fi
+handling_stop "$b_phone"
+printf '   (*83: the forward is gone, and the phone is rung)\n'
+
+# Retire what the step added: the codes and the prompt that one of them used.
+for code in '*78' '*79' '*82' '*83'; do
+  [ "$(office_status_for DELETE "/feature-codes/$(uri_encoded "$code")")" = 204 ] || fail "$code was not given up"
+done
+office_status_for DELETE "/prompts/$handling_prompt" >/dev/null
+[ "$(api_call GET /extensions | jq -r --arg number "$handling_a" \
+  '.[] | select(.number == $number) | (.do_not_disturb or (.forwarding.always != null)
+    or (.forwarding.busy != null) or (.forwarding.no_answer != null))')" = false ] ||
+  fail "extension $handling_a was left with call handling set"
+
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain
 # and, in its To, extension 201. Nothing claimed it — a REGISTER reaches no flow — so this is the whole

@@ -9,6 +9,7 @@
 pub mod actor;
 pub mod announcements;
 pub mod bot_transfer;
+pub mod call_handling;
 pub mod clock;
 pub mod cluster;
 pub mod consult;

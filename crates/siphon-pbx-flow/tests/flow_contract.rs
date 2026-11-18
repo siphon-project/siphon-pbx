@@ -37,6 +37,10 @@ fn samples() -> Vec<Value> {
         // A flip, so the one state whose outcome depends on what the toggle already is has a sample of
         // its own rather than riding on `on`.
         json!({ "type": "set_override", "toggle": "night", "state": "flip" }),
+        json!({ "type": "set_call_handling", "change": { "kind": "do_not_disturb", "state": "flip" } }),
+        json!({ "type": "set_call_handling",
+                "change": { "kind": "forward", "when": "no_answer", "target": "201" } }),
+        json!({ "type": "set_call_handling", "change": { "kind": "cancel_forward", "when": "all" } }),
         json!({ "type": "set_variable", "name": "language", "value": { "from": "static", "value": "nl" } }),
         json!({ "type": "set_variable", "name": "who", "value": { "from": "variable", "name": "caller.number" } }),
         json!({ "type": "match_variable", "name": "language", "cases": [

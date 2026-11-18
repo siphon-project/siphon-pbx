@@ -324,6 +324,8 @@ pub struct Services {
     pub voice_sessions: Arc<VoiceSessions>,
     /// Writes an override toggle for a flow that sets one.
     pub overrides: Arc<dyn crate::overrides::Overrides>,
+    /// Changes the calling extension's do-not-disturb and forwards for a flow that does.
+    pub call_handling: Arc<dyn crate::call_handling::CallHandling>,
     /// Which extensions have dialogs and who is watching them, and the hop that tells them. Shared with
     /// the HTTP API, which accepts the subscriptions this pushes to. It sits here rather than being
     /// built in the supervisor because the store is one per process and the supervisor is rebuilt on
@@ -1534,6 +1536,88 @@ impl Calling<'_> {
     /// `bridge` joins two answered legs. Answering any earlier would bill and answer every hopeful `*8`
     /// pressed in a quiet office, and would leave a flow taking `nothing_ringing` on an answered call,
     /// where a later ring has to bridge rather than connect.
+    /// Carry out a Set call handling block for the extension that placed this call.
+    ///
+    /// **Whose settings are changed is decided here and nowhere else**: the extension this call's own
+    /// registration check named, and only when the call is from one of the organisation's registered
+    /// phones. That is the same question a pickup asks of the same type (`crate::pickup`), and the same
+    /// answer is used rather than a second rule: a carrier, a phone of another organisation, a party the
+    /// call dialled and a Teams leg are all refused. A flow cannot name another extension, and a feature
+    /// code is only ever found for a registered phone, so a stranger cannot reach this by dialling.
+    /// Refused or failed, the block takes `failed` and the caller is never told it worked.
+    async fn change_call_handling(
+        &mut self,
+        change: siphon_pbx_flow::model::CallHandlingChange,
+        caller_extension: Option<&ExtensionId>,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        let asker = if self.through_teams {
+            crate::transfer::Referrer::ThroughTeams
+        } else {
+            crate::transfer::Referrer::Caller {
+                origin: self.caller_origin,
+                extension: caller_extension,
+            }
+        };
+        let extension = match crate::pickup::verdict(&asker) {
+            crate::pickup::Verdict::PickUp(extension) => extension.clone(),
+            crate::pickup::Verdict::Refuse(cause) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    cause = ?cause,
+                    change = change.describe(),
+                    "a call that is not from one of the organisation's registered phones reached a Set \
+                     call handling block"
+                );
+                return self.fail(
+                    "this call is not from one of the organisation's phones, so there is no extension \
+                     of its own to change",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        match services
+            .call_handling
+            .change(tenant, &extension, &change)
+            .await
+        {
+            Ok(now) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    now = now.as_str(),
+                    "a phone changed how its own extension is handled"
+                );
+                // In the same breath, for the reason the override's is: the write has happened.
+                Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::CallHandlingChanged { now },
+                    directory,
+                ))
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    change = change.describe(),
+                    %error,
+                    "a phone could not change how its own extension is handled"
+                );
+                self.fail(
+                    &format!("the change could not be made: {error}"),
+                    executor,
+                    services,
+                    directory,
+                )
+            }
+        }
+    }
+
     async fn pick_up_a_ringing_call(
         &mut self,
         from: siphon_pbx_flow::model::PickUpFrom,
@@ -4555,6 +4639,17 @@ impl Calling<'_> {
                     }
                 }
             }
+            Action::ChangeCallHandling { change } => {
+                self.change_call_handling(
+                    change,
+                    caller_extension,
+                    executor,
+                    services,
+                    directory,
+                    tenant,
+                )
+                .await
+            }
             // The one action that reaches another call. Everything it does to *that* call happens in
             // that call's own actor; this side chooses which call, answers its own caller, and reports.
             Action::PickUpACall { from } => {
@@ -7361,6 +7456,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
         Command::SetOverride { .. } => "set_override",
+        Command::ChangeCallHandling { .. } => "change_call_handling",
         Command::PickUpACall { .. } => "pick_up_a_call",
         Command::Ring { .. } => "ring",
         Command::DialOut { .. } => "dial_out",
@@ -7403,6 +7499,7 @@ fn command_arguments(command: &Command) -> String {
         Command::PlayTone { tone } => format!("tone={tone:?}"),
         Command::StartTranscription { summarise } => format!("summarise={summarise}"),
         Command::SetOverride { toggle, state } => format!("toggle={toggle} state={state:?}"),
+        Command::ChangeCallHandling { change } => format!("change={}", change.describe()),
         Command::PickUpACall { from } => match from {
             siphon_pbx_flow::model::PickUpFrom::AnyExtension => "from=anyone".to_owned(),
             siphon_pbx_flow::model::PickUpFrom::Extension { extension } => {
@@ -7916,6 +8013,8 @@ mod tests {
         save_finds_no_audio: bool,
         /// The override write is refused with this reason, so the block takes its `failed` port.
         override_write_fails: Option<String>,
+        /// The call-handling change is refused with this reason, so the block takes its `failed` port.
+        call_handling_fails: Option<String>,
         /// How far the test clock moves on every reading. Zero freezes it.
         clock_step_ms: u64,
         answer: Option<VerbError>,
@@ -8887,6 +8986,44 @@ mod tests {
         }
     }
 
+    /// Records every change instead of making it, and refuses when told to.
+    ///
+    /// Records the extension it was asked about, which is the point of it: whose settings a call may
+    /// change is the actor's decision, so a test reads it back from here.
+    struct FakeCallHandling {
+        changes: Mutex<Vec<(String, String)>>,
+        refuse: Option<String>,
+    }
+
+    impl FakeCallHandling {
+        fn changes(&self) -> Vec<(String, String)> {
+            self.changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl crate::call_handling::CallHandling for FakeCallHandling {
+        fn change<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            extension: &'a ExtensionId,
+            change: &'a siphon_pbx_flow::model::CallHandlingChange,
+        ) -> crate::call_handling::CallHandlingFuture<'a> {
+            Box::pin(async move {
+                if let Some(reason) = &self.refuse {
+                    return Err(siphon_pbx_core::Error::Invalid(reason.clone()));
+                }
+                self.changes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((extension.as_str().to_owned(), change.describe()));
+                Ok(change.describe())
+            })
+        }
+    }
+
     struct FakeRecordings {
         fail: bool,
         no_audio: bool,
@@ -9432,6 +9569,12 @@ mod tests {
             self.teams = Some(crate::control::TeamsCaller {
                 contact_host: TEAMS_TRUNK.to_owned(),
             });
+            self
+        }
+
+        /// One of the organisation's registered phones, the one at `extension`, placed the call.
+        fn placed_by_extension(mut self, extension: &str) -> Self {
+            self.caller_extension = Some(ExtensionId::from(extension));
             self
         }
 
@@ -12446,6 +12589,8 @@ mod tests {
         live_voice_sessions: usize,
         /// Where the overrides stand once the call is over, by toggle id.
         overrides_written: Vec<(String, bool)>,
+        /// Every change made to an extension's call handling, as (the extension changed, what changed).
+        call_handling_changes: Vec<(String, String)>,
         /// The addresses the media engine was told to dial for a bot, in order.
         bot_addresses: Vec<String>,
         /// What the bot at each of those addresses was told, read from the live session as it would read it.
@@ -12553,6 +12698,10 @@ mod tests {
             state: std::sync::Mutex::default(),
             refuse: plan.override_write_fails.clone(),
         });
+        let call_handling = Arc::new(FakeCallHandling {
+            changes: Mutex::new(Vec::new()),
+            refuse: plan.call_handling_fails.clone(),
+        });
         let transcription = Arc::new(FakeTranscription {
             endpoint: plan.transcriber,
             fails: plan.transcriber_fails,
@@ -12653,6 +12802,8 @@ mod tests {
             unroutable: Arc::new(UnroutableCalls::default()),
             voice_sessions: Arc::clone(&voice_sessions),
             overrides: Arc::clone(&overrides) as Arc<dyn crate::overrides::Overrides>,
+            call_handling: Arc::clone(&call_handling)
+                as Arc<dyn crate::call_handling::CallHandling>,
             // No notifier: a call's actor never touches dialog presence, which is driven by the
             // control plane's own application-level events and not by anything a call does here.
             presence: crate::presence::Presence::new(Arc::default(), None),
@@ -12703,6 +12854,7 @@ mod tests {
             // in this suite passes through here — so the check rides on all of them rather than on one.
             live_voice_sessions: voice_sessions.live(),
             overrides_written: overrides.written(),
+            call_handling_changes: call_handling.changes(),
             bot_addresses: control.bot_addresses(),
             briefs: control.briefs(),
             context_asks: context_asks
@@ -15280,6 +15432,187 @@ mod tests {
             panic!("expected one record, got {:?}", finished.records);
         };
         assert_eq!(visited(record), vec!["inbound", "switch", "said", "bye"]);
+    }
+
+    /// A flow that changes the calling extension's call handling and then says so, with `failed` going
+    /// somewhere else so the two outcomes are told apart by where the call ended.
+    fn call_handling_flow(change: siphon_pbx_flow::model::CallHandlingChange) -> Flow {
+        flow(
+            vec![
+                node(
+                    "change",
+                    Block::SetCallHandling(siphon_pbx_flow::model::SetCallHandling { change }),
+                ),
+                node(
+                    "said",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node("bye", Block::HangUp),
+                node("sorry", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "change"),
+                edge("change", port::NEXT, "said"),
+                edge("change", port::FAILED, "sorry"),
+                edge("said", port::NEXT, "bye"),
+            ],
+        )
+    }
+
+    fn forward_always_to(target: &str) -> siphon_pbx_flow::model::CallHandlingChange {
+        siphon_pbx_flow::model::CallHandlingChange::Forward {
+            when: siphon_pbx_flow::model::ForwardKind::Always,
+            target: target.to_owned(),
+        }
+    }
+
+    /// **The side effect really fires, on the dialling phone's own extension.** A block that answered the
+    /// flow and changed nothing would pass every assertion about ports and codes, so this asserts on what
+    /// the store was asked to change and for whom.
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_dials_a_call_handling_code_changes_its_own_extension_and_hears_it_done() {
+        let finished = run_call_with(
+            FakeResolver {
+                caller: CallerOrigin::RegisteredPhone,
+                ..FakeResolver::new(Lookup::Live(call_handling_flow(forward_always_to("201"))))
+                    .placed_by_extension("202")
+            },
+            handover(Some("*72201")),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.call_handling_changes,
+            vec![("202".to_owned(), "forward always to 201".to_owned())],
+            "the change must be made, and to the extension of the phone that dialled"
+        );
+        assert_eq!(
+            finished.verbs,
+            vec![
+                Verb::Answer(CallerOrigin::RegisteredPhone),
+                played("welcome"),
+                Verb::Hangup
+            ]
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "change", "said", "bye"]);
+    }
+
+    /// A refusal from the store (an emergency number as the target, an extension that does not exist)
+    /// takes the block's `failed` port and plays nothing: the confirmation is on the other port, so a
+    /// caller is never told the forward is set when it is not. The positive control is the test above.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_handling_change_the_store_refuses_takes_the_failed_port_and_plays_nothing() {
+        let finished = run_call_with(
+            FakeResolver {
+                caller: CallerOrigin::RegisteredPhone,
+                ..FakeResolver::new(Lookup::Live(call_handling_flow(forward_always_to("112"))))
+                    .placed_by_extension("202")
+            },
+            handover(Some("*72112")),
+            Plan {
+                call_handling_fails: Some("112 is one of the emergency numbers".to_owned()),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.call_handling_changes, vec![]);
+        assert!(
+            finished.prompts_played.is_empty(),
+            "nothing may be played when the change was not made: {:?}",
+            finished.prompts_played
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "change", "sorry"]);
+        assert!(
+            record
+                .trace
+                .iter()
+                .any(|entry| format!("{entry:?}").contains("emergency numbers")),
+            "the refusal's reason belongs in the trace: {:?}",
+            record.trace
+        );
+    }
+
+    /// **A call that is not from one of the organisation's registered phones changes nothing**, and the
+    /// phone that is does. Three ways to not be one: a carrier, a registered phone of another organisation
+    /// (no extension here), and a Teams leg. Each is held against the phone of ours that changes its
+    /// own extension in the same harness, so the refusals cannot be an artefact of the fixture.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_is_not_from_a_registered_phone_of_the_organisation_changes_nothing() {
+        let change = || call_handling_flow(forward_always_to("201"));
+        let refused = [
+            (
+                "a carrier",
+                FakeResolver {
+                    caller: CallerOrigin::Elsewhere,
+                    caller_extension: None,
+                    ..FakeResolver::new(Lookup::Live(change()))
+                },
+            ),
+            (
+                "a phone of another organisation",
+                FakeResolver {
+                    caller: CallerOrigin::RegisteredPhone,
+                    caller_extension: None,
+                    ..FakeResolver::new(Lookup::Live(change()))
+                },
+            ),
+            (
+                "a Teams leg",
+                FakeResolver {
+                    caller: CallerOrigin::RegisteredPhone,
+                    ..FakeResolver::new(Lookup::Live(change()))
+                        .calling_from_teams()
+                        .placed_by_teams_user("202")
+                },
+            ),
+        ];
+        for (who, resolver) in refused {
+            let finished = run_call_with(
+                resolver,
+                handover(Some("*72201")),
+                Plan::default(),
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished.call_handling_changes,
+                vec![],
+                "{who} must not change any extension's call handling"
+            );
+            let [record] = finished.records.as_slice() else {
+                panic!("expected one record, got {:?}", finished.records);
+            };
+            assert_eq!(
+                visited(record),
+                vec!["inbound", "change", "sorry"],
+                "{who} should have taken the failed port"
+            );
+        }
+        let from_a_phone = run_call_with(
+            FakeResolver {
+                caller: CallerOrigin::RegisteredPhone,
+                ..FakeResolver::new(Lookup::Live(change())).placed_by_extension("202")
+            },
+            handover(Some("*72201")),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            from_a_phone.call_handling_changes,
+            vec![("202".to_owned(), "forward always to 201".to_owned())],
+            "the same call from one of our own phones must change it, or the refusals above prove nothing"
+        );
     }
 
     /// A flip reports what the switch became. `On` and `Off` would pass against an implementation that

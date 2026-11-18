@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::{PromptId, ToggleId};
-use siphon_pbx_flow::model::ToggleSetting;
+use siphon_pbx_flow::model::{ForwardKind, ForwardScope, ToggleSetting};
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
@@ -45,6 +45,24 @@ pub fn is_feature_code(code: &str) -> bool {
         return false;
     };
     CODE_LENGTH.contains(&code.chars().count())
+        && RESERVED_PREFIXES.contains(&first)
+        && characters
+            .all(|character| character.is_ascii_digit() || RESERVED_PREFIXES.contains(&character))
+}
+
+/// Whether `dialled` could be a feature code followed by the digits of a target.
+///
+/// [`is_feature_code`] is about a code as it is stored, at most [`CODE_LENGTH`] long. What a phone sends is
+/// a code and then, for an action that takes one, a target (a number outside can be 20 digits), so the
+/// longest thing worth asking the database about is a code and a target. The shape is the same, so
+/// nothing that does not start with `*` or `#` and hold only what a keypad sends is asked about, which is
+/// every ordinary call.
+fn is_dialled_feature_code(dialled: &str) -> bool {
+    let mut characters = dialled.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (2..=CODE_LENGTH.end() + FORWARD_TARGET_DIGITS.end()).contains(&dialled.chars().count())
         && RESERVED_PREFIXES.contains(&first)
         && characters
             .all(|character| character.is_ascii_digit() || RESERVED_PREFIXES.contains(&character))
@@ -86,6 +104,31 @@ fn parse_state(stored: &str) -> Result<ToggleSetting> {
     }
 }
 
+fn parse_forward_kind(stored: Option<&str>) -> Result<ForwardKind> {
+    match stored {
+        Some("always") => Ok(ForwardKind::Always),
+        Some("busy") => Ok(ForwardKind::Busy),
+        Some("no_answer") => Ok(ForwardKind::NoAnswer),
+        other => Err(Error::Corrupt {
+            what: "feature code",
+            reason: format!("{other:?} is not a forward to set"),
+        }),
+    }
+}
+
+fn parse_forward_scope(stored: Option<&str>) -> Result<ForwardScope> {
+    match stored {
+        Some("always") => Ok(ForwardScope::Always),
+        Some("busy") => Ok(ForwardScope::Busy),
+        Some("no_answer") => Ok(ForwardScope::NoAnswer),
+        Some("all") => Ok(ForwardScope::All),
+        other => Err(Error::Corrupt {
+            what: "feature code",
+            reason: format!("{other:?} is not a forward to cancel"),
+        }),
+    }
+}
+
 /// What a dialled feature code does.
 ///
 /// An enum rather than a free-form payload because each action is a different shape of thing and the
@@ -115,13 +158,38 @@ pub enum FeatureAction {
     /// every extension of the organisation. A per-extension row would be one code to create per desk,
     /// and a busy-lamp key sends exactly the dialled form.
     PickUp,
+    /// Put the do-not-disturb of the extension that dialled the code on or off.
+    ///
+    /// **It acts on the dialling phone's own extension and on no other**, which is why nothing here names
+    /// one: the extension is the one the call came from, as the checked registration says, so one code
+    /// serves every phone of the organisation and cannot reach a colleague's settings. A call that is not
+    /// from one of the organisation's phones leaves the flow by `failed`.
+    SetDoNotDisturb { state: ToggleSetting },
+    /// Forward one of the dialling extension's calls (`when`) to the number dialled after the code:
+    /// `*72201` forwards to extension 201, `*7200315550100` to a number outside.
+    ///
+    /// The field is `when` and not `kind`, which the enum's own tag already is. The target is read when
+    /// it is stored: an extension of the organisation as it is, a number outside against the
+    /// organisation's dialling plan (a keypad sends no `+`), and an emergency number is refused. Dialled
+    /// with nothing after it the code has nowhere to forward to and fails, never quietly forwarding
+    /// nowhere.
+    Forward { when: ForwardKind },
+    /// Take away one of the dialling extension's forwards, or all three.
+    CancelForward { when: ForwardScope },
 }
+
+/// The most digits a forward target may be dialled with: a number in international form is at most 15, and
+/// the rest is room for the prefix a plan reads off it (`00`, `011`).
+const FORWARD_TARGET_DIGITS: RangeInclusive<usize> = 2..=20;
 
 impl FeatureAction {
     fn kind(&self) -> &'static str {
         match self {
             Self::SetToggle { .. } => "set_toggle",
             Self::PickUp => "pick_up",
+            Self::SetDoNotDisturb { .. } => "set_do_not_disturb",
+            Self::Forward { .. } => "forward",
+            Self::CancelForward { .. } => "cancel_forward",
         }
     }
 
@@ -133,8 +201,29 @@ impl FeatureAction {
     /// put the office into night service. So only an action that says so here may consume a remainder.
     pub fn takes_an_argument(&self) -> bool {
         match self {
-            Self::SetToggle { .. } => false,
-            Self::PickUp => true,
+            Self::SetToggle { .. } | Self::SetDoNotDisturb { .. } | Self::CancelForward { .. } => {
+                false
+            }
+            Self::PickUp | Self::Forward { .. } => true,
+        }
+    }
+
+    /// Whether `remainder`, the digits dialled after the code, is a target this action can take.
+    ///
+    /// The second half of what makes a prefix match safe, and it is the action's own: a pickup's is an
+    /// extension number, a forward's is any run of digits a number could be dialled as (which of
+    /// extension or outside number it is, and whether it is allowed, is settled when it is stored).
+    /// Without it `*8` would answer for `*8999999999`.
+    pub fn accepts_argument(&self, remainder: &str) -> bool {
+        match self {
+            Self::PickUp => crate::extensions::check_number(remainder).is_ok(),
+            Self::Forward { .. } => {
+                FORWARD_TARGET_DIGITS.contains(&remainder.len())
+                    && remainder.bytes().all(|byte| byte.is_ascii_digit())
+            }
+            Self::SetToggle { .. } | Self::SetDoNotDisturb { .. } | Self::CancelForward { .. } => {
+                false
+            }
         }
     }
 }
@@ -162,8 +251,8 @@ pub struct FeatureCodeSettings {
     pub confirmation: Option<PromptId>,
 }
 
-const COLUMNS: &str =
-    "code, name, action, toggle_id::text, toggle_state, confirmation::text, created_at";
+const COLUMNS: &str = "code, name, action, toggle_id::text, toggle_state, confirmation::text, \
+     created_at, do_not_disturb_state, forward_kind";
 
 fn from_row(row: &tokio_postgres::Row) -> Result<FeatureCode> {
     let kind: &str = row.get(2);
@@ -186,6 +275,24 @@ fn from_row(row: &tokio_postgres::Row) -> Result<FeatureCode> {
             }
         }
         "pick_up" => FeatureAction::PickUp,
+        "set_do_not_disturb" => {
+            let state: Option<&str> = row.get(7);
+            let Some(state) = state else {
+                return Err(Error::Corrupt {
+                    what: "feature code",
+                    reason: "a code that sets do not disturb names no state".to_owned(),
+                });
+            };
+            FeatureAction::SetDoNotDisturb {
+                state: parse_state(state)?,
+            }
+        }
+        "forward" => FeatureAction::Forward {
+            when: parse_forward_kind(row.get(8))?,
+        },
+        "cancel_forward" => FeatureAction::CancelForward {
+            when: parse_forward_scope(row.get(8))?,
+        },
         other => {
             return Err(Error::Corrupt {
                 what: "feature code",
@@ -203,12 +310,39 @@ fn from_row(row: &tokio_postgres::Row) -> Result<FeatureCode> {
 }
 
 /// The action's own columns, in the order the statements below bind them.
-fn action_columns(action: &FeatureAction) -> (Option<&str>, Option<&'static str>) {
+struct ActionColumns<'a> {
+    toggle: Option<&'a str>,
+    toggle_state: Option<&'static str>,
+    do_not_disturb_state: Option<&'static str>,
+    forward_kind: Option<&'static str>,
+}
+
+fn action_columns(action: &FeatureAction) -> ActionColumns<'_> {
+    let none = ActionColumns {
+        toggle: None,
+        toggle_state: None,
+        do_not_disturb_state: None,
+        forward_kind: None,
+    };
     match action {
-        FeatureAction::SetToggle { toggle, state } => {
-            (Some(toggle.as_str()), Some(state_as_str(*state)))
-        }
-        FeatureAction::PickUp => (None, None),
+        FeatureAction::SetToggle { toggle, state } => ActionColumns {
+            toggle: Some(toggle.as_str()),
+            toggle_state: Some(state_as_str(*state)),
+            ..none
+        },
+        FeatureAction::PickUp => none,
+        FeatureAction::SetDoNotDisturb { state } => ActionColumns {
+            do_not_disturb_state: Some(state_as_str(*state)),
+            ..none
+        },
+        FeatureAction::Forward { when } => ActionColumns {
+            forward_kind: Some(when.as_str()),
+            ..none
+        },
+        FeatureAction::CancelForward { when } => ActionColumns {
+            forward_kind: Some(when.as_str()),
+            ..none
+        },
     }
 }
 
@@ -221,7 +355,10 @@ fn check_action(action: &FeatureAction) -> Result<()> {
                 Err(Error::NotFound("toggle"))
             }
         }
-        FeatureAction::PickUp => Ok(()),
+        FeatureAction::PickUp
+        | FeatureAction::SetDoNotDisturb { .. }
+        | FeatureAction::Forward { .. }
+        | FeatureAction::CancelForward { .. } => Ok(()),
     }
 }
 
@@ -324,10 +461,10 @@ pub async fn lookup_dialled(
     tenant: &TenantId,
     dialled: &str,
 ) -> Result<Option<Dialled>> {
-    // The same gate as `lookup`, and for the same reason: this is consulted before the number lookup on
+    // The same gate as `lookup` (with room for a target after the code), and for the same reason: this is consulted before the number lookup on
     // every call, and nothing not shaped like a code can be one. A prefix match cannot widen that — a
     // code starts with `*` or `#`, so anything that one is a prefix of starts with the same character.
-    if !is_feature_code(dialled) {
+    if !is_dialled_feature_code(dialled) {
         return Ok(None);
     }
     let connection = database.get().await?;
@@ -353,7 +490,7 @@ pub async fn lookup_dialled(
             }));
         }
         let remainder = &dialled[code.code.len()..];
-        if code.action.takes_an_argument() && crate::extensions::check_number(remainder).is_ok() {
+        if code.action.takes_an_argument() && code.action.accepts_argument(remainder) {
             return Ok(Some(Dialled {
                 code,
                 argument: Some(remainder.to_owned()),
@@ -375,7 +512,7 @@ pub async fn create(
     check_action(&settings.action)?;
     check_confirmation(settings.confirmation.as_ref())?;
     check_confirmation_suits(&settings.action, settings.confirmation.as_ref())?;
-    let (toggle, state) = action_columns(&settings.action);
+    let columns = action_columns(&settings.action);
     let confirmation = settings.confirmation.as_ref().map(PromptId::as_str);
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
@@ -383,8 +520,9 @@ pub async fn create(
         .query_one(
             &format!(
                 "INSERT INTO feature_codes
-                     (tenant_id, code, name, action, toggle_id, toggle_state, confirmation)
-                 VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7::text::uuid)
+                     (tenant_id, code, name, action, toggle_id, toggle_state, confirmation,
+                      do_not_disturb_state, forward_kind)
+                 VALUES ($1::text::uuid, $2, $3, $4, $5::text::uuid, $6, $7::text::uuid, $8, $9)
                  RETURNING {COLUMNS}"
             ),
             &[
@@ -392,9 +530,11 @@ pub async fn create(
                 &code,
                 &name,
                 &settings.action.kind(),
-                &toggle,
-                &state,
+                &columns.toggle,
+                &columns.toggle_state,
                 &confirmation,
+                &columns.do_not_disturb_state,
+                &columns.forward_kind,
             ],
         )
         .await
@@ -433,7 +573,7 @@ pub async fn update(
     check_action(&settings.action)?;
     check_confirmation(settings.confirmation.as_ref())?;
     check_confirmation_suits(&settings.action, settings.confirmation.as_ref())?;
-    let (toggle, state) = action_columns(&settings.action);
+    let columns = action_columns(&settings.action);
     let confirmation = settings.confirmation.as_ref().map(PromptId::as_str);
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
@@ -441,7 +581,8 @@ pub async fn update(
         .query_opt(
             &format!(
                 "UPDATE feature_codes SET name = $3, action = $4, toggle_id = $5::text::uuid,
-                     toggle_state = $6, confirmation = $7::text::uuid
+                     toggle_state = $6, confirmation = $7::text::uuid,
+                     do_not_disturb_state = $8, forward_kind = $9
                  WHERE tenant_id = $1::text::uuid AND code = $2 RETURNING {COLUMNS}"
             ),
             &[
@@ -449,9 +590,11 @@ pub async fn update(
                 &existing,
                 &name,
                 &settings.action.kind(),
-                &toggle,
-                &state,
+                &columns.toggle,
+                &columns.toggle_state,
                 &confirmation,
+                &columns.do_not_disturb_state,
+                &columns.forward_kind,
             ],
         )
         .await
@@ -637,5 +780,86 @@ mod tests {
         })
         .expect_err("not an id");
         assert!(matches!(error, Error::NotFound("toggle")));
+    }
+    #[test]
+    fn only_a_forward_and_a_pickup_take_digits_after_the_code_and_each_takes_its_own_kind() {
+        let forward = FeatureAction::Forward {
+            when: ForwardKind::Always,
+        };
+        for target in ["201", "0612345678", "00315550100123"] {
+            assert!(forward.accepts_argument(target), "{target}");
+        }
+        for target in ["", "2", "2a1", "123456789012345678901", "+3155501"] {
+            assert!(!forward.accepts_argument(target), "{target:?}");
+        }
+        // A pickup's target is an extension number and is not widened by the forward's rule: the
+        // control that the two differ is a number that is no extension.
+        assert!(FeatureAction::PickUp.accepts_argument("201"));
+        assert!(!FeatureAction::PickUp.accepts_argument("0612345678"));
+        for action in [
+            FeatureAction::SetDoNotDisturb {
+                state: ToggleSetting::On,
+            },
+            FeatureAction::CancelForward {
+                when: ForwardScope::All,
+            },
+            FeatureAction::SetToggle {
+                toggle: ToggleId::from("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b"),
+                state: ToggleSetting::On,
+            },
+        ] {
+            assert!(!action.takes_an_argument(), "{action:?}");
+            assert!(!action.accepts_argument("201"), "{action:?}");
+        }
+        assert!(forward.takes_an_argument());
+    }
+
+    #[test]
+    fn what_is_dialled_may_be_longer_than_a_code_and_only_if_it_is_shaped_like_one() {
+        assert!(is_dialled_feature_code("*7200315550100123456"));
+        assert!(!is_dialled_feature_code("7200315550100123456"));
+        assert!(!is_dialled_feature_code("*72a"));
+        assert!(!is_dialled_feature_code("*"));
+        // The stored form is still held to a code's own length, which a longer dialled string must not
+        // loosen.
+        assert!(!is_feature_code("*7200315550100123456"));
+    }
+
+    #[test]
+    fn the_new_actions_are_read_from_and_sent_in_the_api_shape() {
+        for (json, action) in [
+            (
+                r#"{"kind":"set_do_not_disturb","state":"flip"}"#,
+                FeatureAction::SetDoNotDisturb {
+                    state: ToggleSetting::Flip,
+                },
+            ),
+            (
+                r#"{"kind":"forward","when":"no_answer"}"#,
+                FeatureAction::Forward {
+                    when: ForwardKind::NoAnswer,
+                },
+            ),
+            (
+                r#"{"kind":"cancel_forward","when":"all"}"#,
+                FeatureAction::CancelForward {
+                    when: ForwardScope::All,
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<FeatureAction>(json).expect(json),
+                action
+            );
+            assert_eq!(serde_json::to_string(&action).expect("json"), json);
+        }
+        // A forward cannot be to "all", and a cancel of a kind nobody has is not one.
+        assert!(
+            serde_json::from_str::<FeatureAction>(r#"{"kind":"forward","when":"all"}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<FeatureAction>(r#"{"kind":"cancel_forward","when":"never"}"#)
+                .is_err()
+        );
     }
 }

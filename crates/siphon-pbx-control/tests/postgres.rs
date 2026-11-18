@@ -39,7 +39,8 @@ use siphon_pbx_core::{TenantId, UserId, flows, instances, tenants};
 use siphon_pbx_flow::directory::{Directory, ExtensionState};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId};
 use siphon_pbx_flow::model::{
-    Block, Edge, Flow, FlowDirection, Inbound, Node, Position, ToggleSetting, port,
+    Block, CallHandlingChange, Edge, Flow, FlowDirection, ForwardKind, Inbound, Node, Position,
+    ToggleSetting, port,
 };
 use siphon_pbx_flow::schedule::ZoneName;
 
@@ -482,6 +483,108 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
             .expect("resolve"),
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+/// **The codes that change the dialling phone's own settings resolve for the organisation's phone, with
+/// the number dialled after the code as the forward's target, and for nobody else.**
+///
+/// The positive control is the registered phone in the same test; the refusal is a source nothing is
+/// registered on, which finds no code and so cannot change anybody's extension.
+#[tokio::test]
+async fn a_phone_dialling_a_forward_or_do_not_disturb_code_reaches_it_and_a_stranger_does_not() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    let by = Actor::Operator(&operator);
+    for (code, action) in [
+        (
+            "*72",
+            FeatureAction::Forward {
+                when: ForwardKind::Always,
+            },
+        ),
+        (
+            "*78",
+            FeatureAction::SetDoNotDisturb {
+                state: ToggleSetting::On,
+            },
+        ),
+    ] {
+        feature_codes::create(
+            database,
+            by,
+            &tenant,
+            &FeatureCodeSettings {
+                code: code.to_owned(),
+                name: format!("Code {code}"),
+                action,
+                confirmation: None,
+            },
+        )
+        .await
+        .expect("the code is claimed");
+    }
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+    let changes = |resolution: &Resolution| {
+        let Resolution::Live { flow, .. } = resolution else {
+            panic!("expected a live resolution, got {resolution:?}");
+        };
+        flow.nodes
+            .iter()
+            .find_map(|node| match &node.block {
+                Block::SetCallHandling(block) => Some(block.change.clone()),
+                _ => None,
+            })
+            .expect("a set call handling block")
+    };
+    let resolve = |dialled: &'static str, from: Option<&'static str>| {
+        let resolver = &resolver;
+        async move {
+            let source = from.map(arriving_from).unwrap_or_default();
+            resolver
+                .resolve(dialled, Some("office.test"), source, None, None, now())
+                .await
+                .expect("resolve")
+        }
+    };
+
+    let forward = resolve("*72201", Some(ours)).await;
+    assert_eq!(
+        changes(&forward),
+        CallHandlingChange::Forward {
+            when: ForwardKind::Always,
+            target: "201".to_owned(),
+        }
+    );
+    assert_eq!(placed_by(&forward), Some("202"));
+    let silence = resolve("*78", Some(ours)).await;
+    assert_eq!(
+        changes(&silence),
+        CallHandlingChange::DoNotDisturb {
+            state: ToggleSetting::On,
+        }
+    );
+    assert_eq!(placed_by(&silence), Some("202"));
+    // A mis-keyed digit after do not disturb reaches nothing, beside the forward that takes one.
+    unknown_to_a_peer(&resolve("*781", Some(ours)).await);
+    // And an unregistered source naming the organisation's own domain reaches neither.
+    unknown_to_a_peer(&resolve("*72201", None).await);
+    unknown_to_a_peer(&resolve("*78", None).await);
     test.finish().await.expect("cleanup");
 }
 

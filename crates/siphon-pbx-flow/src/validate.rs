@@ -11,8 +11,9 @@ use serde::Serialize;
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{ExtensionId, NodeId, PortId, TransferDestinationName, VoiceBotId};
 use crate::model::{
-    Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Matcher, Node,
-    NumberRange, NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
+    Block, BlockKind, CallHandlingChange, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable,
+    Matcher, Node, NumberRange, NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget,
+    port, variable,
 };
 use crate::numbers::{self, NumberForm};
 
@@ -704,6 +705,21 @@ fn check_block(
                     here,
                     None,
                     format!("toggle {} does not exist", block.toggle),
+                );
+            }
+        }
+        // A forward's target is judged when it is written, against the organisation's extensions and
+        // dialling plan (an emergency number is refused there). All that can be said of the flow itself is
+        // that what is written is a number at all, so a typo is found at publish and not on a phone.
+        Block::SetCallHandling(block) => {
+            if let CallHandlingChange::Forward { target, .. } = &block.change
+                && !is_dialable(target.trim())
+            {
+                validation.error(
+                    IssueCode::InvalidNumber,
+                    here,
+                    None,
+                    format!("{target:?} is not somewhere to forward to: give an extension number or a number"),
                 );
             }
         }

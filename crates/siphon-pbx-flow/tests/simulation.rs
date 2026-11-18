@@ -15,10 +15,11 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{ForwardTarget, Forwarding, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    BotReport, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord, ConsultTarget, DivertTo,
-    Event, HangupCause, MAX_FORWARD_HOPS, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS,
-    RECORDING_START_MS, REFER_VERDICT_MS, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId,
-    TransferLeg, TransferVerdict, VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
+    BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
+    ConsultTarget, DivertTo, Event, HangupCause, MAX_FORWARD_HOPS, MEDIA_SETTLE_MS,
+    OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, REFER_VERDICT_MS, Step,
+    TRANSCRIPTION_START_MS, TRANSFER_RING_MS, TimerId, TransferLeg, TransferVerdict,
+    VOICEMAIL_BEEP_GAP_MS, VoiceBotVisit, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -26,13 +27,13 @@ use siphon_pbx_flow::ids::{
     ToggleId, TransferDestinationName, VoiceBotId,
 };
 use siphon_pbx_flow::model::{
-    Announcement, Block, BlockKind, CallerId, DialOut, Divert, DivertReason, DivertTarget,
-    DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound,
-    IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, PickUp, PickUpFrom,
-    Position, PrepareVoiceBot, QueueBlock, RecordCall, Reject, RejectCause, RemoteAnnouncement,
-    RingExtension, RingGroup, RingStrategy, SetOverride, SetVariable, SpokenOption, TimeSchedule,
-    ToggleSetting, Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port,
-    variable,
+    Announcement, Block, BlockKind, CallHandlingChange, CallerId, DialOut, Divert, DivertReason,
+    DivertTarget, DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection,
+    ForwardKind, ForwardScope, Inbound, IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher,
+    Node, Override, PickUp, PickUpFrom, Position, PrepareVoiceBot, QueueBlock, RecordCall, Reject,
+    RejectCause, RemoteAnnouncement, RingExtension, RingGroup, RingStrategy, SetCallHandling,
+    SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting, Transcribe, ValueSource,
+    VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -41,7 +42,8 @@ use siphon_pbx_flow::schedule::{
     ScheduleOverride, WeeklyRule, ZoneName,
 };
 use siphon_pbx_flow::sim::{
-    AttachmentAnswer, OverrideAnswer, PickUpAnswer, PrepareAnswer, RemoteAnnouncementAnswer,
+    AttachmentAnswer, CallHandlingAnswer, OverrideAnswer, PickUpAnswer, PrepareAnswer,
+    RemoteAnnouncementAnswer,
 };
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, ConsultAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, ReferAnswer,
@@ -332,6 +334,7 @@ fn scenario(start: &str) -> Scenario {
         caller_leaves_no_message: false,
         transcription: None,
         override_writes: None,
+        call_handling_writes: None,
         recording: None,
         queue_logins: None,
         ringing_elsewhere: Vec::new(),
@@ -2893,6 +2896,177 @@ fn set_override_takes_the_failed_port_when_nothing_answers_at_all() {
         elapsed_ms(&simulation, &scenario),
         i128::from(OVERRIDE_SET_MS + MEDIA_SETTLE_MS + INVALID_MS)
     );
+}
+
+// ── set call handling ───────────────────────────────────────────────────────────────────────────
+
+/// What a call-handling feature code runs: change the calling extension, then say something on each of
+/// the two outcomes, with the two told apart by which announcement was reached.
+fn call_handling_flow(change: CallHandlingChange) -> Arc<Flow> {
+    Build::outbound()
+        .node("change", Block::SetCallHandling(SetCallHandling { change }))
+        .wire("in", port::NEXT, "change")
+        .node("said", announcement_block("closed"))
+        .wire("change", port::NEXT, "said")
+        .node("sorry", announcement_block("invalid"))
+        .wire("change", port::FAILED, "sorry")
+        .finish()
+}
+
+/// Every change the block can make, so each is held to the same properties below.
+fn every_call_handling_change() -> Vec<CallHandlingChange> {
+    vec![
+        CallHandlingChange::DoNotDisturb {
+            state: ToggleSetting::On,
+        },
+        CallHandlingChange::Forward {
+            when: ForwardKind::Always,
+            target: "201".to_owned(),
+        },
+        CallHandlingChange::Forward {
+            when: ForwardKind::NoAnswer,
+            target: "0612345678".to_owned(),
+        },
+        CallHandlingChange::CancelForward {
+            when: ForwardScope::All,
+        },
+    ]
+}
+
+/// The `next` port, and the shape of the exchange: ask, hold a deadline, call it off when the answer
+/// comes, carry on — without answering the caller to do it and without costing it any time.
+#[test]
+fn set_call_handling_makes_each_change_and_the_call_carries_on() {
+    for change in every_call_handling_change() {
+        let scenario = scenario(WEDNESDAY_1805);
+        let simulation = run(call_handling_flow(change.clone()), &scenario);
+        assert_eq!(ended_at_node(&simulation), "end:said:next", "{change:?}");
+
+        let commands: Vec<&Command> = simulation
+            .commands
+            .iter()
+            .map(|timed| &timed.command)
+            .collect();
+        assert_eq!(
+            commands[0],
+            &Command::ChangeCallHandling {
+                change: change.clone()
+            }
+        );
+        assert!(
+            matches!(commands[1], Command::StartTimer { after_ms, .. } if *after_ms == CALL_HANDLING_MS),
+            "{commands:?}"
+        );
+        assert!(
+            matches!(commands[2], Command::CancelTimer { .. }),
+            "{commands:?}"
+        );
+        // The announcement answers the call and the block did not: asking for the change is not a
+        // reason to bill the caller before the confirmation.
+        assert_eq!(commands[3], &Command::Answer, "{change:?}");
+        assert!(
+            simulation.trace.iter().any(|entry| matches!(
+                &entry.step,
+                Step::Note { text } if text == &format!("call handling changed: {}", change.describe())
+            )),
+            "the trace should say what changed: {:?}",
+            simulation.trace
+        );
+        assert_eq!(
+            elapsed_ms(&simulation, &scenario),
+            i128::from(MEDIA_SETTLE_MS + CLOSED_MS),
+            "changing call handling must not cost the caller any time at all: {change:?}"
+        );
+    }
+}
+
+/// The `failed` port when the change is refused (an emergency number, a call that is not from a phone of
+/// the organisation, a database that cannot be written), and the call is not ended as a flow error:
+/// whoever dialled is owed an answer, and it must NOT be the confirmation, which is the positive control
+/// the test above holds this one against.
+#[test]
+fn set_call_handling_takes_the_failed_port_when_the_change_is_refused() {
+    for change in every_call_handling_change() {
+        let mut scenario = scenario(WEDNESDAY_1805);
+        scenario.call_handling_writes = Some(CallHandlingAnswer::Refused {
+            reason: "112 is an emergency number".to_owned(),
+        });
+        let simulation = run(call_handling_flow(change.clone()), &scenario);
+        assert_eq!(ended_at_node(&simulation), "end:sorry:next", "{change:?}");
+        assert!(
+            simulation.trace.iter().any(|entry| matches!(
+                &entry.step,
+                Step::Note { text }
+                    if text == "call handling was not changed: 112 is an emergency number"
+            )),
+            "the reason belongs in the trace, not only in a log: {:?}",
+            simulation.trace
+        );
+    }
+}
+
+/// The `failed` port when nothing answers at all, which is what the deadline is for: a backend that has
+/// gone quiet is a different fault from one that said no.
+#[test]
+fn set_call_handling_takes_the_failed_port_when_nothing_answers_at_all() {
+    for change in every_call_handling_change() {
+        let mut scenario = scenario(WEDNESDAY_1805);
+        scenario.call_handling_writes = Some(CallHandlingAnswer::Never);
+        let simulation = run(call_handling_flow(change.clone()), &scenario);
+        assert_eq!(ended_at_node(&simulation), "end:sorry:next", "{change:?}");
+        assert_eq!(
+            elapsed_ms(&simulation, &scenario),
+            i128::from(CALL_HANDLING_MS + MEDIA_SETTLE_MS + INVALID_MS),
+            "{change:?}"
+        );
+    }
+}
+
+/// A forward's target has to be a number to publish a flow, which is all the flow can know of it: whether
+/// it is an extension, outside, or an emergency number is settled where it is written. The valid target is
+/// the positive control for the refusal beside it.
+#[test]
+fn a_forward_target_that_is_not_a_number_is_refused_at_publish() {
+    let build = |target: &str| {
+        Build::outbound()
+            .node(
+                "change",
+                Block::SetCallHandling(SetCallHandling {
+                    change: CallHandlingChange::Forward {
+                        when: ForwardKind::Busy,
+                        target: target.to_owned(),
+                    },
+                }),
+            )
+            .wire("in", port::NEXT, "change")
+            .node("done", Block::HangUp)
+            .wire("change", port::NEXT, "done")
+            .wire("change", port::FAILED, "done")
+            .finish_without_validating()
+    };
+    for target in ["201", "+15550188", "0612345678"] {
+        let validation = validate(&build(target), &directory());
+        assert!(
+            validation
+                .issues
+                .iter()
+                .all(|issue| issue.code != IssueCode::InvalidNumber),
+            "{target} should be accepted: {:?}",
+            validation.issues
+        );
+    }
+    for target in ["", "two hundred", "20 1x", "*72"] {
+        let validation = validate(&build(target), &directory());
+        assert!(
+            validation
+                .issues
+                .iter()
+                .any(|issue| issue.code == IssueCode::InvalidNumber
+                    && issue.severity == Severity::Error),
+            "{target:?} should be refused: {:?}",
+            validation.issues
+        );
+    }
 }
 
 // ── pick up ─────────────────────────────────────────────────────────────────────────────────────

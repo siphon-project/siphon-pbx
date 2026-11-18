@@ -106,6 +106,8 @@ pub enum Block {
     /// Put a manual toggle in a state, then carry on. The other half of the override: a block that
     /// reads one, and this one that writes it.
     SetOverride(SetOverride),
+    /// Change how the extension that is calling is handled: do-not-disturb, or where its calls go.
+    SetCallHandling(SetCallHandling),
     /// Store a value in a call variable.
     SetVariable(SetVariable),
     /// Branch on a call variable's value.
@@ -162,6 +164,7 @@ pub enum BlockKind {
     TimeSchedule,
     Override,
     SetOverride,
+    SetCallHandling,
     SetVariable,
     MatchVariable,
     ExtensionStatus,
@@ -186,7 +189,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 26] = [
+    pub const ALL: [BlockKind; 27] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -201,6 +204,7 @@ impl BlockKind {
         Self::RemoteAnnouncement,
         Self::IvrMenu,
         Self::PickUp,
+        Self::SetCallHandling,
         Self::RingExtension,
         Self::RingGroup,
         Self::Queue,
@@ -224,6 +228,7 @@ impl BlockKind {
             Self::TimeSchedule => "time_schedule",
             Self::Override => "override",
             Self::SetOverride => "set_override",
+            Self::SetCallHandling => "set_call_handling",
             Self::SetVariable => "set_variable",
             Self::MatchVariable => "match_variable",
             Self::ExtensionStatus => "extension_status",
@@ -323,6 +328,8 @@ impl BlockKind {
             // Writing a toggle touches the organisation's own storage and never the caller's audio, so
             // a bot that holds the leg may keep it across this block.
             | Self::SetOverride
+            // The same: a call's own extension's settings are stored, not heard.
+            | Self::SetCallHandling
             | Self::SetVariable
             | Self::MatchVariable
             | Self::ExtensionStatus => false,
@@ -340,6 +347,7 @@ impl Block {
             Self::TimeSchedule(_) => BlockKind::TimeSchedule,
             Self::Override(_) => BlockKind::Override,
             Self::SetOverride(_) => BlockKind::SetOverride,
+            Self::SetCallHandling(_) => BlockKind::SetCallHandling,
             Self::SetVariable(_) => BlockKind::SetVariable,
             Self::MatchVariable(_) => BlockKind::MatchVariable,
             Self::ExtensionStatus(_) => BlockKind::ExtensionStatus,
@@ -464,9 +472,10 @@ impl Block {
             // a call that is not being recorded when the author asked for it to be is a decision the
             // author has to make, and leaving it unwired would silently carry on unrecorded. The
             // commonest answer is to carry on anyway, which is one cable to draw and says so.
-            Self::Transcribe(_) | Self::SetOverride(_) | Self::RecordCall(_) => {
-                fixed(&[port::NEXT, port::FAILED])
-            }
+            Self::Transcribe(_)
+            | Self::SetOverride(_)
+            | Self::SetCallHandling(_)
+            | Self::RecordCall(_) => fixed(&[port::NEXT, port::FAILED]),
             Self::Voicemail(_) | Self::Reject(_) | Self::HangUp => Vec::new(),
         }
     }
@@ -679,6 +688,119 @@ pub struct SetOverride {
     pub toggle: ToggleId,
     /// What to put it in.
     pub state: ToggleSetting,
+}
+
+/// Change how the extension that placed this call is handled: put it on or off do-not-disturb, set where
+/// its calls forward, or cancel a forward.
+///
+/// **It acts on the calling extension and on no other.** There is deliberately no field naming one: the
+/// extension is the one the call came from, as the call already knows it from the registration that was
+/// checked, never anything the call or the flow says. That is what lets a desk phone's user change their
+/// own settings from the keypad (see `siphon_pbx_core::feature_codes`) without the same feature code
+/// reaching a colleague's. A call that is not from one of the organisation's phones, a carrier's for one,
+/// has no such extension and leaves by `failed`.
+///
+/// A block rather than something only a feature code does, for the reason [`SetOverride`] is one: an
+/// IVR option and a code want the same effect, and giving it to the engine that runs both keeps there from
+/// being a second way to change an extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetCallHandling {
+    pub change: CallHandlingChange,
+}
+
+/// What a [`SetCallHandling`] block changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallHandlingChange {
+    /// Put do-not-disturb in a state.
+    DoNotDisturb { state: ToggleSetting },
+    /// Forward `when` to `target`, replacing any forward already set for that case.
+    ///
+    /// `target` is written as it is dialled: an extension number of the organisation, or a number
+    /// outside. A number outside has no `+` on a keypad, so it is read against the organisation's
+    /// dialling plan when it is stored, and kept in international form. It is read then and not here
+    /// because that needs the organisation's plan, and so that an emergency number is refused by the one
+    /// check every forward goes through.
+    Forward { when: ForwardKind, target: String },
+    /// Take away a forward, or all three.
+    CancelForward { when: ForwardScope },
+}
+
+impl CallHandlingChange {
+    /// What the change is, in words, for a trace or a log. Carries the target as written, which for a
+    /// forward is a number or an extension of the organisation, so it is for the organisation's own
+    /// operators and not for anything public.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::DoNotDisturb { state } => match state {
+                ToggleSetting::On => "do not disturb on".to_owned(),
+                ToggleSetting::Off => "do not disturb off".to_owned(),
+                ToggleSetting::Flip => "do not disturb flipped".to_owned(),
+            },
+            Self::Forward { when, target } => {
+                format!("forward {} to {target}", when.as_str())
+            }
+            Self::CancelForward { when } => format!("cancel forward {}", when.as_str()),
+        }
+    }
+}
+
+/// Which of an extension's three forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardKind {
+    /// Every call, without ringing the phone.
+    Always,
+    /// A call that finds the phone on another call.
+    Busy,
+    /// A call the phone rings without being answered, or cannot ring at all.
+    NoAnswer,
+}
+
+impl ForwardKind {
+    /// The name as it is stored and written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Busy => "busy",
+            Self::NoAnswer => "no_answer",
+        }
+    }
+}
+
+/// Which forwards a cancel takes away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardScope {
+    Always,
+    Busy,
+    NoAnswer,
+    /// All three.
+    All,
+}
+
+impl ForwardScope {
+    /// The name as it is stored and written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Busy => "busy",
+            Self::NoAnswer => "no_answer",
+            Self::All => "all",
+        }
+    }
+
+    /// Whether this scope takes away the forward `kind`.
+    pub fn covers(self, kind: ForwardKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::All, _)
+                | (Self::Always, ForwardKind::Always)
+                | (Self::Busy, ForwardKind::Busy)
+                | (Self::NoAnswer, ForwardKind::NoAnswer)
+        )
+    }
 }
 
 /// What a Set override block does to the toggle it names.
@@ -1467,6 +1589,9 @@ impl Block {
             Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],
             Self::Override(block) => vec![Reference::Toggle(&block.toggle)],
             Self::SetOverride(block) => vec![Reference::Toggle(&block.toggle)],
+            // A forward's target is read when it is written, against the organisation as it is then, so
+            // nothing stored in the flow can go stale: see `SetCallHandling`.
+            Self::SetCallHandling(_) => Vec::new(),
             Self::ExtensionStatus(block) => {
                 block.extensions.iter().map(Reference::Extension).collect()
             }

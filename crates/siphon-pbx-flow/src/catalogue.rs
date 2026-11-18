@@ -121,6 +121,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::NEXT, port::FAILED],
             },
         ),
+        BlockKind::SetCallHandling => (
+            "Set call handling",
+            Family::People,
+            "Switch do not disturb or call forwarding for the extension that is calling.",
+            PortRule::Fixed {
+                ports: &[port::NEXT, port::FAILED],
+            },
+        ),
         BlockKind::SetVariable => (
             "Set variable",
             Family::Route,

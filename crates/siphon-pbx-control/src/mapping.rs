@@ -152,6 +152,15 @@ pub enum Action {
         toggle: ToggleId,
         state: ToggleSetting,
     },
+    /// Change how the extension that placed this call is handled.
+    ///
+    /// Like [`Self::SetOverride`] a write to the organisation's own storage with no leg and no SIP, but
+    /// aimed at **the calling extension only**: the actor passes the one its registration check named, so
+    /// nothing a flow or a dialled string says can aim it at another. The actor answers with
+    /// [`siphon_pbx_flow::executor::Event::CallHandlingChanged`].
+    ChangeCallHandling {
+        change: siphon_pbx_flow::model::CallHandlingChange,
+    },
     /// Take over a call ringing elsewhere in the organisation, and join this caller to it.
     ///
     /// **Reaches a different call, which no other action here does.** Every other action is about the
@@ -252,6 +261,9 @@ pub fn translate(command: &Command) -> Action {
         Command::SetOverride { toggle, state } => Action::SetOverride {
             toggle: toggle.clone(),
             state: *state,
+        },
+        Command::ChangeCallHandling { change } => Action::ChangeCallHandling {
+            change: change.clone(),
         },
         Command::PickUpACall { from } => Action::PickUpACall { from: from.clone() },
         // Ending a call is a BYE once it is answered and a final response before that; the adapter,

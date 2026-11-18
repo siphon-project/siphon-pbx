@@ -45,6 +45,18 @@ export type RingStrategy = "all" | "sequential";
  */
 export type PickUpFrom = { kind: "any_extension" } | { kind: "extension"; extension: string };
 
+/**
+ * What a Set call handling block changes, always on the extension that placed the call.
+ *
+ * A forward's target is written as it is dialled: an extension number, or a number outside as the phone
+ * dials it, which the PBX reads against the organisation's dialling plan when it is stored. An
+ * emergency number is refused there.
+ */
+export type CallHandlingChange =
+  | { kind: "do_not_disturb"; state: "on" | "off" | "flip" }
+  | { kind: "forward"; when: "always" | "busy" | "no_answer"; target: string }
+  | { kind: "cancel_forward"; when: "always" | "busy" | "no_answer" | "all" };
+
 /** The form a number goes out in, which is the carrier's choice rather than the caller's. */
 export type NumberForm =
   | { form: "e164" }
@@ -140,6 +152,7 @@ export type Block =
   | { type: "time_schedule"; schedule: string }
   | { type: "override"; toggle: string }
   | { type: "set_override"; toggle: string; state: "on" | "off" | "flip" }
+  | { type: "set_call_handling"; change: CallHandlingChange }
   | { type: "set_variable"; name: string; value: ValueSource }
   | { type: "match_variable"; name: string; cases: MatchCase[] }
   | { type: "extension_status"; extensions: string[]; threshold_percent: number }
@@ -224,6 +237,7 @@ export function ports(block: Block): string[] {
     case "override":
       return ["normal", "override"];
     case "set_override":
+    case "set_call_handling":
       return ["next", "failed"];
     case "match_variable":
       return [...block.cases.map((entry) => entry.port), "no_match"];

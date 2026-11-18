@@ -24,9 +24,9 @@ use siphon_pbx_flow::model::Flow;
 use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
-    AttachmentAnswer, BotAnswer, ConsultAnswer, DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer,
-    OverrideAnswer, Phone, PickUpAnswer, PrepareAnswer, ReferAnswer, RemoteAnnouncementAnswer,
-    Scenario, SimulationError, simulate as simulate_call,
+    AttachmentAnswer, BotAnswer, CallHandlingAnswer, ConsultAnswer, DEFAULT_MAX_CALL_MS, KeyPress,
+    OutsideAnswer, OverrideAnswer, Phone, PickUpAnswer, PrepareAnswer, ReferAnswer,
+    RemoteAnnouncementAnswer, Scenario, SimulationError, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -75,6 +75,10 @@ pub struct SimulateRequest {
     /// is the ordinary case; a refusal or silence is how a scenario takes the block's `failed` port.
     #[serde(default)]
     override_writes: Option<OverrideAnswer>,
+    /// What the backend says when the flow asks for the calling extension's call handling to change.
+    /// Nothing said changes it; a refusal or silence is how a scenario takes the block's `failed` port.
+    #[serde(default)]
+    call_handling_writes: Option<CallHandlingAnswer>,
     #[serde(default)]
     queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
     /// Which extensions have a call ringing at them for a Pick up block to take, longest-ringing first.
@@ -221,6 +225,7 @@ pub(crate) async fn run(
         transcription: request.transcription,
         recording: request.recording,
         override_writes: request.override_writes,
+        call_handling_writes: request.call_handling_writes,
         queue_logins: request.queue_logins,
         ringing_elsewhere: request.ringing_elsewhere,
         pickups: request.pickups,

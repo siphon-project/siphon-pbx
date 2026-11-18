@@ -61,6 +61,8 @@ export function blockTitle(block: Block, directory: Directory): string {
     case "override":
     case "set_override":
       return directory.toggles.find((toggle) => toggle.id === block.toggle)?.name ?? "no override";
+    case "set_call_handling":
+      return "The calling extension";
     case "set_variable":
       return block.name || "no variable";
     case "match_variable":
@@ -144,6 +146,8 @@ export function blockParams(block: Block, directory: Directory): string[] {
       // like the Override block's: that one shows where the switch *is*, and this one says
       // where it will put it, so showing them the same way would read as the same fact.
       return [block.state === "flip" ? "flips it" : `turns it ${block.state}`];
+    case "set_call_handling":
+      return [callHandlingWords(block.change)];
     case "set_variable":
       return [block.value.from === "static" ? `= ${block.value.value || "empty"}` : `= ${block.value.name}`];
     case "match_variable":
@@ -250,4 +254,16 @@ export function nodeSummary(node: FlowNode, directory: Directory): NodeSummary {
     params: blockParams(node.block, directory),
     overrideOn: overrideIsOn(node.block, directory),
   };
+}
+
+/** What a Set call handling block does, for the canvas. */
+function callHandlingWords(change: Extract<Block, { type: "set_call_handling" }>["change"]): string {
+  switch (change.kind) {
+    case "do_not_disturb":
+      return change.state === "flip" ? "flips do not disturb" : `do not disturb ${change.state}`;
+    case "forward":
+      return `forward ${change.when.replace("_", " ")} to ${change.target || "…"}`;
+    case "cancel_forward":
+      return change.when === "all" ? "cancel every forward" : `cancel forward ${change.when.replace("_", " ")}`;
+  }
 }

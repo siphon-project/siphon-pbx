@@ -44,6 +44,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   it only over trunks that carry extensions, and takes its "no route" port when it names none. Creating an
   extension longer than the dialling plan's longest extension number is now refused, naming the limit.
 
+- **A desk phone switches its own do-not-disturb and forwarding with feature codes.** Claim a code in the
+  console (Feature codes, with suggestions for `*72`/`*73` forward and cancel every call, `*90`/`*91` busy,
+  `*92`/`*93` no answer and `*78`/`*79` do-not-disturb on and off) or through the API with the actions
+  `set_do_not_disturb` (`state`), `forward` (`when`) and `cancel_forward` (`when`, or `all`). A forward code takes
+  its target from the digits dialled after it: `*72201` forwards to extension 201, and a number outside is
+  dialled the way the phone dials it, read with the organisation's dialling plan and stored in international
+  form. The codes change the extension of the phone that dialled and no other's, are refused for anything but one
+  of the organisation's registered phones, and go through the same checks as the console (an emergency number,
+  the extension itself or an extension that does not exist is refused, and the caller hears nothing of the
+  confirmation). Each may play a confirmation. A new Set call handling block does the same from a flow. Needs
+  migration 0097, after which an older release cannot list the organisation's feature codes.
 - **An extension can be put on do-not-disturb and can forward its calls.** In the extension's details, under
   "Calls in" (or `PUT /api/v1/extensions/{number}/do-not-disturb`, `{"on": true}`, and
   `PUT /api/v1/extensions/{number}/forwarding`, `{"always", "busy", "no_answer", "no_answer_seconds"}`), and by

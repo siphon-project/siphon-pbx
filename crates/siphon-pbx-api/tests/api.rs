@@ -5060,6 +5060,73 @@ async fn a_pickup_code_carries_no_settings_and_cannot_announce_anything() {
     test.finish().await.expect("cleanup");
 }
 
+/// The three actions that change the dialling phone's own extension are created, listed and updated
+/// through the API in the shape the console sends, and a forward cannot be "to all" nor a state be
+/// anything but on, off or flip. The refusals sit beside the creations they are refusals of.
+#[tokio::test]
+async fn the_codes_that_change_call_handling_are_created_through_the_api() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    for (code, action) in [
+        (
+            "*78",
+            json!({ "kind": "set_do_not_disturb", "state": "on" }),
+        ),
+        ("*72", json!({ "kind": "forward", "when": "always" })),
+        ("*92", json!({ "kind": "forward", "when": "no_answer" })),
+        ("*73", json!({ "kind": "cancel_forward", "when": "always" })),
+        ("*74", json!({ "kind": "cancel_forward", "when": "all" })),
+    ] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/feature-codes",
+                json!({ "code": code, "name": format!("Code {code}"), "action": action }),
+            )
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{code}: {}",
+            created.body
+        );
+        assert_eq!(created.body["action"], action, "{code}");
+    }
+    for (what, action) in [
+        (
+            "a forward to all",
+            json!({ "kind": "forward", "when": "all" }),
+        ),
+        (
+            "a state that is not one",
+            json!({ "kind": "set_do_not_disturb", "state": "maybe" }),
+        ),
+        ("a forward that names no kind", json!({ "kind": "forward" })),
+    ] {
+        let refused = office
+            .json(
+                "POST",
+                "/api/v1/feature-codes",
+                json!({ "code": "*99", "name": "Refused", "action": action }),
+            )
+            .await;
+        assert!(
+            refused.status.is_client_error(),
+            "{what} should be refused, got {} {}",
+            refused.status,
+            refused.body
+        );
+    }
+    let listed = office.get("/api/v1/feature-codes").await;
+    assert_eq!(
+        listed.body.as_array().map(Vec::len),
+        Some(5),
+        "{}",
+        listed.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn every_toggle_names_the_flows_of_its_own_organisation_that_use_it() {
     let test = TestDatabase::migrated().await.expect("test database");

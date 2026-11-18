@@ -123,6 +123,13 @@ pub struct Scenario {
     /// refusing and by never answering.
     #[serde(default)]
     pub override_writes: Option<OverrideAnswer>,
+    /// What the backend says when the flow asks for the calling extension's call handling to change.
+    ///
+    /// `None` changes it, which is the ordinary case. The other two take the block's `failed` port, by
+    /// refusing (an emergency number as a forward target, a call that is not from a phone of the
+    /// organisation) and by never answering.
+    #[serde(default)]
+    pub call_handling_writes: Option<CallHandlingAnswer>,
     /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
     #[serde(default)]
     pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
@@ -243,6 +250,17 @@ pub enum PrepareAnswer {
     Silent,
 }
 
+/// What the backend does when the flow asks for the calling extension's call handling to be changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum CallHandlingAnswer {
+    /// It refuses, and this is the reason the flow shows.
+    Refused { reason: String },
+    /// Nothing answers at all, so [`crate::executor::CALL_HANDLING_MS`] is what ends the wait. A separate
+    /// case from a refusal for the reason [`OverrideAnswer::Never`] gives.
+    Never,
+}
+
 /// What the backend does when the flow tries to take a ringing call over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
@@ -356,6 +374,10 @@ enum Pending {
     },
     /// The backend's answer to a request to set an override, written or refused.
     OverrideSettled {
+        event: Event,
+    },
+    /// The backend's answer to a request to change the calling extension's call handling.
+    CallHandlingSettled {
         event: Event,
     },
     /// The backend's answer to a request to take a ringing call over: taken, nothing ringing, or
@@ -1037,6 +1059,26 @@ impl<'scenario> World<'scenario> {
                         Some(OverrideAnswer::Never) => {}
                     }
                 }
+                Command::ChangeCallHandling { change } => match &self.scenario.call_handling_writes
+                {
+                    None => self.schedule(
+                        now,
+                        Pending::CallHandlingSettled {
+                            event: Event::CallHandlingChanged {
+                                now: change.describe(),
+                            },
+                        },
+                    ),
+                    Some(CallHandlingAnswer::Refused { reason }) => self.schedule(
+                        now,
+                        Pending::CallHandlingSettled {
+                            event: Event::CommandFailed {
+                                reason: reason.clone(),
+                            },
+                        },
+                    ),
+                    Some(CallHandlingAnswer::Never) => {}
+                },
                 // Which call `*8` takes is the whole of what this block decides, so the choice is made
                 // here rather than being something the scenario answers: the scenario says what is
                 // ringing and in what order, and this applies group pickup's rule to it. The answer
@@ -1294,6 +1336,7 @@ impl<'scenario> World<'scenario> {
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
                     Pending::AttachmentSettled { event } => Some(Delivery::Call(event)),
                     Pending::OverrideSettled { event }
+                    | Pending::CallHandlingSettled { event }
                     | Pending::PickUpSettled { event }
                     | Pending::PrepareSettled { event } => Some(Delivery::Call(event)),
                     Pending::RecordingFinished {

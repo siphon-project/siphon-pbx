@@ -29,8 +29,8 @@ use siphon_pbx_core::{
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
 use siphon_pbx_flow::model::{
-    Announcement, Block, Edge, Flow, Inbound, Node, PickUp, PickUpFrom, Position, RingExtension,
-    SetOverride, Voicemail, VoicemailTarget, port,
+    Announcement, Block, CallHandlingChange, Edge, Flow, Inbound, Node, PickUp, PickUpFrom,
+    Position, RingExtension, SetCallHandling, SetOverride, Voicemail, VoicemailTarget, port,
 };
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
@@ -2096,6 +2096,40 @@ fn feature_code_flow(dialled: &feature_codes::Dialled) -> Flow {
             Some(port::NEXT),
             vec![port::FAILED],
         ),
+        // The three that change the dialling phone's own extension share one block and the shape of the
+        // toggle's: carry on through `next` to the confirmation, and say nothing on `failed`. The block
+        // acts on the extension the call came from and names none, so the code cannot be aimed at a
+        // colleague's; and a call with no such extension (a carrier's, which is never offered a code in
+        // the first place) leaves by `failed`.
+        //
+        // **A forward with nothing dialled after it is built with an empty target, not refused here.**
+        // The write refuses it as not somewhere to forward to, so it takes `failed` and is logged with
+        // its context like any other refusal, rather than a second place deciding what a bare `*72`
+        // means.
+        feature_codes::FeatureAction::SetDoNotDisturb { state } => (
+            Block::SetCallHandling(SetCallHandling {
+                change: CallHandlingChange::DoNotDisturb { state: *state },
+            }),
+            Some(port::NEXT),
+            vec![port::FAILED],
+        ),
+        feature_codes::FeatureAction::Forward { when } => (
+            Block::SetCallHandling(SetCallHandling {
+                change: CallHandlingChange::Forward {
+                    when: *when,
+                    target: dialled.argument.clone().unwrap_or_default(),
+                },
+            }),
+            Some(port::NEXT),
+            vec![port::FAILED],
+        ),
+        feature_codes::FeatureAction::CancelForward { when } => (
+            Block::SetCallHandling(SetCallHandling {
+                change: CallHandlingChange::CancelForward { when: *when },
+            }),
+            Some(port::NEXT),
+            vec![port::FAILED],
+        ),
         feature_codes::FeatureAction::PickUp => (
             Block::PickUp(PickUp {
                 from: match &dialled.argument {
@@ -2667,6 +2701,127 @@ mod tests {
                 &siphon_pbx_flow::ids::PortId::from(port::NEXT)
             )
             .is_none()
+        );
+    }
+
+    fn call_handling_code(action: feature_codes::FeatureAction) -> feature_codes::FeatureCode {
+        feature_codes::FeatureCode {
+            code: "*72".to_owned(),
+            name: "Call handling".to_owned(),
+            action,
+            confirmation: None,
+            created_at: jiff::Timestamp::from_second(1_760_000_000).expect("a timestamp"),
+        }
+    }
+
+    /// The three codes that change the dialling phone's own extension each become one Set call handling
+    /// block with both of its ports wired, and the validator, which is what an author's flow is held
+    /// to, finds nothing wrong. A forward takes its target from the digits after the code.
+    #[test]
+    fn the_codes_that_change_the_dialling_phone_run_a_set_call_handling_block() {
+        use siphon_pbx_flow::model::{ForwardKind, ForwardScope, ToggleSetting};
+        let cases = [
+            (
+                feature_codes::FeatureAction::SetDoNotDisturb {
+                    state: ToggleSetting::Flip,
+                },
+                None,
+                CallHandlingChange::DoNotDisturb {
+                    state: ToggleSetting::Flip,
+                },
+            ),
+            (
+                feature_codes::FeatureAction::Forward {
+                    when: ForwardKind::Busy,
+                },
+                Some("201"),
+                CallHandlingChange::Forward {
+                    when: ForwardKind::Busy,
+                    target: "201".to_owned(),
+                },
+            ),
+            (
+                feature_codes::FeatureAction::CancelForward {
+                    when: ForwardScope::All,
+                },
+                None,
+                CallHandlingChange::CancelForward {
+                    when: ForwardScope::All,
+                },
+            ),
+        ];
+        for (action, argument, expected) in cases {
+            let flow = feature_code_flow(&feature_codes::Dialled {
+                code: call_handling_code(action),
+                argument: argument.map(str::to_owned),
+            });
+            let change = flow
+                .nodes
+                .iter()
+                .find_map(|node| match &node.block {
+                    Block::SetCallHandling(block) => Some(block.change.clone()),
+                    _ => None,
+                })
+                .expect("a set call handling block");
+            assert_eq!(change, expected);
+            let validation = siphon_pbx_flow::validate::validate(&flow, &directory_with(false));
+            assert_eq!(validation.issues, vec![], "{expected:?}");
+            for name in [port::NEXT, port::FAILED] {
+                assert!(
+                    flow.next(&NodeId::from("action"), &PortId::from(name))
+                        .is_some(),
+                    "{name} leads nowhere for {expected:?}"
+                );
+            }
+        }
+    }
+
+    /// A forward dialled with nothing after it has no target, and says so by carrying none: the write
+    /// refuses it, so it ends on `failed` with the reason logged instead of this layer deciding a second
+    /// time what a bare code means. Positive control: the same code with a number carries it.
+    #[test]
+    fn a_forward_code_dialled_with_no_number_carries_no_target() {
+        use siphon_pbx_flow::model::ForwardKind;
+        let target = |argument: Option<&str>| {
+            feature_code_flow(&feature_codes::Dialled {
+                code: call_handling_code(feature_codes::FeatureAction::Forward {
+                    when: ForwardKind::Always,
+                }),
+                argument: argument.map(str::to_owned),
+            })
+            .nodes
+            .iter()
+            .find_map(|node| match &node.block {
+                Block::SetCallHandling(block) => match &block.change {
+                    CallHandlingChange::Forward { target, .. } => Some(target.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("a forward")
+        };
+        assert_eq!(target(None), "");
+        assert_eq!(target(Some("0612345678")), "0612345678");
+    }
+
+    /// The confirmation is played on `next` and never on `failed`, as for a toggle.
+    #[test]
+    fn a_call_handling_codes_confirmation_is_played_only_when_it_worked() {
+        let mut code = call_handling_code(feature_codes::FeatureAction::SetDoNotDisturb {
+            state: siphon_pbx_flow::model::ToggleSetting::On,
+        });
+        code.confirmation = Some(siphon_pbx_flow::ids::PromptId::from("done"));
+        let flow = feature_code_flow(&feature_codes::Dialled {
+            code,
+            argument: None,
+        });
+        assert_eq!(
+            flow.next(&NodeId::from("action"), &PortId::from(port::NEXT)),
+            Some(&NodeId::from("confirmation"))
+        );
+        assert_eq!(
+            flow.next(&NodeId::from("action"), &PortId::from(port::FAILED)),
+            Some(&NodeId::from("done"))
         );
     }
 

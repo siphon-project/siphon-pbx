@@ -187,6 +187,19 @@
       "type": "pick_up"
     },
     {
+      "description": "Switch do not disturb or call forwarding for the extension that is calling.",
+      "family": "people",
+      "name": "Set call handling",
+      "ports": {
+        "ports": [
+          "next",
+          "failed"
+        ],
+        "rule": "fixed"
+      },
+      "type": "set_call_handling"
+    },
+    {
       "description": "Ring one person.",
       "family": "people",
       "name": "Ring extension",

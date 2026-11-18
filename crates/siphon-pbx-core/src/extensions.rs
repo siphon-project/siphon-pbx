@@ -8,8 +8,10 @@ use siphon_pbx_flow::directory::{
     DEFAULT_FORWARD_NO_ANSWER_SECS, FORWARD_NO_ANSWER_SECS, ForwardTarget, Forwarding,
 };
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId};
-use siphon_pbx_flow::model::{FlowDirection, Reference};
-use siphon_pbx_flow::numbers::NumberPlan;
+use siphon_pbx_flow::model::{
+    CallHandlingChange, FlowDirection, ForwardKind, Reference, ToggleSetting,
+};
+use siphon_pbx_flow::numbers::{self, NumberPlan};
 use tokio_postgres::GenericClient;
 
 use crate::access::Viewer;
@@ -863,6 +865,36 @@ pub async fn set_do_not_disturb(
 ) -> Result<Extension> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    let state = if on {
+        ToggleSetting::On
+    } else {
+        ToggleSetting::Off
+    };
+    let (before, after) = write_do_not_disturb(&transaction, tenant, number, state).await?;
+    if before != after {
+        audit::record(
+            &transaction,
+            Some(tenant),
+            by,
+            "extension.do_not_disturb_set",
+            &format!("{number} {}", if after { "on" } else { "off" }),
+        )
+        .await?;
+    }
+    let extension = read_one(&transaction, tenant, number).await?;
+    transaction.commit().await?;
+    Ok(extension)
+}
+
+/// Put do-not-disturb in `state`, answering with what it was and what it is now. Locks the row, so a flip
+/// read-modifies-writes atomically: two phones flipping in the same instant leave it where it started
+/// rather than both being told it moved.
+async fn write_do_not_disturb(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    state: ToggleSetting,
+) -> Result<(bool, bool)> {
     let before: bool = transaction
         .query_opt(
             "SELECT do_not_disturb FROM extensions
@@ -872,26 +904,143 @@ pub async fn set_do_not_disturb(
         .await?
         .ok_or(Error::NotFound("extension"))?
         .get(0);
-    if before != on {
+    let after = state.applied_to(before);
+    if before != after {
         transaction
             .execute(
                 "UPDATE extensions SET do_not_disturb = $3
                  WHERE tenant_id = $1::text::uuid AND number = $2",
-                &[&tenant.as_str(), &number.as_str(), &on],
+                &[&tenant.as_str(), &number.as_str(), &after],
             )
             .await?;
-        audit::record(
-            &transaction,
-            Some(tenant),
-            by,
-            "extension.do_not_disturb_set",
-            &format!("{number} {}", if on { "on" } else { "off" }),
-        )
-        .await?;
     }
-    let extension = read_one(&transaction, tenant, number).await?;
+    Ok((before, after))
+}
+
+/// Change what the phone of `number` does with its calls, on that phone's own say-so: what a feature code
+/// dialled from it does. Answers with what is now the case, in words, for the call's own record.
+///
+/// **No actor and no audit row, and that is deliberate.** [`audit::Actor`] is an account, and a phone
+/// dialling a code is neither a user nor an operator; widening the audit log's `actor_kind` would be a
+/// contracting migration of the kind 0044 declines. The record is the call itself: it is in the call log
+/// with the extension that placed it and the code it dialled, and logged with the same context here. A
+/// toggle set by a code (`toggles::set`) is recorded the same way.
+///
+/// It goes through the checks an administrator's change does and through no looser ones: the target is
+/// judged by `validate_forward_target`, which refuses an emergency number, an extension that does not
+/// exist and the extension itself. A target dialled without a `+` that is not an extension number is a
+/// number outside, read against the organisation's dialling plan and stored in international form.
+pub async fn change_handling_from_the_phone(
+    database: &Database,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    change: &CallHandlingChange,
+) -> Result<String> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let now = match change {
+        CallHandlingChange::DoNotDisturb { state } => {
+            let (_, after) = write_do_not_disturb(&transaction, tenant, number, *state).await?;
+            format!("do not disturb {}", if after { "on" } else { "off" })
+        }
+        CallHandlingChange::Forward { when, target } => {
+            // Lock the row first, so two phones' changes to the same extension take turns.
+            locked_extension(&transaction, tenant, number).await?;
+            let typed = target.trim();
+            let resolved = read_dialled_target(&transaction, tenant, typed).await?;
+            let stored =
+                validate_forward_target(&transaction, tenant, number, when.as_str(), &resolved)
+                    .await?;
+            let column = forward_column(*when);
+            transaction
+                .execute(
+                    &format!(
+                        "UPDATE extensions SET {column} = $3
+                         WHERE tenant_id = $1::text::uuid AND number = $2"
+                    ),
+                    &[&tenant.as_str(), &number.as_str(), &stored],
+                )
+                .await?;
+            format!("forward {} to {stored}", when.as_str())
+        }
+        CallHandlingChange::CancelForward { when } => {
+            locked_extension(&transaction, tenant, number).await?;
+            for kind in [
+                ForwardKind::Always,
+                ForwardKind::Busy,
+                ForwardKind::NoAnswer,
+            ] {
+                if when.covers(kind) {
+                    let column = forward_column(kind);
+                    transaction
+                        .execute(
+                            &format!(
+                                "UPDATE extensions SET {column} = NULL
+                                 WHERE tenant_id = $1::text::uuid AND number = $2"
+                            ),
+                            &[&tenant.as_str(), &number.as_str()],
+                        )
+                        .await?;
+                }
+            }
+            format!("cancel forward {}", when.as_str())
+        }
+    };
     transaction.commit().await?;
-    Ok(extension)
+    Ok(now)
+}
+
+/// The column that holds a forward. A fixed set of names, never anything typed.
+fn forward_column(kind: ForwardKind) -> &'static str {
+    match kind {
+        ForwardKind::Always => "forward_always",
+        ForwardKind::Busy => "forward_busy",
+        ForwardKind::NoAnswer => "forward_no_answer",
+    }
+}
+
+/// Take the extension's row `FOR UPDATE`, or say it does not exist.
+async fn locked_extension(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<()> {
+    transaction
+        .query_opt(
+            "SELECT 1 FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2 FOR UPDATE",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?;
+    Ok(())
+}
+
+/// What was dialled as a forward's target, as it is stored: an extension number stays as it is, a number
+/// already written with its `+` stays as it is, and any other run of digits is a number outside as a
+/// keypad sends it, read against the organisation's dialling plan into international form.
+///
+/// An emergency number is refused first, on what was dialled, as for any forward: it would otherwise be
+/// read as the emergency number it is and found to have no international form, which says the wrong thing.
+async fn read_dialled_target(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    typed: &str,
+) -> Result<String> {
+    refuse_emergency_numbers(transaction, tenant, "forward", [typed]).await?;
+    if typed.starts_with('+') || check_number(typed).is_ok() {
+        return Ok(typed.to_owned());
+    }
+    let plan = plan_to_check_against(transaction, tenant).await?;
+    let read = match &plan {
+        Some(plan) => numbers::read(plan, typed),
+        None => numbers::read_without_a_plan(typed),
+    };
+    read.e164.ok_or_else(|| {
+        Error::Invalid(format!(
+            "{typed:?} is not somewhere to forward to: give an extension number, or a number outside \
+             with its area or country code"
+        ))
+    })
 }
 
 /// Say where `number` forwards its calls: every call, a call that finds it busy, and a call it rings for
@@ -927,32 +1076,7 @@ pub async fn set_forwarding(
         let Some(typed) = typed.map(str::trim).filter(|text| !text.is_empty()) else {
             continue;
         };
-        // The emergency check is on what was typed, before the shape is judged: "112" is refused as
-        // the emergency number it is, not as something that merely is not a forward.
-        let digits = typed.strip_prefix('+').unwrap_or(typed);
-        refuse_emergency_numbers(&transaction, tenant, kind, [typed, digits]).await?;
-        let target = parse_forward_target(typed)
-            .map_err(|error| Error::Invalid(format!("{kind}: {error}")))?;
-        if let ForwardTarget::Extension { extension } = &target {
-            if extension == number {
-                return Err(Error::Invalid(format!(
-                    "{kind}: an extension cannot forward to itself"
-                )));
-            }
-            let exists = transaction
-                .query_opt(
-                    "SELECT 1 FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2
-                     FOR SHARE",
-                    &[&tenant.as_str(), &extension.as_str()],
-                )
-                .await?;
-            if exists.is_none() {
-                return Err(Error::Invalid(format!(
-                    "{kind}: extension {extension} does not exist in this organisation"
-                )));
-            }
-        }
-        *slot = Some(target.as_text().to_owned());
+        *slot = Some(validate_forward_target(&transaction, tenant, number, kind, typed).await?);
     }
     let [always, busy, no_answer] = stored;
     let updated = transaction
@@ -992,6 +1116,46 @@ pub async fn set_forwarding(
     let extension = read_one(&transaction, tenant, number).await?;
     transaction.commit().await?;
     Ok(extension)
+}
+
+/// Judge one forward's target `typed` for the extension `number`, and answer with what is stored.
+///
+/// The one place every forward is checked, whoever sets it: the console, the API and a feature code. An
+/// emergency number is refused first, on what was typed, so `112` is refused as the emergency number it is
+/// and not as something that merely is not a forward; then the shape; then, for an extension of the
+/// organisation, that it exists (locked `FOR SHARE`, so deleting it at the same moment is waited for) and
+/// is not `number` itself.
+async fn validate_forward_target(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    kind: &str,
+    typed: &str,
+) -> Result<String> {
+    let digits = typed.strip_prefix('+').unwrap_or(typed);
+    refuse_emergency_numbers(transaction, tenant, kind, [typed, digits]).await?;
+    let target =
+        parse_forward_target(typed).map_err(|error| Error::Invalid(format!("{kind}: {error}")))?;
+    if let ForwardTarget::Extension { extension } = &target {
+        if extension == number {
+            return Err(Error::Invalid(format!(
+                "{kind}: an extension cannot forward to itself"
+            )));
+        }
+        let exists = transaction
+            .query_opt(
+                "SELECT 1 FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2
+                 FOR SHARE",
+                &[&tenant.as_str(), &extension.as_str()],
+            )
+            .await?;
+        if exists.is_none() {
+            return Err(Error::Invalid(format!(
+                "{kind}: extension {extension} does not exist in this organisation"
+            )));
+        }
+    }
+    Ok(target.as_text().to_owned())
 }
 
 /// Whether `caller_id` is written as a number: digits with an optional leading `+`, long enough that it

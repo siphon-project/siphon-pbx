@@ -75,12 +75,12 @@ use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
-use siphon_pbx_flow::model::FlowDirection;
 use siphon_pbx_flow::model::ToggleSetting;
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, NumberRange, Override, Position, Reference,
     RingExtension, Voicemail, VoicemailTarget, port,
 };
+use siphon_pbx_flow::model::{CallHandlingChange, FlowDirection, ForwardKind, ForwardScope};
 use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96,
+            89, 90, 91, 92, 93, 94, 95, 96, 97,
         ]
     );
     drop(connection);
@@ -3790,7 +3790,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3798,7 +3798,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96,
+                90, 91, 92, 93, 94, 95, 96, 97,
             ]
         );
     }
@@ -19790,6 +19790,531 @@ async fn the_database_refuses_a_forward_that_is_not_an_extension_or_an_internati
         );
     }
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+// ── feature codes that change the dialling phone's own extension ─────────────────────────────────
+
+fn call_handling_settings(code: &str, name: &str, action: FeatureAction) -> FeatureCodeSettings {
+    FeatureCodeSettings {
+        code: code.to_owned(),
+        name: name.to_owned(),
+        action,
+        confirmation: None,
+    }
+}
+
+async fn the_extension(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    number: &str,
+) -> extensions::Extension {
+    let number = ExtensionId::from(number);
+    extensions::list(&test.database, tenant)
+        .await
+        .expect("extensions")
+        .into_iter()
+        .find(|extension| extension.number == number)
+        .expect("the extension exists")
+}
+
+/// What was stored comes back as the same action, for every action a code may now have: the shape the
+/// API sends is the shape it reads, and a state or a kind is not lost on the way through the two columns.
+#[tokio::test]
+async fn the_codes_that_change_call_handling_are_stored_and_read_back_as_themselves() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let actions = [
+        (
+            "*78",
+            FeatureAction::SetDoNotDisturb {
+                state: ToggleSetting::On,
+            },
+        ),
+        (
+            "*79",
+            FeatureAction::SetDoNotDisturb {
+                state: ToggleSetting::Off,
+            },
+        ),
+        (
+            "*80",
+            FeatureAction::SetDoNotDisturb {
+                state: ToggleSetting::Flip,
+            },
+        ),
+        (
+            "*72",
+            FeatureAction::Forward {
+                when: ForwardKind::Always,
+            },
+        ),
+        (
+            "*90",
+            FeatureAction::Forward {
+                when: ForwardKind::Busy,
+            },
+        ),
+        (
+            "*92",
+            FeatureAction::Forward {
+                when: ForwardKind::NoAnswer,
+            },
+        ),
+        (
+            "*73",
+            FeatureAction::CancelForward {
+                when: ForwardScope::Always,
+            },
+        ),
+        (
+            "*91",
+            FeatureAction::CancelForward {
+                when: ForwardScope::Busy,
+            },
+        ),
+        (
+            "*93",
+            FeatureAction::CancelForward {
+                when: ForwardScope::NoAnswer,
+            },
+        ),
+        (
+            "*74",
+            FeatureAction::CancelForward {
+                when: ForwardScope::All,
+            },
+        ),
+    ];
+    for (code, action) in &actions {
+        let created = feature_codes::create(
+            database,
+            by,
+            &tenant,
+            &call_handling_settings(code, &format!("Code {code}"), action.clone()),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{code}: {error}"));
+        assert_eq!(&created.action, action, "{code}");
+    }
+    let listed = feature_codes::list(database, &tenant).await.expect("list");
+    for (code, action) in &actions {
+        let found = listed
+            .iter()
+            .find(|candidate| &candidate.code == code)
+            .unwrap_or_else(|| panic!("{code} is listed"));
+        assert_eq!(&found.action, action, "{code}");
+    }
+    // An update that changes the action moves both columns: the old kind does not linger.
+    let changed = feature_codes::update(
+        database,
+        by,
+        &tenant,
+        "*72",
+        &call_handling_settings(
+            "*72",
+            "Code *72",
+            FeatureAction::SetDoNotDisturb {
+                state: ToggleSetting::On,
+            },
+        ),
+    )
+    .await
+    .expect("update");
+    assert_eq!(
+        changed.action,
+        FeatureAction::SetDoNotDisturb {
+            state: ToggleSetting::On
+        }
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The database's half of the completeness rules, each beside the row that is allowed so a refusal is the
+/// constraint and not the statement being wrong.
+#[tokio::test]
+async fn the_database_holds_a_call_handling_code_to_naming_exactly_what_its_action_needs() {
+    let (test, tenant, _) = set_up().await;
+    let connection = test.database.get().await.expect("connection");
+    let tenant_text = tenant.as_str();
+    let insert = |action: &'static str,
+                  state: Option<&'static str>,
+                  kind: Option<&'static str>,
+                  toggle_state: Option<&'static str>| {
+        let connection = &connection;
+        async move {
+            connection
+                .execute(
+                    "INSERT INTO feature_codes
+                         (tenant_id, code, name, action, do_not_disturb_state, forward_kind,
+                          toggle_state)
+                     VALUES ($1::text::uuid, '*' || (random() * 1000000)::int::text,
+                             md5(random()::text), $2, $3, $4, $5)",
+                    &[&tenant_text, &action, &state, &kind, &toggle_state],
+                )
+                .await
+        }
+    };
+    // Allowed.
+    insert("set_do_not_disturb", Some("flip"), None, None)
+        .await
+        .expect("dnd");
+    insert("forward", None, Some("busy"), None)
+        .await
+        .expect("forward");
+    insert("cancel_forward", None, Some("all"), None)
+        .await
+        .expect("cancel all");
+    insert("pick_up", None, None, None)
+        .await
+        .expect("pick up still");
+    // Refused, each by the constraint named for it.
+    for (what, outcome) in [
+        (
+            "dnd with no state",
+            insert("set_do_not_disturb", None, None, None).await,
+        ),
+        (
+            "dnd with a state that is not one",
+            insert("set_do_not_disturb", Some("maybe"), None, None).await,
+        ),
+        (
+            "dnd carrying a forward kind",
+            insert("set_do_not_disturb", Some("on"), Some("busy"), None).await,
+        ),
+        (
+            "forward with no kind",
+            insert("forward", None, None, None).await,
+        ),
+        (
+            "forward to all",
+            insert("forward", None, Some("all"), None).await,
+        ),
+        (
+            "forward carrying a dnd state",
+            insert("forward", Some("on"), Some("busy"), None).await,
+        ),
+        (
+            "cancel with no kind",
+            insert("cancel_forward", None, None, None).await,
+        ),
+        (
+            "a pickup carrying a kind",
+            insert("pick_up", None, Some("busy"), None).await,
+        ),
+        (
+            "a pickup carrying a dnd state",
+            insert("pick_up", Some("on"), None, None).await,
+        ),
+        (
+            "an action nobody knows",
+            insert("sing", None, None, None).await,
+        ),
+    ] {
+        let refused = outcome.expect_err(what);
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::CHECK_VIOLATION),
+            "{what}: {refused}"
+        );
+    }
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// Which actions take the digits after the code, and which targets they take.
+///
+/// The pairs are the test: `*721` finds nothing while `*72201` finds the forward, so what is measured is
+/// the action's own rule and not a lookup that refuses everything. A mis-keyed digit after do not
+/// disturb or a cancel must never reach it.
+#[tokio::test]
+async fn a_forward_code_takes_the_number_dialled_after_it_and_no_other_code_does() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    for (code, action) in [
+        (
+            "*72",
+            FeatureAction::Forward {
+                when: ForwardKind::Always,
+            },
+        ),
+        (
+            "*78",
+            FeatureAction::SetDoNotDisturb {
+                state: ToggleSetting::On,
+            },
+        ),
+        (
+            "*73",
+            FeatureAction::CancelForward {
+                when: ForwardScope::All,
+            },
+        ),
+    ] {
+        feature_codes::create(
+            database,
+            by,
+            &tenant,
+            &call_handling_settings(code, code, action),
+        )
+        .await
+        .expect("claimed");
+    }
+    let argument = |dialled: &'static str| {
+        let database = database.clone();
+        let tenant = tenant.clone();
+        async move {
+            feature_codes::lookup_dialled(&database, &tenant, dialled)
+                .await
+                .expect("lookup")
+                .map(|found| (found.code.code, found.argument))
+        }
+    };
+    // The forward takes an extension, and a number outside as a keypad sends it.
+    assert_eq!(
+        argument("*72201").await,
+        Some(("*72".to_owned(), Some("201".to_owned())))
+    );
+    assert_eq!(
+        argument("*720155501234").await,
+        Some(("*72".to_owned(), Some("0155501234".to_owned())))
+    );
+    // Bare, it is the code with no target; the write refuses that, so it is not hidden here.
+    assert_eq!(argument("*72").await, Some(("*72".to_owned(), None)));
+    // One digit names nobody, and so much of a number that no number is that long is not one.
+    assert_eq!(argument("*722").await, None);
+    // A number longer than a code may be is still dialled after one: the length a code may have does not
+    // limit what follows it.
+    assert_eq!(
+        argument("*7200315550100123456").await,
+        Some(("*72".to_owned(), Some("00315550100123456".to_owned())))
+    );
+    assert_eq!(argument("*72123456789012345678901").await, None);
+    // The two that take no argument reach nothing with a digit after them, and the bare code is exact.
+    assert_eq!(
+        argument("*781").await,
+        None,
+        "a mis-keyed digit after do not disturb"
+    );
+    assert_eq!(argument("*73201").await, None, "a digit after a cancel");
+    assert_eq!(argument("*78").await, Some(("*78".to_owned(), None)));
+    assert_eq!(argument("*73").await, Some(("*73".to_owned(), None)));
+    test.finish().await.expect("cleanup");
+}
+
+/// Do not disturb from the phone: on, off and flip, on its own extension and no other's, with nothing
+/// written to the audit log (a phone is not an account).
+#[tokio::test]
+async fn a_phone_switches_its_own_do_not_disturb_and_no_ones_else() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let own = ExtensionId::from("201");
+    let change = |state: ToggleSetting| {
+        let database = database.clone();
+        let tenant = tenant.clone();
+        let own = own.clone();
+        async move {
+            extensions::change_handling_from_the_phone(
+                &database,
+                &tenant,
+                &own,
+                &CallHandlingChange::DoNotDisturb { state },
+            )
+            .await
+            .expect("change")
+        }
+    };
+    let audited = || async {
+        audit::list(database, AuditScope::Tenant(&tenant), None, 100)
+            .await
+            .expect("audit")
+            .len()
+    };
+    let before = audited().await;
+    assert_eq!(change(ToggleSetting::On).await, "do not disturb on");
+    assert!(the_extension(&test, &tenant, "201").await.do_not_disturb);
+    // The control: nobody else's moved.
+    assert!(!the_extension(&test, &tenant, "202").await.do_not_disturb);
+    // Flip says which way it went, which on and off cannot tell apart from echoing the request.
+    assert_eq!(change(ToggleSetting::Flip).await, "do not disturb off");
+    assert!(!the_extension(&test, &tenant, "201").await.do_not_disturb);
+    assert_eq!(change(ToggleSetting::Flip).await, "do not disturb on");
+    assert_eq!(change(ToggleSetting::Off).await, "do not disturb off");
+    assert!(!the_extension(&test, &tenant, "201").await.do_not_disturb);
+    assert_eq!(
+        audited().await,
+        before,
+        "a phone dialling a code is not an account"
+    );
+    // An extension that is not there is refused, not created or silently ignored.
+    let missing = extensions::change_handling_from_the_phone(
+        database,
+        &tenant,
+        &ExtensionId::from("999"),
+        &CallHandlingChange::DoNotDisturb {
+            state: ToggleSetting::On,
+        },
+    )
+    .await
+    .expect_err("no such extension");
+    assert!(
+        matches!(missing, Error::NotFound("extension")),
+        "{missing:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A forward set from the phone: an extension as it is, a number outside read with the organisation's
+/// plan into international form, one kind at a time without touching the others, and refused the ways an
+/// administrator's is.
+#[tokio::test]
+async fn a_phone_sets_and_cancels_its_own_forwards_through_the_same_checks_as_an_administrators() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let own = ExtensionId::from("201");
+    let forward = |when: ForwardKind, target: &'static str| {
+        let database = database.clone();
+        let tenant = tenant.clone();
+        let own = own.clone();
+        async move {
+            extensions::change_handling_from_the_phone(
+                &database,
+                &tenant,
+                &own,
+                &CallHandlingChange::Forward {
+                    when,
+                    target: target.to_owned(),
+                },
+            )
+            .await
+        }
+    };
+    // To an extension of the organisation.
+    assert_eq!(
+        forward(ForwardKind::Always, "202")
+            .await
+            .expect("extension"),
+        "forward always to 202"
+    );
+    // To a number outside as the keypad sends it: no `+`, read with the plan (99, national prefix 0,
+    // international prefix 00) and stored as the `+` form the forward requires.
+    assert_eq!(
+        forward(ForwardKind::Busy, "0155501234")
+            .await
+            .expect("national"),
+        "forward busy to +99155501234"
+    );
+    assert_eq!(
+        forward(ForwardKind::NoAnswer, "0099155501234")
+            .await
+            .expect("international"),
+        "forward no_answer to +99155501234"
+    );
+    let set = the_extension(&test, &tenant, "201").await.forwarding;
+    assert_eq!(set.always.as_deref(), Some("202"));
+    assert_eq!(set.busy.as_deref(), Some("+99155501234"));
+    assert_eq!(set.no_answer.as_deref(), Some("+99155501234"));
+    assert_eq!(
+        set.no_answer_seconds, 20,
+        "the no-answer time is left alone"
+    );
+    // The others' forwards were not touched.
+    assert_eq!(
+        the_extension(&test, &tenant, "202").await.forwarding,
+        CallForwarding::default()
+    );
+
+    // Refused, each leaving what was set as it was: an emergency number (as dialled), nobody's
+    // extension, itself, nothing at all, and something that is no number.
+    for (what, target) in [
+        ("an emergency number", "112"),
+        ("an extension that does not exist", "999"),
+        ("itself", "201"),
+        ("nothing", ""),
+        ("something that is not a number", "12ab"),
+    ] {
+        let refused = forward(ForwardKind::Always, target).await.expect_err(what);
+        assert!(matches!(refused, Error::Invalid(_)), "{what}: {refused:?}");
+    }
+    assert_eq!(
+        the_extension(&test, &tenant, "201")
+            .await
+            .forwarding
+            .always
+            .as_deref(),
+        Some("202"),
+        "a refused forward must leave the one that was set alone"
+    );
+
+    // Cancel one kind and the other two stay; cancel all and nothing does.
+    let cancel = |when: ForwardScope| {
+        let database = database.clone();
+        let tenant = tenant.clone();
+        let own = own.clone();
+        async move {
+            extensions::change_handling_from_the_phone(
+                &database,
+                &tenant,
+                &own,
+                &CallHandlingChange::CancelForward { when },
+            )
+            .await
+            .expect("cancel")
+        }
+    };
+    assert_eq!(cancel(ForwardScope::Busy).await, "cancel forward busy");
+    let after_one = the_extension(&test, &tenant, "201").await.forwarding;
+    assert_eq!(after_one.busy, None);
+    assert_eq!(after_one.always.as_deref(), Some("202"));
+    assert_eq!(after_one.no_answer.as_deref(), Some("+99155501234"));
+    assert_eq!(cancel(ForwardScope::All).await, "cancel forward all");
+    assert_eq!(
+        the_extension(&test, &tenant, "201").await.forwarding,
+        CallForwarding::default()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// An emergency number written the way a keypad sends an outside number is refused too: the plan's own
+/// list is the authority, and it is read where the number is read.
+#[tokio::test]
+async fn a_forward_from_the_phone_to_an_emergency_number_is_refused_and_an_ordinary_one_is_not() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let own = ExtensionId::from("201");
+    for target in ["112", "+112"] {
+        let refused = extensions::change_handling_from_the_phone(
+            database,
+            &tenant,
+            &own,
+            &CallHandlingChange::Forward {
+                when: ForwardKind::Always,
+                target: target.to_owned(),
+            },
+        )
+        .await
+        .expect_err(target);
+        assert!(
+            refused.to_string().contains("emergency"),
+            "{target}: {refused}"
+        );
+    }
+    // The control, so the refusal is about the number: an ordinary one is accepted.
+    extensions::change_handling_from_the_phone(
+        database,
+        &tenant,
+        &own,
+        &CallHandlingChange::Forward {
+            when: ForwardKind::Always,
+            target: "0155501234".to_owned(),
+        },
+    )
+    .await
+    .expect("an ordinary number is accepted");
     test.finish().await.expect("cleanup");
 }
 

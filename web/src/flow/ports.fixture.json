@@ -94,6 +94,46 @@
   },
   {
     "block": {
+      "change": {
+        "kind": "do_not_disturb",
+        "state": "flip"
+      },
+      "type": "set_call_handling"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
+      "change": {
+        "kind": "forward",
+        "target": "201",
+        "when": "no_answer"
+      },
+      "type": "set_call_handling"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
+      "change": {
+        "kind": "cancel_forward",
+        "when": "all"
+      },
+      "type": "set_call_handling"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
       "name": "language",
       "type": "set_variable",
       "value": {

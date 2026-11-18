@@ -40,6 +40,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "remote_announcement", name: "Remote announcement", family: "prompt", icon: "speaker", description: "Play audio fetched from an announcement endpoint, then carry on." },
   { type: "ivr_menu", name: "IVR menu", family: "prompt", icon: "keypad", description: "Play a menu and branch on the key pressed." },
   { type: "pick_up", name: "Pick up", family: "people", icon: "phone", description: "Take over a call ringing somewhere else." },
+  { type: "set_call_handling", name: "Set call handling", family: "people", icon: "phone", description: "Switch do not disturb or call forwarding for the extension that is calling." },
   { type: "ring_extension", name: "Ring extension", family: "people", icon: "phone", description: "Ring one person." },
   { type: "ring_group", name: "Ring group", family: "people", icon: "people", description: "Ring several people, together or in turn." },
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
@@ -107,6 +108,9 @@ export function newBlock(
       return { type, toggle: first.toggle ?? "" };
     case "set_override":
       return { type, toggle: first.toggle ?? "", state: "on" };
+    // The least surprising of the three to start with: it only silences the phone that placed the call.
+    case "set_call_handling":
+      return { type, change: { kind: "do_not_disturb", state: "on" } };
     case "set_variable":
       return { type, name: "", value: { from: "static", value: "" } };
     case "match_variable":

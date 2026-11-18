@@ -1026,6 +1026,28 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
   `*72` and put the office into night service on one mis-keyed digit; without the second, `*8` would
   answer for anything at all beginning with it.
 
+  **Three more codes change the dialling phone's own extension, and name none.** `set_do_not_disturb`
+  (on, off or flip), `forward` (always, busy or no answer, to the number dialled after the code) and
+  `cancel_forward` (one kind, or all three) run one `Set call handling` block. The block carries no
+  extension: the adapter applies it to the extension this call's own registration check named, through the
+  same `pickup::verdict` a pickup asks (a carrier, a phone of another organisation, a party the call dialled
+  and a Teams leg are all refused, taking `failed`), so one row serves every phone and a code cannot reach a
+  colleague's settings. A forward's argument is any run of 2 to 20 digits (`accepts_argument`, beside
+  `takes_an_argument`, since a pickup's is an extension number and a forward's may be a number outside). It is
+  read where it is stored, by `extensions::change_handling_from_the_phone`: an extension number as it is, a
+  `+` number as it is, and any other run of digits is read with the organisation's dialling plan into
+  international form (a keypad sends no `+`). Every forward still goes through the one
+  `validate_forward_target` an administrator's goes through (emergency numbers refused on what was dialled,
+  the extension must exist and must not be itself), and a bare forward code carries an empty target, which that
+  check refuses, so it ends on `failed` rather than forwarding nowhere. One kind is changed under the row's
+  lock, so the others and the no-answer time are left alone, and a flip of do-not-disturb is a read and a write
+  of one locked row. No audit row is written, because the audit log's actors are accounts and widening it is a
+  contracting migration 0044 declines: the record is the call, which carries the extension and the code
+  dialled and a trace note of what changed. Migration 0097 stores the state and the kind in two columns of their
+  own and is contracting (`compatible_from` 93) by 0062's reasoning, since a release before it cannot read
+  these rows. The block is in the designer's palette like Pick up, and `failed` takes a call that is not from
+  one of the organisation's phones.
+
 ### Executor, queues and the two clocks
 
 Each call has an executor: a state machine that owns the call's flow state and variables. It is fed
@@ -1693,7 +1715,7 @@ and its own hostnames.
   registration off out, so a binding that outlives the switch counts for nothing and the extension is simply
   unavailable to a flow.
 - **Do-not-disturb and forwards, per extension.** `extensions.do_not_disturb` and `forward_always`,
-  `forward_busy`, `forward_no_answer` with `forward_no_answer_seconds` (5 to 120, default 20; migration 0092). A
+  `forward_busy`, `forward_no_answer` with `forward_no_answer_seconds` (5 to 120, default 20; migration 0096). A
   forward's target is one text value, an extension number of the same organisation or a number outside in
   international form (`+` and 6 to 15 digits); the two cannot be mistaken for each other, and the shape is a
   `CHECK` as well as validated where it is set. `extensions::set_do_not_disturb` and `extensions::set_forwarding`

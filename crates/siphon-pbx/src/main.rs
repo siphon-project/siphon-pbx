@@ -1026,6 +1026,9 @@ async fn serve(
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(
                     database.clone(),
                 )),
+                call_handling: Arc::new(
+                    siphon_pbx_control::call_handling::DatabaseCallHandling::new(database.clone()),
+                ),
                 history: Arc::new(
                     DatabaseHistory::new(database.clone(), registration.node.clone())
                         .waking(recording_upload_wake.clone()),
