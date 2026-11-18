@@ -6284,6 +6284,7 @@ fn a_plan() -> NumberPlan {
         international_prefix: "00".to_owned(),
         emergency_numbers: vec!["112".to_owned()],
         premium_prefixes: Vec::new(),
+        extension_digits: 6,
     }
 }
 
@@ -15141,6 +15142,7 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
         international_prefix: "00".to_owned(),
         emergency_numbers: vec!["112".to_owned()],
         premium_prefixes: vec!["90".to_owned()],
+        extension_digits: 6,
     };
     assert_eq!(
         organisation::set_dialling_plan(database, by, &tenant, &plan)
@@ -15190,6 +15192,7 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
     // option, so there is no call that clears one (the API refuses a null on its way in).
     let replacement = NumberPlan {
         premium_prefixes: Vec::new(),
+        extension_digits: 6,
         ..plan.clone()
     };
     assert_eq!(
@@ -27361,6 +27364,7 @@ async fn a_context_reads_the_calling_organisations_own_settings_and_never_anothe
         international_prefix: "011".to_owned(),
         emergency_numbers: vec!["911".to_owned()],
         premium_prefixes: Vec::new(),
+        extension_digits: 6,
     };
     let other = tenants::create(database, &operator, &amsterdam("Other Office"), &their_own)
         .await
@@ -27385,6 +27389,7 @@ async fn a_context_reads_the_calling_organisations_own_settings_and_never_anothe
         international_prefix: "00".to_owned(),
         emergency_numbers: Vec::new(),
         premium_prefixes: Vec::new(),
+        extension_digits: 6,
     };
     siphon_pbx_core::organisation::set_dialling_plan(
         database,
@@ -29891,6 +29896,7 @@ async fn an_organisation_is_created_with_its_dialling_plan_and_never_without_a_u
     // The control: the same call with a usable plan creates the organisation, with that plan stored.
     let plan = NumberPlan {
         premium_prefixes: vec!["90".to_owned()],
+        extension_digits: 6,
         ..a_plan()
     };
     let created = tenants::create(database, &operator, &amsterdam("Planned Office"), &plan)
@@ -30525,6 +30531,52 @@ async fn a_dialling_plan_whose_emergency_number_is_an_extension_is_refused_namin
             .await
             .expect("read"),
         Some(clear)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_dialling_plan_allowing_shorter_extensions_than_one_that_exists_is_refused_naming_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    extensions::create(database, by, &tenant, &an_extension("2050"))
+        .await
+        .expect("a four-digit extension");
+
+    let shorter = NumberPlan {
+        extension_digits: 3,
+        ..a_plan()
+    };
+    match organisation::set_dialling_plan(database, by, &tenant, &shorter).await {
+        Err(Error::Invalid(message)) => {
+            assert!(message.starts_with("dialling_plan: "), "{message}");
+            assert!(message.contains("extension 2050"), "{message}");
+        }
+        other => panic!("a plan shorter than extension 2050 was stored: {other:?}"),
+    }
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read"),
+        Some(a_plan()),
+        "the refused plan replaced the stored one"
+    );
+
+    // The control: a length that fits the longest extension is stored.
+    let fitting = NumberPlan {
+        extension_digits: 4,
+        ..a_plan()
+    };
+    organisation::set_dialling_plan(database, by, &tenant, &fitting)
+        .await
+        .expect("stored");
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read"),
+        Some(fitting)
     );
     test.finish().await.expect("cleanup");
 }

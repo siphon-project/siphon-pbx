@@ -25,6 +25,7 @@ const plan: NumberPlan = {
   international_prefix: "00",
   emergency_numbers: ["112"],
   premium_prefixes: ["90"],
+  extension_digits: 6,
 };
 
 describe("the dialling plan form", () => {
@@ -77,6 +78,7 @@ describe("the dialling plan form", () => {
     expect(planChanged(plan, null)).toBe(true);
     expect(planChanged({ ...plan, national_prefix: "8" }, plan)).toBe(true);
     expect(planChanged({ ...plan, emergency_numbers: ["112", "911"] }, plan)).toBe(true);
+    expect(planChanged({ ...plan, extension_digits: 3 }, plan)).toBe(true);
   });
 
   it("will not offer to save a plan that says nothing", () => {

@@ -29,6 +29,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   `remote_announcements` policy when it is saved, and that policy can be set with
   `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_ALLOW_PRIVATE_NETWORKS` and `SIPHON_PBX_REMOTE_ANNOUNCEMENTS_TRUST_ANCHORS_FILE`.
 
+- **A short number nobody owns is a wrong extension, not a call out.** A desk phone that dials a number the
+  length of an extension (say 250, when only 205 exists) is now refused with a Not Found instead of falling
+  through to the organisation's outbound flow and reaching a trunk. The dialling plan has a new "Longest
+  extension number" setting (2 to 6 digits, 6 for plans that already exist): numbers up to that length are
+  extensions, longer ones are numbers to dial, so an organisation with three-digit extensions can still reach
+  national short codes. The setting cannot be shorter than an extension the organisation already has.
+  Emergency numbers still go out.
+
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
   and the same "what it is told about a call" setting a voice bot has, shows the

@@ -9,6 +9,7 @@
         "112",
         "106"
       ],
+      "extension_digits": 6,
       "international_prefix": "0011",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -39,6 +40,7 @@
         "133",
         "144"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -56,6 +58,7 @@
         "112",
         "101"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -75,6 +78,7 @@
         "160",
         "166"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -91,6 +95,7 @@
       "emergency_numbers": [
         "911"
       ],
+      "extension_digits": 6,
       "international_prefix": "011",
       "national_prefix": "1",
       "premium_prefixes": []
@@ -132,6 +137,7 @@
         "193",
         "194"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -149,6 +155,7 @@
         "112",
         "199"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -169,6 +176,7 @@
         "155",
         "158"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -185,6 +193,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -201,6 +210,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -217,6 +227,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -236,6 +247,7 @@
         "17",
         "18"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -253,6 +265,7 @@
         "112",
         "110"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -273,6 +286,7 @@
         "166",
         "199"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -292,6 +306,7 @@
         "105",
         "107"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "06",
       "premium_prefixes": []
@@ -308,6 +323,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -325,6 +341,7 @@
         "112",
         "999"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -344,6 +361,7 @@
         "115",
         "118"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -362,6 +380,7 @@
         "118",
         "119"
       ],
+      "extension_digits": 6,
       "international_prefix": "010",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -380,6 +399,7 @@
         "110",
         "113"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -399,6 +419,7 @@
         "118",
         "144"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -415,6 +436,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -432,6 +454,7 @@
         "112",
         "113"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -448,6 +471,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -464,6 +488,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -480,6 +505,7 @@
       "emergency_numbers": [
         "111"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -499,6 +525,7 @@
         "110",
         "113"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -518,6 +545,7 @@
         "998",
         "999"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -534,6 +562,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -552,6 +581,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -571,6 +601,7 @@
         "155",
         "158"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -588,6 +619,7 @@
         "112",
         "113"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -606,6 +638,7 @@
         "091",
         "062"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "",
       "premium_prefixes": []
@@ -624,6 +657,7 @@
       "emergency_numbers": [
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -643,6 +677,7 @@
         "118",
         "144"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -660,6 +695,7 @@
         "999",
         "112"
       ],
+      "extension_digits": 6,
       "international_prefix": "00",
       "national_prefix": "0",
       "premium_prefixes": []
@@ -676,6 +712,7 @@
       "emergency_numbers": [
         "911"
       ],
+      "extension_digits": 6,
       "international_prefix": "011",
       "national_prefix": "1",
       "premium_prefixes": []

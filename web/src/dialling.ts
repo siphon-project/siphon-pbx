@@ -10,6 +10,7 @@ export const NO_PLAN: NumberPlan = {
   international_prefix: "",
   emergency_numbers: [],
   premium_prefixes: [],
+  extension_digits: 6,
 };
 
 /**
@@ -67,6 +68,7 @@ export function planChanged(form: NumberPlan, stored: NumberPlan | null): boolea
     form.country_code !== saved.country_code ||
     form.national_prefix !== saved.national_prefix ||
     form.international_prefix !== saved.international_prefix ||
+    form.extension_digits !== saved.extension_digits ||
     formatNumberList(form.emergency_numbers) !== formatNumberList(saved.emergency_numbers) ||
     formatNumberList(form.premium_prefixes) !== formatNumberList(saved.premium_prefixes)
   );

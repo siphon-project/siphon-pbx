@@ -1568,6 +1568,18 @@ impl DatabaseResolver {
             }
             return Ok(Resolution::Unknown { peer });
         };
+        // A number shaped like one of the organisation's own extensions, which nothing above claimed, is
+        // a wrong extension and not a call out: it must never reach a trunk.
+        if self.is_a_wrong_extension(&tenant, number).await? {
+            tracing::info!(
+                organisation = %tenant,
+                extension = extension.as_str(),
+                dialled = number,
+                "an extension dialled a short number that is nobody's extension; refusing it rather than \
+                 sending it out"
+            );
+            return Ok(Resolution::Unknown { peer: Peer::Known });
+        }
         let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
             tracing::info!(
                 organisation = %tenant,
@@ -1600,6 +1612,28 @@ impl DatabaseResolver {
             ims: None,
             teams: None,
         })
+    }
+}
+
+impl DatabaseResolver {
+    /// Whether `number`, dialled by one of the organisation's own phones, is shaped like one of its
+    /// extensions. Asked only after every claim on the number has been tried, so a `true` means nobody
+    /// owns it.
+    ///
+    /// The one place that decides which unclaimed numbers a phone may not send out as a call. An
+    /// organisation with no dialling plan has no extension length to read the number against and is
+    /// asked nothing. A later option letting a trunk carry extensions belongs here: it would answer
+    /// `false` for the numbers that trunk is set to take.
+    async fn is_a_wrong_extension(
+        &self,
+        tenant: &TenantId,
+        number: &str,
+    ) -> Result<bool, siphon_pbx_core::Error> {
+        let Some(plan) = organisation::dialling_plan(&self.database, tenant).await? else {
+            return Ok(false);
+        };
+        Ok(siphon_pbx_flow::numbers::read(&plan, number).destination
+            == siphon_pbx_flow::numbers::Destination::Internal)
     }
 }
 
@@ -2451,6 +2485,7 @@ mod tests {
             international_prefix: "00".to_owned(),
             emergency_numbers: vec!["112".to_owned()],
             premium_prefixes: Vec::new(),
+            extension_digits: 6,
         }
     }
 

@@ -120,6 +120,7 @@ fn directory() -> StaticDirectory {
             international_prefix: "011".to_owned(),
             emergency_numbers: vec!["911".to_owned()],
             premium_prefixes: Vec::new(),
+            extension_digits: 6,
         })
 }
 

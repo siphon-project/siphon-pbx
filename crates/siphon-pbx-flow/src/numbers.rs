@@ -12,9 +12,17 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The shortest and longest internal number, matching the extension numbering rule. Restated here
-/// because the flow engine cannot depend on the storage crate that owns extensions.
-const INTERNAL_DIGITS: std::ops::RangeInclusive<usize> = 2..=6;
+/// The shortest and longest number an extension can have, matching the extension numbering rule.
+/// Restated here because the flow engine cannot depend on the storage crate that owns extensions.
+pub const EXTENSION_DIGITS: std::ops::RangeInclusive<usize> = 2..=6;
+
+/// The longest extension number a plan allows when it does not say: the longest the numbering rule
+/// permits, so a plan stored before the setting existed reads numbers exactly as it always did.
+pub const DEFAULT_EXTENSION_DIGITS: usize = *EXTENSION_DIGITS.end();
+
+fn default_extension_digits() -> usize {
+    DEFAULT_EXTENSION_DIGITS
+}
 
 /// The shortest and longest E.164 number. ITU-T E.164 §6 caps a number at fifteen digits; below
 /// three there is not enough for a country code and a subscriber.
@@ -41,6 +49,11 @@ pub struct NumberPlan {
     /// Prefixes of the national number that charge the caller a premium.
     #[serde(default)]
     pub premium_prefixes: Vec<String>,
+    /// The digits in the organisation's longest extension number. A bare number up to this long is
+    /// an extension, so a short number nobody owns is a wrong extension rather than a call out;
+    /// anything longer is a number to dial.
+    #[serde(default = "default_extension_digits")]
+    pub extension_digits: usize,
 }
 
 /// What a plan is refused for.
@@ -66,6 +79,9 @@ pub enum NumberPlanError {
     /// A premium prefix holds something other than digits.
     #[error("{0:?} is not a premium prefix: use digits")]
     InvalidPremiumPrefix(String),
+    /// The longest extension number is outside what an extension can be.
+    #[error("{0} is not a length for an extension number: use {min} to {max} digits", min = EXTENSION_DIGITS.start(), max = EXTENSION_DIGITS.end())]
+    InvalidExtensionDigits(usize),
 }
 
 /// What kind of place a dialled number reaches. An outbound flow branches on it.
@@ -178,7 +194,17 @@ impl NumberPlan {
                 return Err(NumberPlanError::InvalidPremiumPrefix(prefix.clone()));
             }
         }
+        if !EXTENSION_DIGITS.contains(&self.extension_digits) {
+            return Err(NumberPlanError::InvalidExtensionDigits(
+                self.extension_digits,
+            ));
+        }
         Ok(())
+    }
+
+    /// The digit counts a bare number can have and still be an extension of this organisation.
+    fn internal_digits(&self) -> std::ops::RangeInclusive<usize> {
+        *EXTENSION_DIGITS.start()..=self.extension_digits
     }
 }
 
@@ -236,7 +262,10 @@ pub fn read(plan: &NumberPlan, dialled: &str) -> DialledNumber {
         }
         // An extension is dialled bare: short, and not starting with the digit that takes a call
         // out of the building.
-        None if !plus && INTERNAL_DIGITS.contains(&digits.len()) && !digits.starts_with('0') => {
+        None if !plus
+            && plan.internal_digits().contains(&digits.len())
+            && !digits.starts_with('0') =>
+        {
             Destination::Internal
         }
         None => Destination::Other,
@@ -395,7 +424,8 @@ pub fn delivered_e164(plan: Option<&NumberPlan>, delivered: &str) -> Option<Stri
     }
     // No country calling code starts with 0, so a number that does is a national one whose prefix the plan
     // does not know, or none is set: nothing here says which country it is in.
-    if delivered.len() > *INTERNAL_DIGITS.end() && !delivered.starts_with('0') {
+    let longest_extension = plan.map_or(DEFAULT_EXTENSION_DIGITS, |plan| plan.extension_digits);
+    if delivered.len() > longest_extension && !delivered.starts_with('0') {
         return e164(delivered);
     }
     None
@@ -431,7 +461,7 @@ fn international_form(plan: &NumberPlan, digits: &str) -> Option<String> {
     if plan.national_prefix.is_empty() {
         // Where nothing is dialled before a number at home, a number too long to be an extension is
         // one: that is what makes such a plan workable.
-        return (digits.len() > *INTERNAL_DIGITS.end())
+        return (digits.len() > plan.extension_digits)
             .then(|| format!("{}{digits}", plan.country_code));
     }
     let rest = digits.strip_prefix(plan.national_prefix.as_str())?;
@@ -463,6 +493,7 @@ mod tests {
             international_prefix: "011".to_owned(),
             emergency_numbers: vec!["911".to_owned()],
             premium_prefixes: vec!["900".to_owned()],
+            extension_digits: DEFAULT_EXTENSION_DIGITS,
         }
     }
 
@@ -474,6 +505,7 @@ mod tests {
             international_prefix: "00".to_owned(),
             emergency_numbers: vec!["112".to_owned(), "911".to_owned()],
             premium_prefixes: vec!["90".to_owned()],
+            extension_digits: DEFAULT_EXTENSION_DIGITS,
         }
     }
 
@@ -485,6 +517,7 @@ mod tests {
             international_prefix: "00".to_owned(),
             emergency_numbers: vec!["112".to_owned()],
             premium_prefixes: vec![],
+            extension_digits: DEFAULT_EXTENSION_DIGITS,
         }
     }
 
@@ -936,6 +969,94 @@ mod tests {
             national_form(&plan, "+995550100").as_deref(),
             Some("05550100")
         );
+    }
+
+    #[test]
+    fn a_plan_stored_without_an_extension_length_reads_numbers_as_it_always_did() {
+        let stored = r#"{"country_code":"99","national_prefix":"0","international_prefix":"00"}"#;
+        let plan: NumberPlan = serde_json::from_str(stored).expect("an older plan still parses");
+        assert_eq!(plan.extension_digits, 6);
+        assert_eq!(read(&plan, "250").destination, Destination::Internal);
+        assert_eq!(read(&plan, "123456").destination, Destination::Internal);
+    }
+
+    #[test]
+    fn a_four_digit_number_is_an_extension_only_while_the_plan_allows_extensions_that_long() {
+        let long = continental();
+        assert_eq!(read(&long, "4567").destination, Destination::Internal);
+        let short = NumberPlan {
+            extension_digits: 3,
+            ..continental()
+        };
+        assert_eq!(read(&short, "4567").destination, Destination::Other);
+        // The control: a three-digit number is still an extension under the short plan.
+        assert_eq!(read(&short, "456").destination, Destination::Internal);
+    }
+
+    #[test]
+    fn a_short_plan_reads_a_number_too_long_for_an_extension_as_a_number_at_home() {
+        let plan = NumberPlan {
+            national_prefix: String::new(),
+            extension_digits: 3,
+            ..continental()
+        };
+        let number = read(&plan, "4567");
+        assert_eq!(number.e164.as_deref(), Some("+994567"));
+        assert_eq!(number.destination, Destination::National);
+        // The control: at the default length the same digits are an extension.
+        let default_plan = NumberPlan {
+            national_prefix: String::new(),
+            ..continental()
+        };
+        assert_eq!(
+            read(&default_plan, "4567").destination,
+            Destination::Internal
+        );
+    }
+
+    #[test]
+    fn an_emergency_number_stays_an_emergency_under_any_extension_length() {
+        let plan = NumberPlan {
+            extension_digits: 3,
+            ..continental()
+        };
+        assert_eq!(read(&plan, "112").destination, Destination::Emergency);
+    }
+
+    #[test]
+    fn a_delivered_number_longer_than_the_plans_extensions_reads_as_international() {
+        let plan = NumberPlan {
+            extension_digits: 3,
+            ..continental()
+        };
+        assert_eq!(
+            delivered_e164(Some(&plan), "15550").as_deref(),
+            Some("+15550")
+        );
+        // The control: at the default length the same digits are too short to be a number.
+        assert_eq!(delivered_e164(Some(&continental()), "15550"), None);
+    }
+
+    #[test]
+    fn an_extension_length_outside_the_numbering_rule_is_refused() {
+        for digits in [0, 1, 7, 12] {
+            let plan = NumberPlan {
+                extension_digits: digits,
+                ..continental()
+            };
+            assert_eq!(
+                plan.check(),
+                Err(NumberPlanError::InvalidExtensionDigits(digits)),
+                "{digits}"
+            );
+        }
+        for digits in 2..=6 {
+            let plan = NumberPlan {
+                extension_digits: digits,
+                ..continental()
+            };
+            assert_eq!(plan.check(), Ok(()), "{digits}");
+        }
     }
 
     #[test]

@@ -1846,6 +1846,7 @@ fn a_plan() -> Value {
         "international_prefix": "00",
         "emergency_numbers": ["112"],
         "premium_prefixes": [],
+        "extension_digits": 6,
     })
 }
 
@@ -10568,6 +10569,64 @@ async fn an_organisation_sets_its_dialling_plan_and_keeps_it_to_itself() {
         office.get("/api/v1/organisation/dialling-plan").await.body["plan"]["country_code"],
         "99"
     );
+
+    // The longest extension number is part of the plan: it is stored and read back, and a length that
+    // would orphan one of the organisation's extensions (201 to 203 here) is refused naming it.
+    let with_digits = |digits: u64| {
+        json!({ "plan": { "country_code": "99", "national_prefix": "0", "international_prefix": "00",
+                          "emergency_numbers": ["112"], "premium_prefixes": ["90"],
+                          "extension_digits": digits } })
+    };
+    let shortened = office
+        .json("PUT", "/api/v1/organisation/dialling-plan", with_digits(2))
+        .await;
+    assert_eq!(
+        shortened.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shortened.body
+    );
+    assert!(
+        shortened.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("extension 201")),
+        "{}",
+        shortened.body
+    );
+    let out_of_range = office
+        .json("PUT", "/api/v1/organisation/dialling-plan", with_digits(7))
+        .await;
+    assert_eq!(
+        out_of_range.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        out_of_range.body
+    );
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body["plan"]["extension_digits"],
+        6,
+        "a refused length leaves the stored plan alone"
+    );
+    // The control: a length that holds the longest extension is stored.
+    let fitting = office
+        .json("PUT", "/api/v1/organisation/dialling-plan", with_digits(3))
+        .await;
+    assert_eq!(fitting.status, StatusCode::OK, "{}", fitting.body);
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body["plan"]["extension_digits"],
+        3
+    );
+    // A plan that does not mention it reads as the longest an extension can be.
+    let default = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/dialling-plan",
+            json!({ "plan": { "country_code": "99", "national_prefix": "0",
+                              "international_prefix": "00", "premium_prefixes": ["90"] } }),
+        )
+        .await;
+    assert_eq!(default.status, StatusCode::OK, "{}", default.body);
+    assert_eq!(default.body["plan"]["extension_digits"], 6);
 
     // Once it has one, a plan is replaced, never removed: a null is refused, naming the field, and the
     // stored plan stays. (Replacing it is the control, above.)

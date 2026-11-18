@@ -95,6 +95,22 @@ export function DiallingPlanFields({
           onChange={(event) => onEdit(typeList(editing, "emergency_numbers", event.target.value))}
         />
       </Field>
+      <Field
+        label="Longest extension number"
+        hint="Digits in your longest extension. A number this short that is nobody's extension is refused instead of dialled out."
+      >
+        <input
+          className="input mono"
+          type="number"
+          inputMode="numeric"
+          min={2}
+          max={6}
+          value={form.extension_digits}
+          placeholder="3"
+          required
+          onChange={(event) => setForm({ ...form, extension_digits: Number(event.target.value) })}
+        />
+      </Field>
       <Field label="Premium prefixes" hint="Numbers at home that charge the caller a premium. None are filled in for you.">
         <input
           className="input mono"

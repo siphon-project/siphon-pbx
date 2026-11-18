@@ -16,6 +16,7 @@ const plan: NumberPlan = {
   international_prefix: "00",
   emergency_numbers: ["112"],
   premium_prefixes: [],
+  extension_digits: 6,
 };
 
 const record: OrganisationRecord = {
@@ -67,5 +68,15 @@ describe("an organisation without a dialling plan", () => {
     expect(panel(null, false)).not.toContain(WARNING);
     // The control: read, with a plan.
     expect(panel(plan, true)).not.toContain(WARNING);
+  });
+});
+
+describe("the longest extension number", () => {
+  it("is a field of the plan, showing what is stored", () => {
+    const html = panel({ ...plan, extension_digits: 3 }, true);
+    expect(html).toContain("Longest extension number");
+    expect(html).toContain('value="3"');
+    // The control: another stored length shows as that one.
+    expect(panel({ ...plan, extension_digits: 5 }, true)).toContain('value="5"');
   });
 });

@@ -439,6 +439,7 @@ mod tests {
                 international_prefix: "00".to_owned(),
                 emergency_numbers: Vec::new(),
                 premium_prefixes: Vec::new(),
+                extension_digits: 6,
             }),
             trunk: Some(TrunkContext {
                 id: TrunkId::new("22222222-2222-4222-8222-222222222222"),

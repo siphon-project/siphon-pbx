@@ -52,6 +52,7 @@ fn a_plan() -> siphon_pbx_flow::numbers::NumberPlan {
         international_prefix: "00".to_owned(),
         emergency_numbers: vec!["112".to_owned()],
         premium_prefixes: Vec::new(),
+        extension_digits: 6,
     }
 }
 
@@ -3053,6 +3054,7 @@ async fn an_originating_call_to_a_colleagues_number_rings_the_colleague() {
             international_prefix: "011".to_owned(),
             emergency_numbers: vec!["911".to_owned()],
             premium_prefixes: Vec::new(),
+            extension_digits: 6,
         },
     )
     .await
@@ -5085,6 +5087,108 @@ async fn a_phone_dialling_its_organisations_emergency_number_goes_out_even_when_
     );
     // And an ordinary number another organisation claims still reaches that flow from our phone.
     enters_flow(&resolve("+15550180", ours).await, &other, &ordinary);
+    test.finish().await.expect("cleanup");
+}
+
+/// **A short number that is nobody's extension is a wrong extension, never a call out.**
+///
+/// 250 is shaped like an extension of this organisation (two to six digits, no leading 0) and nothing claims
+/// it, so it is refused instead of falling through to the outbound flow and a carrier. Each refusal has its
+/// control beside it, so the refusal is distinguishable from an outbound flow that simply is not there:
+/// the organisation has one, a long number still reaches it, an extension still rings, and the emergency
+/// number still goes out under a plan that would otherwise read it as an extension.
+#[tokio::test]
+async fn a_phone_dialling_a_short_number_nobody_owns_is_refused_and_not_sent_out() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let outbound = give_an_outbound_flow(database, &operator, &tenant).await;
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("205"),
+            name: "Alex Morgan".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension");
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+    let resolver = resolver_for(database);
+    let resolve = |number: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(
+                    number,
+                    Some("office.test"),
+                    arriving_from(ours),
+                    None,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+    let refused = |resolution: &Resolution| {
+        matches!(
+            resolution,
+            Resolution::Unknown {
+                peer: siphon_pbx_control::resolve::Peer::Known
+            }
+        )
+    };
+
+    // The wrong extension: refused, as a call from a known phone that reaches nothing.
+    for number in ["250", "20", "123456"] {
+        let resolution = resolve(number).await;
+        assert!(refused(&resolution), "{number}: {resolution:?}");
+    }
+
+    // Controls. An extension that exists still rings; the outbound flow is real and a number too long to
+    // be an extension, or starting with the trunk prefix, still reaches it; and the emergency number,
+    // which is shaped like an extension, still goes out.
+    let rung = resolve("205").await;
+    let Resolution::Live { flow_id, .. } = &rung else {
+        panic!("205 is an extension: {rung:?}");
+    };
+    assert_eq!(flow_id, &None, "an extension rings through no stored flow");
+    for number in ["0343555010", "1234567", "+15550100", "112"] {
+        enters_flow(&resolve(number).await, &tenant, &outbound);
+    }
+
+    // The plan says how long an extension is: at three digits 4567 is a number to dial out, at six it is
+    // a wrong extension.
+    organisation::set_dialling_plan(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &siphon_pbx_flow::numbers::NumberPlan {
+            extension_digits: 3,
+            ..a_plan()
+        },
+    )
+    .await
+    .expect("shorter extensions");
+    enters_flow(&resolve("4567").await, &tenant, &outbound);
+    let still = resolve("250").await;
+    assert!(refused(&still), "{still:?}");
     test.finish().await.expect("cleanup");
 }
 

@@ -4573,6 +4573,56 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
   <<<"$record" >/dev/null || fail "the call out was kept as $record"
 
+step "a phone dialling a short number that is nobody's extension is refused 404 and never sent to the carrier"
+# 250 is shaped like an extension (two to six digits, no leading 0) and no extension, flow or feature code owns
+# it, so it is a wrong extension, not a call out: the outbound flow, which is real and published above, must not
+# take it. Asserted on the wire at the carrier rather than in a log: the carrier is listening, logs every
+# message it receives, and must have received the control call and not this one.
+#
+# The control is the same phone, the same carrier and the same outbound flow dialling a number too long to be
+# an extension: it is answered and the carrier sees it. Without it, a carrier that saw nothing could be a
+# carrier that was never reachable.
+mkdir -p "$work/short-carrier"
+rm -f "$work"/short-carrier/carrier_uas_*_messages.log
+cp "$here/carrier_uas.xml" "$work/short-carrier/carrier_uas.xml"
+sed "s/EXPECTED_STATUS/404/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_404_uac.xml"
+# `-m 10` for the reason the call out above gives: siphon-sip probes a gateway with an OPTIONS on this port.
+short_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/short-carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+call_id="e2e-short-unknown-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_404_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s 250 -cid_str "$call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "a phone's call to the unknown short number 250 did not end in 404"
+fi
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 404"))'
+# The control: a number too long to be an extension, from the same phone, still goes out and is answered.
+control_call_id="e2e-short-control-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550188 -cid_str "$control_call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$control_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$control_call_id.log" >&2
+  fail "the control call out, to a number too long to be an extension, did not complete"
+fi
+docker logs "$short_carrier" >"$work/sipp-short-carrier.log" 2>&1 || true
+docker rm --force "$short_carrier" >/dev/null 2>&1 || true
+short_received="$(cat "$work"/short-carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+grep -qE '^INVITE sip:\+15550188@' <<<"$short_received" ||
+  fail "the carrier never received the control call, so its silence about 250 proves nothing: $short_received"
+if grep -qE '^INVITE sip:\+?250@' <<<"$short_received"; then
+  fail "the carrier was offered the unknown short number 250: $short_received"
+fi
+printf '   (250 was refused 404; the carrier received the control call and nothing for 250)\n'
+
 step "what a carrier is offered for its media comes from its own trunk, and the trunk can override the inference"
 # The structural claim of the trunk media setting, asserted on what the carrier actually received rather
 # than on the rendered YAML: those are two different claims and only the second is what a carrier sees.

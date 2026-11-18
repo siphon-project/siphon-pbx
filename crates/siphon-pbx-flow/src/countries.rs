@@ -50,6 +50,7 @@ impl Country {
                 .map(|number| (*number).to_owned())
                 .collect(),
             premium_prefixes: Vec::new(),
+            extension_digits: crate::numbers::DEFAULT_EXTENSION_DIGITS,
         }
     }
 }

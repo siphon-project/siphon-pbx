@@ -130,6 +130,7 @@ describe("creating an organisation", () => {
       international_prefix: "00",
       emergency_numbers: ["112"],
       premium_prefixes: [],
+      extension_digits: 6,
     };
     await api.operator.organisations.create({ name: "Example Office", time_zone: "Europe/Amsterdam", dialling_plan });
     expect(fetch).toHaveBeenCalledWith("/api/v1/operator/organisations", {

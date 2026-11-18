@@ -177,6 +177,25 @@ pub async fn set_dialling_plan(
              it would ring that extension; give the extension another number first"
         )));
     }
+    // A longest extension number shorter than an extension that exists would stop that extension being
+    // read as one: its number would classify as a number to dial out.
+    let too_long: Option<String> = transaction
+        .query_opt(
+            "SELECT number FROM extensions
+             WHERE tenant_id = $1::text::uuid AND length(number) > $2
+             ORDER BY length(number) DESC, number LIMIT 1",
+            &[&tenant.as_str(), &(plan.extension_digits as i32)],
+        )
+        .await?
+        .map(|row| row.get(0));
+    if let Some(number) = too_long {
+        return Err(Error::Invalid(format!(
+            "dialling_plan: extension_digits is {}, but extension {number} of this organisation has {} \
+             digits; give that extension a shorter number first, or allow longer extension numbers",
+            plan.extension_digits,
+            number.len()
+        )));
+    }
     audit::record(
         &transaction,
         Some(tenant),

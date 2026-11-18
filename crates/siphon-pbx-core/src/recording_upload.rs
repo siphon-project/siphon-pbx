@@ -1002,6 +1002,7 @@ mod tests {
                 national_prefix: "0".to_owned(),
                 emergency_numbers: Vec::new(),
                 premium_prefixes: Vec::new(),
+                extension_digits: 6,
             }),
             direction: Some("inbound".to_owned()),
             caller_number: "0201234567".to_owned(),

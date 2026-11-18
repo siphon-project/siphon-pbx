@@ -73,6 +73,7 @@ async fn set_up() -> World {
             international_prefix: "00".to_owned(),
             emergency_numbers: Vec::new(),
             premium_prefixes: Vec::new(),
+            extension_digits: 6,
         },
     )
     .await
@@ -909,6 +910,7 @@ async fn a_dead_or_delivered_call_can_be_sent_again_and_a_queued_one_or_one_with
             international_prefix: "00".to_owned(),
             emergency_numbers: Vec::new(),
             premium_prefixes: Vec::new(),
+            extension_digits: 6,
         },
     )
     .await

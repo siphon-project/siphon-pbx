@@ -3897,6 +3897,7 @@ fn continental_plan() -> NumberPlan {
         international_prefix: "00".to_owned(),
         emergency_numbers: vec!["112".to_owned()],
         premium_prefixes: vec!["90".to_owned()],
+        extension_digits: 6,
     }
 }
 

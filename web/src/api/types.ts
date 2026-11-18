@@ -129,6 +129,9 @@ export interface NumberPlan {
   emergency_numbers: string[];
   /** Prefixes of the national number that charge the caller a premium. */
   premium_prefixes: string[];
+  /** The digits in the longest extension number (2 to 6). A bare number up to this long that nobody owns
+   *  is a wrong extension, not a call out. */
+  extension_digits: number;
 }
 
 /** One country of the built-in table (`GET /operator/dialling-plans`, `GET /organisation/dialling-plans`):

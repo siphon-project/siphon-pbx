@@ -1569,6 +1569,14 @@ and its own hostnames.
   option). An organisation created before a plan was required has none until it is given one this way. No
   database constraint backs this: a CHECK cannot compare a row with its previous value, and `NOT NULL` would
   refuse those older rows.
+- **The plan says how long an extension is, and a short number nobody owns is a wrong extension.** The plan's
+  `extension_digits` (2 to 6, default 6, so a plan stored without it reads numbers as it always did) is the
+  longest extension number. A bare number of two digits up to that length, not starting with `0`, classifies
+  as `internal`; a longer one is a number to dial. When one of an organisation's registered phones dials a
+  number that classifies as `internal` and nothing claimed it (no feature code, no emergency number, no flow,
+  no extension), `DatabaseResolver::is_a_wrong_extension` refuses it 404 instead of letting it fall through to
+  the outbound flow and a trunk. Setting `extension_digits` below the length of an extension the organisation
+  has is a 422 naming that extension. A trunk carrying extensions is the one place this could later be relaxed.
 - **The operator sets an organisation's plan too.** `GET` and `PUT
   /api/v1/operator/organisations/{id}/dialling-plan` read and write the same `{ "plan": … }` the
   organisation's own route does, refused the same way (one `DiallingPlanState::into_plan` reads the body for
