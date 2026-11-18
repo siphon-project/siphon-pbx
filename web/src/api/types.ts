@@ -1348,30 +1348,33 @@ export interface VoiceBotSettings {
  * One of an organisation's announcement endpoints: where a remote announcement block asks for the audio to
  * play, once per call, with a POST that carries the call's context.
  *
- * A block picks one out by `id`, so renaming it changes no flow. The bearer token is write-only: only
- * `has_token` comes back. `context` is the same setting a voice bot has, and `context_sends` is the
+ * A block picks one out by `id`, so renaming it changes no flow. Every request is signed with the
+ * endpoint's signing secret, which is shown once, when it is made: only `has_signing_secret` comes back. An
+ * endpoint that predates signing has none and is not asked until one is made for it. `context` is the same setting a voice bot has, and `context_sends` is the
  * server's sentence for it.
  */
 export interface AnnouncementEndpoint {
   id: string;
   name: string;
   url: string;
-  has_token: boolean;
+  has_signing_secret: boolean;
   context: VoiceBotContext;
   context_sends: string;
   created_at: string;
   updated_at: string;
 }
 
-/** An endpoint as created or changed. */
+/** An endpoint as created or changed. The signing secret is not a setting: the server makes it. */
 export interface AnnouncementEndpointSettings {
   name: string;
   url: string;
-  /** Write-only. Left out keeps the stored token, `null` removes it, a string replaces it. */
-  bearer_token?: string | null;
   /** Left out keeps the stored setting; `full` for a new endpoint. */
   context?: VoiceBotContext;
 }
+
+/** The answer to creating an endpoint or rotating its secret: the endpoint, and the signing secret **once**.
+ *  It is never in any other answer. */
+export type AnnouncementEndpointWithSecret = AnnouncementEndpoint & { signing_secret: string };
 
 /** What a test of an endpoint found. `ok` is whether it answered 200 with audio the PBX can play. */
 export interface AnnouncementEndpointTest {
@@ -1380,7 +1383,7 @@ export interface AnnouncementEndpointTest {
   duration_ms?: number;
   sample_rate?: number;
   channels?: number;
-  /** Why it was not ok. Names the host at most, never the token or the whole URL. */
+  /** Why it was not ok. Names the host at most, never the signing secret or the whole URL. */
   error?: string;
 }
 

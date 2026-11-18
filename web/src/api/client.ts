@@ -129,6 +129,7 @@ import type {
   AnnouncementEndpoint,
   AnnouncementEndpointSettings,
   AnnouncementEndpointTest,
+  AnnouncementEndpointWithSecret,
   VoiceBot,
   VoiceBotContextDescription,
   VoiceBotMediaDescription,
@@ -690,16 +691,20 @@ export const api = {
     remove: (id: string) => remove(`/voice-bots/${segment(id)}`),
   },
 
-  /** The organisation's announcement endpoints, by name. A bearer token goes in and never comes back out,
-   *  and `create` answers 200 with the endpoint rather than 201. `test` asks the endpoint for audio once and
+  /** The organisation's announcement endpoints, by name. Requests to one are signed: `create` and
+   *  `rotateSigningSecret` answer 200 with the endpoint and its signing secret, **once**, and no other answer
+   *  carries it. `create` answers 200 rather than 201. `test` asks the endpoint for audio once and
    *  always answers 200 for one that exists: whether it played is in the answer. */
   announcementEndpoints: {
     list: () => get<AnnouncementEndpoint[]>("/announcement-endpoints"),
     get: (id: string) => get<AnnouncementEndpoint>(`/announcement-endpoints/${segment(id)}`),
-    create: (settings: AnnouncementEndpointSettings) => post<AnnouncementEndpoint>("/announcement-endpoints", settings),
+    create: (settings: AnnouncementEndpointSettings) =>
+      post<AnnouncementEndpointWithSecret>("/announcement-endpoints", settings),
     update: (id: string, settings: AnnouncementEndpointSettings) =>
       put<AnnouncementEndpoint>(`/announcement-endpoints/${segment(id)}`, settings),
     remove: (id: string) => remove(`/announcement-endpoints/${segment(id)}`),
+    rotateSigningSecret: (id: string) =>
+      post<AnnouncementEndpointWithSecret>(`/announcement-endpoints/${segment(id)}/signing-secret`),
     test: (id: string) => post<AnnouncementEndpointTest>(`/announcement-endpoints/${segment(id)}/test`),
   },
 

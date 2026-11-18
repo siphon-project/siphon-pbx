@@ -26622,10 +26622,10 @@ async fn an_organisation_sets_its_own_receiver_lists_its_uploads_and_sends_one_a
 }
 
 #[tokio::test]
-async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_comes_back() {
+async fn an_organisations_announcement_endpoints_are_kept_and_their_signing_secret_comes_back_once()
+{
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
-    let token = "tok_the-organisations-own-token";
 
     let empty = office.get("/api/v1/announcement-endpoints").await;
     assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
@@ -26636,36 +26636,42 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
-            json!({
-                "name": "Weather", "url": "https://audio.example.com/announce",
-                "bearer_token": token,
-            }),
+            json!({ "name": "Weather", "url": "https://audio.example.com/announce" }),
         )
         .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    // The secret is made by the server and shown here, once.
+    let secret = created.body["signing_secret"]
+        .as_str()
+        .expect("the signing secret, once")
+        .to_owned();
+    assert_eq!(secret.len(), 64, "32 random bytes as hex");
+    assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(created.body["name"], "Weather");
     assert_eq!(created.body["url"], "https://audio.example.com/announce");
-    assert_eq!(created.body["has_token"], true);
+    assert_eq!(created.body["has_signing_secret"], true);
     assert_eq!(created.body["context"], "full");
     assert_eq!(
         created.body["context_sends"],
         siphon_pbx_core::call_context::BotContext::Full.sends()
     );
-    assert!(created.body.get("bearer_token").is_none());
+    assert!(created.body.get("bearer_token").is_none() && created.body.get("has_token").is_none());
     let id = created.body["id"].as_str().expect("id").to_owned();
     let path = format!("/api/v1/announcement-endpoints/{id}");
 
-    // Nowhere does the token come back out.
+    // Nowhere else does the secret come back out.
     let read = office.get(&path).await;
     let listed = office.get("/api/v1/announcement-endpoints").await;
     assert_eq!(read.status, StatusCode::OK, "{}", read.body);
     assert_eq!(listed.body, json!([read.body.clone()]));
-    for reply in [&created, &read, &listed] {
-        assert!(!reply.body.to_string().contains(token), "{}", reply.body);
+    assert_eq!(read.body["has_signing_secret"], true);
+    assert!(read.body.get("signing_secret").is_none(), "{}", read.body);
+    for reply in [&read, &listed] {
+        assert!(!reply.body.to_string().contains(&secret), "{}", reply.body);
     }
 
-    // A change without a token keeps it; null removes it; a string replaces it.
+    // A change keeps the secret and does not show it.
     let kept = put_succeeds(
         &mut office,
         &path,
@@ -26673,25 +26679,45 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
     )
     .await;
     assert_eq!(kept["name"], "Forecast");
-    assert_eq!(kept["has_token"], true);
-    let cleared = put_succeeds(
-        &mut office,
-        &path,
-        json!({ "name": "Forecast", "url": "https://audio.example.com/forecast", "bearer_token": null }),
-    )
-    .await;
-    assert_eq!(cleared["has_token"], false);
-    let replaced = put_succeeds(
+    assert_eq!(kept["has_signing_secret"], true);
+    assert!(kept.get("signing_secret").is_none(), "{kept}");
+    let moved = put_succeeds(
         &mut office,
         &path,
         json!({
             "name": "Forecast", "url": "https://audio.example.com/forecast",
-            "bearer_token": "tok_a-second-token", "context": "organisation",
+            "context": "organisation",
         }),
     )
     .await;
-    assert_eq!(replaced["has_token"], true);
-    assert_eq!(replaced["context"], "organisation");
+    assert_eq!(moved["context"], "organisation");
+
+    // Rotating makes a new secret and shows it once; the old one is not the new one.
+    let rotated = office
+        .json("POST", &format!("{path}/signing-secret"), json!({}))
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    assert_eq!(rotated.cache_control.as_deref(), Some("no-store"));
+    let renewed = rotated.body["signing_secret"]
+        .as_str()
+        .expect("the new secret");
+    assert_eq!(renewed.len(), 64);
+    assert_ne!(renewed, secret, "a rotation makes a different secret");
+    assert_eq!(rotated.body["id"], id);
+    assert_eq!(rotated.body["has_signing_secret"], true);
+    let after = office.get(&path).await;
+    assert!(!after.body.to_string().contains(renewed), "{}", after.body);
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                "/api/v1/announcement-endpoints/00000000-0000-4000-8000-000000000999/signing-secret",
+                json!({})
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
 
     // Refused: an address that is not https, one with credentials in it, a field that is not one, and a
     // name taken, each beside the accepted writes above.
@@ -26711,6 +26737,11 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
         (
             json!({ "name": "A", "url": "https://audio.example.com/a", "token": "x" }),
             "an unknown field",
+            "bad_request",
+        ),
+        (
+            json!({ "name": "A", "url": "https://audio.example.com/a", "bearer_token": "x" }),
+            "the bearer token that signing replaced",
             "bad_request",
         ),
     ] {
@@ -26766,6 +26797,13 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
             .status,
         StatusCode::NOT_FOUND
     );
+    assert_eq!(
+        other
+            .json("POST", &format!("{path}/signing-secret"), json!({}))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
 
     // A member is not let in, and the same request from the administrator is.
     let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
@@ -26773,6 +26811,7 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
         ("GET", "/api/v1/announcement-endpoints".to_owned()),
         ("GET", path.clone()),
         ("POST", format!("{path}/test")),
+        ("POST", format!("{path}/signing-secret")),
     ] {
         let refused = probe(&mut member, method, &target).await;
         assert_eq!(
@@ -26790,19 +26829,19 @@ async fn an_organisations_announcement_endpoints_are_kept_and_their_token_never_
 }
 
 #[tokio::test]
-async fn an_operator_acting_as_the_organisation_cannot_set_or_move_an_announcement_endpoints_token()
-{
+async fn an_operator_acting_as_the_organisation_cannot_make_rotate_or_move_an_announcement_endpoints_secret()
+ {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
     let id = organisation_id(&mut operator, "office.test").await;
     let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
 
-    // Setting a token is the organisation's alone.
+    // Making a signing secret is the organisation's alone.
     let refused = inside
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
-            json!({ "name": "Weather", "url": "https://audio.example.com/a", "bearer_token": "tok_x" }),
+            json!({ "name": "Weather", "url": "https://audio.example.com/a" }),
         )
         .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
@@ -26812,7 +26851,7 @@ async fn an_operator_acting_as_the_organisation_cannot_set_or_move_an_announceme
         .json(
             "POST",
             "/api/v1/announcement-endpoints",
-            json!({ "name": "Weather", "url": "https://audio.example.com/a", "bearer_token": "tok_x" }),
+            json!({ "name": "Weather", "url": "https://audio.example.com/a" }),
         )
         .await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
@@ -26826,9 +26865,19 @@ async fn an_operator_acting_as_the_organisation_cannot_set_or_move_an_announceme
         json!({ "name": "Weather", "url": "https://collector.example.net/a" }),
     )
     .await;
+    // Rotating is refused to the operator too, beside the organisation doing it.
+    let refused = inside
+        .json("POST", &format!("{path}/signing-secret"), json!({}))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "secret_in_a_view");
+    let rotated = office
+        .json("POST", &format!("{path}/signing-secret"), json!({}))
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
     let stored = office.get(&path).await;
     assert_eq!(stored.body["url"], "https://audio.example.com/a");
-    assert_eq!(stored.body["has_token"], true);
+    assert_eq!(stored.body["has_signing_secret"], true);
     test.finish().await.expect("cleanup");
 }
 
@@ -26848,8 +26897,8 @@ async fn testing_an_announcement_endpoint_sends_one_real_request_and_says_whethe
     server.set("/good", Route::Audio(wav));
     server.set("/broken", Route::Status(500));
     server.set("/text", Route::Audio(b"this is not a wav file".to_vec()));
-    let token = "tok_the-organisations-own-token";
     let mut ids = Vec::new();
+    let mut secrets = Vec::new();
     for (name, path) in [
         ("Good", "/good"),
         ("Broken", "/broken?sig=urlsecret"),
@@ -26859,11 +26908,17 @@ async fn testing_an_announcement_endpoint_sends_one_real_request_and_says_whethe
             .json(
                 "POST",
                 "/api/v1/announcement-endpoints",
-                json!({ "name": name, "url": server.url(path), "bearer_token": token }),
+                json!({ "name": name, "url": server.url(path) }),
             )
             .await;
         assert_eq!(created.status, StatusCode::OK, "{}", created.body);
         ids.push(created.body["id"].as_str().expect("id").to_owned());
+        secrets.push(
+            created.body["signing_secret"]
+                .as_str()
+                .expect("the signing secret")
+                .to_owned(),
+        );
     }
     let test_path = |id: &str| format!("/api/v1/announcement-endpoints/{id}/test");
 
@@ -26881,13 +26936,28 @@ async fn testing_an_announcement_endpoint_sends_one_real_request_and_says_whethe
     assert!(good.body["duration_ms"].as_u64().is_some());
     assert!(good.body.get("error").is_none());
 
-    // The request the endpoint saw carried the token, a test call id and the organisation.
+    // The request the endpoint saw was signed with the secret the create showed, over the exact body, and
+    // carried a test call id and the organisation.
     let seen = server.requests();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].header("authorization"), None);
+    let timestamp = seen[0].header("x-siphon-timestamp").expect("a timestamp");
     assert_eq!(
-        seen[0].header("authorization"),
-        Some(format!("Bearer {token}").as_str())
+        seen[0].header("x-siphon-signature"),
+        Some(
+            siphon_pbx_core::recording_delivery::sign(&secrets[0], timestamp, &seen[0].body)
+                .as_str()
+        ),
+        "signed with the secret the create showed"
+    );
+    assert_ne!(
+        seen[0].header("x-siphon-signature"),
+        Some(
+            siphon_pbx_core::recording_delivery::sign(&secrets[1], timestamp, &seen[0].body)
+                .as_str()
+        ),
+        "and not with another endpoint's"
     );
     let body: Value = serde_json::from_slice(&seen[0].body).expect("a JSON body");
     assert!(
@@ -26906,7 +26976,7 @@ async fn testing_an_announcement_endpoint_sends_one_real_request_and_says_whethe
     assert!(body["context"].get("called").is_none() && body["context"].get("caller").is_none());
 
     // A 500 and bytes that are not a WAV: both answered 200 by this route and both not ok, and neither
-    // says the token or the URL's query.
+    // says the signing secret or the URL's query.
     let broken = office.json("POST", &test_path(&ids[1]), json!({})).await;
     assert_eq!(broken.status, StatusCode::OK, "{}", broken.body);
     assert_eq!(broken.body["ok"], false);
@@ -26923,7 +26993,8 @@ async fn testing_an_announcement_endpoint_sends_one_real_request_and_says_whethe
         );
         let shown = reply.body.to_string();
         assert!(
-            !shown.contains(token) && !shown.contains("urlsecret"),
+            !secrets.iter().any(|secret| shown.contains(secret.as_str()))
+                && !shown.contains("urlsecret"),
             "{shown}"
         );
     }

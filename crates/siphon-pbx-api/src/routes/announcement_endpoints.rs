@@ -1,7 +1,8 @@
 //! `/announcement-endpoints`: where an organisation's remote announcements ask for their audio.
 //!
-//! An administrator's settings, behind the organisation's session like every other setting. The token is
-//! write-only: it goes in a body and never comes back out, so nothing here may be cached.
+//! An administrator's settings, behind the organisation's session like every other setting. Requests to an
+//! endpoint are signed. The signing secret is made here and comes back **once**, as `signing_secret`, in the
+//! answer to the create or the rotation that made it, and never again, so nothing here may be cached.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -43,16 +44,14 @@ pub async fn get(
     Ok((no_store(), Json(endpoint)))
 }
 
-/// Add an endpoint.
+/// Add an endpoint. The answer carries the signing secret that was made for it, once.
 pub async fn create(
     State(state): State<AppState>,
     acting: Acting,
     ApiJson(body): ApiJson<AnnouncementEndpointSettings>,
 ) -> ApiResult<impl IntoResponse> {
-    // As for a provider's key: an operator may not set the token.
-    if body.bearer_token.is_some() {
-        acting.may_set_a_secret()?;
-    }
+    // As for a provider's key: an operator may not be handed the secret, and creating one makes one.
+    acting.may_set_a_secret()?;
     let endpoint = announcement_endpoints::create(
         &state.database,
         acting.audit_actor(),
@@ -64,24 +63,18 @@ pub async fn create(
     Ok((no_store(), Json(endpoint)))
 }
 
-/// Change an endpoint. A token left out is kept, null removes it, a value replaces it.
+/// Change an endpoint's name, address or context. An endpoint that holds a signing secret is refused to an
+/// operator as a whole by the core write, and the secret itself is never touched here: see [`rotate`].
 pub async fn update(
     State(state): State<AppState>,
     acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<AnnouncementEndpointSettings>,
 ) -> ApiResult<impl IntoResponse> {
-    // As for a provider's key: an operator may not set or clear the token, and an endpoint that already
-    // holds one is refused to them as a whole by the core write. An endpoint holding no token may still
-    // be moved.
-    if body.bearer_token.is_some() {
-        acting.may_set_a_secret()?;
-    }
     let endpoint = announcement_endpoints::update(
         &state.database,
         acting.audit_actor(),
         acting.organisation(),
-        state.master_key.as_deref(),
         &AnnouncementEndpointId::new(id),
         &body,
     )
@@ -89,7 +82,26 @@ pub async fn update(
     Ok((no_store(), Json(endpoint)))
 }
 
-/// Remove an endpoint and its token.
+/// Make the endpoint's signing secret anew; the answer carries it, once. The old one stops verifying at the
+/// receiver, and an endpoint that had none is called again from now on.
+pub async fn rotate(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    acting.may_set_a_secret()?;
+    let written = announcement_endpoints::rotate_signing_secret(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        state.master_key.as_deref(),
+        &AnnouncementEndpointId::new(id),
+    )
+    .await?;
+    Ok((no_store(), Json(written)))
+}
+
+/// Remove an endpoint and its signing secret.
 pub async fn delete(
     State(state): State<AppState>,
     Destroying(user): Destroying,

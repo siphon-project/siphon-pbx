@@ -10,7 +10,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
-  with a write-only token and the same "what it is told about a call" setting a voice bot has, shows the
+  and the same "what it is told about a call" setting a voice bot has, shows the
   API's refusal when a flow still names one, and has a Test button that says what played or why not. The
   block's inspector is a picker over the organisation's endpoints instead of a field for an id, and its card
   shows the endpoint's name. The planning copilot is told the endpoints (id and name only) so it can draft a
@@ -25,7 +25,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   organisation's endpoints.
 
 - **An organisation can keep announcement endpoints.** `/api/v1/announcement-endpoints` stores a name, an
-  https address and an optional bearer token (sealed, write-only: the API shows only `has_token`), plus how
+  https address and the signing secret its requests are signed with (see Changed), plus how
   much of the call the endpoint is told (`context`, default `full`). `POST .../{id}/test` asks the endpoint
   once and says whether it answered a WAV that plays. An endpoint on a private network needs the operator to
   set `remote_announcements.allow_private_networks` (and `trust_anchors_file` for a private authority) in the
@@ -760,6 +760,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   ordinary unrelated call.
 
 ### Changed
+
+- **BREAKING for announcement endpoints: the request is signed, and the bearer token is gone.** A remote
+  announcement's POST now carries `X-Siphon-Timestamp` (Unix seconds) and `X-Siphon-Signature`, the lowercase
+  hex HMAC-SHA256 of the timestamp, a dot and the exact body, keyed by the endpoint's signing secret: the
+  scheme a recording upload uses. A receiver must verify the signature; there is no `Authorization` header any
+  more and an endpoint's `bearer_token` setting is refused (`422`). The PBX makes the secret: `POST
+  /api/v1/announcement-endpoints` answers with it once as `signing_secret`, and `POST
+  /api/v1/announcement-endpoints/{id}/signing-secret` makes a new one (the old one stops verifying); every
+  other answer says only `has_signing_secret`. The console shows it once after adding an endpoint or making a
+  new secret. An endpoint that exists today has no secret and is not asked: its block takes `unavailable`,
+  with an error in the log, and its test says so, until a secret is made for it and given to the receiver.
+  Migration 90 drops the stored token, so it cannot be rolled back below it without a dump restore.
 
 - **A recorded call is now stereo Ogg Opus, caller on the left and the other side (the bot, or the party the
   call was joined to) on the right**, about 240 KB a minute where the mono WAV of the caller alone was

@@ -3,8 +3,13 @@
 The run asserts on the log this endpoint keeps (the call id and the context the PBX sent), so a logger that
 dropped or mangled the body would make those assertions read as a PBX fault. The refusals are asserted beside
 the 200 that proves the same path accepts a request that is entitled to one.
+
+The signature check is held to a known answer computed with `openssl dgst -hmac`, not only to the module's own
+signer, so a mistake in the scheme shared by both would not pass.
 """
 
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -13,38 +18,73 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 import remote_announcement_endpoint as endpoint
 
-TOKEN = "e2e-endpoint-token"
+SECRET = "e2e-endpoint-signing-secret"
 WAV = b"RIFF\x24\x00\x00\x00WAVEfmt "
 JSON_HEADERS = {"Content-Type": "application/json"}
 BODY = json.dumps({"call_id": "call-1@example.invalid", "context": {"organisation": {"id": "org-1"}}}).encode()
+NOW = 1_700_000_000.0
+
+
+def signed(body=BODY, secret=SECRET, timestamp=None):
+    """The headers a PBX sends for `body`: computed here with hashlib, straight from the scheme."""
+    stamp = str(int(NOW if timestamp is None else timestamp))
+    digest = hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return {**JSON_HEADERS, "X-Siphon-Timestamp": stamp, "X-Siphon-Signature": digest}
+
+
+class KnownAnswer(unittest.TestCase):
+    def test_the_signature_is_the_hmac_sha256_of_the_timestamp_a_dot_and_the_body(self):
+        # `printf '1700000000.{"call_id":"call-1"}' | openssl dgst -sha256 -hmac secret-for-the-kat`
+        self.assertEqual(
+            endpoint.signature("secret-for-the-kat", "1700000000", b'{"call_id":"call-1"}'),
+            "58565f314c1dc30328600fd02b03d69523cc59c6580dc70c112b0ffacbcb8475",
+        )
 
 
 class Answers(unittest.TestCase):
-    def ask(self, path, headers, body=BODY):
-        return endpoint.answer(path, headers, body, TOKEN, WAV)
+    def ask(self, path, headers, body=BODY, now=NOW):
+        return endpoint.answer(path, headers, body, SECRET, WAV, now)
 
-    def test_audio_is_served_to_a_request_carrying_the_token_and_a_call_id(self):
-        status, kind, payload, record = self.ask("/audio", {**JSON_HEADERS, "Authorization": f"Bearer {TOKEN}"})
+    def test_audio_is_served_to_a_request_signed_over_its_exact_body_and_naming_a_call(self):
+        status, kind, payload, record = self.ask("/audio", signed())
         self.assertEqual((status, kind, payload), (200, "audio/wav", WAV))
         self.assertEqual(record["body"]["context"]["organisation"]["id"], "org-1")
-        self.assertTrue(record["bearer_ok"] and record["json_ok"])
+        self.assertTrue(record["signature_ok"] and record["timestamp_ok"] and record["json_ok"])
 
-    def test_a_missing_or_wrong_token_is_refused_beside_the_request_that_is_served(self):
-        for headers in (JSON_HEADERS, {**JSON_HEADERS, "Authorization": "Bearer nope"}):
-            status, _, payload, record = self.ask("/audio", headers)
-            self.assertEqual(status, 401)
-            self.assertNotEqual(payload, WAV)
-            self.assertFalse(record["bearer_ok"])
+    def test_a_missing_wrong_or_tampered_signature_is_refused_beside_the_request_that_is_served(self):
+        tampered = signed()
+        other_secret = signed(secret="another secret")
+        no_signature = {k: v for k, v in signed().items() if k != "X-Siphon-Signature"}
+        no_timestamp = {k: v for k, v in signed().items() if k != "X-Siphon-Timestamp"}
+        for why, headers, body in (
+            ("no signature", no_signature, BODY),
+            ("no timestamp", no_timestamp, BODY),
+            ("no headers at all", JSON_HEADERS, BODY),
+            ("another secret", other_secret, BODY),
+            ("a body changed after signing", tampered, BODY.replace(b"call-1", b"call-2")),
+            ("a bearer token is not a signature", {**JSON_HEADERS, "Authorization": "Bearer x"}, BODY),
+        ):
+            status, _, payload, record = self.ask("/audio", headers, body)
+            self.assertEqual(status, 401, why)
+            self.assertNotEqual(payload, WAV, why)
+            self.assertFalse(record["signature_ok"] and record["timestamp_ok"], why)
 
-    def test_a_body_that_names_no_call_is_refused(self):
-        headers = {**JSON_HEADERS, "Authorization": f"Bearer {TOKEN}"}
+    def test_a_stale_timestamp_is_refused_even_when_it_was_signed(self):
+        old = signed(timestamp=NOW - endpoint.MAX_SKEW_SECONDS - 1)
+        self.assertEqual(self.ask("/audio", old)[0], 401)
+        self.assertFalse(self.ask("/audio", old)[3]["timestamp_ok"])
+        # The control: the same body, signed just inside the window, is served.
+        self.assertEqual(self.ask("/audio", signed(timestamp=NOW - endpoint.MAX_SKEW_SECONDS))[0], 200)
+
+    def test_a_body_that_names_no_call_is_refused_when_it_is_properly_signed(self):
         for body in (b"", b"not json", b'{"context": {}}'):
-            self.assertEqual(self.ask("/audio", headers, body)[0], 400)
-        self.assertEqual(self.ask("/audio", {"Authorization": f"Bearer {TOKEN}"})[0], 400)
+            self.assertEqual(self.ask("/audio", signed(body), body)[0], 400)
+        self.assertEqual(self.ask("/audio", {k: v for k, v in signed().items() if k != "Content-Type"})[0], 400)
 
     def test_the_broken_path_fails_and_an_unknown_one_is_not_found(self):
         self.assertEqual(self.ask("/broken", {})[0], 500)
@@ -65,7 +105,7 @@ class OverTls(unittest.TestCase):
              "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", cls.key, "-out", cls.certificate],
             check=True, capture_output=True,
         )
-        cls.server = endpoint.serve("127.0.0.1", 0, cls.certificate, cls.key, WAV, TOKEN, cls.directory)
+        cls.server = endpoint.serve("127.0.0.1", 0, cls.certificate, cls.key, WAV, SECRET, cls.directory)
         cls.port = cls.server.server_port
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -82,8 +122,10 @@ class OverTls(unittest.TestCase):
         return response.status, response.read()
 
     def test_it_serves_the_wav_and_writes_the_body_it_was_sent_down(self):
-        status, payload = self.post("/audio", {**JSON_HEADERS, "Authorization": f"Bearer {TOKEN}"})
+        status, payload = self.post("/audio", signed(timestamp=time.time()))
         self.assertEqual((status, payload), (200, WAV))
+        # Unsigned over the wire: refused, beside the signed request just served.
+        self.assertEqual(self.post("/audio", JSON_HEADERS)[0], 401)
         self.assertEqual(self.post("/broken", JSON_HEADERS)[0], 500)
         with open(os.path.join(self.directory, "requests.jsonl"), encoding="utf-8") as log:
             records = [json.loads(line) for line in log]

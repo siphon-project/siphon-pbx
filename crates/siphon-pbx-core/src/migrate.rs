@@ -810,6 +810,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 85,
         sql: include_str!("../migrations/0089_voice_bot_prepare.sql"),
     },
+    // Contracting: it drops `bearer_token`, which the release before it selects on every read of the
+    // table, and adds the nullable `signing_secret` that replaces it. `compatible_from` rises to 90.
+    Migration {
+        version: 90,
+        name: "announcement signing",
+        compatible_from: 90,
+        sql: include_str!("../migrations/0090_announcement_signing.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

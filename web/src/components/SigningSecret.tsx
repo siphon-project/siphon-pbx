@@ -3,13 +3,22 @@
 
 import { Icon } from "./Icon";
 
-export function SigningSecret({ secret, onDismiss }: { secret: string; onDismiss: () => void }) {
+export function SigningSecret({
+  secret,
+  onDismiss,
+  what = "upload",
+}: {
+  secret: string;
+  onDismiss: () => void;
+  /** What is signed, in the singular: "upload", or "announcement request". */
+  what?: string;
+}) {
   return (
     <div className="notice warn">
       <Icon name="key" />
       <div className="stack-tight">
         <span>
-          <b>The signing secret, shown once.</b> Give it to the receiver now: it checks every upload's
+          <b>The signing secret, shown once.</b> Give it to the receiver now: it checks every {what}&rsquo;s
           signature with it, and it cannot be shown again (a new one can be made, which stops the old one
           verifying).
         </span>

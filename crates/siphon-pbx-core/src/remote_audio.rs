@@ -8,18 +8,23 @@
 //! The rules, each enforced here rather than left to the caller:
 //!
 //!   * **https only.** The URL is checked when it is saved ([`check_url`]) and again before every
-//!     request. A URL carrying a user name or password is refused: a credential goes in the bearer
-//!     token, which is sealed, and not in a URL that is shown in the console.
+//!     request. A URL carrying a user name or password is refused: the request is signed, so the address
+//!     needs no credential, and one would be shown in the console.
+//!   * **Signed.** Every request carries `X-Siphon-Timestamp` (Unix seconds) and `X-Siphon-Signature`, the
+//!     lowercase hex `HMAC-SHA256(secret, timestamp + "." + body)` of the exact bytes sent, which is the
+//!     recording upload's scheme ([`crate::recording_delivery::sign`]), so one receiver verifies both. A
+//!     request is never sent unsigned.
 //!   * **Screened.** Every address the host resolves to is checked against the operator's
 //!     [`Destinations`] and the connection goes to the address that was checked, so a URL an
 //!     organisation typed cannot reach a service inside the network unless the operator allowed it.
-//!   * **No redirects.** A POST carrying a token is not re-sent to wherever an answer points; a 3xx is an
+//!   * **No redirects.** A signed POST is not re-sent to wherever an answer points; a 3xx is an
 //!     answer that is not audio.
 //!   * **A caller is waiting in silence**, so the whole request has [`DEADLINE`], and the body is read
 //!     through the prompt ceiling.
 //!   * **The URL is never put in an error whole.** Its query string may be a signed URL's secret, so
-//!     errors name the host alone; the token is never in one at all.
+//!     errors name the host alone; the signing secret is never in one at all.
 
+use std::fmt;
 use std::time::Duration;
 
 use hyper::Uri;
@@ -28,6 +33,7 @@ use serde::Serialize;
 use crate::call_context::CallContext;
 use crate::https::{self, Destinations, HttpError, Limits, Request};
 use crate::prompts::MAX_PROMPT_BYTES;
+use crate::recording_delivery;
 
 /// How long the endpoint has to answer with the whole file. The caller hears silence meanwhile.
 pub const DEADLINE: Duration = Duration::from_secs(5);
@@ -48,7 +54,29 @@ pub struct AnnouncementRequest {
     pub context: Option<CallContext>,
 }
 
-/// Why no audio came back. No variant carries the URL whole or the token.
+/// The secret an endpoint's requests are signed with. Never shown: its `Debug` says nothing of it and it
+/// cannot be serialized.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SigningSecret(String);
+
+impl SigningSecret {
+    pub fn new(secret: String) -> Self {
+        Self(secret)
+    }
+
+    /// The secret itself, for the one signature it is used in.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SigningSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SigningSecret(..)")
+    }
+}
+
+/// Why no audio came back. No variant carries the URL whole or the signing secret.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteAudioError {
     /// The URL is not one audio may be asked for at.
@@ -63,6 +91,11 @@ pub enum RemoteAudioError {
     /// The endpoint answered 200 with nothing in it.
     #[error("{host} answered with no audio")]
     Empty { host: String },
+    /// The endpoint has no signing secret, so nothing may be sent to it: an unsigned request is never made.
+    #[error(
+        "{host} has no signing secret, so it is not asked: rotate a signing secret for the endpoint"
+    )]
+    Unsigned { host: String },
 }
 
 /// Check that `url` is one audio may be asked for at: absolute https with a host, no user name or
@@ -88,7 +121,7 @@ pub fn check_url(url: &str) -> Result<Uri, RemoteAudioError> {
         .ok_or_else(|| RemoteAudioError::Url("the URL names no host".to_owned()))?;
     if authority.as_str().contains('@') {
         return Err(RemoteAudioError::Url(
-            "a URL with a user name or password in it is refused: give the credential as a bearer token, which is stored sealed"
+            "a URL with a user name or password in it is refused: the request is signed, so the address needs no credential"
                 .to_owned(),
         ));
     }
@@ -98,20 +131,20 @@ pub fn check_url(url: &str) -> Result<Uri, RemoteAudioError> {
     Ok(uri)
 }
 
-/// POST `request` to `url` as JSON, with `bearer_token` when there is one, and return the audio the
-/// endpoint answered with.
+/// POST `request` to `url` as JSON, signed with `signing_secret`, and return the audio the endpoint
+/// answered with.
 pub async fn request_audio(
     url: &str,
-    bearer_token: Option<&str>,
+    signing_secret: &SigningSecret,
     request: &AnnouncementRequest,
     destinations: &Destinations,
 ) -> Result<Vec<u8>, RemoteAudioError> {
-    request_audio_within(url, bearer_token, request, destinations, DEADLINE).await
+    request_audio_within(url, signing_secret, request, destinations, DEADLINE).await
 }
 
 async fn request_audio_within(
     url: &str,
-    bearer_token: Option<&str>,
+    signing_secret: &SigningSecret,
     request: &AnnouncementRequest,
     destinations: &Destinations,
     deadline: Duration,
@@ -121,12 +154,14 @@ async fn request_audio_within(
     let body = serde_json::to_vec(request).map_err(|error| {
         RemoteAudioError::Url(format!("the request could not be written: {error}"))
     })?;
-    let mut outgoing = Request::post(&uri.to_string(), "application/json", body)?
+    // The signature covers the bytes that are sent, so the body is serialised once and signed as it is.
+    let timestamp = jiff::Timestamp::now().as_second().to_string();
+    let signature = recording_delivery::sign(signing_secret.expose(), &timestamp, &body);
+    let outgoing = Request::post(&uri.to_string(), "application/json", body)?
         .header("accept", "audio/wav")?
+        .header("x-siphon-timestamp", &timestamp)?
+        .secret_header("x-siphon-signature", &signature)?
         .screened(destinations);
-    if let Some(token) = bearer_token {
-        outgoing = outgoing.secret_header("authorization", &format!("Bearer {token}"))?;
-    }
     let response = https::send(
         outgoing,
         Limits {
@@ -153,7 +188,24 @@ mod tests {
     use crate::call_context::OrganisationContext;
     use crate::file_server::{FileServer, Route};
 
-    const TOKEN: &str = "tok_do_not_print_me";
+    const SECRET: &str = "sig_do_not_print_me";
+
+    fn secret() -> SigningSecret {
+        SigningSecret::new(SECRET.to_owned())
+    }
+
+    /// The signature a receiver computes: independent of [`recording_delivery::sign`], straight from the
+    /// scheme's definition, so the two cannot share a bug.
+    fn independent_signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let mut message = format!("{timestamp}.").into_bytes();
+        message.extend_from_slice(body);
+        ring::hmac::sign(&key, &message)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 
     fn request() -> AnnouncementRequest {
         AnnouncementRequest {
@@ -228,12 +280,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_request_arrives_as_a_json_post_with_the_token_and_the_audio_comes_back() {
+    async fn the_request_arrives_as_a_signed_json_post_and_the_audio_comes_back() {
         let server = FileServer::start().await;
         server.set("/announce", Route::Audio(b"RIFF-audio".to_vec()));
         let audio = request_audio(
             &server.url("/announce"),
-            Some(TOKEN),
+            &secret(),
             &request(),
             &FileServer::destinations(),
         )
@@ -244,10 +296,6 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].method, "POST");
         assert_eq!(seen[0].header("content-type"), Some("application/json"));
-        assert_eq!(
-            seen[0].header("authorization"),
-            Some(format!("Bearer {TOKEN}").as_str())
-        );
         let body: serde_json::Value = serde_json::from_slice(&seen[0].body).expect("json");
         assert_eq!(
             body,
@@ -256,18 +304,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_token_no_authorization_is_sent() {
+    async fn the_signature_verifies_over_the_exact_body_sent_and_not_over_another() {
         let server = FileServer::start().await;
         server.set("/announce", Route::Audio(b"RIFF".to_vec()));
         request_audio(
             &server.url("/announce"),
-            None,
+            &secret(),
             &request(),
             &FileServer::destinations(),
         )
         .await
         .expect("the audio");
-        assert_eq!(server.requests()[0].header("authorization"), None);
+        let seen = &server.requests()[0];
+        let timestamp = seen.header("x-siphon-timestamp").expect("a timestamp");
+        let signature = seen.header("x-siphon-signature").expect("a signature");
+        // The timestamp is Unix seconds and recent.
+        let sent: i64 = timestamp.parse().expect("Unix seconds");
+        assert!(
+            (jiff::Timestamp::now().as_second() - sent).abs() < 60,
+            "{timestamp}"
+        );
+        assert_eq!(
+            signature,
+            independent_signature(SECRET, timestamp, &seen.body)
+        );
+        // Negative controls beside the positive one above: another body, another timestamp or another
+        // secret does not verify.
+        assert_ne!(
+            signature,
+            independent_signature(SECRET, timestamp, b"{\"call_id\":\"other\"}")
+        );
+        assert_ne!(signature, independent_signature(SECRET, "1", &seen.body));
+        assert_ne!(
+            signature,
+            independent_signature("another secret", timestamp, &seen.body)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_authorization_header_is_sent_and_a_request_with_a_context_is_signed_over_it() {
+        let server = FileServer::start().await;
+        server.set("/announce", Route::Audio(b"RIFF".to_vec()));
+        let with_context = AnnouncementRequest {
+            context: Some(CallContext {
+                version: crate::call_context::CONTEXT_VERSION,
+                organisation: OrganisationContext {
+                    id: crate::TenantId::new("00000000-0000-4000-8000-000000000001"),
+                    external_ref: None,
+                    name: "Example".to_owned(),
+                    time_zone: "Europe/Amsterdam".to_owned(),
+                    locale: None,
+                },
+                called: None,
+                caller: None,
+                direction: None,
+                trunk: None,
+                destinations: Vec::new(),
+                any_number: false,
+            }),
+            ..request()
+        };
+        request_audio(
+            &server.url("/announce"),
+            &secret(),
+            &with_context,
+            &FileServer::destinations(),
+        )
+        .await
+        .expect("the audio");
+        let seen = &server.requests()[0];
+        assert_eq!(seen.header("authorization"), None);
+        assert!(seen.body.len() > 40, "the context is in the body");
+        assert_eq!(
+            seen.header("x-siphon-signature"),
+            Some(
+                independent_signature(
+                    SECRET,
+                    seen.header("x-siphon-timestamp").expect("a timestamp"),
+                    &seen.body
+                )
+                .as_str()
+            )
+        );
     }
 
     #[tokio::test]
@@ -283,7 +401,7 @@ mod tests {
         ] {
             let error = request_audio(
                 &server.url(path),
-                None,
+                &secret(),
                 &request(),
                 &FileServer::destinations(),
             )
@@ -314,7 +432,7 @@ mod tests {
         server.set("/announce", Route::Audio(b"RIFF".to_vec()));
         let error = request_audio(
             &server.url("/moved"),
-            Some(TOKEN),
+            &secret(),
             &request(),
             &FileServer::destinations(),
         )
@@ -338,7 +456,7 @@ mod tests {
         server.set("/huge", Route::Audio(vec![0u8; MAX_PROMPT_BYTES + 1]));
         let error = request_audio(
             &server.url("/huge"),
-            None,
+            &secret(),
             &request(),
             &FileServer::destinations(),
         )
@@ -356,7 +474,7 @@ mod tests {
         server.set("/silent", Route::Silent);
         let error = request_audio_within(
             &server.url("/silent"),
-            None,
+            &secret(),
             &request(),
             &FileServer::destinations(),
             Duration::from_millis(300),
@@ -375,7 +493,7 @@ mod tests {
         server.set("/announce", Route::Audio(b"RIFF".to_vec()));
         let error = request_audio(
             &server.url("/announce"),
-            Some(TOKEN),
+            &secret(),
             &request(),
             &Destinations::public(),
         )
@@ -389,7 +507,7 @@ mod tests {
         // Positive control: the policy that admits it gets the audio from the same endpoint.
         request_audio(
             &server.url("/announce"),
-            Some(TOKEN),
+            &secret(),
             &request(),
             &FileServer::destinations(),
         )
@@ -398,18 +516,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_error_never_carries_the_token() {
+    async fn an_error_never_carries_the_signing_secret() {
         let server = FileServer::start().await;
         server.set("/announce", Route::Status(401));
         let error = request_audio(
             &server.url("/announce"),
-            Some(TOKEN),
+            &secret(),
             &request(),
             &FileServer::destinations(),
         )
         .await
         .expect_err("a refusal");
-        assert!(!error.to_string().contains(TOKEN), "{error}");
-        assert!(!format!("{error:?}").contains(TOKEN), "{error:?}");
+        assert!(!error.to_string().contains(SECRET), "{error}");
+        assert!(!format!("{error:?}").contains(SECRET), "{error:?}");
+        assert!(!format!("{:?}", secret()).contains(SECRET));
     }
 }

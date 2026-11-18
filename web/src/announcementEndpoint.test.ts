@@ -1,35 +1,32 @@
 import { describe, expect, it } from "vitest";
 import served from "./api/announcement-endpoints.fixture.json";
-import type { AnnouncementEndpoint, AnnouncementEndpointTest } from "./api/types";
+import type { AnnouncementEndpoint, AnnouncementEndpointTest, AnnouncementEndpointWithSecret } from "./api/types";
 import {
   blankEndpointForm,
   endpointForm,
   endpointHost,
   endpointProblems,
   endpointSettings,
+  needsSigningSecret,
   testSummary,
 } from "./announcementEndpoint";
 
 // The JSON the server serialisers wrote, pinned by the Rust test that writes this file.
 const endpoints = served.endpoints as AnnouncementEndpoint[];
+const created = served.created as AnnouncementEndpointWithSecret;
 const plays = served.plays as AnnouncementEndpointTest;
 const fails = served.fails as AnnouncementEndpointTest;
 const unreachable = served.unreachable as AnnouncementEndpointTest;
 
 describe("the form for an endpoint", () => {
-  it("starts blank at the full context, and a stored endpoint starts without its token", () => {
+  it("starts blank at the full context, and a stored endpoint starts from what the server read", () => {
     expect(blankEndpointForm().context).toBe("full");
     const stored = endpoints[0];
     if (!stored) throw new Error("the fixture has no endpoint");
-    expect(stored.has_token).toBe(true);
-    expect(endpointForm(stored)).toEqual({
-      name: stored.name,
-      url: stored.url,
-      token: "",
-      clearToken: false,
-      context: stored.context,
-    });
+    expect(stored.has_signing_secret).toBe(true);
+    expect(endpointForm(stored)).toEqual({ name: stored.name, url: stored.url, context: stored.context });
     expect(JSON.stringify(stored)).not.toContain("bearer_token");
+    expect(JSON.stringify(stored)).not.toContain('"signing_secret"');
   });
 });
 
@@ -56,19 +53,31 @@ describe("what an endpoint form says is wrong", () => {
   });
 });
 
-describe("what is sent for the token", () => {
+describe("what is sent", () => {
   const base = { ...blankEndpointForm(), name: "Weather", url: "https://announcements.example.com/audio" };
 
-  it("leaves it out to keep the stored one, sends null to remove it and a string to replace it", () => {
-    expect("bearer_token" in endpointSettings(base)).toBe(false);
-    expect(endpointSettings({ ...base, clearToken: true }).bearer_token).toBeNull();
-    expect(endpointSettings({ ...base, token: "new-token" }).bearer_token).toBe("new-token");
-    // Typing a token while "remove" is ticked replaces rather than removes.
-    expect(endpointSettings({ ...base, token: "new-token", clearToken: true }).bearer_token).toBe("new-token");
+  it("carries no credential: the signing secret is the server's to make", () => {
+    expect(Object.keys(endpointSettings(base)).sort()).toEqual(["context", "name", "url"]);
   });
 
   it("always sends the context, so the same value is no change", () => {
     expect(endpointSettings({ ...base, context: "none" }).context).toBe("none");
+  });
+});
+
+describe("the signing secret", () => {
+  it("comes back once, with the endpoint it was made for, as the server wrote it", () => {
+    expect(created.signing_secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(created.has_signing_secret).toBe(true);
+    // Every read of the same endpoint says only whether it has one.
+    for (const endpoint of endpoints) expect("signing_secret" in endpoint).toBe(false);
+  });
+
+  it("is missing on an endpoint that predates signing, which then needs one made, beside one that has it", () => {
+    const [with_secret, without] = endpoints;
+    if (!with_secret || !without) throw new Error("the fixture has two endpoints");
+    expect(needsSigningSecret(with_secret)).toBe(false);
+    expect(needsSigningSecret(without)).toBe(true);
   });
 });
 

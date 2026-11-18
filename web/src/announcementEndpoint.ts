@@ -16,20 +16,16 @@ import { MAX_NAME_LENGTH } from "./voiceBot";
 export interface AnnouncementEndpointForm {
   name: string;
   url: string;
-  /** Write-only: blank leaves the stored token alone unless `clearToken` is set. */
-  token: string;
-  /** Remove the stored token. Ignored while a new one is typed, which replaces it. */
-  clearToken: boolean;
   context: VoiceBotContext;
 }
 
 /** A blank form. The context starts at `full`, as the server's default does: the point of an endpoint is to
  *  be told which call it is answering. */
 export function blankEndpointForm(): AnnouncementEndpointForm {
-  return { name: "", url: "", token: "", clearToken: false, context: "full" };
+  return { name: "", url: "", context: "full" };
 }
 
-/** The form for an endpoint that exists. The token is never sent back, so it starts blank. */
+/** The form for an endpoint that exists. */
 export function endpointForm(endpoint: AnnouncementEndpoint | null): AnnouncementEndpointForm {
   if (!endpoint) return blankEndpointForm();
   return { ...blankEndpointForm(), name: endpoint.name, url: endpoint.url, context: endpoint.context };
@@ -62,26 +58,21 @@ export function endpointProblems(form: AnnouncementEndpointForm): string[] {
   } else if (!/^https:\/\//i.test(url)) {
     problems.push("The audio is asked for over https only: give an https:// address.");
   } else if (/^https:\/\/[^/?#]*@/i.test(url)) {
-    problems.push("The address must not carry a user name or a password: give the credential as a token.");
+    problems.push("The address must not carry a user name or a password: requests are signed, so it needs no credential.");
   } else if (endpointHost(url) === null) {
     problems.push("The address names no host.");
   }
   return problems;
 }
 
-/**
- * What the server is sent. The token follows the server's three-way rule: left out keeps the stored one,
- * `null` removes it, a string replaces it. A typed token wins over "remove".
- */
+/** What the server is sent. The signing secret is not here: the server makes it and shows it once. */
 export function endpointSettings(form: AnnouncementEndpointForm): AnnouncementEndpointSettings {
-  const settings: AnnouncementEndpointSettings = {
-    name: form.name.trim(),
-    url: form.url.trim(),
-    context: form.context,
-  };
-  if (form.token !== "") settings.bearer_token = form.token;
-  else if (form.clearToken) settings.bearer_token = null;
-  return settings;
+  return { name: form.name.trim(), url: form.url.trim(), context: form.context };
+}
+
+/** Whether the endpoint cannot be asked yet: it predates signing and has no secret to sign with. */
+export function needsSigningSecret(endpoint: AnnouncementEndpoint): boolean {
+  return !endpoint.has_signing_secret;
 }
 
 /** One line for the outcome of a test, in plain words: what played, or why it did not. */

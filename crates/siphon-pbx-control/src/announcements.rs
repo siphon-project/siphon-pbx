@@ -37,7 +37,7 @@ pub type DiscardFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// Where a remote announcement's audio comes from and where it is put to be played.
 pub trait AnnouncementSource: Send + Sync + 'static {
-    /// How to ask this endpoint of `tenant`, its token opened. `None` where the organisation has no such
+    /// How to ask this endpoint of `tenant`, its signing secret opened. `None` where the organisation has no such
     /// endpoint, which is one deleted between a call starting and reaching its block.
     fn reach<'a>(
         &'a self,
@@ -113,13 +113,15 @@ impl AnnouncementSource for DatabaseAnnouncements {
         request: &'a AnnouncementRequest,
     ) -> AudioFuture<'a> {
         Box::pin(async move {
-            remote_audio::request_audio(
-                &reached.url,
-                reached.token.as_ref().map(|token| token.expose()),
-                request,
-                &self.destinations,
-            )
-            .await
+            // The actor takes the unavailable port before asking an endpoint with no secret; this is the
+            // same rule held where the request is made, so no caller can send an unsigned one.
+            let Some(signing_secret) = &reached.signing_secret else {
+                return Err(RemoteAudioError::Unsigned {
+                    host: reached.host(),
+                });
+            };
+            remote_audio::request_audio(&reached.url, signing_secret, request, &self.destinations)
+                .await
         })
     }
 

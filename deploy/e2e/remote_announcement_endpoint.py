@@ -2,12 +2,14 @@
 """An announcement endpoint for the end-to-end run: it answers the PBX's POST over HTTPS and logs what it was sent.
 
 siphon-pbx's remote announcement block asks an endpoint for its audio with one request per call:
-`POST <url>`, `Content-Type: application/json`, `Authorization: Bearer <token>` when the endpoint has a token,
-and the body `{"call_id": "<SIP Call-ID>", "context": {..}}`. This is what a real endpoint has to do with
-that, so the harness exercises a receiver that checks the request rather than one that accepts anything:
+`POST <url>`, `Content-Type: application/json`, `X-Siphon-Timestamp` (Unix seconds) and `X-Siphon-Signature`
+(the lowercase hex HMAC-SHA256 of `timestamp + "." + body`, keyed by the endpoint's signing secret), and the
+body `{"call_id": "<SIP Call-ID>", "context": {..}}`. This is what a real endpoint has to do with that, so the
+harness exercises a receiver that checks the request rather than one that accepts anything:
 
-  * `POST /audio` answers 200 with the WAV file given with `--wav`, but only for a request that carries the
-    bearer token given with `--token` (401 otherwise) and a JSON body naming a `call_id` (400 otherwise);
+  * `POST /audio` answers 200 with the WAV file given with `--wav`, but only for a request whose signature
+    verifies over the exact bytes received with the secret given with `--secret`, and whose timestamp is
+    within five minutes (401 otherwise), and a JSON body naming a `call_id` (400 otherwise);
   * `POST /broken` answers 500, which is how a failing endpoint looks to the block (its `unavailable` port);
   * anything else is a 404.
 
@@ -18,35 +20,60 @@ really put on the wire (the call id, the organisation, the number called) rather
 Standard library only, on purpose: nothing in this repo pip-installs anything.
 
     python3 remote_announcement_endpoint.py --host 127.0.0.1 --port 9400 --cert c.pem --key k.pem \
-        --wav a.wav --token T --out /out
+        --wav a.wav --secret S --out /out
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import ssl
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # The largest body this endpoint reads. The PBX's brief is a few hundred bytes; anything near this is a fault.
 MAX_BODY = 1 << 20
 
+# How far a request's timestamp may be from now, in seconds, before it is treated as a replay.
+MAX_SKEW_SECONDS = 300
 
-def answer(path: str, headers, body: bytes, token: str, wav: bytes) -> tuple[int, str, bytes, dict]:
+
+def signature(secret: str, timestamp: str, body: bytes) -> str:
+    """The lowercase hex HMAC-SHA256 of `timestamp + "." + body`, keyed by the secret as shown. Written out
+    here from the scheme's definition rather than imported, so it shares nothing with the PBX's signer."""
+    return hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+
+
+def verify(headers, body: bytes, secret: str, now: float) -> tuple[bool, bool]:
+    """(timestamp_ok, signature_ok) for a request. A missing header fails its check."""
+    timestamp = headers.get("X-Siphon-Timestamp", "")
+    try:
+        timestamp_ok = abs(now - int(timestamp)) <= MAX_SKEW_SECONDS
+    except ValueError:
+        timestamp_ok = False
+    presented = headers.get("X-Siphon-Signature", "")
+    signature_ok = hmac.compare_digest(presented, signature(secret, timestamp, body))
+    return timestamp_ok, signature_ok
+
+
+def answer(
+    path: str, headers, body: bytes, secret: str, wav: bytes, now: float | None = None
+) -> tuple[int, str, bytes, dict]:
     """What to answer a POST with, and the record of it: (status, content type, body, log record)."""
     try:
         parsed = json.loads(body.decode("utf-8")) if body else None
     except (UnicodeDecodeError, ValueError):
         parsed = None
-    bearer_ok = hmac.compare_digest(headers.get("Authorization", ""), f"Bearer {token}")
+    timestamp_ok, signature_ok = verify(headers, body, secret, time.time() if now is None else now)
     json_ok = headers.get("Content-Type", "").split(";")[0].strip().lower() == "application/json"
     named_a_call = isinstance(parsed, dict) and isinstance(parsed.get("call_id"), str) and bool(parsed["call_id"])
     if path == "/audio":
-        if not bearer_ok:
-            status, kind, payload = 401, "text/plain", b"a bearer token is required"
+        if not (timestamp_ok and signature_ok):
+            status, kind, payload = 401, "text/plain", b"a valid X-Siphon-Signature is required"
         elif not (json_ok and named_a_call):
             status, kind, payload = 400, "text/plain", b"a JSON body naming a call_id is required"
         else:
@@ -57,7 +84,8 @@ def answer(path: str, headers, body: bytes, token: str, wav: bytes) -> tuple[int
         status, kind, payload = 404, "text/plain", b"no such endpoint"
     record = {
         "path": path,
-        "bearer_ok": bearer_ok,
+        "timestamp_ok": timestamp_ok,
+        "signature_ok": signature_ok,
         "json_ok": json_ok,
         "status": status,
         "body": parsed,
@@ -65,14 +93,14 @@ def answer(path: str, headers, body: bytes, token: str, wav: bytes) -> tuple[int
     return status, kind, payload, record
 
 
-def make_handler(token: str, wav: bytes, log_path: str):
+def make_handler(secret: str, wav: bytes, log_path: str):
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802 - the name http.server calls
             length = min(int(self.headers.get("Content-Length", "0") or 0), MAX_BODY)
             body = self.rfile.read(length) if length else b""
-            status, kind, payload, record = answer(self.path, self.headers, body, token, wav)
+            status, kind, payload, record = answer(self.path, self.headers, body, secret, wav)
             with lock, open(log_path, "a", encoding="utf-8") as log:
                 log.write(json.dumps(record, sort_keys=True) + "\n")
             self.send_response(status)
@@ -87,8 +115,8 @@ def make_handler(token: str, wav: bytes, log_path: str):
     return Handler
 
 
-def serve(host: str, port: int, cert: str, key: str, wav: bytes, token: str, out: str) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), make_handler(token, wav, f"{out}/requests.jsonl"))
+def serve(host: str, port: int, cert: str, key: str, wav: bytes, secret: str, out: str) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((host, port), make_handler(secret, wav, f"{out}/requests.jsonl"))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -102,12 +130,12 @@ def main() -> int:
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--wav", required=True)
-    parser.add_argument("--token", required=True)
+    parser.add_argument("--secret", required=True)
     parser.add_argument("--out", required=True)
     arguments = parser.parse_args()
     with open(arguments.wav, "rb") as handle:
         wav = handle.read()
-    server = serve(arguments.host, arguments.port, arguments.cert, arguments.key, wav, arguments.token, arguments.out)
+    server = serve(arguments.host, arguments.port, arguments.cert, arguments.key, wav, arguments.secret, arguments.out)
     print(f"announcement endpoint is listening on {arguments.host}:{arguments.port}", flush=True)
     try:
         server.serve_forever()

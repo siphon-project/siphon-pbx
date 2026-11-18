@@ -5008,7 +5008,7 @@ impl Calling<'_> {
     ///
     /// **Every way this goes wrong takes the block's `unavailable` port** and none of them ends the call: audio
     /// that cannot be had is a thing a flow is drawn to cope with, and which of the endpoint being deleted, its
-    /// token not opening, its address being refused, a TLS failure, the deadline, a status other than 200, an
+    /// signing secret not opening or never having been made, its address being refused, a TLS failure, the deadline, a status other than 200, an
     /// empty body, something that is not a WAV and audio over the ceiling it was, is for the log and the trace
     /// and not for the port. The reason is each time an error that names the endpoint's host at most, never its
     /// whole address or its token.
@@ -5054,6 +5054,23 @@ impl Calling<'_> {
                 );
             }
         };
+        // An endpoint with no signing secret (it predates signing) is not asked: a request is never sent
+        // unsigned. The organisation rotates one for it and the next call plays.
+        if reached.signing_secret.is_none() {
+            let host = reached.host();
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %endpoint,
+                %host,
+                "the announcement endpoint has no signing secret, so it is not asked and the block takes its unavailable port: rotate a signing secret for the endpoint"
+            );
+            return self.remote_unavailable(
+                &format!("the announcement endpoint at {host} has no signing secret"),
+                executor,
+                services,
+                directory,
+            );
+        }
         // An endpoint can place no call anywhere, so none of the organisation's transfer destinations go with it.
         let context = match self
             .call_context_at(reached.context, |_| Default::default(), services, tenant)
@@ -8395,8 +8412,10 @@ mod tests {
         /// The organisation has no such endpoint.
         #[default]
         Gone,
-        /// Its token will not open.
+        /// Its signing secret will not open.
         Unreadable,
+        /// It has no signing secret, so it must not be asked.
+        Unsigned,
         /// It answers with these bytes, which may or may not be audio.
         Answers(Vec<u8>),
         /// It answers with this status rather than audio.
@@ -8461,12 +8480,17 @@ mod tests {
             let result = match self.outcome {
                 RemoteOutcome::Gone => Ok(None),
                 RemoteOutcome::Unreadable => Err(siphon_pbx_core::Error::Corrupt {
-                    what: "announcement endpoint token",
+                    what: "announcement endpoint signing secret",
                     reason: "it will not open".to_owned(),
                 }),
                 _ => Ok(Some(siphon_pbx_core::announcement_endpoints::Reached {
                     url: "https://audio.example.com/announce".to_owned(),
-                    token: None,
+                    signing_secret: match self.outcome {
+                        RemoteOutcome::Unsigned => None,
+                        _ => Some(siphon_pbx_core::remote_audio::SigningSecret::new(
+                            "test-signing-secret".to_owned(),
+                        )),
+                    },
                     context: self.context,
                 })),
             };
@@ -14096,6 +14120,37 @@ mod tests {
         );
     }
 
+    /// An endpoint with no signing secret is never asked: no request leaves, nothing is played, and the block
+    /// takes `unavailable`. The control is the same endpoint with a secret, which is asked and plays.
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_with_no_signing_secret_is_not_asked_beside_one_with_a_secret_that_is() {
+        let unsigned = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Unsigned,
+            ..Plan::default()
+        })
+        .await;
+        assert!(
+            unsigned.remote_requests.is_empty(),
+            "an unsigned request is never sent: {:?}",
+            unsigned.remote_requests
+        );
+        assert!(unsigned.remote_stored.is_empty());
+        let [record] = unsigned.records.as_slice() else {
+            panic!("expected one record, got {:?}", unsigned.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "weather", "sorry"]);
+        let signed = a_call_to_the_remote_announcement(Plan {
+            remote: RemoteOutcome::Answers(a_wav_file(80)),
+            ..Plan::default()
+        })
+        .await;
+        assert_eq!(signed.remote_requests.len(), 1);
+        let [record] = signed.records.as_slice() else {
+            panic!("expected one record, got {:?}", signed.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "weather", "played"]);
+    }
+
     /// The request names the call by its SIP Call-ID and, at `none`, says nothing else: no `context` key at all.
     #[tokio::test(start_paused = true)]
     async fn an_endpoint_set_to_none_is_told_the_call_id_and_nothing_about_the_call() {
@@ -14197,9 +14252,16 @@ mod tests {
                 },
             ),
             (
-                "token will not open",
+                "signing secret will not open",
                 Plan {
                     remote: RemoteOutcome::Unreadable,
+                    ..Plan::default()
+                },
+            ),
+            (
+                "no signing secret",
+                Plan {
+                    remote: RemoteOutcome::Unsigned,
                     ..Plan::default()
                 },
             ),

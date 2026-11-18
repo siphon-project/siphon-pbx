@@ -5,19 +5,28 @@
 // Three things this page is honest about:
 //   * what leaves the machine: the call's identifier and, at the setting chosen, the organisation and who
 //     called which number. The sentence for the chosen setting is the server's, printed as it stands;
-//   * that the token is write-only: it goes in and never comes back, so a stored one is shown as set;
+//   * that every request is signed, and the signing secret is shown once, when it is made (on creation and
+//     on rotation): it never comes back, so a stored one is shown as set. An endpoint that predates signing
+//     has none and is not asked until one is made for it;
 //   * that an endpoint on a private network is refused unless the operator allowed it. The operator's
 //     policy is not shown here, so "Test" is how an administrator finds out what a call would meet.
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { AnnouncementEndpoint, AnnouncementEndpointTest, VoiceBotContextDescription } from "../api/types";
+import type {
+  AnnouncementEndpoint,
+  AnnouncementEndpointTest,
+  AnnouncementEndpointWithSecret,
+  VoiceBotContextDescription,
+  ViewInfo,
+} from "../api/types";
 import {
   type AnnouncementEndpointForm,
   endpointForm,
   endpointHost,
   endpointProblems,
   endpointSettings,
+  needsSigningSecret,
   testSummary,
 } from "../announcementEndpoint";
 import { ContextPicker } from "../components/ContextPicker";
@@ -25,9 +34,10 @@ import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
+import { SigningSecret } from "../components/SigningSecret";
 import { toast, toastError } from "../components/Toasts";
 import { refresh } from "../directory";
-import { useViewing, whyReadOnly, whyUnavailable } from "../view";
+import { unavailable, useViewing, whyReadOnly } from "../view";
 
 /** The outcome of a test of one endpoint: null while it is running. */
 type Tried = AnnouncementEndpointTest | null;
@@ -37,6 +47,10 @@ export function AnnouncementEndpoints() {
   const [editing, setEditing] = useState<{ stored: AnnouncementEndpoint | null } | null>(null);
   const [removing, setRemoving] = useState<AnnouncementEndpoint | null>(null);
   const [tests, setTests] = useState<Record<string, Tried>>({});
+  // The signing secret of the endpoint just made or rotated: in memory only, until it is dismissed.
+  const [shown, setShown] = useState<{ name: string; secret: string } | null>(null);
+  const [rotating, setRotating] = useState<AnnouncementEndpoint | null>(null);
+  const viewing = useViewing();
 
   const load = useCallback(async () => {
     try {
@@ -65,6 +79,16 @@ export function AnnouncementEndpoints() {
       await saved();
     } catch (error) {
       // A flow that still names it is refused, and the server says which flows.
+      toastError(error);
+    }
+  };
+
+  const rotate = async (endpoint: AnnouncementEndpoint) => {
+    try {
+      const written = await api.announcementEndpoints.rotateSigningSecret(endpoint.id);
+      setShown({ name: written.name, secret: written.signing_secret });
+      await saved();
+    } catch (error) {
       toastError(error);
     }
   };
@@ -108,12 +132,22 @@ export function AnnouncementEndpoints() {
             <br />
             <br />
             An address must be https. What the endpoint is told about each call is set per endpoint, and the
-            sentence under that setting says exactly what it is. A token, if the endpoint needs one, is
-            sent as a bearer token and is never shown again once saved. An address on a private network is
-            refused unless your provider allowed it: <b>Test</b> asks the endpoint once, the way a call
-            would, and says what came back.
+            sentence under that setting says exactly what it is. Every request is signed: it carries an{" "}
+            <span className="mono">X-Siphon-Timestamp</span> and an{" "}
+            <span className="mono">X-Siphon-Signature</span>, the HMAC-SHA256 of the timestamp, a dot and the
+            exact body, which the endpoint checks with the signing secret. The secret is shown once, when
+            the endpoint is added or a new one is made. An address on a private network is refused unless
+            your provider allowed it: <b>Test</b> asks the endpoint once, the way a call would, and says
+            what came back.
           </span>
         </div>
+        {shown ? (
+          <SigningSecret
+            secret={shown.secret}
+            what="announcement request"
+            onDismiss={() => setShown(null)}
+          />
+        ) : null}
 
         <div className="card table-card">
           {!loaded ? (
@@ -132,7 +166,7 @@ export function AnnouncementEndpoints() {
                 <tr>
                   <th>Endpoint</th>
                   <th style={{ width: 260 }}>Asked at</th>
-                  <th style={{ width: 110 }}>Token</th>
+                  <th style={{ width: 130 }}>Signing secret</th>
                   <th style={{ width: 130 }}>Told about a call</th>
                   <th />
                 </tr>
@@ -145,7 +179,9 @@ export function AnnouncementEndpoints() {
                       key={endpoint.id}
                       endpoint={endpoint}
                       tried={tried}
+                      viewing={viewing}
                       onTest={() => void test(endpoint)}
+                      onRotate={() => (endpoint.has_signing_secret ? setRotating(endpoint) : void rotate(endpoint))}
                       onChange={() => setEditing({ stored: endpoint })}
                       onRemove={() => setRemoving(endpoint)}
                     />
@@ -157,12 +193,28 @@ export function AnnouncementEndpoints() {
         </div>
       </div>
       {editing ? (
-        <EndpointEditor stored={editing.stored} onClose={() => setEditing(null)} onSaved={() => void saved()} />
+        <EndpointEditor
+          stored={editing.stored}
+          onClose={() => setEditing(null)}
+          onSaved={(made) => {
+            if (made) setShown({ name: made.name, secret: made.signing_secret });
+            void saved();
+          }}
+        />
+      ) : null}
+      {rotating ? (
+        <Confirm
+          title={`Make a new signing secret for “${rotating.name}”?`}
+          message="The new secret is shown once. The endpoint must be given it: until then it rejects every request, because the old secret stops verifying, and a flow's block takes its unavailable output."
+          confirm="Make a new secret"
+          onConfirm={() => void rotate(rotating)}
+          onClose={() => setRotating(null)}
+        />
       ) : null}
       {removing ? (
         <Confirm
           title={`Remove “${removing.name}”?`}
-          message="Its token goes with it and cannot be brought back. A flow that names this endpoint is refused the removal, and the refusal says which flows do."
+          message="Its signing secret goes with it and cannot be brought back. A flow that names this endpoint is refused the removal, and the refusal says which flows do."
           confirm="Remove"
           onConfirm={() => void remove(removing)}
           onClose={() => setRemoving(null)}
@@ -176,13 +228,18 @@ export function AnnouncementEndpoints() {
 function EndpointRow({
   endpoint,
   tried,
+  viewing,
   onTest,
+  onRotate,
   onChange,
   onRemove,
 }: {
   endpoint: AnnouncementEndpoint;
   tried: Tried | undefined;
+  /** Acting as the organisation: a secret made here would still work afterwards, so it is theirs to make. */
+  viewing: ViewInfo | null;
   onTest: () => void;
+  onRotate: () => void;
   onChange: () => void;
   onRemove: () => void;
 }) {
@@ -194,7 +251,18 @@ function EndpointRow({
         <td style={{ fontSize: 12 }}>
           <span className="mono faint">{endpointHost(endpoint.url) ?? endpoint.url}</span>
         </td>
-        <td>{endpoint.has_token ? <span className="pill ok">set</span> : <span className="pill">none</span>}</td>
+        <td>
+          {needsSigningSecret(endpoint) ? (
+            <span
+              className="pill crit"
+              title="Not asked until a signing secret is made for it: a request is never sent unsigned."
+            >
+              needs one
+            </span>
+          ) : (
+            <span className="pill ok">set</span>
+          )}
+        </td>
         <td>
           <span className="pill" title={endpoint.context_sends}>
             {endpoint.context}
@@ -203,6 +271,15 @@ function EndpointRow({
         <td className="actions">
           <button className="link" type="button" onClick={onTest} disabled={running}>
             {running ? "Testing…" : "Test"}
+          </button>
+          <button
+            className="link"
+            style={{ marginLeft: 14 }}
+            type="button"
+            onClick={onRotate}
+            {...unavailable(viewing, "secret")}
+          >
+            {needsSigningSecret(endpoint) ? "Make a secret" : "New secret"}
           </button>
           <button className="link" style={{ marginLeft: 14 }} type="button" onClick={onChange}>
             Change
@@ -224,7 +301,7 @@ function EndpointRow({
   );
 }
 
-/** Add an endpoint, or change `stored`. The token is typed here and never shown back. */
+/** Add an endpoint, or change `stored`. Adding one makes its signing secret, which `onSaved` is given once. */
 function EndpointEditor({
   stored,
   onClose,
@@ -232,7 +309,7 @@ function EndpointEditor({
 }: {
   stored: AnnouncementEndpoint | null;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (made: AnnouncementEndpointWithSecret | null) => void;
 }) {
   const [form, setForm] = useState<AnnouncementEndpointForm>(() => endpointForm(stored));
   const [busy, setBusy] = useState(false);
@@ -255,10 +332,14 @@ function EndpointEditor({
   const problems = endpointProblems(form);
   const viewing = useViewing();
   const host = endpointHost(form.url);
-  const storedHasToken = stored?.has_token ?? false;
-  // As for a voice bot's secret: an endpoint holding a token cannot be moved by an operator acting as the
-  // organisation, because moving it would send the token somewhere else.
-  const readOnly = whyReadOnly(viewing, storedHasToken);
+  // As for a voice bot's secret: an endpoint holding a signing secret cannot be moved by an operator acting as
+  // the organisation, because the request it signs would go somewhere else. Adding one makes a secret, which
+  // an operator acting as the organisation is not handed either.
+  const readOnly = stored
+    ? whyReadOnly(viewing, stored.has_signing_secret)
+    : viewing
+      ? "Not while acting as this organisation: adding an endpoint makes a signing secret, which is theirs to be given."
+      : null;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -266,14 +347,14 @@ function EndpointEditor({
     setError(null);
     try {
       const settings = endpointSettings(form);
-      const endpoint = stored
-        ? await api.announcementEndpoints.update(stored.id, settings)
-        : await api.announcementEndpoints.create(settings);
+      const made = stored ? null : await api.announcementEndpoints.create(settings);
+      const endpoint = made ?? (stored ? await api.announcementEndpoints.update(stored.id, settings) : null);
+      if (!endpoint) return;
       toast(stored ? `“${endpoint.name}” saved` : `“${endpoint.name}” added`);
-      onSaved();
+      onSaved(made);
       onClose();
     } catch (failure) {
-      // A name already taken (409), an address the server refuses (422) or a token an operator may not set
+      // A name already taken (409), an address the server refuses (422) or a secret an operator may not be given
       // is said here, and what was typed stays for another try.
       setError(failure instanceof Error ? failure.message : String(failure));
       setBusy(false);
@@ -318,37 +399,6 @@ function EndpointEditor({
             spellCheck={false}
           />
         </Field>
-        <Field
-          label={storedHasToken ? "Replace the token" : "Token"}
-          hint={
-            viewing
-              ? whyUnavailable("secret")
-              : storedHasToken
-                ? "Stored. It never comes back out, so leave this blank to keep it."
-                : "Optional. Sent to the endpoint as a bearer token on every request."
-          }
-        >
-          <input
-            className="input mono"
-            type="password"
-            autoComplete="new-password"
-            placeholder={storedHasToken ? "unchanged" : ""}
-            value={form.token}
-            onChange={(event) => update({ token: event.target.value })}
-            disabled={viewing !== null}
-          />
-        </Field>
-        {storedHasToken && viewing === null ? (
-          <label className="row" style={{ gap: 8 }}>
-            <input
-              type="checkbox"
-              checked={form.clearToken}
-              disabled={form.token !== ""}
-              onChange={(event) => update({ clearToken: event.target.checked })}
-            />
-            Remove the stored token
-          </label>
-        ) : null}
         <ContextPicker served={contexts} value={form.context} onChange={(context) => update({ context })} />
         {error ? (
           <div className="notice crit">

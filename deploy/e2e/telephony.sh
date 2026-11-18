@@ -140,7 +140,9 @@
 #                                      run's address and trust the throwaway authority that signed it, and the
 #                                      console's test of the endpoint is refused before that and plays after.
 #                                      A call to a flow whose block names an endpoint that serves a WAV POSTs
-#                                      the call id, the bearer token and the context (the organisation and the
+#                                      the call id, a signature over the exact body made with the signing
+#                                      secret the create showed once (verified by an independent Python
+#                                      HMAC), and the context (the organisation and the
 #                                      number called at `full`, none at `none`), the engine sends the caller
 #                                      the audio, and the block is left by `next`. The same block on an
 #                                      endpoint that answers 500 is left by `unavailable` and the caller is
@@ -2297,7 +2299,7 @@ step "a remote announcement: the PBX POSTs the call's context over HTTPS, plays 
 # stack. The operator's YAML (`remote_announcements`, read from the file SIPHON_PBX_CONFIG names) lets the PBX
 # reach an endpoint on this run's own address and trust the throwaway authority that signed its certificate;
 # a flow's block names an endpoint created through the API; a call reaches it, the PBX POSTs the call id and
-# the context over TLS with the bearer token, the endpoint answers a WAV, the engine plays it to the caller,
+# the context over TLS signed with the endpoint's secret, the endpoint answers a WAV, the engine plays it to the caller,
 # and only then does the flow leave by `next`. A second endpoint answers 500 and the same block leaves by
 # `unavailable`.
 #
@@ -2307,7 +2309,6 @@ step "a remote announcement: the PBX POSTs the call's context over HTTPS, plays 
 # was left by, and the packets the engine transmitted to the caller, which are the audio the WAV carries.
 announcement_dir="$work/announcement-endpoint"
 announcement_config="$work/remote-announcements"
-announcement_token="e2e-announcement-token-$run"
 announcement_port=9400
 mkdir "$announcement_dir" "$announcement_config"
 chmod 0755 "$announcement_dir" "$announcement_config"
@@ -2337,11 +2338,34 @@ printf 'remote_announcements:\n  allow_private_networks: true\n  trust_anchors_f
   >"$announcement_config/config.yaml"
 chmod 0644 "$announcement_config/config.yaml"
 
+# The endpoints are made first: the weather one is given its signing secret by the create, once, and the
+# container is then started with it.
+weather_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/audio" \
+  '{name: "E2E weather", url: $url, context: "full"}')")"
+weather_id="$(jq -r .id <<<"$weather_endpoint")"
+[ -n "$weather_id" ] && [ "$weather_id" != null ] || fail "the announcement endpoint was not created: $weather_endpoint"
+jq -e '.has_signing_secret == true and .context == "full" and (.context_sends | length > 0)
+  and (.signing_secret | test("^[0-9a-f]{64}$")) and (has("bearer_token") | not)' <<<"$weather_endpoint" >/dev/null ||
+  fail "the endpoint did not come back with its signing secret, shown once, and its context: $weather_endpoint"
+# The secret is shown once: it is kept here to hand to the endpoint, and no other read carries it.
+announcement_secret="$(jq -r .signing_secret <<<"$weather_endpoint")"
+api_call GET "/announcement-endpoints/$weather_id" >"$work/weather-read.json"
+jq -e '.has_signing_secret == true and (has("signing_secret") | not)' "$work/weather-read.json" >/dev/null ||
+  fail "a read of the endpoint carried or lacked its signing secret flag: $(cat "$work/weather-read.json")"
+grep -q -F "$announcement_secret" "$work/weather-read.json" && fail "the endpoint's signing secret came back out in a read"
+broken_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/broken" \
+  '{name: "E2E broken", url: $url, context: "none"}')")"
+broken_id="$(jq -r .id <<<"$broken_endpoint")"
+[ -n "$broken_id" ] && [ "$broken_id" != null ] || fail "the second announcement endpoint was not created: $broken_endpoint"
+api_call GET /announcement-endpoints | jq -e --arg weather "$weather_id" --arg broken "$broken_id" \
+  'map(.id) | (index($weather) != null) and (index($broken) != null)' >/dev/null ||
+  fail "the announcement endpoints are not listed"
+
 announcement_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" --volume "$announcement_dir:/out" "$python_image" \
   python /scenarios/remote_announcement_endpoint.py --host "$stack_address" --port "$announcement_port" \
   --cert /out/endpoint.pem --key /out/endpoint.key --wav /out/announcement.wav \
-  --token "$announcement_token" --out /out)"
+  --secret "$announcement_secret" --out /out)"
 announcement_listening=""
 for _ in $(seq 40); do
   if [ "$(said "$announcement_container" "is listening on")" -ge 1 ]; then
@@ -2358,21 +2382,6 @@ announcement_requests() { # <jq filter over one logged request>: how many reques
   [ -f "$announcement_dir/requests.jsonl" ] || { echo 0; return 0; }
   jq -s "[.[] | select($1)] | length" "$announcement_dir/requests.jsonl"
 }
-
-weather_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/audio" \
-  --arg token "$announcement_token" '{name: "E2E weather", url: $url, bearer_token: $token, context: "full"}')")"
-weather_id="$(jq -r .id <<<"$weather_endpoint")"
-[ -n "$weather_id" ] && [ "$weather_id" != null ] || fail "the announcement endpoint was not created: $weather_endpoint"
-jq -e '.has_token == true and .context == "full" and (.context_sends | length > 0)' <<<"$weather_endpoint" >/dev/null ||
-  fail "the endpoint did not read back with its token set and its context: $weather_endpoint"
-grep -q -F "$announcement_token" <<<"$weather_endpoint" && fail "the endpoint's token came back out in the API: $weather_endpoint"
-broken_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/broken" \
-  '{name: "E2E broken", url: $url, context: "none"}')")"
-broken_id="$(jq -r .id <<<"$broken_endpoint")"
-[ -n "$broken_id" ] && [ "$broken_id" != null ] || fail "the second announcement endpoint was not created: $broken_endpoint"
-api_call GET /announcement-endpoints | jq -e --arg weather "$weather_id" --arg broken "$broken_id" \
-  'map(.id) | (index($weather) != null) and (index($broken) != null)' >/dev/null ||
-  fail "the announcement endpoints are not listed"
 
 # The refusal first, with nothing allowed: the endpoint is on this run's own address, which is not a public one,
 # so the console's test of it is refused by the operator's policy and nothing reaches the endpoint. The
@@ -2399,8 +2408,8 @@ tried="$(api_call POST "/announcement-endpoints/$weather_id/test")"
 jq -e '.ok == true and .status_code == 200 and .sample_rate == 8000 and .channels == 1
   and .duration_ms >= 1900 and .duration_ms <= 2100' <<<"$tried" >/dev/null ||
   fail "the test of the endpoint that serves a WAV did not say it plays: $tried"
-[ "$(announcement_requests '.path == "/audio" and .bearer_ok == true and .status == 200')" -ge 1 ] ||
-  fail "the endpoint was not sent its bearer token by the console's test"
+[ "$(announcement_requests '.path == "/audio" and .signature_ok == true and .timestamp_ok == true and .status == 200')" -ge 1 ] ||
+  fail "the endpoint was not sent a signature that verifies by the console's test"
 tried="$(api_call POST "/announcement-endpoints/$broken_id/test")"
 jq -e '.ok == false and .status_code == 500 and (.error | type == "string")' <<<"$tried" >/dev/null ||
   fail "the test of the endpoint that answers 500 did not say so: $tried"
@@ -2482,12 +2491,12 @@ jq -e --arg flow "$weather_flow" '.final_code == 200 and .flow_id == $flow
   <<<"$record" >/dev/null || fail "the call to the endpoint that serves audio was kept as $record"
 [ "$played_packets" -ge 50 ] ||
   fail "the engine sent the caller $played_packets packets, which is not two seconds of the endpoint's audio"
-# What the PBX really sent: the call's own id, the bearer token, and the context at the endpoint's level, which
+# What the PBX really sent: the call's own id, a signature that verifies, and the context at the endpoint's level, which
 # is `full`, so the organisation and the number called are in it.
 [ "$(announcement_requests '.body.call_id == "'"$call_id"'" and .path == "/audio"')" = 1 ] ||
   fail "the endpoint was not asked for audio exactly once for the call $call_id"
 asked="$(jq -c --arg call "$call_id" 'select(.body.call_id == $call)' "$announcement_dir/requests.jsonl")"
-jq -e --arg organisation "$organisation" '.path == "/audio" and .bearer_ok == true and .json_ok == true and .status == 200
+jq -e --arg organisation "$organisation" '.path == "/audio" and .signature_ok == true and .timestamp_ok == true and .json_ok == true and .status == 200
   and .body.context.version == 1 and .body.context.organisation.id == $organisation
   and .body.context.called != null and (.body.context.called.uri | length > 0)
   and (.body.context.called.number == "+15550123" or .body.context.called.number == "15550123")' \

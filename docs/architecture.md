@@ -1280,20 +1280,28 @@ caller" below).
 
 An organisation's announcement endpoint (`/api/v1/announcement-endpoints`) is an https address a remote
 announcement asks, per call, for the audio to play. It is modelled on a voice bot: a name, the address, an
-optional bearer token and a `context` (`none`, `organisation` or `full`, default `full`, with `context_sends`
+signing secret and a `context` (`none`, `organisation` or `full`, default `full`, with `context_sends`
 saying what the setting sends).
 
-- **The token is write-only.** It is sealed under the master key to its own row and column, a deployment with
-  no master key refuses to store one, and the API shows only `has_token`. On a change a token left out is kept,
-  `null` removes it and a string replaces it. An operator acting as the organisation can neither set it nor
-  move an endpoint that holds one.
+- **Requests are signed, with a secret the PBX makes.** `X-Siphon-Timestamp` (Unix seconds) and
+  `X-Siphon-Signature` carry the lowercase hex HMAC-SHA256 of `timestamp + "." + body` over the exact bytes sent,
+  keyed by the secret's UTF-8 bytes: `recording_delivery::sign`, the scheme a recording upload uses, so one
+  receiver verifies both. There is no bearer token. The secret is 32 random bytes as hex, sealed under the
+  master key to its own row and column (a deployment with no master key refuses to make one), and shown **once**
+  as `signing_secret` in the answer to the create or to `POST /announcement-endpoints/{id}/signing-secret`
+  (rotation, audited as `announcement_endpoint.rotate_signing_secret`, the old secret stops verifying). Every
+  other answer says only `has_signing_secret`, and a change never touches it. An operator acting as the
+  organisation can neither make one nor move an endpoint that holds one. An endpoint that predates signing has
+  none (migration 90 dropped the token, a contracting change) and is **never called unsigned**: a call's block
+  takes `unavailable` with an error naming the call, the endpoint and its host, and the test says it needs a
+  signing secret, until one is rotated for it.
 - **The address is https with no user name or password**, checked on save and again on every request. Where it
   may point is the operator's: every request is screened against `remote_announcements` in the YAML
   configuration (`allow_private_networks`, default false, and `trust_anchors_file`), built once at start.
 - **`POST /announcement-endpoints/{id}/test`** sends one real request under that policy, with a `test-` call
   id and the organisation as context at the endpoint's level, checks the bytes with the prompt WAV
   normaliser, and answers `200 {ok, status_code?, duration_ms?, sample_rate?, channels?, error?}`. `error`
-  names the host at most, never the token or the whole address.
+  names the host at most, never the signing secret or the whole address.
 
 #### The remote announcement block
 
@@ -1302,7 +1310,7 @@ does, asks the named endpoint for audio, and plays it. Ports: `next` when the au
 `unavailable` for anything else, which a flow must wire. The endpoint is named by id and read for the call's own
 organisation when the call reaches the block, so one deleted since the call began takes `unavailable`.
 
-- **What leaves the machine:** one HTTPS POST per call to the endpoint, with a bearer token if it has one:
+- **What leaves the machine:** one signed HTTPS POST per call to the endpoint:
   `{call_id, context?}`. `call_id` is the SIP Call-ID. `context` is built exactly as a voice bot's is, at the
   endpoint's own level (`none` leaves the key out entirely and reads nothing; `organisation` is the
   organisation alone; `full` adds the number called, the caller and the direction, and a withheld caller stays
@@ -1313,7 +1321,7 @@ organisation when the call reaches the block, so one deleted since the call bega
   removed when the next remote announcement is asked for and when the call ends, and files a crashed controller
   left are swept at start once they are an hour old.
 - **Every failure takes `unavailable`** and logs an error with the SIP Call-ID, the endpoint id and the error,
-  which names the host at most: the endpoint deleted, its token not opening, an address the operator's policy
+  which names the host at most: the endpoint deleted, its signing secret not opening or never made, an address the operator's policy
   refuses, TLS, the 5 second deadline, a status other than 200, an empty body, something that is not a WAV, audio
   over the prompt ceiling, the file not writable, the media engine refusing it. A call is never left waiting.
 - **Deleting an endpoint** is refused while a draft or live flow names it, as for a prompt or a voice bot.
@@ -1323,8 +1331,8 @@ organisation when the call reaches the block, so one deleted since the call bega
 #### In the console and the flow designer
 
 - **Announcement endpoints** is an administrator's page in the System section, beside Voice bots, built from the
-  same parts: a table (name, host, token set or not, what the endpoint is told), an add/change dialog with the
-  write-only token field (blank keeps it, a tick removes it, typing replaces it) and the shared context picker
+  same parts: a table (name, host, signing secret set or needed, what the endpoint is told), an add/change dialog with
+  the shared context picker, a New secret (or Make a secret) action that shows the secret once,
   that prints the server's `context_sends` sentence, and a Remove that shows the API's refusal when a flow
   still names the endpoint. **Test** calls `/test` and prints the outcome: what plays (length, rate,
   channels) or why it does not. It uses the public API only, and a write refreshes the directory so the
@@ -1334,7 +1342,7 @@ organisation when the call reaches the block, so one deleted since the call bega
   says so, and an organisation with none is sent to the page. The card shows the endpoint's name. The block
   sits in the prompts family with the announcement's icon and tint.
 - **The planning copilot** is told the endpoints by id and name beside the voice bots, so it can draft a flow
-  naming one. Never the address or the token. Without the directory it is told it was not given them and writes
+  naming one. Never the address or the signing secret. Without the directory it is told it was not given them and writes
   a placeholder.
 - **The console's types are held to the server's JSON**: `web/src/api/announcement-endpoints.fixture.json` is
   written by a Rust test over the same serialisers the routes use, and the console's tests read that file.

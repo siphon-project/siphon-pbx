@@ -930,7 +930,8 @@ pub fn router(state: AppState) -> Router {
         // checks.
         .route("/voice-bot-audio", get(routes::voice::audio))
         // The organisation's announcement endpoints: the HTTPS addresses a remote announcement asks for audio.
-        // The token goes in and never comes back out. The test sends one real request under the operator's
+        // Requests are signed: the signing secret comes back once, when it is made (create) or rotated, and
+        // never again. The test sends one real request under the operator's
         // destination policy and says whether what came back is a WAV that plays.
         .route(
             "/announcement-endpoints",
@@ -941,6 +942,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::announcement_endpoints::get)
                 .put(routes::announcement_endpoints::update)
                 .delete(routes::announcement_endpoints::delete),
+        )
+        .route(
+            "/announcement-endpoints/{id}/signing-secret",
+            post(routes::announcement_endpoints::rotate),
         )
         .route(
             "/announcement-endpoints/{id}/test",

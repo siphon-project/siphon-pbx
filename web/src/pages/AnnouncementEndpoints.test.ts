@@ -24,10 +24,12 @@ describe("the announcement endpoints page", () => {
     expect(page).toContain("unavailable output");
   });
 
-  it("says the token is never shown again and that the address must be https", () => {
+  it("says every request is signed, the secret is shown once, and the address must be https", () => {
     const page = markup();
-    expect(page).toContain("never shown again");
+    expect(page).toContain("X-Siphon-Signature");
+    expect(page).toContain("shown once");
     expect(page).toContain("must be https");
+    expect(page).not.toContain("bearer");
   });
 
   it("offers to add an endpoint from the moment it opens, and says it is still reading", () => {
