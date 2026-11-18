@@ -2339,7 +2339,27 @@ printf 'remote_announcements:\n  allow_private_networks: true\n  trust_anchors_f
   >"$announcement_config/config.yaml"
 chmod 0644 "$announcement_config/config.yaml"
 
-# The endpoints are made first: the weather one is given its signing secret by the create, once, and the
+# The refusal first, with nothing allowed: the endpoint is on this run's own address, which is not a public one,
+# so saving it is refused by the operator's policy and nothing is kept. The same create succeeding after the
+# YAML is applied is then the setting, and not a policy that lets everything through.
+refused="$(office_response POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/audio" \
+  '{name: "E2E weather", url: $url, context: "full"}')")"
+[ "$(tail -n 1 <<<"$refused")" = 422 ] ||
+  fail "an endpoint on a private address was saved while the operator allowed none: $refused"
+api_call GET /announcement-endpoints | jq -e 'length == 0' >/dev/null ||
+  fail "a refused endpoint was kept"
+
+# Apply the operator's YAML: a layer of this run's own that mounts it and names it, then recreate siphon-pbx.
+printf 'services:\n  siphon-pbx:\n    environment:\n      SIPHON_PBX_CONFIG: /remote-announcements/config.yaml\n    volumes:\n      - %s:/remote-announcements:ro\n' \
+  "$announcement_config" >"$work/remote-announcements.yml"
+layers+=(-f "$work/remote-announcements.yml")
+compose up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 ||
+  fail "siphon-pbx could not be recreated with the remote announcement settings"
+wait_until_connected
+[ "$(logged siphon-pbx "remote_announcements.allow_private_networks")" -ge 1 ] ||
+  fail "siphon-pbx did not read remote_announcements from the file SIPHON_PBX_CONFIG names"
+
+# The endpoints are made now: the weather one is given its signing secret by the create, once, and the
 # container is then started with it.
 weather_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/audio" \
   '{name: "E2E weather", url: $url, context: "full"}')")"
@@ -2383,25 +2403,6 @@ announcement_requests() { # <jq filter over one logged request>: how many reques
   [ -f "$announcement_dir/requests.jsonl" ] || { echo 0; return 0; }
   jq -s "[.[] | select($1)] | length" "$announcement_dir/requests.jsonl"
 }
-
-# The refusal first, with nothing allowed: the endpoint is on this run's own address, which is not a public one,
-# so the console's test of it is refused by the operator's policy and nothing reaches the endpoint. The
-# acceptance after the YAML is applied is then the setting and not a policy that lets everything through.
-tried="$(api_call POST "/announcement-endpoints/$weather_id/test")"
-jq -e '.ok == false and (.error | type == "string")' <<<"$tried" >/dev/null ||
-  fail "an endpoint on a private address was not refused while the operator allowed none: $tried"
-[ "$(announcement_requests true)" = 0 ] ||
-  fail "a request reached the endpoint although the operator's policy refuses private addresses"
-
-# Apply the operator's YAML: a layer of this run's own that mounts it and names it, then recreate siphon-pbx.
-printf 'services:\n  siphon-pbx:\n    environment:\n      SIPHON_PBX_CONFIG: /remote-announcements/config.yaml\n    volumes:\n      - %s:/remote-announcements:ro\n' \
-  "$announcement_config" >"$work/remote-announcements.yml"
-layers+=(-f "$work/remote-announcements.yml")
-compose up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 ||
-  fail "siphon-pbx could not be recreated with the remote announcement settings"
-wait_until_connected
-[ "$(logged siphon-pbx "remote_announcements.allow_private_networks")" -ge 1 ] ||
-  fail "siphon-pbx did not read remote_announcements from the file SIPHON_PBX_CONFIG names"
 
 # The console's own test of an endpoint: the same request a call makes, now reaching it and verified against
 # the authority the YAML named. The broken one answers 500, which is a status and not a play.
