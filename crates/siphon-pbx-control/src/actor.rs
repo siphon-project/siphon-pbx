@@ -19069,6 +19069,42 @@ mod tests {
         );
     }
 
+    /// **What "the trunk's own number" can be, for an extension that was given none.** A trunk with an
+    /// account is shown as that account, and never as the extension. A trunk that authenticates by address
+    /// has no account, so the leg names no identity at all and the framework fills in the caller's own: the
+    /// bare extension. The second half is the framework's, not something this leg decides, which is why
+    /// the wire check that no extension is presented runs against a trunk with an account.
+    #[test]
+    fn an_extension_with_no_caller_id_is_shown_as_the_trunks_account_where_it_has_one() {
+        let with_account = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &CallerId::Trunk,
+            "201",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(
+            with_account.from.as_deref(),
+            Some("sip:account@carrier.test")
+        );
+        assert_eq!(with_account.p_asserted_identity, None);
+
+        let by_address = outbound_leg(
+            "+15550100",
+            crate::resolve::TrunkRoute {
+                identity: None,
+                ..carrier_route()
+            },
+            &CallerId::Trunk,
+            "201",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(by_address.from, None);
+        assert_eq!(by_address.p_asserted_identity, None);
+    }
+
     /// **The owning node places exactly the leg the calling node built.** For every caller-ID policy and
     /// both ways a carrier recognises a call, the leg the owner builds from the signed hop and its own route
     /// presents what the calling node's leg would have presented had it left from there.

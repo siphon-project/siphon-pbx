@@ -6162,9 +6162,45 @@ call_out_from_201 without
 if grep -qE '^P-Asserted-Identity: .*sip:\+15550166@' <<<"$invite"; then
   fail "an extension with no outbound caller ID presented a number of the organisation's: $invite"
 fi
-if grep -qE '^P-Asserted-Identity: .*sip:201@' <<<"$invite"; then
-  fail "an extension with no outbound caller ID presented its own bare extension: $invite"
+# What the trunk's own number is depends on the trunk, so the bare extension is checked against one that has
+# an account. The carrier above authenticates by address and so has none: nothing is named on the leg and the
+# framework fills in the caller's own From, which is the extension (see the transfer out step, which says the
+# same). A trunk with an account is shown as that account, and that is what the carrier looks the call up by.
+account_gateways="$(logged siphon-sip "admin: gateway source refreshed")"
+account_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stack_address" '{
+  name: "Loopback carrier with an account",
+  direction: "outbound",
+  host: $host,
+  port: 5090,
+  transport: "udp",
+  authentication: "digest",
+  username: "office-account",
+  password: "an account secret only the database holds",
+  realm: "carrier.example",
+  registers: false,
+  source_networks: []
+}')" | jq -r .id)"
+[ -n "$account_trunk" ] && [ "$account_trunk" != null ] || fail "the carrier trunk with an account was not created"
+wait_for_logged siphon-sip "admin: gateway source refreshed" $((account_gateways + 1))
+showing_caller_through_account_flow="$(publish_flow "$(jq -cn --arg trunk "$account_trunk" '{
+  name: "Calls going out showing the caller, through an account",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "caller"}, ring_secs: 30}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$showing_caller_through_account_flow" '{flow_id: $flow}')" >/dev/null
+call_out_from_201 without-through-account
+grep -qE '^From: .*<sip:office-account@' <<<"$invite" ||
+  fail "an extension with no outbound caller ID was not shown as the trunk's account: $invite"
+if grep -qE '^(From|P-Asserted-Identity): .*sip:(201|\+15550166)@' <<<"$invite"; then
+  fail "an extension with no outbound caller ID presented its own extension or a number of the organisation's through a trunk with an account: $invite"
 fi
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$showing_caller_flow" '{flow_id: $flow}')" >/dev/null
 # The organisation's own number is the one this extension may choose, and no other: a number another
 # organisation could hold, or nobody does, is refused with the setting left as it was.
 [ "$(api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":"+15550142"}' 2>/dev/null |
