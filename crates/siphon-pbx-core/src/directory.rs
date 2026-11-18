@@ -130,7 +130,12 @@ pub async fn load(
         directory = directory.with_queue(queue.id, queue.settings);
     }
     for trunk in trunks::list(database, tenant).await? {
-        directory = directory.with_trunk(TrunkId::from(trunk.id.to_string()));
+        let id = TrunkId::from(trunk.id.to_string());
+        directory = if trunk.carries_extensions {
+            directory.with_trunk_carrying_extensions(id)
+        } else {
+            directory.with_trunk(id)
+        };
     }
     if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
         directory = directory.with_number_plan(plan);

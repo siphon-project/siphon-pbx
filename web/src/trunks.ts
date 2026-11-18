@@ -187,6 +187,8 @@ export interface TrunkForm {
   preferredNode: string;
   /** Whether calls out leave from the node that registers it. */
   outboundViaOwner: boolean;
+  /** Whether numbers shaped like extensions that no extension here answers go out over it. */
+  carriesExtensions: boolean;
 }
 
 /** A host with a port after it: a name or an IPv4 address, or an IPv6 address in brackets. */
@@ -214,6 +216,7 @@ export function blankTrunkForm(): TrunkForm {
     sourceNetworks: "",
     preferredNode: "",
     outboundViaOwner: false,
+    carriesExtensions: false,
   };
 }
 
@@ -239,6 +242,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     sourceNetworks: trunk.source_networks.join("\n"),
     preferredNode: trunk.preferred_node ?? "",
     outboundViaOwner: trunk.outbound_via_owner,
+    carriesExtensions: trunk.carries_extensions,
   };
 }
 
@@ -309,6 +313,8 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     preferred_node: registers ? filled(form.preferredNode) : null,
     // Only a trunk that registers has a node that registers it, and the server refuses this on any other.
     outbound_via_owner: registers && form.outboundViaOwner,
+    // A trunk that only takes calls places none, and the server refuses the setting on one.
+    carries_extensions: form.direction !== "inbound" && form.carriesExtensions,
   };
 }
 

@@ -118,6 +118,7 @@ fn directory_without_bots() -> StaticDirectory {
     StaticDirectory::new()
         .with_trunk("carrier")
         .with_trunk("backup")
+        .with_trunk_carrying_extensions("link")
         .with_extension("201", true)
         .with_extension("202", true)
         .with_extension("203", true)
@@ -8670,4 +8671,142 @@ fn a_prepare_block_has_the_ports_ready_and_unavailable_and_names_its_bot() {
     assert!(!block.kind().needs_the_engines_audio());
     assert_eq!(block.references().len(), 1);
     assert_eq!(prepare_block(None, 10).references().len(), 0);
+}
+
+// ── trunks that carry extensions ────────────────────────────────────────────────────────────────
+
+/// A dial out that sends the number as dialled, the form a link to another phone system takes.
+fn dial_out_as_dialled(trunks: &[&str]) -> Block {
+    Block::DialOut(DialOut {
+        trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+        number: NumberForm::AsDialled,
+        caller_id: CallerId::Trunk,
+        ring_secs: 30,
+    })
+}
+
+/// The trunks the one dial out of `simulation` was commanded over, and the number it was given.
+fn commanded_dial_out(simulation: &Simulation) -> Option<(Vec<TrunkId>, String)> {
+    let dial_outs: Vec<(Vec<TrunkId>, String)> = simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match &timed.command {
+            Command::DialOut { trunks, number, .. } => Some((trunks.clone(), number.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(dial_outs.len() <= 1, "{:?}", simulation.commands);
+    dial_outs.into_iter().next()
+}
+
+fn extension_dialled_out_through(trunks: &[&str], dialled: &str) -> Simulation {
+    let flow = Build::outbound()
+        .node("out", dial_out_as_dialled(trunks))
+        .wire("in", port::NEXT, "out")
+        .finish();
+    // The shared directory has the trunk "link", which carries extensions, beside "carrier", which does not.
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+        ..dialling(dialled)
+    };
+    run_with(flow, &with_trunk(), &scenario)
+}
+
+#[test]
+fn a_dial_out_of_an_extension_number_over_a_trunk_that_does_not_carry_extensions_takes_no_route() {
+    let simulation = extension_dialled_out_through(&["carrier"], "250");
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ROUTE)
+    );
+    assert_eq!(commanded_dial_out(&simulation), None, "nothing was placed");
+}
+
+#[test]
+fn a_dial_out_of_an_extension_number_over_a_trunk_that_carries_extensions_is_placed() {
+    let simulation = extension_dialled_out_through(&["link"], "250");
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("link")], "250".to_owned()))
+    );
+    assert!(
+        matches!(&simulation.outcome, Outcome::DialledOut { number } if number == "250"),
+        "ended as {:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_dial_out_of_an_extension_number_is_placed_only_over_the_trunks_that_carry_extensions() {
+    let simulation = extension_dialled_out_through(&["carrier", "link"], "250");
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("link")], "250".to_owned())),
+        "the carrier that does not carry extensions is dropped from the list, not tried first"
+    );
+}
+
+#[test]
+fn a_national_number_is_dialled_over_a_trunk_that_does_not_carry_extensions_as_before() {
+    // The control: the same flow, trunk and plan, a number that is not shaped like an extension.
+    let simulation = extension_dialled_out_through(&["carrier"], "0343555010");
+    assert_eq!(
+        commanded_dial_out(&simulation),
+        Some((vec![TrunkId::from("carrier")], "0343555010".to_owned()))
+    );
+}
+
+#[test]
+fn a_number_that_is_an_extension_under_the_plan_but_not_under_a_longer_one_is_dialled_normally() {
+    // 4567 is an extension at six digits and a number to dial at three, so it is the plan that decides.
+    let flow = Build::outbound()
+        .node("out", dial_out_as_dialled(&["carrier"]))
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let short = directory().with_number_plan(NumberPlan {
+        extension_digits: 3,
+        ..continental_plan()
+    });
+    let simulation = run_with(Arc::clone(&flow), &short, &dialling("4567"));
+    assert!(commanded_dial_out(&simulation).is_some());
+    let long = run_with(flow, &with_trunk(), &dialling("4567"));
+    assert_eq!(commanded_dial_out(&long), None);
+}
+
+#[test]
+fn a_divert_to_an_extension_shaped_number_needs_a_trunk_that_carries_extensions() {
+    let divert = |trunk: &str| {
+        diverting(Block::Divert(Divert {
+            target: DivertTarget::Number(DivertToNumber {
+                number: "250".to_owned(),
+                trunks: vec![TrunkId::from(trunk)],
+                send_as: NumberForm::AsDialled,
+                caller_id: CallerId::Caller,
+            }),
+            reason: DivertReason::Unconditional,
+            ring_secs: 25,
+        }))
+    };
+    let directory = with_trunk();
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 3_000 }),
+        ..scenario(WEDNESDAY_1728)
+    };
+    // The control: over a trunk that carries extensions the divert is commanded.
+    let linked = run_with(divert("link"), &directory, &scenario);
+    assert!(
+        matches!(commanded_divert(&linked), Command::Divert { .. }),
+        "{:?}",
+        linked.commands
+    );
+    // Over one that does not, it is never commanded.
+    let refused = run_with(divert("carrier"), &directory, &scenario);
+    assert!(
+        !refused
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::Divert { .. })),
+        "{:?}",
+        refused.commands
+    );
 }

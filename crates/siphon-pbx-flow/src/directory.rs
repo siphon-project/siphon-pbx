@@ -76,6 +76,13 @@ pub trait Directory {
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool;
     /// Whether the trunk exists. The flow only names one; how it connects is the adapter's business.
     fn has_trunk(&self, trunk: &TrunkId) -> bool;
+    /// Whether the trunk takes numbers shaped like the organisation's own extensions, for linking to
+    /// another phone system. A number the dialling plan reads as an extension is placed only over a
+    /// trunk that does.
+    ///
+    /// Required rather than defaulted: a wrapper that forgets it would answer `false` and quietly refuse
+    /// every such call, or `true` and send them to every carrier.
+    fn trunk_carries_extensions(&self, trunk: &TrunkId) -> bool;
     /// How the organisation's people dial, or `None` until an administrator has said. Without it a
     /// dialled number cannot be placed in a country, so every destination reads as `other`.
     ///
@@ -241,6 +248,7 @@ pub struct StaticDirectory {
     queues: BTreeMap<QueueId, QueueSettings>,
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
     trunks: BTreeSet<TrunkId>,
+    trunks_carrying_extensions: BTreeSet<TrunkId>,
     number_plan: Option<NumberPlan>,
     voice_bots: BTreeSet<VoiceBotId>,
     deployment_voice_bot: Option<VoiceBotId>,
@@ -346,6 +354,14 @@ impl StaticDirectory {
     /// Add a trunk to a carrier.
     pub fn with_trunk(mut self, trunk: impl Into<TrunkId>) -> Self {
         self.trunks.insert(trunk.into());
+        self
+    }
+
+    /// Add a trunk to another phone system, which takes numbers shaped like extensions.
+    pub fn with_trunk_carrying_extensions(mut self, trunk: impl Into<TrunkId>) -> Self {
+        let trunk = trunk.into();
+        self.trunks_carrying_extensions.insert(trunk.clone());
+        self.trunks.insert(trunk);
         self
     }
 
@@ -459,6 +475,10 @@ impl Directory for StaticDirectory {
 
     fn has_trunk(&self, trunk: &TrunkId) -> bool {
         self.trunks.contains(trunk)
+    }
+
+    fn trunk_carries_extensions(&self, trunk: &TrunkId) -> bool {
+        self.trunks_carrying_extensions.contains(trunk)
     }
 
     fn number_plan(&self) -> Option<&NumberPlan> {

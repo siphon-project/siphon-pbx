@@ -1424,6 +1424,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.has_trunk(trunk)
     }
 
+    fn trunk_carries_extensions(&self, trunk: &TrunkId) -> bool {
+        self.inner.trunk_carries_extensions(trunk)
+    }
+
     fn number_plan(&self) -> Option<&NumberPlan> {
         self.inner.number_plan()
     }

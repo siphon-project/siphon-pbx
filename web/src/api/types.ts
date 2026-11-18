@@ -866,6 +866,9 @@ export interface TrunkSettings {
   /** Whether calls out leave from the node that registers it. Only a registering trunk may; false when
    *  left out. */
   outbound_via_owner?: boolean;
+  /** Whether numbers shaped like extensions that no extension here answers go out over this trunk, for
+   *  linking to another phone system. Not on a trunk that only takes calls; false when left out. */
+  carries_extensions?: boolean;
 }
 
 /** A trunk as read back: whether it has a password, never the password. */
@@ -901,6 +904,8 @@ export interface Trunk {
   /** Whether calls out leave from the node that registers it, for a carrier that accepts a call only from
    *  the address that registered. */
   outbound_via_owner: boolean;
+  /** Whether numbers shaped like extensions that no extension here answers go out over this trunk. */
+  carries_extensions: boolean;
 }
 
 export type TrunkRegistrationState = "registered" | "failed" | "deregistered";

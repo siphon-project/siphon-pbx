@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91,
+            89, 90, 91, 92,
         ]
     );
     drop(connection);
@@ -3790,7 +3790,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3798,7 +3798,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91,
+                90, 91, 92,
             ]
         );
     }
@@ -12673,6 +12673,7 @@ fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
     TrunkSettings {
         preferred_node: None,
         outbound_via_owner: false,
+        carries_extensions: false,
         name: name.to_owned(),
         direction: Direction::Both,
         host: "sip.example.com".to_owned(),
@@ -30581,6 +30582,148 @@ async fn a_dialling_plan_allowing_shorter_extensions_than_one_that_exists_is_ref
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn an_extension_longer_than_the_dialling_plans_extensions_is_refused_naming_the_limit() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    organisation::set_dialling_plan(
+        database,
+        by,
+        &tenant,
+        &NumberPlan {
+            extension_digits: 3,
+            ..a_plan()
+        },
+    )
+    .await
+    .expect("three-digit extensions");
+
+    match extensions::create(database, by, &tenant, &an_extension("2050")).await {
+        Err(Error::Invalid(message)) => {
+            assert!(message.starts_with("number: "), "{message}");
+            assert!(message.contains("at most 3"), "{message}");
+        }
+        other => panic!("a four-digit extension was created under a three-digit plan: {other:?}"),
+    }
+    assert!(
+        !extensions::exists(database, &tenant, "2050")
+            .await
+            .expect("read")
+    );
+
+    // The control: one within the limit is created, so the refusal is the length and nothing else.
+    extensions::create(database, by, &tenant, &an_extension("205"))
+        .await
+        .expect("within the limit");
+    assert!(
+        extensions::exists(database, &tenant, "205")
+            .await
+            .expect("read")
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_carries_extensions_only_when_told_to_and_only_if_it_places_calls() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    let plain = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &["198.51.100.7"]),
+    )
+    .await
+    .expect("a trunk");
+    assert!(!plain.carries_extensions, "off unless asked for");
+    assert!(
+        !trunks::any_carries_extensions(database, &tenant)
+            .await
+            .expect("read")
+    );
+
+    let linked = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            carries_extensions: true,
+            ..ip_trunk("Other system", &["198.51.100.8"])
+        },
+    )
+    .await
+    .expect("a trunk to another phone system");
+    assert!(linked.carries_extensions);
+    assert!(
+        trunks::get(database, &tenant, &linked.id)
+            .await
+            .expect("read")
+            .carries_extensions,
+        "stored, not only echoed"
+    );
+    assert!(
+        trunks::any_carries_extensions(database, &tenant)
+            .await
+            .expect("read")
+    );
+
+    // Switched off again, it stops counting.
+    trunks::update(
+        database,
+        by,
+        &tenant,
+        None,
+        &linked.id,
+        &ip_trunk("Other system", &["198.51.100.8"]),
+    )
+    .await
+    .expect("update");
+    assert!(
+        !trunks::any_carries_extensions(database, &tenant)
+            .await
+            .expect("read")
+    );
+
+    // A trunk that only takes calls places none, so there is nothing for the setting to do there.
+    match trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            carries_extensions: true,
+            direction: Direction::Inbound,
+            ..ip_trunk("Inbound only", &["198.51.100.9"])
+        },
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => assert!(message.contains("cannot carry"), "{message}"),
+        other => panic!("an inbound-only trunk was set to carry extensions out: {other:?}"),
+    }
+    // The control: the same trunk without the setting is created.
+    trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            direction: Direction::Inbound,
+            ..ip_trunk("Inbound only", &["198.51.100.9"])
+        },
+    )
+    .await
+    .expect("inbound only, carrying nothing");
+    test.finish().await.expect("cleanup");
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Which node registers each trunk (`trunk_ownership`).
 
@@ -30940,6 +31083,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
         &TrunkSettings {
             preferred_node: Some("pbx-node-b".to_owned()),
             outbound_via_owner: false,
+            carries_extensions: false,
             ..registering_as("Pinned", "account-pinned")
         },
     )
@@ -30976,6 +31120,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
         &TrunkSettings {
             preferred_node: Some("pbx-node-b".to_owned()),
             outbound_via_owner: false,
+            carries_extensions: false,
             ..registering_as("Also pinned", "account-also")
         },
     )

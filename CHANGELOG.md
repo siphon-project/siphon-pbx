@@ -37,6 +37,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   national short codes. The setting cannot be shorter than an extension the organisation already has.
   Emergency numbers still go out.
 
+- **A trunk can carry extension numbers to another phone system.** A new "Carries extension numbers" switch on
+  a trunk (not on one that only takes calls) lets numbers shaped like extensions that no extension here
+  answers go out over it, for tenants linking two systems. While any trunk of the organisation has it on, a
+  desk phone's unclaimed short number reaches the outbound flow instead of being refused; the flow then sends
+  it only over trunks that carry extensions, and takes its "no route" port when it names none. Creating an
+  extension longer than the dialling plan's longest extension number is now refused, naming the limit.
+
 - **Announcement endpoints are managed in the console, and the Remote announcement block picks one.** A new
   Announcement endpoints page (administrators, beside Voice bots) lists, adds, changes and removes endpoints
   and the same "what it is told about a call" setting a voice bot has, shows the

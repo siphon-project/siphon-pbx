@@ -70,20 +70,14 @@ pub fn check_number(number: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse any of `numbers` that is one of the organisation's emergency numbers, naming `field`.
-///
-/// Dialling an emergency number must reach the emergency services. An extension with that number would
-/// take the call instead: a phone's dialled number is matched against the organisation's extensions
-/// before it reaches the outbound flow, where the `emergency` port is. Reads the plan with the
-/// organisation's row locked `FOR SHARE`, so a plan being changed at the same moment
-/// ([`crate::organisation::set_dialling_plan`], which updates that row) is waited for and then read, and
-/// neither side can slip past the other's check.
-pub(crate) async fn refuse_emergency_numbers<'a>(
+/// The organisation's dialling plan, read with its row locked `FOR SHARE`, so a plan being changed at the
+/// same moment ([`crate::organisation::set_dialling_plan`], which updates that row) is waited for and then
+/// read, and neither side can slip past the other's check. `None` for an organisation created before a plan
+/// was required.
+async fn plan_to_check_against(
     transaction: &impl GenericClient,
     tenant: &TenantId,
-    field: &str,
-    numbers: impl IntoIterator<Item = &'a str>,
-) -> Result<()> {
+) -> Result<Option<NumberPlan>> {
     let stored: Option<String> = transaction
         .query_opt(
             "SELECT dialling_plan::text FROM tenants WHERE id = $1::text::uuid FOR SHARE",
@@ -92,12 +86,27 @@ pub(crate) async fn refuse_emergency_numbers<'a>(
         .await?
         .ok_or(Error::NotFound("organisation"))?
         .get(0);
-    // An organisation created before a plan was required may have none, and then has no emergency numbers
-    // to keep clear.
-    let Some(stored) = stored else {
+    stored
+        .map(|stored| parse_stored("dialling plan", &stored))
+        .transpose()
+}
+
+/// Refuse any of `numbers` that is one of the organisation's emergency numbers, naming `field`.
+///
+/// Dialling an emergency number must reach the emergency services. An extension with that number would
+/// take the call instead: a phone's dialled number is matched against the organisation's extensions
+/// before it reaches the outbound flow, where the `emergency` port is. Reads the plan locked, as
+/// [`plan_to_check_against`] does.
+pub(crate) async fn refuse_emergency_numbers<'a>(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    field: &str,
+    numbers: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    // An organisation with no plan has no emergency numbers to keep clear.
+    let Some(plan) = plan_to_check_against(transaction, tenant).await? else {
         return Ok(());
     };
-    let plan: NumberPlan = parse_stored("dialling plan", &stored)?;
     for number in numbers {
         if plan
             .emergency_numbers
@@ -109,6 +118,30 @@ pub(crate) async fn refuse_emergency_numbers<'a>(
                  reach the emergency services, not an extension; choose another number"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Refuse `number` when it is longer than the organisation's dialling plan allows an extension to be.
+///
+/// A longer number is read as a number to dial, never as an extension, so an extension with it could not be
+/// reached by dialling. An organisation with no plan has no length to hold it to.
+async fn refuse_longer_than_the_plan_allows(
+    transaction: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<()> {
+    let Some(plan) = plan_to_check_against(transaction, tenant).await? else {
+        return Ok(());
+    };
+    if number.as_str().len() > plan.extension_digits {
+        return Err(Error::Invalid(format!(
+            "number: extension {number} has {} digits, but this organisation's extensions have at most {} \
+             (the extension length in its dialling plan); use a shorter number, or allow longer extension \
+             numbers in the dialling plan",
+            number.as_str().len(),
+            plan.extension_digits
+        )));
     }
     Ok(())
 }
@@ -163,6 +196,7 @@ pub async fn create(
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     refuse_emergency_numbers(&transaction, tenant, "number", [extension.number.as_str()]).await?;
+    refuse_longer_than_the_plan_allows(&transaction, tenant, &extension.number).await?;
     transaction
         .execute(
             "INSERT INTO extensions (tenant_id, number, name) VALUES ($1::text::uuid, $2, $3)",

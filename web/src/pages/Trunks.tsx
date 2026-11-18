@@ -697,6 +697,15 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
           </select>
         </Field>
 
+        {form.direction !== "inbound" ? (
+          <SwitchRow
+            label="Carries extension numbers"
+            hint="Send numbers shaped like extensions that no extension here answers out over this trunk, for linking to another phone system."
+            on={form.carriesExtensions}
+            onChange={(on) => update({ carriesExtensions: on })}
+          />
+        ) : null}
+
         <Field
           label={
             <>

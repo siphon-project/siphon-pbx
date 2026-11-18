@@ -1289,6 +1289,7 @@ async fn carrier_on(
         &TrunkSettings {
             preferred_node: None,
             outbound_via_owner: false,
+            carries_extensions: false,
             name: name.to_owned(),
             direction: Direction::Both,
             host: host.to_owned(),
@@ -1587,6 +1588,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         &TrunkSettings {
             preferred_node: None,
             outbound_via_owner: false,
+            carries_extensions: false,
             name: "Carrier by network".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.com".to_owned(),
@@ -1623,6 +1625,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         &TrunkSettings {
             preferred_node: None,
             outbound_via_owner: false,
+            carries_extensions: false,
             name: "Carrier by address".to_owned(),
             direction: Direction::Both,
             host: "192.0.2.50".to_owned(),
@@ -1825,6 +1828,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
         &TrunkSettings {
             preferred_node: None,
             outbound_via_owner: false,
+            carries_extensions: false,
             name: "Carrier by name".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.test".to_owned(),
@@ -2005,6 +2009,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     let settings = |carrier_identifies_us_by| TrunkSettings {
         preferred_node: None,
         outbound_via_owner: false,
+        carries_extensions: false,
         name: "Registrar".to_owned(),
         direction: Direction::Outbound,
         host: "registrar.example.com".to_owned(),
@@ -4329,6 +4334,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     let settings = |outbound_via_owner| TrunkSettings {
         preferred_node: None,
         outbound_via_owner,
+        carries_extensions: false,
         name: "Registered carrier".to_owned(),
         direction: Direction::Both,
         host: "carrier.example.com".to_owned(),
@@ -5189,6 +5195,119 @@ async fn a_phone_dialling_a_short_number_nobody_owns_is_refused_and_not_sent_out
     enters_flow(&resolve("4567").await, &tenant, &outbound);
     let still = resolve("250").await;
     assert!(refused(&still), "{still:?}");
+    test.finish().await.expect("cleanup");
+}
+
+/// **A trunk set to carry extensions lets an unclaimed short number out to the other phone system.**
+///
+/// The refusal of the test above is the control here: the same phone dials the same unclaimed number, and
+/// what changes is only whether one of the organisation's trunks carries extensions. Switched back off, the
+/// refusal returns, so the number reaching the flow is the setting's doing and not something else's.
+#[tokio::test]
+async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carries_extensions() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let outbound = give_an_outbound_flow(database, &operator, &tenant).await;
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+                source: Some(ours.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+    let resolver = resolver_for(database);
+    let resolve = |number: &'static str| {
+        let resolver = &resolver;
+        async move {
+            resolver
+                .resolve(
+                    number,
+                    Some("office.test"),
+                    arriving_from(ours),
+                    None,
+                    None,
+                    now(),
+                )
+                .await
+                .expect("resolve")
+        }
+    };
+    let refused = |resolution: &Resolution| {
+        matches!(
+            resolution,
+            Resolution::Unknown {
+                peer: siphon_pbx_control::resolve::Peer::Known
+            }
+        )
+    };
+    let by = Actor::Operator(&operator);
+    let key = MasterKey::new([7; 32]);
+    let settings = |carries_extensions| TrunkSettings {
+        preferred_node: None,
+        outbound_via_owner: false,
+        carries_extensions,
+        name: "Other system".to_owned(),
+        direction: Direction::Both,
+        host: "link.example.com".to_owned(),
+        port: None,
+        transport: Transport::Udp,
+        authentication: Authentication::Ip,
+        carrier_identifies_us_by: Identification::PresentedNumber,
+        diversion_headers: DiversionHeaders::Both,
+        media: TrunkMedia::default(),
+        username: None,
+        password: None,
+        realm: None,
+        registers: false,
+        registration_interval_secs: None,
+        source_networks: vec!["198.51.100.20".to_owned()],
+    };
+
+    // A trunk that does not carry extensions changes nothing: the number is a wrong extension.
+    let trunk = trunks::create(database, by, &tenant, Some(&key), &settings(false))
+        .await
+        .expect("trunk");
+    for number in ["250", "20", "123456"] {
+        let resolution = resolve(number).await;
+        assert!(refused(&resolution), "{number}: {resolution:?}");
+    }
+
+    // Carrying extensions, the same numbers are the outbound flow's to decide.
+    trunks::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &settings(true),
+    )
+    .await
+    .expect("carry extensions");
+    for number in ["250", "20", "123456"] {
+        enters_flow(&resolve(number).await, &tenant, &outbound);
+    }
+
+    // Off again, refused again.
+    trunks::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &settings(false),
+    )
+    .await
+    .expect("stop carrying them");
+    let again = resolve("250").await;
+    assert!(refused(&again), "{again:?}");
     test.finish().await.expect("cleanup");
 }
 

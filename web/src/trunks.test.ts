@@ -67,6 +67,7 @@ const storedRegistrar: Trunk = {
   handoff_node: null,
   preferred_node: "pbx-node-a",
   outbound_via_owner: true,
+  carries_extensions: true,
 };
 
 describe("a trunk form as settings", () => {
@@ -96,7 +97,19 @@ describe("a trunk form as settings", () => {
       source_networks: ["198.51.100.0/24"],
       preferred_node: null,
       outbound_via_owner: false,
+      carries_extensions: false,
     });
+  });
+
+  it("carries extension numbers only on a trunk that places calls", () => {
+    expect(trunkSettings({ ...digestForm, carriesExtensions: true }).carries_extensions).toBe(true);
+    expect(trunkSettings({ ...digestForm, carriesExtensions: false }).carries_extensions).toBe(false);
+    expect(trunkSettings({ ...digestForm, direction: "outbound", carriesExtensions: true }).carries_extensions).toBe(true);
+    // The server refuses it on a trunk that only takes calls, so it is not sent.
+    expect(trunkSettings({ ...digestForm, direction: "inbound", carriesExtensions: true }).carries_extensions).toBe(false);
+    expect(trunkForm(storedRegistrar).carriesExtensions).toBe(true);
+    expect(trunkForm({ ...storedRegistrar, carries_extensions: false }).carriesExtensions).toBe(false);
+    expect(blankTrunkForm().carriesExtensions).toBe(false);
   });
 
   it("sends calls out from the registering node only for a trunk that registers", () => {
@@ -187,6 +200,7 @@ describe("a stored trunk as a form", () => {
       sourceNetworks: "203.0.113.0/24\n2001:db8:10::/48",
       preferredNode: "pbx-node-a",
       outboundViaOwner: true,
+      carriesExtensions: true,
     });
   });
 
@@ -244,6 +258,7 @@ describe("a stored trunk as a form", () => {
       source_networks: ["203.0.113.0/24", "2001:db8:10::/48"],
       preferred_node: "pbx-node-a",
       outbound_via_owner: true,
+      carries_extensions: true,
     });
   });
 

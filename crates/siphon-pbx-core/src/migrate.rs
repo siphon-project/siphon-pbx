@@ -826,6 +826,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 90,
         sql: include_str!("../migrations/0091_deployment_announcement_endpoint.sql"),
     },
+    // Expanding: it only adds a defaulted column, which a release that does not know it never reads or
+    // writes. `compatible_from` stays at 85.
+    Migration {
+        version: 92,
+        name: "trunk carries extensions",
+        compatible_from: 85,
+        sql: include_str!("../migrations/0092_trunk_carries_extensions.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

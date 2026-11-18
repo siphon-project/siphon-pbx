@@ -456,6 +456,10 @@ pub struct Trunk {
     /// carrier that accepts a call only from the address that registered. A node that does not own it then
     /// sends the leg to the owner over the signed cluster hop ([`crate::cluster_hop`]).
     pub outbound_via_owner: bool,
+    /// Whether a number shaped like one of the organisation's extensions, which no extension here answers,
+    /// is sent out over this trunk, for linking to another phone system. Off, such a number is a wrong
+    /// extension and never reaches the trunk.
+    pub carries_extensions: bool,
 }
 
 /// A trunk as created or changed.
@@ -509,6 +513,10 @@ pub struct TrunkSettings {
     /// a node. Off if not given: every node places its own calls out, as before this was a setting.
     #[serde(default)]
     pub outbound_via_owner: bool,
+    /// Whether numbers shaped like extensions that no extension here answers go out over this trunk. Off if
+    /// not given: they are refused as wrong extensions, as before this was a setting.
+    #[serde(default)]
+    pub carries_extensions: bool,
 }
 
 /// A host as typed: a DNS name or an IPv4 address, kept as [`Hostname`] keeps them, or an IPv6
@@ -693,6 +701,7 @@ struct Checked<'a> {
     source_networks: Vec<String>,
     preferred_node: Option<String>,
     outbound_via_owner: bool,
+    carries_extensions: bool,
 }
 
 /// Check every setting on its own, then that they fit together: a trunk by IP has no credentials and
@@ -720,6 +729,13 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         return Err(Error::Invalid(
             "only a trunk that registers is registered from a node, so only one that registers can send its \
              calls out from that node"
+                .to_owned(),
+        ));
+    }
+    if settings.carries_extensions && settings.direction == Direction::Inbound {
+        return Err(Error::Invalid(
+            "a trunk that only takes calls in places none, so it cannot carry extension numbers out to \
+             another phone system"
                 .to_owned(),
         ));
     }
@@ -771,6 +787,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         source_networks: source_networks.iter().map(ToString::to_string).collect(),
         preferred_node,
         outbound_via_owner: settings.outbound_via_owner,
+        carries_extensions: settings.carries_extensions,
     })
 }
 
@@ -835,7 +852,7 @@ const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.ho
             AND trunk_source_networks.trunk_id = trunks.id
           ORDER BY trunk_source_networks.network),
     trunks.created_at, trunks.updated_at, trunks.owner_node, trunks.handoff_node,
-    trunks.preferred_node, trunks.outbound_via_owner";
+    trunks.preferred_node, trunks.outbound_via_owner, trunks.carries_extensions";
 
 fn from_row(row: &Row) -> Result<Trunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -875,6 +892,7 @@ fn from_row(row: &Row) -> Result<Trunk> {
         handoff_node: row.get(20),
         preferred_node: row.get(21),
         outbound_via_owner: row.get(22),
+        carries_extensions: row.get(23),
     })
 }
 
@@ -985,6 +1003,20 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Trunk>> 
         )
         .await?;
     rows.iter().map(from_row).collect()
+}
+
+/// Whether any of the organisation's trunks is set to carry extension numbers to another phone system
+/// ([`Trunk::carries_extensions`]).
+pub async fn any_carries_extensions(database: &Database, tenant: &TenantId) -> Result<bool> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM trunks
+                            WHERE tenant_id = $1::text::uuid AND carries_extensions)",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    Ok(row.get(0))
 }
 
 /// One of the organisation's trunks.
@@ -1517,9 +1549,9 @@ pub async fn create(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
                                  authentication, carrier_identifies_us_by, diversion_headers,
                                  media, username, password, realm, registers, registration_interval,
-                                 preferred_node, outbound_via_owner)
+                                 preferred_node, outbound_via_owner, carries_extensions)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14, $15, $16, $17, $18)",
+                     $14, $15, $16, $17, $18, $19)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1539,6 +1571,7 @@ pub async fn create(
                 &checked.registration_interval_secs,
                 &checked.preferred_node,
                 &checked.outbound_via_owner,
+                &checked.carries_extensions,
             ],
         )
         .await
@@ -1594,7 +1627,7 @@ pub async fn update(
                  media = $11, username = $12,
                  password = CASE WHEN $13::boolean THEN password ELSE $14::bytea END,
                  realm = $15, registers = $16, registration_interval = $17, preferred_node = $18,
-                 outbound_via_owner = $19, updated_at = now()
+                 outbound_via_owner = $19, carries_extensions = $20, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1616,6 +1649,7 @@ pub async fn update(
                 &checked.registration_interval_secs,
                 &checked.preferred_node,
                 &checked.outbound_via_owner,
+                &checked.carries_extensions,
             ],
         )
         .await
@@ -1749,6 +1783,7 @@ mod tests {
         TrunkSettings {
             preferred_node: None,
             outbound_via_owner: false,
+            carries_extensions: false,
             name: "Carrier".to_owned(),
             direction: Direction::Both,
             host: "sip.example.com".to_owned(),

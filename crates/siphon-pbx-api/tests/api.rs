@@ -9657,6 +9657,99 @@ async fn a_registering_trunk_can_send_its_calls_out_from_its_owner_and_no_other_
     test.finish().await.expect("cleanup");
 }
 
+/// A trunk carries extension numbers only when set to: off unless asked for, read back as set, and refused
+/// on a trunk that only takes calls, which places none.
+#[tokio::test]
+async fn a_trunk_can_carry_extension_numbers_unless_it_only_takes_calls() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let plain = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_account("Default", "office-pbx"),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+    assert_eq!(plain.body["carries_extensions"], false);
+
+    let mut linked = registering_account("Other system", "office-pbx-2");
+    linked["carries_extensions"] = json!(true);
+    let created = office.json("POST", "/api/v1/trunks", linked.clone()).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["carries_extensions"], true);
+    let id = created.body["id"].as_str().expect("an id").to_owned();
+    let read = office.get(&format!("/api/v1/trunks/{id}")).await;
+    assert_eq!(read.body["carries_extensions"], true, "{}", read.body);
+
+    let mut inbound = linked;
+    inbound["name"] = json!("Inbound only");
+    inbound["direction"] = json!("inbound");
+    inbound["registers"] = json!(false);
+    inbound["authentication"] = json!("ip");
+    inbound["username"] = serde_json::Value::Null;
+    inbound["password"] = serde_json::Value::Null;
+    inbound["source_networks"] = json!(["198.51.100.30"]);
+    let refused = office.json("POST", "/api/v1/trunks", inbound.clone()).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    // The control: the same trunk without the setting is fine.
+    inbound["carries_extensions"] = json!(false);
+    let created = office.json("POST", "/api/v1/trunks", inbound).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    test.finish().await.expect("cleanup");
+}
+
+/// An extension longer than the organisation's dialling plan allows is refused, naming the limit; the
+/// same request within it is created.
+#[tokio::test]
+async fn an_extension_longer_than_the_dialling_plan_allows_is_refused_naming_the_limit() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let plan = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/dialling-plan",
+            json!({ "plan": { "country_code": "99", "national_prefix": "0",
+                              "international_prefix": "00", "extension_digits": 3 } }),
+        )
+        .await;
+    assert_eq!(plan.status, StatusCode::OK, "{}", plan.body);
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "8050", "name": "Too long" }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("at most 3")),
+        "{}",
+        refused.body
+    );
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "805", "name": "Within the limit" }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    test.finish().await.expect("cleanup");
+}
+
 /// A stack that cannot open its sealed passwords answers `503`, never an empty list: siphon-sip
 /// reconciles an empty `200` by de-registering every trunk it holds, so an outage served as "no
 /// trunks" would take the carriers down with it.

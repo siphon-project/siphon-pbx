@@ -1174,6 +1174,32 @@ fn unwritable_reason(number: &str, unwritable: numbers::Unwritable) -> String {
     }
 }
 
+/// The trunks of `trunks` a call to `dialled` may be placed over.
+///
+/// A number the organisation's plan reads as an extension is not a number to dial: it goes only over a
+/// trunk set to carry extensions, to another phone system, and an empty answer means none of the named
+/// trunks does. Any other number goes over every trunk named. The same reading the resolver uses to refuse a
+/// phone's own dial of such a number, so a flow cannot send out what the phone could not.
+fn trunks_taking(directory: &dyn Directory, dialled: &str, trunks: &[TrunkId]) -> Vec<TrunkId> {
+    let reaches_an_extension = directory.number_plan().is_some_and(|plan| {
+        numbers::read(plan, dialled).destination == numbers::Destination::Internal
+    });
+    if !reaches_an_extension {
+        return trunks.to_vec();
+    }
+    trunks
+        .iter()
+        .filter(|trunk| directory.trunk_carries_extensions(trunk))
+        .cloned()
+        .collect()
+}
+
+fn no_trunk_carries_extensions(number: &str) -> String {
+    format!(
+        "{number:?} is shaped like an extension and none of the trunks named is set to carry extensions, so          it was never placed"
+    )
+}
+
 #[derive(Debug)]
 struct VoicemailState {
     node: NodeId,
@@ -1849,29 +1875,40 @@ impl CallExecutor {
                 }
                 Block::DialOut(block) => {
                     let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
-                    match numbers::outgoing(directory.number_plan(), &dialled, &block.number) {
-                        Ok(number) => {
-                            out.push(Command::DialOut {
-                                trunks: block.trunks.clone(),
-                                number: number.clone(),
-                                caller_id: block.caller_id.clone(),
-                                timeout_ms: u64::from(block.ring_secs) * 1000,
-                            });
-                            self.phase = Phase::DiallingOut {
-                                node: node.id.clone(),
-                                number,
-                            };
-                            return;
-                        }
-                        // A number the carrier's chosen form cannot express is not a call we can
-                        // place, and guessing another form would send it somewhere nobody asked for.
-                        Err(unwritable) => self.follow(
+                    let trunks = trunks_taking(directory, &dialled, &block.trunks);
+                    if trunks.is_empty() {
+                        self.follow(
                             &node.id,
                             port::NO_ROUTE,
-                            unwritable_reason(&dialled, unwritable),
+                            no_trunk_carries_extensions(&dialled),
                             now,
                             out,
-                        ),
+                        )
+                    } else {
+                        match numbers::outgoing(directory.number_plan(), &dialled, &block.number) {
+                            Ok(number) => {
+                                out.push(Command::DialOut {
+                                    trunks,
+                                    number: number.clone(),
+                                    caller_id: block.caller_id.clone(),
+                                    timeout_ms: u64::from(block.ring_secs) * 1000,
+                                });
+                                self.phase = Phase::DiallingOut {
+                                    node: node.id.clone(),
+                                    number,
+                                };
+                                return;
+                            }
+                            // A number the carrier's chosen form cannot express is not a call we can
+                            // place, and guessing another form would send it somewhere nobody asked for.
+                            Err(unwritable) => self.follow(
+                                &node.id,
+                                port::NO_ROUTE,
+                                unwritable_reason(&dialled, unwritable),
+                                now,
+                                out,
+                            ),
+                        }
                     }
                 }
                 Block::Divert(block) => {
@@ -1917,9 +1954,22 @@ impl CallExecutor {
                                     return;
                                 }
                             };
+                            let trunks = trunks_taking(directory, &target.number, &target.trunks);
+                            if trunks.is_empty() {
+                                self.fail(
+                                    Some(node.id.clone()),
+                                    format!(
+                                        "{}, so the divert was never placed",
+                                        no_trunk_carries_extensions(&target.number)
+                                    ),
+                                    now,
+                                    out,
+                                );
+                                return;
+                            }
                             DivertTo::Number {
                                 number,
-                                trunks: target.trunks.clone(),
+                                trunks,
                                 caller_id: target.caller_id.clone(),
                             }
                         }

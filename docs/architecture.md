@@ -1576,7 +1576,14 @@ and its own hostnames.
   number that classifies as `internal` and nothing claimed it (no feature code, no emergency number, no flow,
   no extension), `DatabaseResolver::is_a_wrong_extension` refuses it 404 instead of letting it fall through to
   the outbound flow and a trunk. Setting `extension_digits` below the length of an extension the organisation
-  has is a 422 naming that extension. A trunk carrying extensions is the one place this could later be relaxed.
+  has is a 422 naming that extension. Creating an extension longer than `extension_digits` is a 422 naming the
+  limit too, since its number would be read as a number to dial and could never be reached.
+- **A trunk can carry extensions, for linking to another phone system.** `trunks.carries_extensions` (default
+  off, refused on an inbound-only trunk) is the one relaxation of the wrong-extension rule. While any trunk of
+  the organisation has it, `is_a_wrong_extension` answers `false`, so an unclaimed short number reaches the
+  outbound flow. The flow `Directory` exposes it (`trunk_carries_extensions`), and the executor places a dial
+  out or divert of an `internal` number only over the named trunks that carry extensions, taking `no_route`
+  (a divert: a flow error) when none does: the simulator and the live adapter share that one decision.
 - **The operator sets an organisation's plan too.** `GET` and `PUT
   /api/v1/operator/organisations/{id}/dialling-plan` read and write the same `{ "plan": … }` the
   organisation's own route does, refused the same way (one `DiallingPlanState::into_plan` reads the body for

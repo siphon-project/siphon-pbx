@@ -1622,8 +1622,9 @@ impl DatabaseResolver {
     ///
     /// The one place that decides which unclaimed numbers a phone may not send out as a call. An
     /// organisation with no dialling plan has no extension length to read the number against and is
-    /// asked nothing. A later option letting a trunk carry extensions belongs here: it would answer
-    /// `false` for the numbers that trunk is set to take.
+    /// asked nothing. An organisation with a trunk set to carry extensions is asked nothing either: the
+    /// number is for the other phone system behind it, so it falls through to the outbound flow, which
+    /// decides and never places it over a trunk that does not carry extensions.
     async fn is_a_wrong_extension(
         &self,
         tenant: &TenantId,
@@ -1632,6 +1633,9 @@ impl DatabaseResolver {
         let Some(plan) = organisation::dialling_plan(&self.database, tenant).await? else {
             return Ok(false);
         };
+        if trunks::any_carries_extensions(&self.database, tenant).await? {
+            return Ok(false);
+        }
         Ok(siphon_pbx_flow::numbers::read(&plan, number).destination
             == siphon_pbx_flow::numbers::Destination::Internal)
     }

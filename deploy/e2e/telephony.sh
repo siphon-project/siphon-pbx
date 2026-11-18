@@ -4623,6 +4623,121 @@ if grep -qE '^INVITE sip:\+?250@' <<<"$short_received"; then
 fi
 printf '   (250 was refused 404; the carrier received the control call and nothing for 250)\n'
 
+step "a trunk set to carry extensions takes an unclaimed short number out, and no other trunk is offered one"
+# The option's whole claim, on the wire. The phone, the number (250, shaped like an extension, owned by nobody)
+# and the carrier listening are the step above's; what changes is a second trunk, to "another phone system",
+# set to carry extensions.
+#
+# Two things are asserted. With it set, the phone's 250 is no longer refused 404 at the door: the outbound flow
+# runs and decides. A flow that dials it through a trunk that does NOT carry extensions takes its `no_route`
+# port, which this flow leaves unconnected, so the call ends 500 as a flow error and nothing reaches that carrier; a flow that dials it through the trunk that does carries it
+# out, and that far end receives the INVITE for 250 and answers. Then the setting is turned off and the same
+# phone is refused 404 again, so the open door was the setting's doing and not something else's.
+link_trunk_settings() {
+  jq -cn --arg host "$stack_address" --argjson carries "$1" '{
+    name: "Other phone system",
+    direction: "outbound",
+    host: $host,
+    port: 5094,
+    transport: "udp",
+    authentication: "ip",
+    carries_extensions: $carries
+  }'
+}
+link_trunk="$(api_call POST /trunks "$(link_trunk_settings true)" | jq -r .id)"
+[ -n "$link_trunk" ] && [ "$link_trunk" != null ] || fail "the trunk to another phone system was not created"
+as_dialled_flow() {
+  publish_flow "$(jq -cn --arg trunk "$1" --arg name "$2" '{
+    name: $name,
+    nodes: [
+      {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+      {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+        number: {form: "as_dialled"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+    ],
+    edges: [{from: "start", port: "next", to: "carrier"}]
+  }')"
+}
+sed "s/EXPECTED_STATUS/500/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_500_uac.xml"
+mkdir -p "$work/link-carrier"
+# The call out of 250 through the carrier that does not carry extensions: refused by the flow, never placed.
+rm -f "$work"/short-carrier/carrier_uas_*_messages.log
+refused_flow="$(as_dialled_flow "$carrier_trunk" "Extension numbers through a plain carrier")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$refused_flow" '{flow_id: $flow}')" >/dev/null
+plain_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/short-carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
+call_id="e2e-link-plain-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_500_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s 250 -cid_str "$call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "250 through a trunk that does not carry extensions was not stopped by the flow with 500"
+fi
+# The control: a number that is not an extension goes out through the same flow, trunk and phone.
+control_call_id="e2e-link-plain-control-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550188 -cid_str "$control_call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$control_call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$control_call_id.log" >&2
+  fail "the control call out through the plain carrier did not complete"
+fi
+docker rm --force "$plain_carrier" >/dev/null 2>&1 || true
+plain_received="$(cat "$work"/short-carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+grep -qE '^INVITE sip:\+15550188@' <<<"$plain_received" ||
+  fail "the plain carrier never received the control call, so its silence about 250 proves nothing: $plain_received"
+if grep -qE '^INVITE sip:\+?250@' <<<"$plain_received"; then
+  fail "the carrier that does not carry extensions was offered 250: $plain_received"
+fi
+# The call out of 250 through the trunk that carries extensions: placed, and answered by that far end.
+linked_flow="$(as_dialled_flow "$link_trunk" "Extension numbers to the other phone system")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$linked_flow" '{flow_id: $flow}')" >/dev/null
+cp "$here/carrier_uas.xml" "$work/link-carrier/carrier_uas.xml"
+link_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/link-carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5094 -mi "$stack_address" -mp 6094 -m 10 -timeout 120s -trace_msg)"
+call_id="e2e-link-carried-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s 250 -cid_str "$call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "250 through the trunk that carries extensions was not placed and answered"
+fi
+docker logs "$link_carrier" >"$work/sipp-link-carrier.log" 2>&1 || true
+docker rm --force "$link_carrier" >/dev/null 2>&1 || true
+link_received="$(cat "$work"/link-carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+grep -qE '^INVITE sip:250@' <<<"$link_received" ||
+  fail "the other phone system was never offered 250: $link_received"
+# Turned off, the same phone is refused 404 again: the number was let through by the setting alone.
+api_call PUT "/trunks/$link_trunk" "$(link_trunk_settings false)" |
+  jq -e '.carries_extensions == false' >/dev/null ||
+  fail "the trunk would not stop carrying extensions"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+call_id="e2e-link-off-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_404_uac.xml \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s 250 -cid_str "$call_id" -key caller_extension 201 \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "250 was not refused 404 once no trunk carried extensions"
+fi
+printf '   (250: stopped by the flow through a plain carrier, carried to the other system, refused 404 once off)\n'
+
 step "what a carrier is offered for its media comes from its own trunk, and the trunk can override the inference"
 # The structural claim of the trunk media setting, asserted on what the carrier actually received rather
 # than on the rendered YAML: those are two different claims and only the second is what a carrier sees.
@@ -4871,10 +4986,10 @@ else
     fail "the trunk made with port 5060 was stored without it"
   srv_unresolved_before="$(logged siphon-sip "cannot resolve a destination for")"
   call_id="e2e-srv-with-port-$run@example.invalid"
-  sed "s/EXPECTED_STATUS/503/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_503_uac.xml"
+  sed "s/EXPECTED_STATUS/500/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_500_uac.xml"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf /scenarios/invite_out_503_uac.xml \
+    -sf /scenarios/invite_out_500_uac.xml \
     -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6086 \
     -s +15550193 -cid_str "$call_id" -key caller_extension "$media_extension" \
     -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
