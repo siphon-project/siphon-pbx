@@ -44,6 +44,8 @@ REGISTER_PHONE = re.compile(
 )
 CALL_OUT_FROM = re.compile(r"call_out_from\s+(\S+)\s+\S+\s+(\d{4})")
 HANDLING_REGISTER = re.compile(r'handling_register\s+("?\$\w+"?)\s+\S+\s+(\d{4})')
+FLOW_PUBLISHED = re.compile(r'^(\w+)="\$\(publish_flow', re.M)
+FLOW_DELETED = re.compile(r'api_call DELETE "/flows/\$(\w+)"')
 NAMED_EXTENSION = re.compile(r"POST /extensions '\{\"number\":\"\d+\"")
 PORT = re.compile(r"\b(5[01]\d\d)\b")
 
@@ -233,6 +235,24 @@ class TelephonyParts(unittest.TestCase):
                         f"parts {sorted(deriver.parts - creator.parts)} run '{deriver.name}', which derives a free "
                         f"extension number, but not '{creator.name}', which creates one by its number"
                     )
+        self.assertEqual([], problems)
+
+    def test_a_part_that_publishes_a_flow_also_runs_the_scenario_that_deletes_it(self):
+        # A live flow is state the stack keeps and later scenarios are judged against: while one leaves a voice
+        # block with no bot named, a second bot is refused. A scenario that publishes a flow into a variable
+        # and a later one that deletes it by that variable go together, in every part that runs the first.
+        published = {}
+        problems = []
+        for scenario in self.scenarios:
+            for match in FLOW_DELETED.finditer(scenario.text):
+                creator = published.get(match.group(1))
+                if creator is not None and creator.index != scenario.index and creator.parts - scenario.parts:
+                    problems.append(
+                        f"parts {sorted(creator.parts - scenario.parts)} run '{creator.name}', which publishes "
+                        f"${match.group(1)}, but not '{scenario.name}', which deletes it"
+                    )
+            for match in FLOW_PUBLISHED.finditer(scenario.text):
+                published[match.group(1)] = scenario
         self.assertEqual([], problems)
 
 

@@ -3784,7 +3784,7 @@ api_call GET /provided-voice-bot | jq -e '. == null' >/dev/null ||
   fail "the operator's bot was still offered after it was removed"
 
 fi
-if step 2 "a second bot is refused while a live flow leaves a voice block unnamed"; then
+if step 2+13 "a second bot is refused while a live flow leaves a voice block unnamed"; then
 # The other half of the compatibility rule. That flow resolves to the organisation's bot while there is
 # exactly one to mean; adding a second would send every call reaching it to the unavailable port, and the
 # operator adding the bot is not watching those calls. So it is refused where somebody is looking.
