@@ -5,16 +5,18 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { IdentityProviderState, PermissionGroup, SignInMethodsSetting } from "../api/types";
+import type { IdentityProviderState, PermissionGroup } from "../api/types";
 import {
   type Draft,
   GROUPS_NOTE,
-  METHOD_CHOICES,
+  WAYS_IN,
   changed,
   draftFrom,
   methodsNote,
   problem,
+  providerConfigured,
   settingsFrom,
+  waysIn,
 } from "../identityProvider";
 import { unavailable, useViewing } from "../view";
 import { Field, SwitchRow } from "./Fields";
@@ -66,7 +68,7 @@ export function IdentityProviderCard() {
     setRefusal(null);
   };
   const blocked = problem(draft);
-  const note = methodsNote(draft.methods);
+  const note = methodsNote(waysIn(draft));
 
   const save = async () => {
     setBusy(true);
@@ -170,14 +172,23 @@ export function IdentityProviderCard() {
           </button>
         </div>
       ) : null}
-      <Field label="Ways to sign in">
-        <select className="select" value={draft.methods} onChange={(event) => edit({ methods: event.target.value as SignInMethodsSetting })}>
-          {METHOD_CHOICES.map((choice) => (
-            <option key={choice.value} value={choice.value}>
-              {choice.label}
-            </option>
-          ))}
-        </select>
+      <Field label="Ways to sign in" hint="Each is its own switch. At least one stays on, and the provider switch needs an issuer and a client ID.">
+        <div className="stack-tight">
+          {WAYS_IN.map((way) => {
+            const unconfigured = way.key === "oidc" && !providerConfigured(draft);
+            return (
+              <label className="row" key={way.key}>
+                <input
+                  type="checkbox"
+                  checked={waysIn(draft)[way.key]}
+                  disabled={unconfigured}
+                  onChange={(event) => edit({ methods: { ...draft.methods, [way.key]: event.target.checked } })}
+                />
+                <span>{way.label}</span>
+              </label>
+            );
+          })}
+        </div>
       </Field>
       <div className={`notice ${note.tone}`} role={note.tone === "warn" ? "alert" : undefined}>
         <Icon name={note.tone === "warn" ? "warning" : "shield"} />

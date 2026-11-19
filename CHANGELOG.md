@@ -922,6 +922,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   primitives siphon-pbx builds on next, and siphon-rtp 0.21.0 or later is what writes a two-stream recording
   session as one stereo file.
 
+- **Each way to sign in is its own switch.** The identity provider setting `methods` was one of three fixed
+  choices; it is now `{password, passkey, oidc}` booleans (checkboxes in Settings), so a passkey and the provider
+  with no password is possible. At least one stays on, and the provider switch counts only where a provider is
+  configured. A save that would leave the administrator making it with no way to sign in (password off with no
+  passkey and no linked provider account, say) is refused with a 409 saying so. The password routes follow `password`,
+  the passkey routes `passkey` and the provider `oidc`, each answering 403 `sign_in_method_not_allowed` when off;
+  the operator's way back switches the password and passkey on where both are off. Migration 100 reads the old
+  choice into the three booleans and drops `methods` (contracting, `compatible_from` 100).
+
 - **BREAKING for announcement endpoints: the request is signed, and the bearer token is gone.** A remote
   announcement's POST now carries `X-Siphon-Timestamp` (Unix seconds) and `X-Siphon-Signature`, the lowercase
   hex HMAC-SHA256 of the timestamp, a dot and the exact body, keyed by the endpoint's signing secret: the

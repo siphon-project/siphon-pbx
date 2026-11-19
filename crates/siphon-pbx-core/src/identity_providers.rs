@@ -83,43 +83,12 @@ const SECRET_COLUMN: &str = "client_secret";
 const VERIFIER_TABLE: &str = "oidc_sign_ins";
 const VERIFIER_COLUMN: &str = "code_verifier";
 
-/// Which ways in an organisation allows. Every value leaves one.
+/// Which ways in an organisation allows, each its own switch. At least one is on, and `oidc` can be on only
+/// where the organisation has an identity provider (saving one is what has the provider, so the setting
+/// lives with it). Read by the sign-in page to know what to offer and by every sign-in route to refuse
+/// what is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Methods {
-    /// Passwords and passkeys only: the provider is configured but not offered.
-    PasswordAndPasskey,
-    /// The provider only: passwords and passkeys are refused.
-    Oidc,
-    /// All three.
-    All,
-}
-
-impl Methods {
-    /// The value the database stores.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PasswordAndPasskey => "password_and_passkey",
-            Self::Oidc => "oidc",
-            Self::All => "all",
-        }
-    }
-
-    fn parse(stored: &str) -> Result<Self> {
-        match stored {
-            "password_and_passkey" => Ok(Self::PasswordAndPasskey),
-            "oidc" => Ok(Self::Oidc),
-            "all" => Ok(Self::All),
-            other => Err(Error::Corrupt {
-                what: "sign-in methods",
-                reason: format!("{other:?} is not one"),
-            }),
-        }
-    }
-}
-
-/// How people may sign in to an organisation, as the sign-in page needs to know it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignInMethods {
     pub password: bool,
     pub passkey: bool,
@@ -134,12 +103,30 @@ impl SignInMethods {
         oidc: false,
     };
 
-    fn of(methods: Methods) -> Self {
-        Self {
-            password: methods != Methods::Oidc,
-            passkey: methods != Methods::Oidc,
-            oidc: methods != Methods::PasswordAndPasskey,
-        }
+    /// All three ways in.
+    pub const ALL: Self = Self {
+        password: true,
+        passkey: true,
+        oidc: true,
+    };
+
+    /// The provider alone: passwords and passkeys are refused.
+    pub const PROVIDER_ONLY: Self = Self {
+        password: false,
+        passkey: false,
+        oidc: true,
+    };
+
+    /// Passwords and passkeys: the provider is configured but not offered.
+    pub const PASSWORD_AND_PASSKEY: Self = Self {
+        password: true,
+        passkey: true,
+        oidc: false,
+    };
+
+    /// Whether any way in is on.
+    pub fn leaves_a_way_in(self) -> bool {
+        self.password || self.passkey || self.oidc
     }
 }
 
@@ -157,7 +144,7 @@ pub struct IdentityProvider {
     pub issuer: String,
     pub client_id: String,
     pub has_client_secret: bool,
-    pub methods: Methods,
+    pub methods: SignInMethods,
     pub auto_create_users: bool,
     pub groups_claim: String,
     /// Groups at the provider whose members are administrators here.
@@ -185,7 +172,7 @@ pub struct Settings {
     /// replaces it.
     #[serde(default, deserialize_with = "present")]
     pub client_secret: Option<Option<String>>,
-    pub methods: Methods,
+    pub methods: SignInMethods,
     #[serde(default)]
     pub auto_create_users: bool,
     /// The ID token claim that lists a person's groups. Default `groups`.
@@ -214,7 +201,7 @@ struct Stored {
     issuer: String,
     client_id: String,
     client_secret: Option<Vec<u8>>,
-    methods: Methods,
+    methods: SignInMethods,
     auto_create_users: bool,
     groups_claim: String,
     admin_groups: Vec<String>,
@@ -222,7 +209,8 @@ struct Stored {
 }
 
 const STORED_COLUMNS: &str =
-    "issuer, client_id, client_secret, methods, auto_create_users, groups_claim,
+    "issuer, client_id, client_secret, allow_password, allow_passkey, allow_oidc,
+     auto_create_users, groups_claim,
      admin_groups,
      (cardinality(admin_groups) > 0 OR EXISTS (
          SELECT 1 FROM identity_provider_group_mappings
@@ -233,11 +221,15 @@ fn stored_from_row(row: &Row) -> Result<Stored> {
         issuer: row.get(0),
         client_id: row.get(1),
         client_secret: row.get(2),
-        methods: Methods::parse(row.get(3))?,
-        auto_create_users: row.get(4),
-        groups_claim: row.get(5),
-        admin_groups: row.get(6),
-        wants_groups: row.get(7),
+        methods: SignInMethods {
+            password: row.get(3),
+            passkey: row.get(4),
+            oidc: row.get(5),
+        },
+        auto_create_users: row.get(6),
+        groups_claim: row.get(7),
+        admin_groups: row.get(8),
+        wants_groups: row.get(9),
     })
 }
 
@@ -399,8 +391,8 @@ pub async fn get(database: &Database, tenant: &TenantId) -> Result<Option<Identi
 async fn read(client: &impl GenericClient, tenant: &TenantId) -> Result<Option<IdentityProvider>> {
     let Some(row) = client
         .query_opt(
-            "SELECT issuer, client_id, client_secret IS NOT NULL, methods, auto_create_users,
-                    groups_claim, admin_groups, created_at, updated_at
+            "SELECT issuer, client_id, client_secret IS NOT NULL, allow_password, allow_passkey,
+                    allow_oidc, auto_create_users, groups_claim, admin_groups, created_at, updated_at
              FROM identity_providers WHERE tenant_id = $1::text::uuid",
             &[&tenant.as_str()],
         )
@@ -425,13 +417,17 @@ async fn read(client: &impl GenericClient, tenant: &TenantId) -> Result<Option<I
         issuer: row.get(0),
         client_id: row.get(1),
         has_client_secret: row.get(2),
-        methods: Methods::parse(row.get(3))?,
-        auto_create_users: row.get(4),
-        groups_claim: row.get(5),
-        admin_groups: row.get(6),
+        methods: SignInMethods {
+            password: row.get(3),
+            passkey: row.get(4),
+            oidc: row.get(5),
+        },
+        auto_create_users: row.get(6),
+        groups_claim: row.get(7),
+        admin_groups: row.get(8),
         group_mappings,
-        created_at: time::timestamp(row.get::<_, SystemTime>(7))?,
-        updated_at: time::timestamp(row.get::<_, SystemTime>(8))?,
+        created_at: time::timestamp(row.get::<_, SystemTime>(9))?,
+        updated_at: time::timestamp(row.get::<_, SystemTime>(10))?,
     }))
 }
 
@@ -446,14 +442,19 @@ async fn sign_in_methods_in(
     tenant: &TenantId,
 ) -> Result<SignInMethods> {
     Ok(match stored(client, tenant).await? {
-        Some(provider) => SignInMethods::of(provider.methods),
+        Some(provider) => provider.methods,
         None => SignInMethods::WITHOUT_A_PROVIDER,
     })
 }
 
-/// Why a way in is not allowed here, for a sign-in that asked for it anyway.
-pub fn refusal_message() -> &'static str {
-    "this organisation signs in through its identity provider, so a password and a passkey are not accepted here"
+/// Why a password is not accepted here, for a sign-in or a change that asked for one anyway.
+pub fn password_refusal_message() -> &'static str {
+    "this organisation does not allow signing in with a password"
+}
+
+/// Why a passkey is not accepted here, for a sign-in that asked for one anyway.
+pub fn passkey_refusal_message() -> &'static str {
+    "this organisation does not allow signing in with a passkey"
 }
 
 fn clean_text(what: &str, value: &str, limit: usize) -> Result<String> {
@@ -479,7 +480,7 @@ struct Checked {
     issuer: String,
     client_id: String,
     secret: SecretChange,
-    methods: Methods,
+    methods: SignInMethods,
     auto_create_users: bool,
     groups_claim: String,
     admin_groups: Vec<String>,
@@ -544,6 +545,12 @@ fn check(settings: &Settings) -> Result<Checked> {
             "at most {MAX_MAPPINGS} group mappings may be saved"
         )));
     }
+    if !settings.methods.leaves_a_way_in() {
+        return Err(Error::Invalid(
+            "at least one way to sign in must stay on: a password, a passkey or the identity provider"
+                .to_owned(),
+        ));
+    }
     Ok(Checked {
         issuer,
         client_id,
@@ -592,6 +599,9 @@ pub async fn set(
         )
         .await?
         .is_some();
+    if let Actor::User(user) = by {
+        keeps_a_way_in_for(&transaction, tenant, user.user_id.as_str(), &checked).await?;
+    }
     let sealed: Option<Vec<u8>> = match &checked.secret {
         SecretChange::Replace(secret) => Some(
             seal::seal(
@@ -610,15 +620,16 @@ pub async fn set(
     transaction
         .execute(
             "INSERT INTO identity_providers
-                 (tenant_id, issuer, client_id, client_secret, methods, auto_create_users,
-                  groups_claim, admin_groups)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8)
+                 (tenant_id, issuer, client_id, client_secret, allow_password, allow_passkey,
+                  allow_oidc, auto_create_users, groups_claim, admin_groups)
+             VALUES ($1::text::uuid, $2, $3, $4, $10, $11, $12, $5, $6, $7)
              ON CONFLICT (tenant_id) DO UPDATE SET
                  issuer = excluded.issuer, client_id = excluded.client_id,
-                 client_secret = CASE WHEN $9 THEN excluded.client_secret
-                                      WHEN $10 THEN NULL
+                 client_secret = CASE WHEN $8 THEN excluded.client_secret
+                                      WHEN $9 THEN NULL
                                       ELSE identity_providers.client_secret END,
-                 methods = excluded.methods, auto_create_users = excluded.auto_create_users,
+                 allow_password = excluded.allow_password, allow_passkey = excluded.allow_passkey,
+                 allow_oidc = excluded.allow_oidc, auto_create_users = excluded.auto_create_users,
                  groups_claim = excluded.groups_claim, admin_groups = excluded.admin_groups,
                  updated_at = now()",
             &[
@@ -626,12 +637,14 @@ pub async fn set(
                 &checked.issuer,
                 &checked.client_id,
                 &sealed,
-                &checked.methods.as_str(),
                 &checked.auto_create_users,
                 &checked.groups_claim,
                 &checked.admin_groups,
                 &replace,
                 &clear,
+                &checked.methods.password,
+                &checked.methods.passkey,
+                &checked.methods.oidc,
             ],
         )
         .await?;
@@ -683,6 +696,56 @@ pub async fn set(
     Ok(saved)
 }
 
+/// Refuse a change that would leave the administrator making it with no way to sign in: at least one of the
+/// ways it leaves on has to be one they have set up (a password, a passkey, an account linked to this
+/// provider). Without this, switching the password off for an administrator with no passkey and no linked
+/// identity locks them out the moment they sign out, and the people who could undo it are locked out too.
+async fn keeps_a_way_in_for(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    user: &str,
+    checked: &Checked,
+) -> Result<()> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT password_hash IS NOT NULL,
+                    EXISTS (SELECT 1 FROM passkeys WHERE passkeys.user_id = users.id),
+                    oidc_subject IS NOT NULL AND oidc_issuer = $3
+             FROM users WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &user, &checked.issuer],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let (has_password, has_passkey, linked): (bool, bool, bool) =
+        (row.get(0), row.get(1), row.get(2));
+    let methods = checked.methods;
+    if (methods.password && has_password)
+        || (methods.passkey && has_passkey)
+        || (methods.oidc && linked)
+    {
+        return Ok(());
+    }
+    let word = |have: bool| {
+        if have {
+            "you have one"
+        } else {
+            "you have none"
+        }
+    };
+    Err(Error::Conflict(format!(
+        "this change would leave you with no way to sign in yourself: keep on a way you have set up (password: {}, passkey: {}, identity provider: {})",
+        word(has_password),
+        word(has_passkey),
+        if linked {
+            "your account is linked"
+        } else {
+            "your account is not linked"
+        },
+    )))
+}
+
 /// Remove the organisation's identity provider, with its mappings and the sign-ins waiting on it, and with
 /// the audit entry. People linked to it stay linked, so putting the same provider back lets them in again;
 /// meanwhile one with no password has no way in.
@@ -722,8 +785,8 @@ pub async fn remove(
 }
 
 /// The way back for an organisation that allows its identity provider only while that provider is down:
-/// allow every way in again, which is all the operator's break-glass does. It changes `methods` from the
-/// provider only to all and nothing else: the client secret, the issuer, the mappings and the administrator
+/// allow every way in again, which is all the operator's break-glass does. It switches the password and the
+/// passkey back on where both are off (the provider only) and changes nothing else: the client secret, the issuer, the mappings and the administrator
 /// groups are neither read nor written, and an organisation that already allows passwords is left as it was
 /// (so this can never switch the provider on where an administrator had it off). Recorded in the
 /// organisation's audit log against `by`. Returns whether anything changed; an organisation without a
@@ -735,20 +798,22 @@ pub async fn allow_every_way_in(
 ) -> Result<bool> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let current: String = transaction
+    let row = transaction
         .query_opt(
-            "SELECT methods FROM identity_providers WHERE tenant_id = $1::text::uuid FOR UPDATE",
+            "SELECT allow_password, allow_passkey FROM identity_providers
+             WHERE tenant_id = $1::text::uuid FOR UPDATE",
             &[&tenant.as_str()],
         )
         .await?
-        .ok_or(Error::NotFound("identity provider"))?
-        .get(0);
-    if Methods::parse(&current)? != Methods::Oidc {
+        .ok_or(Error::NotFound("identity provider"))?;
+    let (password, passkey): (bool, bool) = (row.get(0), row.get(1));
+    if password || passkey {
         return Ok(false);
     }
     transaction
         .execute(
-            "UPDATE identity_providers SET methods = 'all', updated_at = now()
+            "UPDATE identity_providers
+             SET allow_password = true, allow_passkey = true, updated_at = now()
              WHERE tenant_id = $1::text::uuid",
             &[&tenant.as_str()],
         )
@@ -758,7 +823,7 @@ pub async fn allow_every_way_in(
         Some(tenant),
         by,
         "identity_provider.sign_in_methods_reset",
-        "oidc -> all",
+        "provider only -> all",
     )
     .await?;
     transaction.commit().await?;
@@ -839,8 +904,7 @@ pub async fn start(
         let connection = database.get().await?;
         stored(&*connection, tenant).await?
     };
-    let Some(provider) = provider.filter(|provider| SignInMethods::of(provider.methods).oidc)
-    else {
+    let Some(provider) = provider.filter(|provider| provider.methods.oidc) else {
         return Ok(Start::NotAvailable);
     };
     let discovery = match runtime.discovery(tenant, &provider.issuer, now).await {
@@ -1062,8 +1126,7 @@ pub async fn finish(
         let connection = database.get().await?;
         stored(&*connection, tenant).await?
     };
-    let Some(provider) = provider.filter(|provider| SignInMethods::of(provider.methods).oidc)
-    else {
+    let Some(provider) = provider.filter(|provider| provider.methods.oidc) else {
         return refused(Refusal::NotAllowed);
     };
     if crate::tenants::is_disabled(database, tenant).await? {
@@ -1437,43 +1500,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_value_of_methods_leaves_a_way_in() {
-        for methods in [Methods::PasswordAndPasskey, Methods::Oidc, Methods::All] {
-            let allowed = SignInMethods::of(methods);
-            assert!(
-                allowed.password || allowed.passkey || allowed.oidc,
-                "{methods:?} leaves no way in"
-            );
-            assert_eq!(
-                Methods::parse(methods.as_str()).expect("stored form"),
-                methods
-            );
+    fn every_combination_of_the_switches_is_judged_by_whether_it_leaves_a_way_in() {
+        for bits in 0..8u8 {
+            let methods = SignInMethods {
+                password: bits & 1 != 0,
+                passkey: bits & 2 != 0,
+                oidc: bits & 4 != 0,
+            };
+            assert_eq!(methods.leaves_a_way_in(), bits != 0, "{methods:?}");
         }
-        assert_eq!(
-            SignInMethods::of(Methods::Oidc),
-            SignInMethods {
+        for named in [
+            SignInMethods::ALL,
+            SignInMethods::PROVIDER_ONLY,
+            SignInMethods::PASSWORD_AND_PASSKEY,
+            SignInMethods::WITHOUT_A_PROVIDER,
+        ] {
+            assert!(named.leaves_a_way_in(), "{named:?}");
+        }
+    }
+
+    #[test]
+    fn settings_with_every_switch_off_are_refused_and_any_one_on_is_accepted() {
+        let with = |methods| Settings {
+            issuer: "https://idp.example.com".to_owned(),
+            client_id: "pbx".to_owned(),
+            client_secret: None,
+            methods,
+            auto_create_users: false,
+            groups_claim: None,
+            admin_groups: Vec::new(),
+            group_mappings: Vec::new(),
+        };
+        let none = SignInMethods {
+            password: false,
+            passkey: false,
+            oidc: false,
+        };
+        assert!(matches!(check(&with(none)), Err(Error::Invalid(_))));
+        // The positive controls: a passkey with the provider and no password is a combination now.
+        assert!(
+            check(&with(SignInMethods {
                 password: false,
-                passkey: false,
-                oidc: true
-            }
-        );
-        assert_eq!(
-            SignInMethods::of(Methods::PasswordAndPasskey),
-            SignInMethods {
-                password: true,
-                passkey: true,
-                oidc: false
-            }
-        );
-        assert_eq!(
-            SignInMethods::of(Methods::All),
-            SignInMethods {
-                password: true,
                 passkey: true,
                 oidc: true
-            }
+            }))
+            .is_ok()
         );
-        assert!(Methods::parse("neither").is_err());
+        assert!(check(&with(SignInMethods::PROVIDER_ONLY)).is_ok());
     }
 
     #[test]
@@ -1512,7 +1585,7 @@ mod tests {
             issuer: "https://idp.example.com".to_owned(),
             client_id: "pbx".to_owned(),
             client_secret: Some(Some("s3cret".to_owned())),
-            methods: Methods::All,
+            methods: SignInMethods::ALL,
             auto_create_users: false,
             groups_claim: None,
             admin_groups: vec!["b".to_owned(), "a".to_owned(), "a".to_owned()],
@@ -1576,7 +1649,7 @@ mod tests {
     #[test]
     fn an_absent_secret_is_told_from_a_null_one_in_json() {
         let parse = |json: &str| serde_json::from_str::<Settings>(json).expect("settings");
-        let base = r#""issuer":"https://i.example.com","client_id":"c","methods":"all""#;
+        let base = r#""issuer":"https://i.example.com","client_id":"c","methods":{"password":true,"passkey":true,"oidc":true}"#;
         assert_eq!(parse(&format!("{{{base}}}")).client_secret, None);
         assert_eq!(
             parse(&format!("{{{base},\"client_secret\":null}}")).client_secret,

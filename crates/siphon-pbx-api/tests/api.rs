@@ -29194,13 +29194,39 @@ fn location(reply: &Reply) -> String {
 const IDP_CLIENT: &str = "pbx-client";
 const IDP_SECRET: &str = "client-secret-1";
 
+/// The three switches a named setting stands for, in the JSON the API takes.
+fn ways_json(name: &str) -> Value {
+    match name {
+        "all" => json!({ "password": true, "passkey": true, "oidc": true }),
+        "oidc" => json!({ "password": false, "passkey": false, "oidc": true }),
+        "password_and_passkey" => json!({ "password": true, "passkey": true, "oidc": false }),
+        other => panic!("{other} is not a setting the tests name"),
+    }
+}
+
+/// Link the organisation's administrator to a person at `double`, so that an administrator saving the provider
+/// only is not refused for being left with no way to sign in.
+async fn link_administrator_to(test: &TestDatabase, double: &IdentityProviderDouble) {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE users SET oidc_issuer = $1, oidc_subject = 'administrator-subject'
+             WHERE email = 'admin@example.com'",
+            &[&double.issuer()],
+        )
+        .await
+        .expect("link the administrator");
+}
+
 /// The settings of an identity provider at `double`, in the JSON the API takes.
 fn provider_json(double: &IdentityProviderDouble, methods: &str, auto_create: bool) -> Value {
     json!({
         "issuer": double.issuer(),
         "client_id": IDP_CLIENT,
         "client_secret": IDP_SECRET,
-        "methods": methods,
+        "methods": ways_json(methods),
         "auto_create_users": auto_create,
     })
 }
@@ -29282,7 +29308,7 @@ async fn a_person_signs_in_through_the_organisations_identity_provider_under_eit
         let provider = &saved.body["identity_provider"];
         assert_eq!(provider["issuer"], double.issuer());
         assert_eq!(provider["has_client_secret"], true);
-        assert_eq!(provider["methods"], "all");
+        assert_eq!(provider["methods"], ways_json("all"));
         assert!(
             !saved.body.to_string().contains(IDP_SECRET),
             "the secret is never shown"
@@ -29587,7 +29613,33 @@ async fn an_organisation_that_signs_in_through_its_provider_only_refuses_a_passw
         .sign_in(&waiting, "http://office.test")
         .expect("an answer");
 
-    // The provider only: refused, with the reason, and a 403 that signs nobody out.
+    // The provider only, for an administrator who has a password and a passkey but no account at the provider:
+    // refused, so the change cannot lock them out, and nothing was stored.
+    let refused = office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "oidc", false),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no way to sign in yourself")
+    );
+    assert_eq!(
+        office
+            .at("office.test")
+            .get("/api/v1/session/methods")
+            .await
+            .body,
+        json!({ "password": true, "passkey": true, "oidc": true }),
+        "the refused change stored nothing"
+    );
+    // The positive control: once they are linked to the provider, the same request is accepted.
+    link_administrator_to(&test, &double).await;
     let saved = office
         .json(
             "PUT",
@@ -29612,7 +29664,7 @@ async fn an_organisation_that_signs_in_through_its_provider_only_refuses_a_passw
         password.body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("identity provider")
+            .contains("password")
     );
     assert_eq!(password.set_cookie, None);
     let options = fresh.post("/api/v1/session/passkey/options").await;
@@ -29735,11 +29787,11 @@ async fn the_identity_provider_is_an_administrators_to_configure_and_a_private_a
     // Bad settings say why.
     for (broken, field) in [
         (
-            json!({ "issuer": "http://idp.example.com", "client_id": "c", "methods": "all" }),
+            json!({ "issuer": "http://idp.example.com", "client_id": "c", "methods": ways_json("all") }),
             "https",
         ),
         (
-            json!({ "issuer": double.issuer(), "client_id": "", "methods": "all" }),
+            json!({ "issuer": double.issuer(), "client_id": "", "methods": ways_json("all") }),
             "client id",
         ),
         (
@@ -29747,7 +29799,11 @@ async fn the_identity_provider_is_an_administrators_to_configure_and_a_private_a
             "methods",
         ),
         (
-            json!({ "issuer": double.issuer(), "client_id": "c", "methods": "all", "surprise": 1 }),
+            json!({ "issuer": double.issuer(), "client_id": "c", "methods": { "password": false, "passkey": false, "oidc": false } }),
+            "way to sign in",
+        ),
+        (
+            json!({ "issuer": double.issuer(), "client_id": "c", "methods": ways_json("all"), "surprise": 1 }),
             "surprise",
         ),
     ] {
@@ -29880,7 +29936,8 @@ async fn an_operator_lets_an_organisation_locked_out_of_passwords_back_in_and_ch
     );
 
     // The provider only: nobody signs in with a password, and an organisation's user cannot undo that.
-    body["methods"] = json!("oidc");
+    link_administrator_to(&test, &double).await;
+    body["methods"] = ways_json("oidc");
     assert_eq!(
         office
             .json("PUT", "/api/v1/identity-provider", body)
@@ -29916,9 +29973,9 @@ async fn an_operator_lets_an_organisation_locked_out_of_passwords_back_in_and_ch
     let back = browser.json("POST", "/api/v1/session", sign_in).await;
     assert_eq!(back.status, StatusCode::OK, "{}", back.body);
     let after = office.get("/api/v1/identity-provider").await.body;
-    assert_eq!(after["identity_provider"]["methods"], "all");
+    assert_eq!(after["identity_provider"]["methods"], ways_json("all"));
     let mut expected = before["identity_provider"].clone();
-    expected["methods"] = json!("all");
+    expected["methods"] = after["identity_provider"]["methods"].clone();
     let mut actual = after["identity_provider"].clone();
     for value in [&mut expected, &mut actual] {
         value.as_object_mut().expect("object").remove("updated_at");

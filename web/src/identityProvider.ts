@@ -6,7 +6,7 @@ import type {
   IdentityProvider,
   IdentityProviderGroupMapping,
   IdentityProviderSettings,
-  SignInMethodsSetting,
+  SignInMethods,
 } from "./api/types";
 
 /** The groups claim a provider is read with unless told otherwise. */
@@ -19,7 +19,7 @@ export interface Draft {
   secret: string;
   /** Take the stored secret away (a public client, PKCE alone). Ignored while a new one is typed. */
   removeSecret: boolean;
-  methods: SignInMethodsSetting;
+  methods: SignInMethods;
   autoCreate: boolean;
   groupsClaim: string;
   /** Groups at the provider whose members are administrators here, one to a line. */
@@ -34,7 +34,7 @@ export function draftFrom(provider: IdentityProvider | null): Draft {
     clientId: provider?.client_id ?? "",
     secret: "",
     removeSecret: false,
-    methods: provider?.methods ?? "all",
+    methods: provider ? { ...provider.methods } : { password: true, passkey: true, oidc: true },
     autoCreate: provider?.auto_create_users ?? false,
     groupsClaim: provider?.groups_claim ?? DEFAULT_GROUPS_CLAIM,
     adminGroups: (provider?.admin_groups ?? []).join("\n"),
@@ -71,7 +71,7 @@ export function settingsFrom(draft: Draft): IdentityProviderSettings {
   const settings: IdentityProviderSettings = {
     issuer: draft.issuer.trim(),
     client_id: draft.clientId.trim(),
-    methods: draft.methods,
+    methods: waysIn(draft),
     auto_create_users: draft.autoCreate,
     groups_claim: draft.groupsClaim.trim() || DEFAULT_GROUPS_CLAIM,
     admin_groups: splitGroups(draft.adminGroups),
@@ -82,8 +82,21 @@ export function settingsFrom(draft: Draft): IdentityProviderSettings {
   return settings;
 }
 
+/** Whether the draft has what an identity provider needs to be offered: the issuer and the client. */
+export function providerConfigured(draft: Pick<Draft, "issuer" | "clientId">): boolean {
+  return Boolean(draft.issuer.trim() && draft.clientId.trim());
+}
+
+/** The ways in the draft saves: the provider's switch counts only where a provider is configured. */
+export function waysIn(draft: Draft): SignInMethods {
+  return { ...draft.methods, oidc: draft.methods.oidc && providerConfigured(draft) };
+}
+
 /** Why the form cannot be saved yet; null when it can. */
 export function problem(draft: Draft): string | null {
+  if (!waysIn(draft).password && !waysIn(draft).passkey && !waysIn(draft).oidc) {
+    return "Keep at least one way to sign in on: a password, a passkey or the identity provider.";
+  }
   if (!draft.issuer.trim()) return "Give the issuer, the address of your identity provider.";
   if (!draft.clientId.trim()) return "Give the client ID your provider issued for this organisation.";
   const half = draft.mappings.find((mapping) => Boolean(mapping.idp_group.trim()) !== Boolean(mapping.permission_group_id));
@@ -101,7 +114,9 @@ export function changed(draft: Draft, saved: IdentityProvider | null): boolean {
   return (
     was.issuer !== now.issuer ||
     was.client_id !== now.client_id ||
-    was.methods !== now.methods ||
+    was.methods.password !== now.methods.password ||
+    was.methods.passkey !== now.methods.passkey ||
+    was.methods.oidc !== now.methods.oidc ||
     was.auto_create_users !== now.auto_create_users ||
     was.groups_claim !== now.groups_claim ||
     (was.admin_groups ?? []).join("\n") !== (now.admin_groups ?? []).join("\n") ||
@@ -110,28 +125,37 @@ export function changed(draft: Draft, saved: IdentityProvider | null): boolean {
   );
 }
 
-export const METHOD_CHOICES: Array<{ value: SignInMethodsSetting; label: string }> = [
-  { value: "all", label: "All: provider, password and passkey" },
-  { value: "password_and_passkey", label: "Password and passkey only: provider saved, not offered yet" },
-  { value: "oidc", label: "Provider only" },
+/** The three switches, in the order the card shows them. */
+export const WAYS_IN: Array<{ key: keyof SignInMethods; label: string }> = [
+  { key: "password", label: "Password" },
+  { key: "passkey", label: "Passkey" },
+  { key: "oidc", label: "Identity provider" },
 ];
 
-/** What to say under the choice of ways in; the provider-only one is the one that can lock everybody out. */
-export function methodsNote(methods: SignInMethodsSetting): { tone: "warn" | "info"; text: string } {
-  switch (methods) {
-    case "oidc":
-      return {
-        tone: "warn",
-        text: "Provider only refuses every password and passkey here, administrators included. If the provider is down or its settings are wrong, nobody can sign in, and only an operator of this PBX can switch the organisation back. Keep All until you have signed in through the provider yourself and trust it.",
-      };
-    case "all":
-      return {
-        tone: "info",
-        text: "Recommended while you set this up: the sign-in page offers the provider beside passwords and passkeys, so a provider that is down locks nobody out.",
-      };
-    case "password_and_passkey":
-      return { tone: "info", text: "The provider is kept but not offered. Passwords and passkeys work as before." };
+/** What to say under the switches; the provider alone is the combination that can lock everybody out. */
+export function methodsNote(methods: SignInMethods): { tone: "warn" | "info"; text: string } {
+  if (!methods.password && !methods.passkey && methods.oidc) {
+    return {
+      tone: "warn",
+      text: "With only the identity provider on, every password and passkey is refused here, administrators included. If the provider is down or its settings are wrong, nobody can sign in, and only an operator of this PBX can switch passwords and passkeys back on. Keep one of them on until you have signed in through the provider yourself and trust it.",
+    };
   }
+  if (!methods.password && !methods.passkey && !methods.oidc) {
+    return { tone: "warn", text: "At least one way to sign in has to stay on." };
+  }
+  if (!methods.oidc) {
+    return { tone: "info", text: "The provider is kept but not offered on the sign-in page." };
+  }
+  if (methods.password && methods.passkey) {
+    return {
+      tone: "info",
+      text: "Recommended while you set this up: the sign-in page offers the provider beside passwords and passkeys, so a provider that is down locks nobody out.",
+    };
+  }
+  return {
+    tone: "info",
+    text: "A way that is off is refused on the sign-in page and by the server. A change that would leave you with no way to sign in yourself is refused when you save.",
+  };
 }
 
 /** The sentence under the people the provider creates or links, naming exactly what the provider owns. */

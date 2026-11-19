@@ -328,7 +328,7 @@ pub async fn start_sign_in(
     TenantSite(tenant): TenantSite,
     RequestHost(host): RequestHost,
 ) -> ApiResult<Response> {
-    identity_providers::require_password_and_passkey(&state, &tenant).await?;
+    identity_providers::require_passkey(&state, &tenant).await?;
     let start = passkeys::start_user_sign_in(
         &state.database,
         &tenant,
@@ -373,7 +373,7 @@ pub async fn sign_in(
     RequestHost(host): RequestHost,
     ApiJson(credential): ApiJson<AssertionCredential>,
 ) -> ApiResult<Response> {
-    identity_providers::require_password_and_passkey(&state, &tenant).await?;
+    identity_providers::require_passkey(&state, &tenant).await?;
     let finished = passkeys::finish_user_sign_in(
         &state.database,
         &tenant,

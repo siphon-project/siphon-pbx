@@ -6,5 +6,8 @@ describe("what the operator reads of an organisation's ways in", () => {
     expect(describeMethods({ password: false, passkey: false, oidc: true })).toContain("only");
     expect(describeMethods({ password: true, passkey: true, oidc: true })).not.toContain("refused");
     expect(describeMethods({ password: true, passkey: true, oidc: false })).toBe("Passwords and passkeys.");
+    // Combinations the three switches allow now, each named for what is on.
+    expect(describeMethods({ password: false, passkey: true, oidc: true })).toBe("Its identity provider and passkeys.");
+    expect(describeMethods({ password: true, passkey: false, oidc: false })).toBe("Passwords.");
   });
 });

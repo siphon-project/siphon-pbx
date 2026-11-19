@@ -894,6 +894,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 99,
         sql: include_str!("../migrations/0099_identity_providers.sql"),
     },
+    // Contracting: `identity_providers.methods` is dropped for three booleans, the release before this selects
+    // it and cannot represent a passkey with the provider and no password. `compatible_from` is therefore 100.
+    Migration {
+        version: 100,
+        name: "sign-in switches",
+        compatible_from: 100,
+        sql: include_str!("../migrations/0100_sign_in_switches.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

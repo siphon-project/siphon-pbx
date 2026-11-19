@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
         ]
     );
     drop(connection);
@@ -3795,7 +3795,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3803,7 +3803,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
             ]
         );
     }
@@ -36145,7 +36145,7 @@ mod identity_provider_sign_in {
     use serde_json::Value;
     use siphon_pbx_core::PermissionGroupId;
     use siphon_pbx_core::identity_providers::{
-        self, Callback, Finished, GroupMapping, Methods, Refusal, Runtime, Settings, Start,
+        self, Callback, Finished, GroupMapping, Refusal, Runtime, Settings, SignInMethods, Start,
     };
     use siphon_pbx_core::oidc_double::{Authorization, IdentityProviderDouble, Signer};
     use siphon_pbx_core::permissions::{self, GroupSettings, Section};
@@ -36171,7 +36171,7 @@ mod identity_provider_sign_in {
         jiff::Timestamp::now()
     }
 
-    fn settings(issuer: &str, methods: Methods, auto_create: bool) -> Settings {
+    fn settings(issuer: &str, methods: SignInMethods, auto_create: bool) -> Settings {
         Settings {
             issuer: issuer.to_owned(),
             client_id: CLIENT_ID.to_owned(),
@@ -36204,23 +36204,36 @@ mod identity_provider_sign_in {
             address: PublicAddress::parse("http://pbx.test").unwrap(),
             host: Hostname::parse("office.test").unwrap(),
         };
-        federation.save(Methods::All, false).await;
+        federation.save(SignInMethods::ALL, false).await;
         federation
     }
 
     impl Federation {
-        async fn save(&self, methods: Methods, auto_create: bool) {
+        async fn save(&self, methods: SignInMethods, auto_create: bool) {
             self.save_settings(&settings(&self.double.issuer(), methods, auto_create))
                 .await
                 .expect("save the provider");
         }
 
+        /// Saved as the operator, who has no sign-in here to lose: the settings under test may be ones that
+        /// would leave the organisation's own administrator with no way in, which saving as them refuses.
         async fn save_settings(&self, settings: &Settings) -> Result<(), Error> {
+            let operator = the_operator(&self.test).await;
+            self.save_settings_by(Actor::Operator(&operator), settings)
+                .await
+        }
+
+        async fn save_settings_as_administrator(&self, settings: &Settings) -> Result<(), Error> {
+            self.save_settings_by(Actor::User(&self.administrator), settings)
+                .await
+        }
+
+        async fn save_settings_by(&self, by: Actor<'_>, settings: &Settings) -> Result<(), Error> {
             identity_providers::set(
                 &self.test.database,
                 &self.runtime,
                 Some(&self.key),
-                Actor::User(&self.administrator),
+                by,
                 &self.tenant,
                 settings,
                 real_now(),
@@ -36394,13 +36407,16 @@ mod identity_provider_sign_in {
 
     #[tokio::test]
     async fn the_identity_provider_migration_is_contracting_and_makes_a_password_optional() {
-        let last = MIGRATIONS.last().unwrap();
+        let last = MIGRATIONS
+            .iter()
+            .find(|migration| migration.version == 99)
+            .unwrap();
         assert_eq!((last.version, last.name), (99, "identity providers"));
         assert_eq!(
             last.compatible_from, 99,
             "an older release reads the password as a String"
         );
-        let before = &MIGRATIONS[MIGRATIONS.len() - 2];
+        let before = &MIGRATIONS[MIGRATIONS.len() - 3];
         assert_eq!((before.version, before.compatible_from), (98, 97));
 
         let (test, tenant, _) = set_up().await;
@@ -36472,7 +36488,7 @@ mod identity_provider_sign_in {
             .unwrap()
             .unwrap();
         assert!(saved.has_client_secret);
-        assert_eq!(saved.methods, Methods::All);
+        assert_eq!(saved.methods, SignInMethods::ALL);
         assert_eq!(saved.groups_claim, "groups");
         assert!(
             !serde_json::to_string(&saved)
@@ -36512,7 +36528,7 @@ mod identity_provider_sign_in {
         assert!(seal::open(&f.key, &other, &stored).is_err());
 
         // Absent keeps it, null removes it, a value replaces it.
-        let mut change = settings(&f.double.issuer(), Methods::All, false);
+        let mut change = settings(&f.double.issuer(), SignInMethods::ALL, false);
         change.client_secret = None;
         f.save_settings(&change).await.unwrap();
         assert!(
@@ -36562,7 +36578,7 @@ mod identity_provider_sign_in {
         let f = federation(Signer::rsa()).await;
         // The metadata names another issuer than the one asked about: nothing changes.
         f.double.claim_to_be("https://evil.example.com");
-        let mut other = settings(&f.double.issuer(), Methods::Oidc, true);
+        let mut other = settings(&f.double.issuer(), SignInMethods::PROVIDER_ONLY, true);
         other.client_id = "changed".to_owned();
         let refused = f.save_settings(&other).await;
         assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
@@ -36572,7 +36588,7 @@ mod identity_provider_sign_in {
             .unwrap();
         assert_eq!(
             (kept.client_id.as_str(), kept.methods),
-            (CLIENT_ID, Methods::All)
+            (CLIENT_ID, SignInMethods::ALL)
         );
         // THE POSITIVE CONTROL: with the metadata right, the same change is saved.
         f.double.claim_to_be(&f.double.issuer());
@@ -36600,7 +36616,7 @@ mod identity_provider_sign_in {
         )
         .await
         .unwrap();
-        let mut mapped = settings(&f.double.issuer(), Methods::All, false);
+        let mut mapped = settings(&f.double.issuer(), SignInMethods::ALL, false);
         mapped.group_mappings = vec![GroupMapping {
             idp_group: "x".to_owned(),
             permission_group_id: foreign.id,
@@ -36660,13 +36676,135 @@ mod identity_provider_sign_in {
         f.test.finish().await.expect("cleanup");
     }
 
+    /// Each way in is its own switch, and an administrator cannot switch off the ways they themselves have.
+    #[tokio::test]
+    async fn an_administrator_cannot_switch_off_the_only_ways_in_they_have() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let methods = |password, passkey, oidc| SignInMethods {
+            password,
+            passkey,
+            oidc,
+        };
+        let saved_methods = || async {
+            identity_providers::sign_in_methods(&f.test.database, &f.tenant)
+                .await
+                .unwrap()
+        };
+
+        // The administrator has a password and nothing else: no passkey, no account at the provider.
+        let refused = f
+            .save_settings_as_administrator(&settings(
+                &f.double.issuer(),
+                methods(false, true, true),
+                false,
+            ))
+            .await;
+        assert!(
+            matches!(&refused, Err(Error::Conflict(message)) if message.contains("no way to sign in yourself")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            saved_methods().await,
+            SignInMethods::ALL,
+            "the refused change left every way on"
+        );
+
+        // The positive control: the same change is accepted once the administrator has a way the new setting
+        // leaves on. A linked account at this provider is one.
+        let connection = f.test.database.get().await.unwrap();
+        connection
+            .execute(
+                "UPDATE users SET oidc_issuer = $3, oidc_subject = 'admin-subject'
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                &[
+                    &f.tenant.as_str(),
+                    &f.administrator.user_id.as_str(),
+                    &f.double.issuer(),
+                ],
+            )
+            .await
+            .unwrap();
+        drop(connection);
+        f.save_settings_as_administrator(&settings(
+            &f.double.issuer(),
+            methods(false, true, true),
+            false,
+        ))
+        .await
+        .expect("a linked account is a way in");
+        assert_eq!(saved_methods().await, methods(false, true, true));
+
+        // Each switch is independent: the passkey and the provider with no password is stored and read back,
+        // and a sign-in refuses exactly what is off.
+        f.save_settings_as_administrator(&settings(
+            &f.double.issuer(),
+            methods(false, false, true),
+            false,
+        ))
+        .await
+        .expect("the provider alone, for an administrator linked to it");
+        assert_eq!(saved_methods().await, SignInMethods::PROVIDER_ONLY);
+
+        // Nothing on is refused whoever asks.
+        let none = f
+            .save_settings(&settings(
+                &f.double.issuer(),
+                methods(false, false, false),
+                false,
+            ))
+            .await;
+        assert!(matches!(none, Err(Error::Invalid(_))), "{none:?}");
+        f.test.finish().await.expect("cleanup");
+    }
+
+    /// The stored switches survive as they were saved, which the old three-valued setting could not say.
+    #[tokio::test]
+    async fn the_passkey_and_the_provider_without_a_password_are_stored_as_saved() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let wanted = SignInMethods {
+            password: false,
+            passkey: true,
+            oidc: true,
+        };
+        f.save(wanted, false).await;
+        let read = identity_providers::get(&f.test.database, &f.tenant)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.methods, wanted);
+        assert_eq!(
+            identity_providers::sign_in_methods(&f.test.database, &f.tenant)
+                .await
+                .unwrap(),
+            wanted
+        );
+        // The break-glass leaves it alone: a passkey is a way in, so nobody is locked out.
+        let operator = the_operator(&f.test).await;
+        assert!(
+            !identity_providers::allow_every_way_in(
+                &f.test.database,
+                Actor::Operator(&operator),
+                &f.tenant
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            identity_providers::sign_in_methods(&f.test.database, &f.tenant)
+                .await
+                .unwrap(),
+            wanted
+        );
+        f.test.finish().await.expect("cleanup");
+    }
+
     #[tokio::test]
     async fn the_way_back_allows_every_way_in_from_the_provider_only_and_touches_nothing_else() {
         let f = federation(Signer::rsa()).await;
         let by = Actor::User(&f.administrator);
 
         // Negative controls first: all and passwords-only are left as they were.
-        for kept in [Methods::All, Methods::PasswordAndPasskey] {
+        for kept in [SignInMethods::ALL, SignInMethods::PASSWORD_AND_PASSKEY] {
             f.save(kept, false).await;
             assert!(
                 !identity_providers::allow_every_way_in(&f.test.database, by, &f.tenant)
@@ -36686,7 +36824,7 @@ mod identity_provider_sign_in {
 
         // The provider only, with a mapping and administrator groups: all of it survives the way back.
         let group = f.group("Reception").await;
-        let mut locked = settings(&f.double.issuer(), Methods::Oidc, true);
+        let mut locked = settings(&f.double.issuer(), SignInMethods::PROVIDER_ONLY, true);
         locked.admin_groups = vec!["Admins".to_owned()];
         locked.group_mappings = vec![GroupMapping {
             idp_group: "Front desk".to_owned(),
@@ -36726,7 +36864,7 @@ mod identity_provider_sign_in {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(after.methods, Methods::All);
+        assert_eq!(after.methods, SignInMethods::ALL);
         assert!(after.has_client_secret);
         assert_eq!(after.issuer, before.issuer);
         assert_eq!(after.client_id, before.client_id);
@@ -36775,7 +36913,7 @@ mod identity_provider_sign_in {
         let (test, tenant, _) = set_up().await;
         let administrator = the_administrator(&test, &tenant).await;
         let key = MasterKey::new([0x33; 32]);
-        let mut public_only = settings(&double.issuer(), Methods::All, false);
+        let mut public_only = settings(&double.issuer(), SignInMethods::ALL, false);
         public_only.client_secret = None;
         let save = |runtime: Runtime| {
             let (database, key, administrator, tenant, settings) =
@@ -36823,13 +36961,13 @@ mod identity_provider_sign_in {
         for signer in [Signer::rsa(), Signer::elliptic_curve()] {
             let algorithm = signer.algorithm();
             let f = federation(signer).await;
-            f.save(Methods::All, false).await;
+            f.save(SignInMethods::ALL, false).await;
             // Auto-create is off: nobody here is this person.
             let finished = f.sign_in_as("subject-1", "new@example.com", |_| {}).await;
             assert_eq!(refused(&finished), Some(Refusal::NoAccount), "{algorithm}");
             assert!(f.user_by_email("new@example.com").await.is_none());
             // THE POSITIVE CONTROL: with auto-create on the same token makes a member.
-            f.save(Methods::All, true).await;
+            f.save(SignInMethods::ALL, true).await;
             let user = f
                 .finish_for_session(f.sign_in_as("subject-1", "new@example.com", |_| {}).await)
                 .await;
@@ -36897,7 +37035,7 @@ mod identity_provider_sign_in {
         for signer in [Signer::rsa(), Signer::elliptic_curve()] {
             let algorithm = signer.algorithm();
             let f = federation(signer).await;
-            f.save(Methods::All, true).await;
+            f.save(SignInMethods::ALL, true).await;
             let now_seconds = real_now().as_second();
             let failing: Vec<(&str, Edit)> = vec![
                 (
@@ -36951,7 +37089,7 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn a_tampered_or_unsigned_token_and_a_key_nobody_published_are_refused() {
         let f = federation(Signer::elliptic_curve()).await;
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         let sign_in = |token: TokenMaker| {
             let f = &f;
             async move {
@@ -37002,7 +37140,7 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn a_rotated_key_is_fetched_once_and_what_is_kept_is_dropped_when_the_provider_changes() {
         let f = federation(Signer::elliptic_curve()).await;
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         let signed_in = f.sign_in_as("rot-1", "rot1@example.com", |_| {}).await;
         assert!(refused(&signed_in).is_none());
         let metadata_fetches = f.double.metadata_fetches();
@@ -37046,7 +37184,7 @@ mod identity_provider_sign_in {
         assert_eq!(f.double.key_set_fetches(), before + 1);
         // The cache is per organisation and bounded: one entry, and a changed provider drops it.
         assert_eq!(f.runtime.kept(), 1);
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         assert_eq!(
             f.runtime.kept(),
             0,
@@ -37073,7 +37211,7 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn a_state_works_once_and_only_on_the_hostname_it_started_on_before_it_expires() {
         let f = federation(Signer::rsa()).await;
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         let operator = the_operator(&f.test).await;
         let second = Hostname::parse("second.test").unwrap();
         hostnames::add(
@@ -37231,7 +37369,7 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn an_account_with_the_same_address_is_linked_only_when_the_provider_vouches_for_it() {
         let f = federation(Signer::rsa()).await;
-        f.save(Methods::All, false).await;
+        f.save(SignInMethods::ALL, false).await;
         let sam = joined(
             &f.test,
             &f.tenant,
@@ -37322,12 +37460,12 @@ mod identity_provider_sign_in {
     async fn an_organisation_that_does_not_offer_the_provider_or_is_disabled_signs_nobody_in_through_it()
      {
         let f = federation(Signer::elliptic_curve()).await;
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         // Started while it was offered, finished after it no longer is.
         let authorization = f.begin().await;
         let claims = f.double.claims(&authorization, "off-1", "off1@example.com");
         let code = f.double.grant_signed(&authorization, &f.signer, &claims);
-        f.save(Methods::PasswordAndPasskey, true).await;
+        f.save(SignInMethods::PASSWORD_AND_PASSKEY, true).await;
         assert_eq!(
             refused(
                 &f.finish_on(&f.host, &authorization, Some(code), None, real_now())
@@ -37338,7 +37476,7 @@ mod identity_provider_sign_in {
         assert_eq!(f.begin_on(&f.host, "/").await, Start::NotAvailable);
         assert!(f.user_by_email("off1@example.com").await.is_none());
         // THE POSITIVE CONTROL: offered again, the same flow signs in.
-        f.save(Methods::Oidc, true).await;
+        f.save(SignInMethods::PROVIDER_ONLY, true).await;
         assert!(refused(&f.sign_in_as("off-1", "off1@example.com", |_| {}).await).is_none());
 
         // Disabled by the operator: refused; enabled again: fine.
@@ -37370,7 +37508,7 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn the_provider_declining_or_the_client_failing_to_authenticate_signs_nobody_in() {
         let f = federation(Signer::rsa()).await;
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         // The person declined at the provider: an error, no code.
         let authorization = f.begin().await;
         let declined = f
@@ -37408,7 +37546,7 @@ mod identity_provider_sign_in {
             Some(Refusal::Failed)
         );
         // A wrong client secret: the provider answers invalid_client.
-        let mut wrong = settings(&f.double.issuer(), Methods::All, true);
+        let mut wrong = settings(&f.double.issuer(), SignInMethods::ALL, true);
         wrong.client_secret = Some(Some("not-the-secret".to_owned()));
         f.save_settings(&wrong).await.unwrap();
         assert_eq!(
@@ -37416,7 +37554,7 @@ mod identity_provider_sign_in {
             Some(Refusal::Failed)
         );
         // THE POSITIVE CONTROL: the right one, and the token request carried it by Basic.
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         assert!(refused(&f.sign_in_as("sec-1", "sec1@example.com", |_| {}).await).is_none());
         let requests = f.double.token_requests();
         let last = requests.last().unwrap();
@@ -37447,7 +37585,7 @@ mod identity_provider_sign_in {
         let double = IdentityProviderDouble::start(Arc::clone(&signer), CLIENT_ID, None).await;
         let runtime = Runtime::new(IdentityProviderDouble::destinations());
         let key = MasterKey::new([0x33; 32]);
-        let mut open = settings(&double.issuer(), Methods::All, true);
+        let mut open = settings(&double.issuer(), SignInMethods::ALL, true);
         open.client_secret = None;
         identity_providers::set(
             &test.database,
@@ -37507,7 +37645,7 @@ mod identity_provider_sign_in {
         let f = federation(Signer::elliptic_curve()).await;
         let desk = f.group("Desk").await;
         let editors = f.group("Editors").await;
-        let mut mapped = settings(&f.double.issuer(), Methods::All, true);
+        let mut mapped = settings(&f.double.issuer(), SignInMethods::ALL, true);
         mapped.group_mappings = vec![
             GroupMapping {
                 idp_group: "desk".to_owned(),
@@ -37634,7 +37772,7 @@ mod identity_provider_sign_in {
     async fn the_list_of_users_says_who_is_linked_and_what_the_provider_gave() {
         let f = federation(Signer::rsa()).await;
         let desk = f.group("Desk").await;
-        let mut mapped = settings(&f.double.issuer(), Methods::All, true);
+        let mut mapped = settings(&f.double.issuer(), SignInMethods::ALL, true);
         mapped.admin_groups = vec!["admins".to_owned()];
         mapped.group_mappings = vec![GroupMapping {
             idp_group: "desk".to_owned(),
@@ -37691,7 +37829,7 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn an_administrator_group_makes_an_administrator_and_never_takes_the_last_one_away() {
         let f = federation(Signer::rsa()).await;
-        let mut mapped = settings(&f.double.issuer(), Methods::All, true);
+        let mut mapped = settings(&f.double.issuer(), SignInMethods::ALL, true);
         mapped.admin_groups = vec!["admins".to_owned()];
         f.save_settings(&mapped).await.unwrap();
         let groups = |groups: Value| move |claims: &mut Value| claims["groups"] = groups;
@@ -37817,7 +37955,7 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn a_password_is_not_needed_to_sign_in_and_is_no_way_into_an_account_without_one() {
         let f = federation(Signer::elliptic_curve()).await;
-        f.save(Methods::All, true).await;
+        f.save(SignInMethods::ALL, true).await;
         let user = f
             .finish_for_session(f.sign_in_as("pw-1", "pw1@example.com", |_| {}).await)
             .await;

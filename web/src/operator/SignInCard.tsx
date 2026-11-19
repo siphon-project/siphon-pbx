@@ -13,8 +13,11 @@ import { providerOnly } from "../oidc";
 /** What the card says of the ways in the organisation allows. */
 export function describeMethods(methods: SignInMethods): string {
   if (providerOnly(methods)) return "Its identity provider only. Passwords and passkeys are refused here, whoever asks.";
-  if (methods.oidc) return "Its identity provider, passwords and passkeys.";
-  return "Passwords and passkeys.";
+  const ways = [methods.oidc ? "its identity provider" : null, methods.password ? "passwords" : null, methods.passkey ? "passkeys" : null].filter(
+    (way): way is string => way !== null,
+  );
+  const sentence = ways.length > 1 ? `${ways.slice(0, -1).join(", ")} and ${ways[ways.length - 1]}` : (ways[0] ?? "no way in");
+  return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`;
 }
 
 export function SignInCard({ id }: { id: string }) {

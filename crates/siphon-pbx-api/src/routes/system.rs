@@ -227,7 +227,7 @@ pub async fn sign_in(
 ) -> ApiResult<Response> {
     // An organisation that signs in through its identity provider only takes no password, and says so
     // before it counts anything against the address: nothing was guessed.
-    identity_providers::require_password_and_passkey(&state, &tenant).await?;
+    identity_providers::require_password(&state, &tenant).await?;
     let admitted = sign_in_throttle::admit(&state, client, "organisation")?;
     let attempt = match sessions::sign_in(
         &state.database,
@@ -391,7 +391,7 @@ pub async fn change_password(
 ) -> ApiResult<StatusCode> {
     let token =
         token(&headers, session_cookie(state.secure_cookies)).ok_or_else(ApiError::unauthorized)?;
-    identity_providers::require_password_and_passkey(&state, &user.tenant_id).await?;
+    identity_providers::require_password(&state, &user.tenant_id).await?;
     match accounts::change_password(&state.database, Actor::User(&user), &token, &body).await? {
         PasswordChanged::Changed => {
             tracing::info!(organisation = %user.tenant_id, user = %user.user_id, "password changed, other sessions ended");

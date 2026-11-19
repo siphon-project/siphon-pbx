@@ -164,21 +164,29 @@ pub async fn operator_reset_methods(
     Ok(Json(Reset { changed }))
 }
 
-/// Refuse a password or passkey sign-in, or a password change, when the organisation allows its identity
-/// provider only. 403 rather than 401: whoever asks is not signed out by it.
-pub(crate) async fn require_password_and_passkey(
-    state: &AppState,
-    tenant: &TenantId,
-) -> ApiResult<()> {
+/// Refuse a password sign-in, or a password change, when the organisation has passwords switched off. 403
+/// rather than 401: whoever asks is not signed out by it.
+pub(crate) async fn require_password(state: &AppState, tenant: &TenantId) -> ApiResult<()> {
     let SignInMethods { password, .. } =
         identity_providers::sign_in_methods(&state.database, tenant).await?;
-    if password {
+    allowed(password, identity_providers::password_refusal_message())
+}
+
+/// Refuse a passkey sign-in when the organisation has passkeys switched off.
+pub(crate) async fn require_passkey(state: &AppState, tenant: &TenantId) -> ApiResult<()> {
+    let SignInMethods { passkey, .. } =
+        identity_providers::sign_in_methods(&state.database, tenant).await?;
+    allowed(passkey, identity_providers::passkey_refusal_message())
+}
+
+fn allowed(on: bool, message: &'static str) -> ApiResult<()> {
+    if on {
         Ok(())
     } else {
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "sign_in_method_not_allowed",
-            identity_providers::refusal_message(),
+            message,
         ))
     }
 }

@@ -198,10 +198,8 @@ export interface PermissionGroupSettings {
   sections: Section[];
 }
 
-/** Which ways in an organisation allows: its identity provider only, passwords and passkeys only, or all. */
-export type SignInMethodsSetting = "password_and_passkey" | "oidc" | "all";
-
-/** How people may sign in on this hostname, as the sign-in page needs it. Needs no session. */
+/** Which ways in an organisation allows, each its own switch (at least one is on), as the sign-in page needs
+ *  them on this hostname (no session) and as the identity provider card saves them. */
 export interface SignInMethods {
   password: boolean;
   passkey: boolean;
@@ -219,7 +217,7 @@ export interface IdentityProvider {
   issuer: string;
   client_id: string;
   has_client_secret: boolean;
-  methods: SignInMethodsSetting;
+  methods: SignInMethods;
   auto_create_users: boolean;
   groups_claim: string;
   /** Groups at the provider whose members are administrators here. */
@@ -241,7 +239,7 @@ export interface IdentityProviderSettings {
   issuer: string;
   client_id: string;
   client_secret?: string | null;
-  methods: SignInMethodsSetting;
+  methods: SignInMethods;
   auto_create_users?: boolean;
   groups_claim?: string;
   admin_groups?: string[];
