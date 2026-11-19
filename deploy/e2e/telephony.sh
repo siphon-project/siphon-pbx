@@ -4165,7 +4165,7 @@ if register_phone office.test 201 "not-the-password" 5s; then
 fi
 
 fi
-if step 1+2 "a changed credential is the one siphon-sip checks at once, with its cache on: a number deleted and created again, then a reset password"; then
+if step 1 "a changed credential is the one siphon-sip checks at once, with its cache on: a number deleted and created again, then a reset password"; then
 # Each change is followed straight away by a REGISTER with the new password, with no wait in between, and
 # then by the old password being refused. Every change comes after a REGISTER that succeeded with the old
 # password, because that success is what filled siphon-sip's credential cache.
@@ -4569,7 +4569,7 @@ again="$(curl --silent --output /dev/null --write-out '%{http_code}' \
 [ "$again" = 404 ] || fail "ending a call that is over answered $again"
 
 fi
-if step 1 "the registration extension 201 holds is listed through siphon-sip, and an operator can drop it"; then
+if step 1+2 "the registration extension 201 holds is listed through siphon-sip, and an operator can drop it"; then
 listed_aor="$(operator_call GET /operator/system/registrations |
   jq -r 'first(.value[] | select(.aor | test("201")) | .aor) // empty')"
 [ -n "$listed_aor" ] || fail "extension 201's binding is not in siphon-sip's registration list"
