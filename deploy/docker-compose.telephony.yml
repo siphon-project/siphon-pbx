@@ -211,7 +211,7 @@ services:
 
   siphon-sip:
     logging: *logging
-    image: ghcr.io/siphon-project/siphon-sip:1.15.5@sha256:f13ccccdba943701552ff19396993ba2c57fd8c6b1737b319488a449e5719d0a
+    image: ghcr.io/siphon-project/siphon-sip:1.16.0@sha256:f2220e780b47d48f50541e32d77b4cf08cc069302ec972dbf574c57a23a63df5
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
     environment:
@@ -263,7 +263,7 @@ services:
 
   siphon-rtp:
     logging: *logging
-    image: ghcr.io/siphon-project/siphon-rtp:0.19.1@sha256:a34f1a4695c7145931e9e047074816acb5e067ce03c6741a91f3d1860531027c
+    image: ghcr.io/siphon-project/siphon-rtp:0.23.0@sha256:7804e07ca1c0f80ac2f91d312ad935176479fc30aeafd531849740b66a66bc92
     network_mode: "service:telephony-net"
     # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
     # siphon-pbx's. It binds media on every interface and advertises SIPHON_PBX_SIP_ADDRESS in SDP, so

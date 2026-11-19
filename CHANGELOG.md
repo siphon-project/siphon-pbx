@@ -917,6 +917,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **The telephony stack runs siphon-sip 1.16.0 and siphon-rtp 0.23.0** (were 1.15.5 and 0.19.1), both pinned by
+  digest. Nothing in the rendered configuration changes. The new releases carry the SIPREC recording-server
+  primitives siphon-pbx builds on next, and siphon-rtp 0.21.0 or later is what writes a two-stream recording
+  session as one stereo file.
+
 - **BREAKING for announcement endpoints: the request is signed, and the bearer token is gone.** A remote
   announcement's POST now carries `X-Siphon-Timestamp` (Unix seconds) and `X-Siphon-Signature`, the lowercase
   hex HMAC-SHA256 of the timestamp, a dot and the exact body, keyed by the endpoint's signing secret: the
