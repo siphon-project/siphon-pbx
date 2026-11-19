@@ -2414,6 +2414,8 @@ Content-Type: multipart/form-data; boundary=siphon-<32 hex>
   | `voice_bots` | every bot visit in order, `{id, name, report}` |
   | `recordings` | `[{recording_id, position, started_at, duration_ms, format, channels, field}]` where `format` is `ogg_opus` or `wav` and `field` is the multipart field carrying it |
   | `complete`, `missing_recordings` | false and a count when the upload was sent before every part was imported (below) |
+  | `source` | `own` for a call this PBX recorded, `siprec` for a recording session another PBX sent it (below) |
+  | `siprec` | for `siprec` only, else null: `{session_id, participants: [{participant_id, aor, name, side}], streams}`, where `side` is `left` or `right`, the channel of the stereo recording the participant is on (null for a third participant) |
 
 ### The outbox
 
@@ -2439,6 +2441,41 @@ Content-Type: multipart/form-data; boundary=siphon-<32 hex>
 - **Retention.** Delivered rows are kept 7 days and dead rows for `SIPHON_PBX_RECORDING_RETENTION_DAYS`, pruned
   by the leader-held recording sweep (`recording_upload::prune`), written so a per-kind retention policy can take
   it over. `/metrics` carries `siphon_pbx_recording_uploads_due`, `..._awaiting_recordings` and `..._dead`.
+
+## Recording calls another PBX sends (SIPREC)
+
+siphon-pbx is a session recording server (RFC 7866) for each organisation that asks to be one: a PBX or SBC that
+records its calls sends each one as a recording session, and siphon-pbx keeps it as a recorded call of the
+organisation's, listed, played and delivered exactly as a call a flow recorded.
+
+- **siphon-sip answers the handshake; siphon-pbx decides it.** The rendered `srs:` block is always on, with
+  `app` the same control app the calls reach, so every recording session is offered to siphon-pbx (a
+  `StasisStart` with `kind: siprec`) before siphon-sip answers it or anchors any media (`siphon_pbx_control::siprec`).
+- **Which organisation, and whether.** The organisation is the one whose SIP domain the Request-URI host names.
+  The session is taken only when that organisation has SIPREC switched on **and** the source is in a network it
+  lists (`siphon_pbx_core::siprec::decide`), then the deployment's country and network rules and the
+  organisation's own access rules, as for a call. **An empty list refuses every session.** A domain nobody has is
+  refused 404 and everything else 403, before the 200 and with nothing anchored. The source is the client's own
+  address, the PROXY-protocol one on the TLS hop.
+- **Who may change it.** The operator sets an organisation's switch and networks
+  (`/api/v1/operator/organisations/{id}/siprec`, also with an `organisations:write` token) whatever else;
+  organisations manage their own (`/api/v1/siprec`) only while `/api/v1/operator/siprec` allows it, off by
+  default.
+- **Recorded as a call is.** A taken session is accepted as one stereo Ogg Opus file for two parties (the
+  participant the first `participantstreamassoc` sends on the left), into a directory siphon-pbx makes on the
+  recordings volume (`siprec-<key>`), which siphon-sip and the engine see at the same path. siphon-sip's own
+  storage backend is `none`: it would otherwise write a `metadata.json` there after the session ends.
+- **Kept from `RecordingSessionEnded`**, which lists every closed file with the final metadata, so an update
+  mid-call (a transfer at the recorded PBX) is in the record. A file is read only when it is directly inside the
+  session's directory. The session becomes a `calls` row with `calls.siprec` holding the metadata, origin
+  `siprec`, outcome `siprec_recorded`, caller the left participant and dialled party the right, direction null
+  (RFC 7865 metadata has no direction), and its parts are stored with `source` `siprec`. Its upload is queued in
+  the same transaction and made due when the import ends, as a recorded call's is.
+- **Across a restart of siphon-pbx.** The session's key, organisation and start are set as channel variables
+  before the `accept`; a reattached channel carrying them is finished from them, waiting for the same event.
+- **What is left behind** is swept: a session directory untouched for a day (an import that never came, or a file
+  one kept) is removed by the recordings sweep, as an engine file nobody imported is.
+- **Not built:** the live tee of a session to a WebSocket (siphon-sip has it); it is a separate decision.
 
 ## The voice bot the operator provides
 

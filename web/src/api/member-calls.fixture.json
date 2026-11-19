@@ -23,6 +23,7 @@
       "outcome": "dialled_out"
     },
     "sip_call_id": "placed@example.invalid",
+    "siprec": null,
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,
@@ -66,6 +67,7 @@
       "outcome": "answered"
     },
     "sip_call_id": "group@example.invalid",
+    "siprec": null,
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,
@@ -96,6 +98,7 @@
       "outcome": "hung_up"
     },
     "sip_call_id": "bot@example.invalid",
+    "siprec": null,
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,
@@ -110,5 +113,69 @@
         }
       }
     ]
+  },
+  {
+    "answered_at": "2026-09-29T09:00:00Z",
+    "api_token": null,
+    "caller_extension": null,
+    "caller_name": "Alice",
+    "caller_number": "+15550100001",
+    "caller_withheld": null,
+    "dialled_number": "+15550100002",
+    "direction": null,
+    "ended_at": "2026-09-29T09:01:00Z",
+    "ended_by": null,
+    "final_code": 200,
+    "flow_id": null,
+    "flow_name": null,
+    "flow_version": 0,
+    "id": "00000000-0000-4000-8000-000000000004",
+    "legs": [],
+    "missed": null,
+    "origin": "siprec",
+    "outcome": {
+      "outcome": "siprec_recorded"
+    },
+    "sip_call_id": "siprec@example.invalid",
+    "siprec": {
+      "datamode": "complete",
+      "participant_stream": [
+        {
+          "participant_id": "p-a",
+          "recv": [],
+          "send": [
+            "s-0"
+          ]
+        }
+      ],
+      "participants": [
+        {
+          "aor": "sip:+15550100001@example.test",
+          "name": "Alice",
+          "participant_id": "p-a"
+        },
+        {
+          "aor": "sip:+15550100002@example.test",
+          "name": null,
+          "participant_id": "p-b"
+        }
+      ],
+      "session_id": "c2Vzc2lvbg==",
+      "sip_session_ids": [
+        "call-1@example.test"
+      ],
+      "streams": [
+        {
+          "label": "1",
+          "media": "audio",
+          "stream_id": "s-0"
+        }
+      ]
+    },
+    "started_at": "2026-09-29T09:00:00Z",
+    "trace": [],
+    "trunk_id": null,
+    "trunk_name": null,
+    "voice_bots": []
   }
 ]

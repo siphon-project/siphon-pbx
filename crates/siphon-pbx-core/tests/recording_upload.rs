@@ -145,6 +145,7 @@ async fn store_part(world: &World, call_id: &str, position: i32) {
             started_at: jiff::Timestamp::now(),
             key: &format!("part-{call_id}-{position}"),
             format: Format::OggOpus,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: STEREO,
         },
     )
@@ -534,6 +535,139 @@ async fn a_due_call_is_delivered_once_with_a_valid_bearer_signature_metadata_and
             .taken_up,
         0
     );
+    world.test.finish().await.expect("cleanup");
+}
+
+/// A recording session another PBX sent (SIPREC) goes out exactly as a recorded call does, saying it is one
+/// and who was on which side.
+#[tokio::test]
+async fn a_siprec_session_is_delivered_like_a_recorded_call_saying_so_and_who_took_part() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let receiver = Receiver::start(|_| Reply::Status(200)).await;
+    let secret = deployment_receiver(&world, &receiver.url()).await;
+    let session = serde_json::json!({
+        "session_id": "c2Vzc2lvbg==",
+        "sip_session_ids": ["call-1@example.test"],
+        "datamode": "complete",
+        "participants": [
+            {"participant_id": "p-b", "aor": "sip:+15550100002@example.test", "name": "Bob"},
+            {"participant_id": "p-a", "aor": "sip:+15550100001@example.test", "name": "Alice"},
+        ],
+        "streams": [{"stream_id": "s-0", "label": "1", "media": "audio"}, {"stream_id": "s-1", "label": "2", "media": "audio"}],
+        "participant_stream": [
+            {"participant_id": "p-a", "send": ["s-0"], "recv": ["s-1"]},
+            {"participant_id": "p-b", "send": ["s-1"], "recv": ["s-0"]},
+        ],
+    });
+    let started: jiff::Timestamp = "2026-11-19T10:00:00Z".parse().unwrap();
+    let call = calls::record_siprec(
+        database,
+        &instances::NodeId::default(),
+        &calls::SiprecCall {
+            tenant: world.tenant.clone(),
+            sip_call_id: "rec-1@example.test".to_owned(),
+            caller_number: "+15550100001".to_owned(),
+            caller_name: "Alice".to_owned(),
+            dialled_number: "+15550100002".to_owned(),
+            started_at: started,
+            ended_at: "2026-11-19T10:01:00Z".parse().unwrap(),
+            recorded_parts: 1,
+            metadata: session,
+        },
+    )
+    .await
+    .expect("recorded");
+    call_recordings::store(
+        database,
+        &world.tenant,
+        &call,
+        &NewPart {
+            position: 1,
+            started_at: started,
+            key: "siprec-0123456789abcdef0123456789abcdef/s-0.opus",
+            format: Format::OggOpus,
+            source: siphon_pbx_core::call_recordings::Source::Siprec,
+            audio: STEREO,
+        },
+    )
+    .await
+    .expect("stored");
+    recording_upload::recordings_imported(database, &call, 1)
+        .await
+        .expect("imported");
+
+    let pass = worker(database, Policy::default())
+        .send_due()
+        .await
+        .unwrap();
+    assert_eq!((pass.taken_up, pass.delivered), (1, 1));
+
+    let sent = receiver.requests();
+    assert_eq!(sent.len(), 1);
+    let request = &sent[0];
+    let timestamp = &request.headers["x-siphon-timestamp"];
+    assert_eq!(
+        request.headers["x-siphon-signature"],
+        recording_delivery::sign(&secret, timestamp, &request.body),
+        "signed as every upload is"
+    );
+    let body = String::from_utf8_lossy(&request.body);
+    let header = body.find("name=\"metadata\"").expect("the metadata part");
+    let start = header + body[header..].find('{').expect("its JSON");
+    let metadata: serde_json::Value = serde_json::Deserializer::from_str(&body[start..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .expect("one JSON document")
+        .expect("JSON");
+    assert_eq!(metadata["source"], "siprec");
+    assert_eq!(metadata["call_id"], call.as_str());
+    assert_eq!(metadata["direction"], serde_json::Value::Null);
+    assert_eq!(metadata["caller"]["number"], "+15550100001");
+    assert_eq!(metadata["caller"]["name"], "Alice");
+    assert_eq!(metadata["called"]["number"], "+15550100002");
+    assert_eq!(metadata["outcome"]["detail"], "siprec_recorded");
+    assert_eq!(metadata["siprec"]["session_id"], "c2Vzc2lvbg==");
+    let sides: Vec<(String, String)> = metadata["siprec"]["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|participant| {
+            (
+                participant["name"].as_str().unwrap().to_owned(),
+                participant["side"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sides,
+        vec![
+            ("Bob".to_owned(), "right".to_owned()),
+            ("Alice".to_owned(), "left".to_owned())
+        ]
+    );
+    assert_eq!(metadata["recordings"][0]["channels"], 2);
+    assert_eq!(
+        request
+            .body
+            .windows(STEREO.len())
+            .filter(|window| *window == STEREO)
+            .count(),
+        1,
+        "the session's audio is in the body, byte for byte"
+    );
+    let stored: String = database
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT source FROM call_recordings WHERE call_id = $1::text::uuid",
+            &[&call],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, "siprec");
     world.test.finish().await.expect("cleanup");
 }
 

@@ -315,6 +315,8 @@ pub struct Handover {
 #[derive(Clone)]
 pub struct Services {
     pub recordings: Arc<dyn Recordings>,
+    /// Decides the SIPREC recording sessions another PBX sends. See [`crate::siprec`].
+    pub siprec: Arc<dyn crate::siprec::SiprecDecider>,
     pub resolver: Arc<dyn FlowResolver>,
     pub history: Arc<dyn CallHistory>,
     pub prompts: Arc<dyn PromptSource>,
@@ -362,6 +364,18 @@ pub struct Services {
     /// The calls this node carries, which each call's actor registers itself in and publishes to. Shared
     /// with the HTTP API, which lists them and asks an actor to end its call.
     pub live_calls: Arc<LiveCallRegistry>,
+}
+
+impl Services {
+    /// What a SIPREC recording session's actor needs, out of these.
+    pub fn siprec_services(&self) -> crate::siprec::SiprecServices {
+        crate::siprec::SiprecServices {
+            decider: Arc::clone(&self.siprec),
+            history: Arc::clone(&self.history),
+            recordings: Arc::clone(&self.recordings),
+            clock: Arc::clone(&self.clock),
+        }
+    }
 }
 
 /// How a call ended.
@@ -7292,6 +7306,7 @@ async fn import_the_recording(
             started_at: part.started_at,
             key: &part.key,
             format: siphon_pbx_core::call_recordings::Format::OggOpus,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &audio,
         };
         match services
@@ -9374,12 +9389,27 @@ mod tests {
         fail: bool,
         no_audio: bool,
     }
+
+    /// A flow's call is never a recording session, so nothing here decides one.
+    struct NoSiprec;
+    impl crate::siprec::SiprecDecider for NoSiprec {
+        fn decide<'a>(
+            &'a self,
+            _domain: &'a str,
+            _source: std::net::IpAddr,
+        ) -> crate::siprec::DecideFuture<'a> {
+            unreachable!("a flow's call is not a recording session")
+        }
+    }
     impl Recordings for FakeRecordings {
         fn path(&self, key: &str) -> String {
             format!("/recordings/{key}.wav")
         }
         fn call_path(&self, key: &str) -> String {
             format!("/recordings/{key}.opus")
+        }
+        fn siprec_directory(&self, key: &str) -> String {
+            format!("/recordings/siprec-{key}")
         }
         /// Real Ogg Opus bytes (a file `ffmpeg` wrote), so a test that asserts on a stored part's length is
         /// asserting on audio that was measured rather than on a number the fake made up. `no_audio`
@@ -10527,6 +10557,18 @@ mod tests {
             Box::pin(async {
                 Err(siphon_pbx_core::Error::Invalid(
                     "a call that arrived over SIP is not one this PBX placed".to_owned(),
+                ))
+            })
+        }
+
+        fn record_siprec<'a>(
+            &'a self,
+            _call: &'a siphon_pbx_core::calls::SiprecCall,
+        ) -> RecordFuture<'a> {
+            // A recording session never reaches a flow's actor: the supervisor hands it to its own.
+            Box::pin(async {
+                Err(siphon_pbx_core::Error::Invalid(
+                    "a flow's call is not a recording session".to_owned(),
                 ))
             })
         }
@@ -13198,6 +13240,7 @@ mod tests {
                 fail: plan.save_fails,
                 no_audio: plan.save_finds_no_audio,
             }),
+            siprec: Arc::new(NoSiprec),
             resolver: Arc::new(resolver),
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
             prompts: Arc::clone(&prompts) as Arc<dyn PromptSource>,

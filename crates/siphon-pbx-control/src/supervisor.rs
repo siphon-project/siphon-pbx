@@ -17,10 +17,11 @@ use tokio::task::JoinSet;
 use crate::actor::{self, CallSummary, Ending, FlowEnding, Handover, MAILBOX_DEPTH, Services};
 use crate::control::CallControl;
 use crate::incoming;
-use crate::live::{LiveCall, pump_events};
+use crate::live::{LiveCall, pump_events, pump_siprec_events};
 use crate::originate::{ControlSlot, Originator, Reattachments};
 use crate::presence::Presence;
 use crate::registration_sync::{self, Change, RegistrationRail, RegistrationStore};
+use crate::siprec;
 
 /// How long the first retry waits.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -252,6 +253,10 @@ async fn probe(client: Arc<SipClient>, live: Arc<LiveCalls>) {
 /// One handed-over call, from the handover to its end.
 async fn handle(call: Call, services: Services, live: Arc<LiveCalls>) {
     let sip_call_id = call.sip_call_id().unwrap_or_default().to_owned();
+    if let Some(outcome) = recording_session(&call, &sip_call_id, &services).await {
+        live.call_ended(siprec::counted(outcome), None, &[]);
+        return;
+    }
     let control = LiveCall::new(call.clone());
     if call.is_reattached() {
         tracing::error!(%sip_call_id, "siphon-pbx reconnected and no longer has this call's flow state; rejecting it 500");
@@ -280,6 +285,44 @@ async fn handle(call: Call, services: Services, live: Arc<LiveCalls>) {
     let summary = actor::run(handover, &control, mailbox, sender, &services).await;
     pump.abort();
     count(&live, &summary);
+}
+
+/// A SIPREC recording session, from its offer to its record, or one this app took before a restart. `None`
+/// for a channel that is neither, which is an ordinary call. See [`crate::siprec`].
+async fn recording_session(
+    call: &Call,
+    sip_call_id: &str,
+    services: &Services,
+) -> Option<siprec::Outcome> {
+    let payload = call.payload();
+    let taken = call
+        .is_reattached()
+        .then(|| siprec::Taken::from_snapshot(payload))
+        .flatten();
+    if taken.is_none() && (call.is_reattached() || !siprec::is_offer(payload)) {
+        return None;
+    }
+    let session = services.siprec_services();
+    let control = LiveCall::new(call.clone());
+    let (sender, mailbox) = mpsc::channel(MAILBOX_DEPTH);
+    let pump = tokio::spawn(pump_siprec_events(call.clone(), sender));
+    let outcome = match taken {
+        Some(taken) => siprec::resume(sip_call_id, &taken, mailbox, &session).await,
+        None => match siprec::parse_offer(sip_call_id, payload) {
+            Ok(offer) => siprec::run(offer, &control, mailbox, &session).await,
+            Err(error) => {
+                tracing::error!(sip_call_id, %error, "cannot read siphon-sip's SIPREC offer; refusing it 400");
+                if let Err(error) =
+                    siprec::SiprecControl::reject(&control, 400, "Bad Request").await
+                {
+                    tracing::warn!(sip_call_id, %error, "the refusal did not go through");
+                }
+                siprec::Outcome::Failed
+            }
+        },
+    };
+    pump.abort();
+    Some(outcome)
 }
 
 async fn refuse(control: &dyn CallControl, sip_call_id: &str) -> Result<(), ()> {

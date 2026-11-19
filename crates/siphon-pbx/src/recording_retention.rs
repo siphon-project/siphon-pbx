@@ -15,6 +15,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use siphon_pbx_control::recordings::SIPREC_DIRECTORY_PREFIX;
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::recording_upload;
@@ -128,6 +129,12 @@ pub fn sweep(
 /// case this exists for is precisely a siphon-pbx that does not remember: one that stopped between the
 /// engine finishing a file and the call's record being written.
 async fn remove_abandoned_engine_files(directory: &std::path::Path) {
+    remove_abandoned(directory, ABANDONED_AFTER).await;
+}
+
+/// [`remove_abandoned_engine_files`], with what counts as abandoned given, so a test can say "anything" and
+/// "nothing yet" without waiting a day.
+async fn remove_abandoned(directory: &std::path::Path, abandoned_after: Duration) {
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
         Err(error) => {
@@ -147,6 +154,19 @@ async fn remove_abandoned_engine_files(directory: &std::path::Path) {
             }
         };
         let path = entry.path();
+        let is_siprec_session = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with(SIPREC_DIRECTORY_PREFIX));
+        if is_siprec_session {
+            if let Some((files, size)) =
+                remove_abandoned_siprec_session(&path, abandoned_after).await
+            {
+                removed += files;
+                bytes += size;
+            }
+            continue;
+        }
         if path.extension().and_then(std::ffi::OsStr::to_str) != Some("wav") {
             continue;
         }
@@ -165,7 +185,7 @@ async fn remove_abandoned_engine_files(directory: &std::path::Path) {
             // Modified in the future: a clock that moved, not an abandoned file.
             continue;
         };
-        if age < ABANDONED_AFTER {
+        if age < abandoned_after {
             continue;
         }
         match tokio::fs::remove_file(&path).await {
@@ -186,5 +206,111 @@ async fn remove_abandoned_engine_files(directory: &std::path::Path) {
             bytes,
             "removed engine recordings nothing ever imported; each was audio that was captured and lost"
         );
+    }
+}
+
+/// Remove a SIPREC session's directory when it, and everything in it, has been left alone longer than
+/// `abandoned_after`: the files of a session whose import never came, or whose import kept a file it could
+/// not store. A session still recording writes into its directory, so it is never this old. Answers how many
+/// files went and their size, or `None` when it was kept.
+async fn remove_abandoned_siprec_session(
+    session: &std::path::Path,
+    abandoned_after: Duration,
+) -> Option<(u64, u64)> {
+    let old_enough = |metadata: &std::fs::Metadata| {
+        metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= abandoned_after)
+    };
+    let own = tokio::fs::symlink_metadata(session).await.ok()?;
+    // A real directory only: a link named like one is not something this process made.
+    if !own.is_dir() || !old_enough(&own) {
+        return None;
+    }
+    let mut entries = tokio::fs::read_dir(session).await.ok()?;
+    let (mut files, mut bytes) = (0u64, 0u64);
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let metadata = entry.metadata().await.ok()?;
+        if !old_enough(&metadata) {
+            return None;
+        }
+        files += 1;
+        bytes += metadata.len();
+    }
+    match tokio::fs::remove_dir_all(session).await {
+        Ok(()) => Some((files, bytes)),
+        Err(error) => {
+            tracing::warn!(%error, path = %session.display(), "an abandoned SIPREC session's recordings could not be removed");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory of the test's own under the system temp directory, removed when dropped.
+    struct Volume(std::path::PathBuf);
+    impl Volume {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "siphon-pbx-retention-test-{}",
+                siphon_pbx_core::password::random_hex(8).expect("random")
+            ));
+            std::fs::create_dir_all(&path).expect("volume");
+            Self(path)
+        }
+    }
+    impl Drop for Volume {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn session(volume: &Volume) -> std::path::PathBuf {
+        let session = volume.0.join(format!(
+            "{SIPREC_DIRECTORY_PREFIX}0123456789abcdef0123456789abcdef"
+        ));
+        std::fs::create_dir_all(&session).expect("session");
+        std::fs::write(session.join("s-0.opus"), b"OggS").expect("file");
+        session
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_siprec_session_is_removed_with_its_files() {
+        let volume = Volume::new();
+        let session = session(&volume);
+
+        remove_abandoned(&volume.0, Duration::ZERO).await;
+
+        assert!(!session.exists());
+    }
+
+    #[tokio::test]
+    async fn a_siprec_session_still_inside_the_window_is_kept() {
+        let volume = Volume::new();
+        let session = session(&volume);
+
+        remove_abandoned(&volume.0, ABANDONED_AFTER).await;
+
+        assert!(session.join("s-0.opus").exists());
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_not_a_siprec_session_is_left_alone() {
+        let volume = Volume::new();
+        let other = volume.0.join("prompts-cache");
+        std::fs::create_dir_all(&other).expect("dir");
+        std::fs::write(other.join("x.opus"), b"OggS").expect("file");
+        // The control: a session beside it does go.
+        let session = session(&volume);
+
+        remove_abandoned(&volume.0, Duration::ZERO).await;
+
+        assert!(other.join("x.opus").exists());
+        assert!(!session.exists());
     }
 }

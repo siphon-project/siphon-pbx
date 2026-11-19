@@ -44,6 +44,10 @@ pub trait Recordings: Send + Sync {
     /// Where the engine writes one part of a recorded call, given its key: an Ogg Opus file. The engine
     /// writes to exactly the path it is given, so the extension is ours to get right.
     fn call_path(&self, key: &str) -> String;
+    /// The directory one accepted SIPREC session is recorded into, given its key: siphon-sip names the files
+    /// in it and reports each by its path, which is only ever read when it is directly inside this directory.
+    /// Named [`SIPREC_DIRECTORY_PREFIX`] and the key, so the retention sweep knows one when it finds it.
+    fn siprec_directory(&self, key: &str) -> String;
     fn save<'a>(&'a self, message: &'a Message) -> SaveFuture<'a>;
     /// Read a finalised engine recording of a call at `path` (from [`Self::call_path`]), waiting for the
     /// engine to close the Ogg stream: the last page carries the end-of-stream flag.
@@ -60,6 +64,9 @@ pub trait Recordings: Send + Sync {
     /// caller's business, and the file is removed only once it is safely somewhere else.
     fn completed_call<'a>(&'a self, path: &'a str) -> CompletedFuture<'a>;
 }
+
+/// What every SIPREC session's directory on the recordings volume is named with, before its key.
+pub const SIPREC_DIRECTORY_PREFIX: &str = "siprec-";
 
 pub struct DatabaseRecordings {
     database: Database,
@@ -203,6 +210,13 @@ impl Recordings for DatabaseRecordings {
     fn call_path(&self, key: &str) -> String {
         self.directory
             .join(format!("{key}.opus"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn siprec_directory(&self, key: &str) -> String {
+        self.directory
+            .join(format!("{SIPREC_DIRECTORY_PREFIX}{key}"))
             .to_string_lossy()
             .into_owned()
     }

@@ -275,8 +275,9 @@ pub struct Call {
     /// Every leg the call placed, in the order they were placed. The call's own `sip_call_id` names the
     /// leg it arrived on, which is not repeated here.
     pub legs: Vec<Leg>,
-    /// `api` for a call this PBX placed because an API token asked it to, `sip` for every call that
-    /// arrived over SIP: from a phone, a carrier or an S-CSCF.
+    /// `api` for a call this PBX placed because an API token asked it to, `siprec` for a recording session
+    /// another PBX sent it (SIPREC), `sip` for every other call that arrived over SIP: from a phone, a carrier
+    /// or an S-CSCF.
     pub origin: &'static str,
     /// The token that asked for a call placed through the API: its id while it still exists, and its name
     /// as it was then. Null for a call that arrived over SIP.
@@ -300,6 +301,9 @@ pub struct Call {
     /// Every voice bot the call was handed to, in order. Null for a call recorded before this was kept; an
     /// empty list is a call no bot was given.
     pub voice_bots: Option<Vec<CallVoiceBot>>,
+    /// For a recording session another PBX sent (`origin` `siprec`): its final metadata, in siphon-sip's
+    /// `recording_session` shape, which says who took part. Null for every other call.
+    pub siprec: Option<serde_json::Value>,
 }
 
 /// A voice bot a call was handed to, as the record kept it.
@@ -324,6 +328,7 @@ pub struct CallToken {
 /// Where a call came from, as [`Call::origin`] names it.
 const ORIGIN_API: &str = "api";
 const ORIGIN_SIP: &str = "sip";
+const ORIGIN_SIPREC: &str = "siprec";
 
 /// What [`from_row`] reads, for the viewer bound as parameter `$member`. A deleted flow has left
 /// `calls.flow_id` null, so the join finds no name for its calls.
@@ -334,7 +339,7 @@ fn select_calls(member: usize) -> String {
                 calls.ended_at, calls.final_code, calls.outcome::text, calls.trace::text, flows.name,
                 calls.caller_extension, {}, calls.api_token_id::text, calls.api_token_name,
                 calls.trunk_id::text, trunks.name, calls.answered_at, calls.ended_by, calls.direction,
-                calls.caller_withheld, calls.voice_bots::text
+                calls.caller_withheld, calls.voice_bots::text, calls.siprec::text
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -360,6 +365,71 @@ pub async fn record(database: &Database, node: &NodeId, call: &CallRecord) -> Re
     insert(database, node, call, None).await
 }
 
+/// A recording session another PBX sent this one (SIPREC, RFC 7866), once it has ended: kept as a call of its
+/// own, so it is listed, played and delivered like a call a flow recorded.
+///
+/// It ran no flow, so it has no flow, no trace and no legs; its outcome is `siprec_recorded`. The caller is
+/// the participant on the recording's left channel and the dialled party the one on its right, as the session
+/// metadata associates them; the direction of the call it recorded is not in the metadata (RFC 7865 has no
+/// such field), so it is left unknown rather than guessed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiprecCall {
+    pub tenant: TenantId,
+    /// The recording dialog's own Call-ID, which is siphon-sip's channel for it.
+    pub sip_call_id: String,
+    pub caller_number: String,
+    pub caller_name: String,
+    pub dialled_number: String,
+    pub started_at: jiff::Timestamp,
+    pub ended_at: jiff::Timestamp,
+    /// How many files the session was recorded as: what its import is to store.
+    pub recorded_parts: u32,
+    /// The session's final metadata, in siphon-sip's `recording_session` shape, kept on the call so its
+    /// receiver is told who took part.
+    pub metadata: serde_json::Value,
+}
+
+/// The outcome a [`SiprecCall`] is stored with.
+pub const SIPREC_OUTCOME: &str = "siprec_recorded";
+
+/// Write a finished recording session as a call, and answer the row's own id: [`record`] for a
+/// [`SiprecCall`]. Its upload to the organisation's receiver is queued in the same transaction, as a
+/// recorded call's is.
+pub async fn record_siprec(
+    database: &Database,
+    node: &NodeId,
+    call: &SiprecCall,
+) -> Result<String> {
+    let details = CallDetails {
+        // A recording session is answered as soon as it is accepted, and the recording is of the whole of it.
+        answered_at: Some(call.started_at),
+        recorded_parts: call.recorded_parts,
+        ..CallDetails::default()
+    };
+    let row = Row {
+        tenant: &call.tenant,
+        sip_call_id: &call.sip_call_id,
+        dialled_number: &call.dialled_number,
+        caller_number: &call.caller_number,
+        caller_name: &call.caller_name,
+        caller_extension: None,
+        flow_id: None,
+        flow_version: 0,
+        started_at: call.started_at,
+        ended_at: call.ended_at,
+        final_code: Some(200),
+        outcome: to_stored(
+            "call outcome",
+            &serde_json::json!({ "outcome": SIPREC_OUTCOME }),
+        )?,
+        trace: "[]".to_owned(),
+        legs: &[],
+        details: &details,
+        siprec: Some(to_stored("SIPREC session metadata", &call.metadata)?),
+    };
+    insert_row(database, node, &row, None).await
+}
+
 /// Write a finished call this PBX placed because an API token asked it to, under the id the request was
 /// answered with: [`record`], with what [`Origination`] keeps beside it.
 pub async fn record_originated(
@@ -383,26 +453,79 @@ async fn insert(
     call: &CallRecord,
     origination: Option<&Origination>,
 ) -> Result<String> {
-    if call.ended_at < call.started_at {
+    insert_row(database, node, &Row::of(call)?, origination).await
+}
+
+/// One call's row as it is written, whichever kind of call it is: one a flow handled ([`CallRecord`]) or a
+/// recording session another PBX sent ([`SiprecCall`]). The outcome and the trace are already JSON, which is
+/// what lets a recording session, which ran no flow, keep an outcome of its own.
+struct Row<'a> {
+    tenant: &'a TenantId,
+    sip_call_id: &'a str,
+    dialled_number: &'a str,
+    caller_number: &'a str,
+    caller_name: &'a str,
+    caller_extension: Option<&'a ExtensionId>,
+    flow_id: Option<&'a FlowId>,
+    flow_version: i32,
+    started_at: jiff::Timestamp,
+    ended_at: jiff::Timestamp,
+    final_code: Option<u16>,
+    outcome: String,
+    trace: String,
+    legs: &'a [LegRecord],
+    details: &'a CallDetails,
+    /// The recording session's final metadata, for a row that is one.
+    siprec: Option<String>,
+}
+
+impl<'a> Row<'a> {
+    fn of(call: &'a CallRecord) -> Result<Self> {
+        Ok(Self {
+            tenant: &call.tenant,
+            sip_call_id: &call.sip_call_id,
+            dialled_number: &call.dialled_number,
+            caller_number: &call.caller_number,
+            caller_name: &call.caller_name,
+            caller_extension: call.caller_extension.as_ref(),
+            flow_id: call.flow_id.as_ref(),
+            flow_version: call.flow_version,
+            started_at: call.started_at,
+            ended_at: call.ended_at,
+            final_code: call.final_code,
+            outcome: to_stored("call outcome", &call.outcome)?,
+            trace: to_stored("call trace", &call.trace)?,
+            legs: &call.legs,
+            details: &call.details,
+            siprec: None,
+        })
+    }
+}
+
+async fn insert_row(
+    database: &Database,
+    node: &NodeId,
+    row: &Row<'_>,
+    origination: Option<&Origination>,
+) -> Result<String> {
+    if row.ended_at < row.started_at {
         return Err(Error::Invalid(format!(
             "call {} cannot end before it started",
-            call.sip_call_id
+            row.sip_call_id
         )));
     }
-    if let Some(code) = call.final_code
+    if let Some(code) = row.final_code
         && !(100..=699).contains(&code)
     {
         return Err(Error::Invalid(format!(
             "call {} has no SIP response code {code}",
-            call.sip_call_id
+            row.sip_call_id
         )));
     }
-    check_legs(&call.sip_call_id, &call.legs)?;
-    let outcome = to_stored("call outcome", &call.outcome)?;
-    let trace = to_stored("call trace", &call.trace)?;
-    let final_code = call.final_code.map(i32::from);
-    let flow_id = call.flow_id.as_ref().map(FlowId::as_str);
-    let caller_extension = call.caller_extension.as_ref().map(ExtensionId::as_str);
+    check_legs(row.sip_call_id, row.legs)?;
+    let final_code = row.final_code.map(i32::from);
+    let flow_id = row.flow_id.map(FlowId::as_str);
+    let caller_extension = row.caller_extension.map(ExtensionId::as_str);
     let id = origination.map(|origination| origination.id.as_str());
     let token = origination.map(|origination| origination.token.as_str());
     let token_name = origination.map(|origination| origination.token_name.as_str());
@@ -410,41 +533,40 @@ async fn insert(
     // rather than failing the whole record.
     let trunk = origination
         .and_then(|origination| origination.trunk.as_deref())
-        .or(call.details.inbound_trunk.as_ref().map(TrunkId::as_str))
+        .or(row.details.inbound_trunk.as_ref().map(TrunkId::as_str))
         .filter(|trunk| is_uuid(trunk));
-    let answered_at = call.details.answered_at.map(time::system_time);
-    let ended_by = call.details.ended_by.map(EndedBy::as_str);
-    let direction = call.details.direction.map(FlowDirection::as_str);
+    let answered_at = row.details.answered_at.map(time::system_time);
+    let ended_by = row.details.ended_by.map(EndedBy::as_str);
+    let direction = row.details.direction.map(FlowDirection::as_str);
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let voice_bots =
-        stored_voice_bots(&transaction, &call.tenant, &call.details.voice_bots).await?;
+    let voice_bots = stored_voice_bots(&transaction, row.tenant, &row.details.voice_bots).await?;
     let id: String = transaction
         .query_one(
             "INSERT INTO calls (id, tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
                                 flow_id, flow_version, started_at, ended_at, final_code, outcome, trace,
                                 caller_extension, api_token_id, api_token_name, trunk_id, node_id,
-                                answered_at, ended_by, direction, caller_withheld, voice_bots)
+                                answered_at, ended_by, direction, caller_withheld, voice_bots, siprec)
              VALUES (coalesce($14::text::uuid, gen_random_uuid()), $1::text::uuid, $2, $3, $4, $5,
                      $6::text::uuid, $7, $8, $9, $10, $11::text::jsonb, $12::text::jsonb, $13,
                      (SELECT id FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $15::text::uuid),
                      $16,
                      (SELECT id FROM trunks WHERE tenant_id = $1::text::uuid AND id = $17::text::uuid),
-                     $18, $19, $20, $21, $22, $23::text::jsonb)
+                     $18, $19, $20, $21, $22, $23::text::jsonb, $24::text::jsonb)
              RETURNING id::text",
             &[
-                &call.tenant.as_str(),
-                &call.sip_call_id,
-                &call.dialled_number,
-                &call.caller_number,
-                &call.caller_name,
+                &row.tenant.as_str(),
+                &row.sip_call_id,
+                &row.dialled_number,
+                &row.caller_number,
+                &row.caller_name,
                 &flow_id,
-                &call.flow_version,
-                &time::system_time(call.started_at),
-                &time::system_time(call.ended_at),
+                &row.flow_version,
+                &time::system_time(row.started_at),
+                &time::system_time(row.ended_at),
                 &final_code,
-                &outcome,
-                &trace,
+                &row.outcome,
+                &row.trace,
                 &caller_extension,
                 &id,
                 &token,
@@ -454,21 +576,22 @@ async fn insert(
                 &answered_at,
                 &ended_by,
                 &direction,
-                &call.details.caller_withheld,
+                &row.details.caller_withheld,
                 &voice_bots,
+                &row.siprec,
             ],
         )
         .await?
         .get(0);
-    for (position, leg) in call.legs.iter().enumerate() {
+    for (position, leg) in row.legs.iter().enumerate() {
         let position = i32::try_from(position)
-            .map_err(|_| Error::Invalid(format!("call {} has too many legs", call.sip_call_id)))?;
+            .map_err(|_| Error::Invalid(format!("call {} has too many legs", row.sip_call_id)))?;
         insert_leg(&transaction, &id, position, leg, node).await?;
     }
     // In the same transaction as the call's record, so a crash between the call ending and its audio being
     // imported cannot lose the upload. Nothing is queued for a call that recorded nothing, or for an
     // organisation that has no receiver.
-    crate::recording_upload::enqueue(&transaction, &id, &call.tenant, call.details.recorded_parts)
+    crate::recording_upload::enqueue(&transaction, &id, row.tenant, row.details.recorded_parts)
         .await?;
     transaction.commit().await?;
     Ok(id)
@@ -807,12 +930,19 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         id: row.get(15),
         name,
     });
+    let siprec = row
+        .get::<_, Option<String>>(24)
+        .map(|stored| parse_stored::<serde_json::Value>("SIPREC session metadata", &stored))
+        .transpose()?;
     Ok(Call {
         origin: if api_token.is_some() {
             ORIGIN_API
+        } else if siprec.is_some() {
+            ORIGIN_SIPREC
         } else {
             ORIGIN_SIP
         },
+        siprec,
         api_token,
         trunk_id: row.get(17),
         trunk_name: row.get(18),

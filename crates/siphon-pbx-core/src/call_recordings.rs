@@ -74,6 +74,8 @@ pub struct NewPart<'a> {
     pub key: &'a str,
     /// What the bytes are: they are measured as that format, and a file that is not one is refused.
     pub format: Format,
+    /// How the audio reached the PBX: a call it recorded itself, or a session another PBX sent it.
+    pub source: Source,
     pub audio: &'a [u8],
 }
 
@@ -83,8 +85,7 @@ pub struct NewPart<'a> {
 pub enum Source {
     /// A call through this PBX, recorded because its flow had a Record step in it.
     Own,
-    /// A session another PBX sent this one to record (SIPREC). Nothing stores one yet; the value is in the
-    /// schema so that receiving them adds rows and not a migration, and a filter for it answers nothing.
+    /// A session another PBX sent this one to record (SIPREC, RFC 7866), kept as a call of its own.
     Siprec,
 }
 
@@ -181,6 +182,7 @@ impl Direction {
 /// rather than to a registered address-of-record is a carrier's or another system's, which is what makes a
 /// call from one of our phones go out.
 const DIRECTION: &str = "CASE
+         WHEN calls.siprec IS NOT NULL THEN NULL
          WHEN calls.api_token_name IS NOT NULL THEN 'outbound'
          WHEN calls.caller_extension IS NULL THEN 'inbound'
          WHEN EXISTS (SELECT 1 FROM call_legs
@@ -198,7 +200,9 @@ pub struct RecordedCall {
     pub caller_name: String,
     /// The number the call was for.
     pub called_number: String,
-    pub direction: Direction,
+    /// Null for a recording session another PBX sent (SIPREC): its metadata says who took part, not which way
+    /// the call went, and this is not guessed.
+    pub direction: Option<Direction>,
     pub started_at: jiff::Timestamp,
     pub ended_at: jiff::Timestamp,
     pub duration_ms: i64,
@@ -368,7 +372,7 @@ pub async fn store(
             "INSERT INTO call_recordings
                  (call_id, position, tenant_id, recording_key, started_at, duration_ms, audio,
                   source, format, channels)
-             SELECT calls.id, $3, calls.tenant_id, $4, $5, $6, $7, 'own', $8, $9 FROM calls
+             SELECT calls.id, $3, calls.tenant_id, $4, $5, $6, $7, $10, $8, $9 FROM calls
              WHERE calls.id = $2::text::uuid AND calls.tenant_id = $1::text::uuid
              ON CONFLICT (recording_key) DO NOTHING",
             &[
@@ -381,6 +385,7 @@ pub async fn store(
                 &audio,
                 &part.format.as_str(),
                 &channels,
+                &part.source.as_str(),
             ],
         )
         .await?;
@@ -493,7 +498,10 @@ fn recording_from_row(row: &tokio_postgres::Row) -> Result<Recording> {
             caller_number: row.get(10),
             caller_name: row.get(11),
             called_number: row.get(12),
-            direction: Direction::parse(row.get(13))?,
+            direction: row
+                .get::<_, Option<&str>>(13)
+                .map(Direction::parse)
+                .transpose()?,
             started_at: call_started,
             ended_at: call_ended,
             duration_ms: call_ended

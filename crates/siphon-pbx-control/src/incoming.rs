@@ -365,7 +365,7 @@ fn header_pairs(invite: &serde_json::Value) -> impl Iterator<Item = (&str, &str)
 /// The address the handover says the INVITE came from. Read from the same field [`source_of`] uses
 /// rather than out of the string it builds: `sip:<ip>:<port>` is ambiguous for an IPv6 address, and
 /// an address is the form every peer lookup that is not the registrar's wants.
-fn source_address_of(payload: &serde_json::Value) -> Option<IpAddr> {
+pub(crate) fn source_address_of(payload: &serde_json::Value) -> Option<IpAddr> {
     payload
         .get("source_ip")
         .and_then(serde_json::Value::as_str)?
@@ -391,7 +391,7 @@ fn source_of(payload: &serde_json::Value) -> Option<String> {
 
 /// The host part of a sip or sips URI — the domain a call is going to — lower-cased, without a port or
 /// parameters. `None` for a tel URI, another scheme, or a URI with no host.
-fn uri_host(uri: &str) -> Option<String> {
+pub(crate) fn uri_host(uri: &str) -> Option<String> {
     let (scheme, rest) = uri.split_once(':')?;
     if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
         return None;

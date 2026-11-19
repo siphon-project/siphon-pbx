@@ -33,6 +33,7 @@ pub mod recordings;
 pub mod registration_sync;
 pub mod resolve;
 pub mod ringing;
+pub mod siprec;
 pub mod supervisor;
 pub mod transcription;
 pub mod transfer;

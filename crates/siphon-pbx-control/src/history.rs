@@ -62,6 +62,10 @@ pub trait CallHistory: Send + Sync + 'static {
         origination: &'a calls::Origination,
     ) -> RecordFuture<'a>;
 
+    /// Write a recording session another PBX sent (SIPREC) as a call of its own, queueing its upload in the
+    /// same transaction. See `siphon_pbx_core::calls::record_siprec`.
+    fn record_siprec<'a>(&'a self, call: &'a calls::SiprecCall) -> RecordFuture<'a>;
+
     /// Store one part of a recorded call's audio against the call `call_id` of the organisation
     /// `tenant`, and answer how long it measured.
     ///
@@ -151,6 +155,10 @@ impl CallHistory for DatabaseHistory {
             call,
             origination,
         ))
+    }
+
+    fn record_siprec<'a>(&'a self, call: &'a calls::SiprecCall) -> RecordFuture<'a> {
+        Box::pin(calls::record_siprec(&self.database, &self.node, call))
     }
 
     fn store_recording_part<'a>(

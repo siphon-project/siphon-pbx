@@ -384,6 +384,9 @@ pub struct CallFacts {
     pub outcome: Value,
     pub flow: Option<(String, Option<String>, i32)>,
     pub voice_bots: Vec<CallVoiceBot>,
+    /// For a recording session another PBX sent (SIPREC), its final metadata in siphon-sip's
+    /// `recording_session` shape; `None` for a call this PBX recorded itself.
+    pub siprec: Option<Value>,
 }
 
 /// One part of the recording as it is sent.
@@ -513,6 +516,8 @@ pub fn metadata(facts: &CallFacts, sent: &[SentPart], expected_parts: i32) -> Va
         "flow": facts.flow.as_ref().map(|(id, name, version)| json!({"id": id, "name": name, "version": version})),
         "bot": last_bot.map(|bot| json!({"name": bot.name, "report": bot.report})),
         "voice_bots": facts.voice_bots.iter().map(|bot| json!({"id": bot.id, "name": bot.name, "report": bot.report})).collect::<Vec<_>>(),
+        "source": if facts.siprec.is_some() { "siprec" } else { "own" },
+        "siprec": facts.siprec.as_ref().map(crate::siprec::delivered),
         "recordings": recordings,
         "complete": missing == 0,
         "missing_recordings": missing,
@@ -532,7 +537,7 @@ pub async fn read_facts(client: &impl GenericClient, call_id: &str) -> Result<Op
                     calls.caller_name, calls.started_at, calls.answered_at, calls.ended_at,
                     calls.ended_by, calls.direction, calls.caller_withheld, calls.outcome::text,
                     calls.flow_id::text, flows.name, calls.flow_version, calls.trunk_id::text, trunks.name,
-                    calls.voice_bots::text
+                    calls.voice_bots::text, calls.siprec::text
              FROM calls
              LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
              LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id
@@ -575,6 +580,10 @@ pub async fn read_facts(client: &impl GenericClient, call_id: &str) -> Result<Op
             .get::<_, Option<String>>(12)
             .map(|id| (id, row.get::<_, Option<String>>(13), row.get::<_, i32>(14))),
         voice_bots,
+        siprec: row
+            .get::<_, Option<String>>(18)
+            .map(|json| parse_stored::<Value>("SIPREC session metadata", &json))
+            .transpose()?,
     }))
 }
 
@@ -1031,6 +1040,7 @@ mod tests {
                     }),
                 },
             ],
+            siprec: None,
         }
     }
 
@@ -1043,6 +1053,64 @@ mod tests {
             format: Format::OggOpus,
             channels: 2,
             audio: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn a_call_this_pbx_recorded_says_so_and_carries_no_siprec_block() {
+        let document = metadata(&facts(), &[part(1)], 1);
+        assert_eq!(document["source"], "own");
+        assert_eq!(document["siprec"], Value::Null);
+    }
+
+    #[test]
+    fn a_siprec_session_says_so_and_names_who_is_on_which_side() {
+        let session = json!({
+            "session_id": "c2Vzc2lvbg==",
+            "sip_session_ids": ["call-1@example.test"],
+            "datamode": "complete",
+            "participants": [
+                {"participant_id": "p-a", "aor": "sip:+15550100001@example.test", "name": "Alice"},
+                {"participant_id": "p-b", "aor": "sip:+15550100002@example.test", "name": null},
+            ],
+            "streams": [{"stream_id": "s-0", "label": "1", "media": "audio"}, {"stream_id": "s-1", "label": "2", "media": "audio"}],
+            "participant_stream": [
+                {"participant_id": "p-a", "send": ["s-0"], "recv": ["s-1"]},
+                {"participant_id": "p-b", "send": ["s-1"], "recv": ["s-0"]},
+            ],
+        });
+        let recorded = CallFacts {
+            direction: None,
+            outcome: json!({"outcome": crate::calls::SIPREC_OUTCOME}),
+            flow: None,
+            voice_bots: Vec::new(),
+            trunk: None,
+            siprec: Some(session),
+            ..facts()
+        };
+        let document = metadata(&recorded, &[part(1)], 1);
+        assert_eq!(document["source"], "siprec");
+        assert_eq!(document["direction"], Value::Null);
+        assert_eq!(document["outcome"]["kind"], "completed");
+        assert_eq!(document["outcome"]["detail"], "siprec_recorded");
+        assert_eq!(document["siprec"]["session_id"], "c2Vzc2lvbg==");
+        let participants = document["siprec"]["participants"]
+            .as_array()
+            .expect("participants");
+        assert_eq!(participants[0]["side"], "left");
+        assert_eq!(participants[0]["name"], "Alice");
+        assert_eq!(participants[1]["side"], "right");
+        assert_eq!(participants[1]["name"], Value::Null);
+        // Every field a receiver already reads is still there, unchanged in meaning.
+        for field in [
+            "version",
+            "call_id",
+            "caller",
+            "called",
+            "recordings",
+            "complete",
+        ] {
+            assert!(document.get(field).is_some(), "{field}");
         }
     }
 

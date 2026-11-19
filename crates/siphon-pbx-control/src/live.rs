@@ -802,6 +802,84 @@ pub(crate) fn verb_error(error: ControlError) -> VerbError {
     }
 }
 
+/// A recording session's verbs (see [`crate::siprec`]). `accept` records a two-party session as one stereo Ogg
+/// Opus file, the participant the first `participantstreamassoc` sends on the left, which is the format and
+/// layout of a call this PBX records itself, so its upload carries the same kind of audio.
+impl crate::siprec::SiprecControl for LiveCall {
+    fn remember<'a>(&'a self, taken: &'a crate::siprec::Taken) -> VerbFuture<'a> {
+        Box::pin(async move {
+            let started_at = taken.started_at.to_string();
+            for (name, value) in [
+                (crate::siprec::VARIABLE_KEY, taken.key.as_str()),
+                (crate::siprec::VARIABLE_TENANT, taken.tenant.as_str()),
+                (crate::siprec::VARIABLE_STARTED_AT, started_at.as_str()),
+            ] {
+                self.call.set_var(name, value).await.map_err(verb_error)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn accept<'a>(&'a self, directory: &'a str) -> VerbFuture<'a> {
+        Box::pin(async move {
+            self.call
+                .command(
+                    "accept",
+                    serde_json::json!({
+                        "format": "ogg_opus",
+                        "channels": "stereo",
+                        "path": directory,
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn reject(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .reject(code, Some(reason))
+                .await
+                .map_err(verb_error)
+        })
+    }
+}
+
+/// Forward a recording session's events to its actor until the channel ends.
+pub async fn pump_siprec_events(call: Call, sender: mpsc::Sender<crate::siprec::SessionInput>) {
+    while let Some(event) = call.next_event().await {
+        let Some(input) = siprec_input_for(&event) else {
+            continue;
+        };
+        let ended = matches!(input, crate::siprec::SessionInput::Ended { .. });
+        if sender.send(input).await.is_err() || ended {
+            return;
+        }
+    }
+}
+
+/// What one event of a recording session means to its actor: the session's end with its files, and the
+/// channel's end. The per-file `RecordingFinished` and the mid-call `RecordingMetadataUpdated` are not
+/// needed, because `RecordingSessionEnded` repeats both, final.
+pub(crate) fn siprec_input_for(event: &CallEvent) -> Option<crate::siprec::SessionInput> {
+    match &event.kind {
+        SipEvent::StasisEnd => Some(crate::siprec::SessionInput::Ended {
+            reason: event
+                .payload
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+        }),
+        SipEvent::Other(name) if name == "RecordingSessionEnded" => Some(
+            crate::siprec::SessionInput::SessionEnded(event.payload.clone()),
+        ),
+        _ => None,
+    }
+}
+
 /// Forward a call's events to its actor until the call ends: its keypresses, when a prompt finishes
 /// (or fails), and the end itself. When the stream closes without an end, dropping the sender tells
 /// the actor.
@@ -2906,6 +2984,38 @@ mod tests {
     }
 
     /// One event of a handed-over call, as it arrives off the rail.
+    #[test]
+    fn a_recording_sessions_end_and_its_channels_end_reach_its_actor_and_nothing_else_does() {
+        // Untyped in SDK 0.11.0, so it arrives as `Other`; if a later SDK types it, this fails rather than
+        // the session silently never being kept.
+        assert!(matches!(
+            SipEvent::from("RecordingSessionEnded"),
+            SipEvent::Other(_)
+        ));
+        let payload = serde_json::json!({"session_id": "s", "recordings": [], "metadata": {}});
+        assert_eq!(
+            siprec_input_for(&event("RecordingSessionEnded", payload.clone())),
+            Some(crate::siprec::SessionInput::SessionEnded(payload))
+        );
+        assert_eq!(
+            siprec_input_for(&event("StasisEnd", serde_json::json!({"reason": "bye"}))),
+            Some(crate::siprec::SessionInput::Ended {
+                reason: "bye".to_owned()
+            })
+        );
+        for ignored in [
+            "RecordingFinished",
+            "RecordingMetadataUpdated",
+            "MediaStarted",
+        ] {
+            assert_eq!(
+                siprec_input_for(&event(ignored, serde_json::json!({}))),
+                None,
+                "{ignored}"
+            );
+        }
+    }
+
     fn event(name: &str, payload: serde_json::Value) -> CallEvent {
         let frame = siphon_control_client::proto::EventFrame::new(
             name,

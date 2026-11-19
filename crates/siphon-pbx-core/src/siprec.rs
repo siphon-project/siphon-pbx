@@ -382,6 +382,136 @@ async fn sources_of(client: &impl GenericClient, tenant: &TenantId) -> Result<Ve
         .collect()
 }
 
+/// One participant of a recording session, as siphon-sip's `recording_session` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Participant {
+    pub participant_id: String,
+    pub aor: String,
+    pub name: Option<String>,
+}
+
+/// The two participants a two-party recording is of: the one on the recording's left channel and the one on
+/// its right.
+///
+/// siphon-sip writes a stereo recording with the stream the **first** `participantstreamassoc` sends on the
+/// left (RFC 7866 metadata, `participant_stream` in its `recording_session`), so that participant is `left`,
+/// and the next participant sending something else is `right`. A session with no associations falls back to
+/// the order the participants are listed in, as siphon-sip falls back to the stream order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sides {
+    pub left: Option<Participant>,
+    pub right: Option<Participant>,
+}
+
+/// The participants of `metadata` (siphon-sip's `recording_session` shape), by side.
+pub fn sides(metadata: &serde_json::Value) -> Sides {
+    let participants: Vec<Participant> = metadata
+        .get("participants")
+        .and_then(serde_json::Value::as_array)
+        .map(|listed| listed.iter().filter_map(participant).collect())
+        .unwrap_or_default();
+    let by_id = |id: &str| {
+        participants
+            .iter()
+            .find(|participant| participant.participant_id == id)
+            .cloned()
+    };
+    let senders: Vec<&str> = metadata
+        .get("participant_stream")
+        .and_then(serde_json::Value::as_array)
+        .map(|associations| {
+            associations
+                .iter()
+                .filter(|association| {
+                    association
+                        .get("send")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|send| !send.is_empty())
+                })
+                .filter_map(|association| {
+                    association
+                        .get("participant_id")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let left = senders
+        .first()
+        .and_then(|id| by_id(id))
+        .or_else(|| participants.first().cloned());
+    let left_id = left.as_ref().map(|left| left.participant_id.clone());
+    let right = senders
+        .iter()
+        .filter(|id| Some(**id) != left_id.as_deref())
+        .find_map(|id| by_id(id))
+        .or_else(|| {
+            participants
+                .iter()
+                .find(|participant| Some(&participant.participant_id) != left_id.as_ref())
+                .cloned()
+        });
+    Sides { left, right }
+}
+
+fn participant(value: &serde_json::Value) -> Option<Participant> {
+    Some(Participant {
+        participant_id: value.get("participant_id")?.as_str()?.to_owned(),
+        aor: value
+            .get("aor")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        name: value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// The `siprec` block of a recording upload's metadata: who took part, which side of the recording each is
+/// on, and the streams. Additive to the metadata's version 1.
+pub fn delivered(metadata: &serde_json::Value) -> serde_json::Value {
+    let Sides { left, right } = sides(metadata);
+    let side_of = |id: &str| {
+        if left.as_ref().is_some_and(|left| left.participant_id == id) {
+            Some("left")
+        } else if right
+            .as_ref()
+            .is_some_and(|right| right.participant_id == id)
+        {
+            Some("right")
+        } else {
+            None
+        }
+    };
+    let participants: Vec<serde_json::Value> = metadata
+        .get("participants")
+        .and_then(serde_json::Value::as_array)
+        .map(|listed| {
+            listed
+                .iter()
+                .filter_map(participant)
+                .map(|participant| {
+                    serde_json::json!({
+                        "participant_id": participant.participant_id,
+                        "aor": participant.aor,
+                        "name": participant.name,
+                        "side": side_of(&participant.participant_id),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "session_id": metadata.get("session_id"),
+        "participants": participants,
+        "streams": metadata.get("streams").cloned().unwrap_or_else(|| serde_json::json!([])),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +577,88 @@ mod tests {
         let mut given = source("192.0.2.0/24");
         given.note = "first\nsecond".to_owned();
         assert!(matches!(check_sources(&[given]), Err(Error::Invalid(_))));
+    }
+
+    /// The shape siphon-sip 1.16.0 offers a session and reports its end in (`recording_session`,
+    /// `src/dispatcher/srs/control.rs:67-91`), for a two-party call: alice sends s-0, bob sends s-1.
+    fn two_party() -> serde_json::Value {
+        serde_json::json!({
+            "session_id": "ZmVkY2JhOTg3NjU0MzIxMA==",
+            "sip_session_ids": ["call-1@example.test"],
+            "datamode": "complete",
+            "participants": [
+                {"participant_id": "p-b", "aor": "sip:+15550100002@example.test", "name": "Bob"},
+                {"participant_id": "p-a", "aor": "sip:+15550100001@example.test;user=phone", "name": "Alice"},
+            ],
+            "streams": [
+                {"stream_id": "s-0", "label": "1", "media": "audio"},
+                {"stream_id": "s-1", "label": "2", "media": "audio"},
+            ],
+            "participant_stream": [
+                {"participant_id": "p-a", "send": ["s-0"], "recv": ["s-1"]},
+                {"participant_id": "p-b", "send": ["s-1"], "recv": ["s-0"]},
+            ],
+        })
+    }
+
+    #[test]
+    fn the_first_association_s_sender_is_left_whatever_order_the_participants_are_listed_in() {
+        let sides = sides(&two_party());
+        assert_eq!(
+            sides.left.map(|left| left.name),
+            Some(Some("Alice".to_owned()))
+        );
+        assert_eq!(
+            sides.right.map(|right| right.name),
+            Some(Some("Bob".to_owned()))
+        );
+    }
+
+    #[test]
+    fn with_no_associations_the_listed_order_decides() {
+        let mut metadata = two_party();
+        metadata["participant_stream"] = serde_json::json!([]);
+        let sides = sides(&metadata);
+        assert_eq!(
+            sides.left.map(|left| left.participant_id),
+            Some("p-b".to_owned())
+        );
+        assert_eq!(
+            sides.right.map(|right| right.participant_id),
+            Some("p-a".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_session_with_one_participant_has_no_right_side() {
+        let mut metadata = two_party();
+        metadata["participants"] =
+            serde_json::json!([{"participant_id": "p-a", "aor": "sip:a@example.test"}]);
+        metadata["participant_stream"] =
+            serde_json::json!([{"participant_id": "p-a", "send": ["s-0"], "recv": []}]);
+        let sides = sides(&metadata);
+        assert_eq!(
+            sides.left.map(|left| left.aor),
+            Some("sip:a@example.test".to_owned())
+        );
+        assert_eq!(sides.right, None);
+        assert_eq!(super::sides(&serde_json::json!({})), Sides::default());
+    }
+
+    #[test]
+    fn the_delivered_block_names_each_participant_s_side() {
+        let delivered = delivered(&two_party());
+        assert_eq!(delivered["session_id"], "ZmVkY2JhOTg3NjU0MzIxMA==");
+        let participants = delivered["participants"].as_array().unwrap();
+        assert_eq!(participants.len(), 2);
+        let side = |id: &str| {
+            participants
+                .iter()
+                .find(|participant| participant["participant_id"] == id)
+                .map(|participant| participant["side"].clone())
+        };
+        assert_eq!(side("p-a"), Some(serde_json::json!("left")));
+        assert_eq!(side("p-b"), Some(serde_json::json!("right")));
+        assert_eq!(delivered["streams"].as_array().map(Vec::len), Some(2));
     }
 }

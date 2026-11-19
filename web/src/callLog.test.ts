@@ -97,6 +97,7 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     direction: null,
     caller_withheld: null,
     voice_bots: null,
+    siprec: null,
     ...overrides,
   };
 }
@@ -422,6 +423,14 @@ describe("a member's call log", () => {
     if (!found) throw new Error(`the fixture has no call ${sipCallId}`);
     return found;
   };
+
+  it("reads a recording session another PBX sent as the server emits it", () => {
+    const session = byCallId("siprec@example.invalid");
+    expect(session.origin).toBe("siprec");
+    expect(outcomeView(session.outcome)).toEqual({ label: "recorded from another PBX", tone: "ok" });
+    expect(callFacts(session)).toContainEqual({ label: "Participant", value: "Alice (sip:+15550100001@example.test)" });
+    expect(callFacts(session)).toContainEqual({ label: "Participant", value: "sip:+15550100002@example.test" });
+  });
   const placed = byCallId("placed@example.invalid");
   const group = byCallId("group@example.invalid");
 
@@ -472,6 +481,30 @@ describe("the facts a call kept for a recording's receiver", () => {
     // The control for the test above: nothing recorded is nothing shown, never a default that looks like a fact.
     expect(callFacts(record())).toEqual([]);
     expect(callFacts(record({ caller_withheld: false }))).toEqual([{ label: "Caller ID", value: "shown" }]);
+  });
+
+  it("names who took part in a recording session another PBX sent, and only then", () => {
+    const session = record({
+      origin: "siprec",
+      flow_id: null,
+      flow_name: null,
+      outcome: { outcome: "siprec_recorded" },
+      siprec: {
+        session_id: "c2Vzc2lvbg==",
+        participants: [
+          { participant_id: "p-a", aor: "sip:+15550100001@example.test", name: "Alice" },
+          { participant_id: "p-b", aor: "sip:+15550100002@example.test", name: null },
+        ],
+        streams: [],
+        participant_stream: [],
+      },
+    });
+    expect(callFacts(session)).toEqual([
+      { label: "Participant", value: "Alice (sip:+15550100001@example.test)" },
+      { label: "Participant", value: "sip:+15550100002@example.test" },
+    ]);
+    expect(outcomeView(session.outcome)).toEqual({ label: "recorded from another PBX", tone: "ok" });
+    expect(outcomeSentence(session.outcome, { extensions: [], mailboxes: [] } as never)).toMatch(/SIPREC/);
   });
 
   it("does not call the trunk of an API-placed call the one it came in on", () => {

@@ -1034,6 +1034,7 @@ async fn a_sweep_runs_once_across_two_nodes_and_still_runs_on_one() {
             started_at: jiff::Timestamp::now(),
             key: "two-node-part",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &wav(1_000),
         },
     )
@@ -1763,7 +1764,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
     // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
-    // token's trunk routes need, and the networks an organisation takes SIPREC recordings from. No mailbox
+    // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, and a SIPREC session's metadata on its call. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1772,6 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+            108,
         ]
     );
     drop(connection);
@@ -3833,7 +3835,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
         // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
-        // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, none of which
+        // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, and a SIPREC session's metadata on its call, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3842,6 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+                108,
             ]
         );
     }
@@ -16875,6 +16878,7 @@ async fn an_ogg_opus_part_is_stored_with_the_length_and_channels_the_file_has() 
             started_at: jiff::Timestamp::now(),
             key: "ogg-part",
             format: call_recordings::Format::OggOpus,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: STEREO,
         },
     )
@@ -16924,6 +16928,7 @@ async fn an_ogg_opus_part_is_stored_with_the_length_and_channels_the_file_has() 
             started_at: jiff::Timestamp::now(),
             key: "ogg-as-wav",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: STEREO,
         },
     )
@@ -16938,6 +16943,7 @@ async fn an_ogg_opus_part_is_stored_with_the_length_and_channels_the_file_has() 
             started_at: jiff::Timestamp::now(),
             key: "ogg-unfinished",
             format: call_recordings::Format::OggOpus,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &STEREO[..STEREO.len() - 100],
         },
     )
@@ -16980,6 +16986,7 @@ async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_sa
             started_at: jiff::Timestamp::now(),
             key: "part-one",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &first,
         },
     )
@@ -16995,6 +17002,7 @@ async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_sa
             started_at: jiff::Timestamp::now(),
             key: "part-two",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &second,
         },
     )
@@ -17040,6 +17048,7 @@ async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_sa
             started_at: jiff::Timestamp::now(),
             key: "part-one",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &first,
         },
     )
@@ -17096,6 +17105,7 @@ async fn a_part_with_no_audio_behind_its_header_is_refused() {
             started_at: jiff::Timestamp::now(),
             key: "nothing",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &empty,
         },
     )
@@ -17123,6 +17133,7 @@ async fn a_part_with_no_audio_behind_its_header_is_refused() {
             started_at: jiff::Timestamp::now(),
             key: "a-sliver",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &sliver,
         },
     )
@@ -17144,6 +17155,7 @@ async fn a_part_with_no_audio_behind_its_header_is_refused() {
             started_at: jiff::Timestamp::now(),
             key: "nothing",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &audible,
         },
     )
@@ -17174,6 +17186,7 @@ async fn the_sweep_deletes_recordings_past_the_window_and_keeps_the_rest() {
                 started_at: jiff::Timestamp::now(),
                 key,
                 format: call_recordings::Format::Wav,
+                source: siphon_pbx_core::call_recordings::Source::Own,
                 audio: &wav(1_000),
             },
         )
@@ -17323,6 +17336,7 @@ async fn a_recorded_call(
             started_at: started,
             key: &format!("key-{sip_call_id}"),
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &wav(milliseconds),
         },
     )
@@ -17429,7 +17443,10 @@ async fn recordings_are_listed_across_calls_newest_first_filtered_and_paged_with
     assert_eq!(newest.call.caller_number, "+15550142");
     assert_eq!(newest.call.caller_name, "Test Caller");
     assert_eq!(newest.call.duration_ms, 42_000);
-    assert_eq!(newest.call.direction, call_recordings::Direction::Inbound);
+    assert_eq!(
+        newest.call.direction,
+        Some(call_recordings::Direction::Inbound)
+    );
     assert_eq!(newest.source, call_recordings::Source::Own);
     assert_eq!(newest.format, call_recordings::Format::Wav);
     assert_eq!(newest.channels, 1);
@@ -17676,14 +17693,17 @@ async fn a_recordings_direction_says_who_started_its_call_and_where_it_went() {
             .call
             .direction
     };
-    assert_eq!(direction_of(&inbound), call_recordings::Direction::Inbound);
+    assert_eq!(
+        direction_of(&inbound),
+        Some(call_recordings::Direction::Inbound)
+    );
     assert_eq!(
         direction_of(&outbound),
-        call_recordings::Direction::Outbound
+        Some(call_recordings::Direction::Outbound)
     );
     assert_eq!(
         direction_of(&internal),
-        call_recordings::Direction::Internal
+        Some(call_recordings::Direction::Internal)
     );
     test.finish().await.expect("cleanup");
 }
@@ -17893,6 +17913,7 @@ async fn a_recordings_channel_count_is_read_from_its_file() {
             started_at: jiff::Timestamp::now(),
             key: "stereo",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &pcm_wav(500, 8000, 2),
         },
     )
@@ -17926,6 +17947,7 @@ async fn deleting_a_call_deletes_the_audio_of_it() {
             started_at: jiff::Timestamp::now(),
             key: "cascaded",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &wav(800),
         },
     )
@@ -17964,6 +17986,7 @@ async fn a_part_cannot_be_attached_to_another_organisations_call() {
             started_at: jiff::Timestamp::now(),
             key: "not-theirs",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &wav(600),
         },
     )
@@ -17988,6 +18011,7 @@ async fn a_part_cannot_be_attached_to_another_organisations_call() {
             started_at: jiff::Timestamp::now(),
             key: "not-theirs",
             format: call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &wav(600),
         },
     )
@@ -40843,7 +40867,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
 
     let mut connection = database.get().await.expect("connection");
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![105, 106, 107]);
+    assert_eq!(report.applied, vec![105, 106, 107, 108]);
     drop(connection);
 
     for (flow, canonical) in [
@@ -41239,7 +41263,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         let mut connection = test.database.get().await.expect("connection");
         migrate(&mut connection, MIGRATIONS).await.expect("upgrade")
     };
-    assert_eq!(report.applied, vec![106, 107]);
+    assert_eq!(report.applied, vec![106, 107, 108]);
     assert_eq!(report.schema_version, latest_version());
 
     let connection = test.database.get().await.expect("connection");

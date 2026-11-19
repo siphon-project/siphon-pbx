@@ -59,11 +59,18 @@ pub enum CallOutcome {
     ClusterHopRefused,
     /// A voice bot transferred the caller, cold or by REFER.
     Transferred,
+    /// A recording session another PBX sent (SIPREC) was recorded and kept as a call.
+    SiprecRecorded,
+    /// A recording session was refused before it was answered: a domain nobody has, an organisation that
+    /// has not switched SIPREC on, or a source it does not list.
+    SiprecRefused,
+    /// A recording session was taken and could not be recorded or kept.
+    SiprecFailed,
 }
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 24] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
@@ -85,6 +92,9 @@ impl CallOutcome {
         Self::ClusterHop,
         Self::ClusterHopRefused,
         Self::Transferred,
+        Self::SiprecRecorded,
+        Self::SiprecRefused,
+        Self::SiprecFailed,
     ];
 
     /// The metrics label value.
@@ -111,6 +121,9 @@ impl CallOutcome {
             Self::ClusterHop => "cluster_hop",
             Self::ClusterHopRefused => "cluster_hop_refused",
             Self::Transferred => "transferred",
+            Self::SiprecRecorded => "siprec_recorded",
+            Self::SiprecRefused => "siprec_refused",
+            Self::SiprecFailed => "siprec_failed",
         }
     }
 

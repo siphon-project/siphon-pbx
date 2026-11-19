@@ -376,6 +376,9 @@ pub fn init(
         teams: teams_sbc(namespace, teams),
         cluster_listen: cluster_listen(&namespace.sip_bind, cluster_address),
         registrar_store: registrar_store(redis, config_directory)?,
+        // The one definition the call-taking half imports from, so siphon-sip records SIPREC sessions
+        // where siphon-pbx looks for them.
+        recordings_dir: crate::recordings_directory().display().to_string(),
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
     // Readable by its owner alone: it holds the control token, the engine secret and any Redis password
@@ -1123,6 +1126,7 @@ mod tests {
             teams: None,
             cluster_listen: None,
             registrar_store: None,
+            recordings_dir: "/recordings".to_owned(),
         }
     }
 

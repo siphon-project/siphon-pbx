@@ -1,7 +1,7 @@
 // How the call log reads a call record: how the call ended, the blocks it passed through, and its
 // legs. Kept apart from the page so the reading is tested on its own.
 
-import type { BotReport, CallLeg, CallRecord, EndedBy, LegOutcome, Outcome, RecordedTraceEntry } from "./api/types";
+import type { BotReport, CallLeg, CallOutcome, CallRecord, EndedBy, LegOutcome, Outcome, RecordedTraceEntry } from "./api/types";
 import type { IconName } from "./components/Icon";
 import type { Directory } from "./directory";
 import { nodeSummary } from "./editor/summary";
@@ -18,7 +18,7 @@ function unknownOutcome(outcome: unknown): string {
 }
 
 /** How a call ended, in the words and tone of its pill. */
-export function outcomeView(outcome: Outcome): { label: string; tone: Tone } {
+export function outcomeView(outcome: CallOutcome): { label: string; tone: Tone } {
   switch (outcome.outcome) {
     case "answered":
       return { label: "answered", tone: "ok" };
@@ -38,12 +38,14 @@ export function outcomeView(outcome: Outcome): { label: string; tone: Tone } {
       return { label: "flow error", tone: "crit" };
     case "transferred":
       return { label: "transferred", tone: "ok" };
+    case "siprec_recorded":
+      return { label: "recorded from another PBX", tone: "ok" };
   }
   return { label: unknownOutcome(outcome), tone: "idle" };
 }
 
 /** How a call ended, as a sentence naming the extension or voicemail box. */
-export function outcomeSentence(outcome: Outcome, directory: Directory): string {
+export function outcomeSentence(outcome: CallOutcome, directory: Directory): string {
   switch (outcome.outcome) {
     case "answered": {
       const name = directory.extensions.find((extension) => extension.number === outcome.by)?.name;
@@ -73,6 +75,8 @@ export function outcomeSentence(outcome: Outcome, directory: Directory): string 
         : outcome.mode === "warm"
           ? `The voice bot asked ${outcome.to} first, who took the call.`
           : `The voice bot transferred the call to ${outcome.to}, and it was answered.`;
+    case "siprec_recorded":
+      return "Another PBX sent this call to be recorded (SIPREC), and it was recorded.";
   }
   return `The call ended: ${unknownOutcome(outcome)}.`;
 }
@@ -381,6 +385,12 @@ export function callFacts(call: CallRecord): CallFact[] {
   if (call.ended_by) facts.push({ label: "Ended by", value: endedByWords(call.ended_by) });
   for (const bot of call.voice_bots ?? []) {
     facts.push({ label: "Voice bot", value: `${bot.name ?? "a bot that is gone"} ${botReportWords(bot.report)}` });
+  }
+  for (const participant of call.siprec?.participants ?? []) {
+    facts.push({
+      label: "Participant",
+      value: participant.name ? `${participant.name} (${participant.aor})` : participant.aor,
+    });
   }
   return facts;
 }

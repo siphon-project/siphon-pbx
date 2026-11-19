@@ -1965,7 +1965,8 @@ export interface RecordedCall {
   caller_number: string;
   caller_name: string;
   called_number: string;
-  direction: CallDirection;
+  /** Null for a recording session another PBX sent (SIPREC): its metadata does not say which way the call went. */
+  direction: CallDirection | null;
   started_at: string;
   ended_at: string;
   duration_ms: number;
@@ -2283,6 +2284,10 @@ export type Outcome =
   /** A voice bot transferred the caller, to a destination's name or a number, `cold`, `warm` or by `refer`. */
   | { outcome: "transferred"; to: string; mode: string };
 
+/** How a call in the history ended: a flow's [`Outcome`], or a recording session another PBX sent (SIPREC),
+ *  recorded and kept, which ran no flow. The simulator only ever answers an `Outcome`. */
+export type CallOutcome = Outcome | { outcome: "siprec_recorded" };
+
 /** What came of a voice bot's transfer. */
 export type TransferVerdict = "completed" | "declined" | "no_answer" | "busy" | "refused" | "failed";
 
@@ -2336,7 +2341,7 @@ export interface CallRecord {
   ended_at: string;
   /** The final response siphon-pbx sent; null when the caller hung up before one was due. */
   final_code: number | null;
-  outcome: Outcome;
+  outcome: CallOutcome;
   trace: RecordedTraceEntry[];
   /**
    * Every leg the call placed, in the order they were placed. The call's own `sip_call_id` names the leg
@@ -2344,8 +2349,9 @@ export interface CallRecord {
    * before legs were kept.
    */
   legs: CallLeg[];
-  /** `api` for a call this PBX placed because an API token asked it to, `sip` for one that arrived over SIP. */
-  origin: "api" | "sip";
+  /** `api` for a call this PBX placed because an API token asked it to, `siprec` for a recording session another
+   *  PBX sent (SIPREC), `sip` for every other call that arrived over SIP. */
+  origin: "api" | "sip" | "siprec";
   /** The token that asked for a call placed through the API: its id while it still exists, and its name as it
    *  was then. Null for every other call. */
   api_token: { id: string | null; name: string } | null;
@@ -2365,6 +2371,17 @@ export interface CallRecord {
   /** Every voice bot the call was handed to, in order. Null for a call recorded before this was kept; an
    *  empty list is a call no bot was given. */
   voice_bots: CallVoiceBot[] | null;
+  /** For a recording session another PBX sent (`origin` `siprec`): its final metadata. Null for every other call. */
+  siprec: SiprecSession | null;
+}
+
+/** A recording session's metadata (RFC 7865) as siphon-sip reports it: who took part, the streams, and which
+ *  participant sends which stream. */
+export interface SiprecSession {
+  session_id: string;
+  participants: { participant_id: string; aor: string; name: string | null }[];
+  streams: { stream_id: string; label: string; media: string | null }[];
+  participant_stream: { participant_id: string; send: string[]; recv: string[] }[];
 }
 
 /**

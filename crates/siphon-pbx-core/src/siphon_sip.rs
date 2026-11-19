@@ -413,6 +413,11 @@ pub struct Telephony {
     /// runs outside the node, so a restarted or replaced node comes back with the bindings it held. `None`
     /// renders exactly the file a node with an in-memory registrar always had. See [`RegistrarStore`].
     pub registrar_store: Option<RegistrarStore>,
+    /// Where call recordings are written: the volume siphon-pbx imports them from, mounted at the same path
+    /// in siphon-sip, siphon-rtp and siphon-pbx. siphon-sip's recording server is told it as its
+    /// `recording_dir`; each accepted SIPREC session is recorded into a directory of its own beneath it,
+    /// which siphon-pbx names in its `accept`.
+    pub recordings_dir: String,
 }
 
 /// A Redis or Valkey siphon-sip keeps its registrar (and its presence subscriptions, which follow the
@@ -1011,6 +1016,7 @@ struct Document<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     gateway: Option<Gateway<'a>>,
     control: Control<'a>,
+    srs: Srs<'a>,
     media: Media<'a>,
     /// Absent unless this PBX is an IMS application server. See [`ISC_HEADER_POLICY`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1612,6 +1618,24 @@ struct ControlApp<'a> {
     /// handle the in-dialog requests. It is still a change to what leaves the box, so it is rendered only
     /// because this release serves the busy lamp that needs it.
     events: Vec<&'static str>,
+}
+
+/// siphon-sip's recording server (SIPREC, RFC 7866), always on and always owned by this app.
+///
+/// **On for every deployment, because the decision is per organisation and is ours.** Every recording
+/// session is offered to the control app (`app`) before it is answered, and siphon-pbx refuses one unless
+/// the organisation its Request-URI names has SIPREC switched on and lists the source (`siprec::decide`).
+/// A deployment where nobody has switched it on answers every session 404 or 403, as it should.
+///
+/// **`backend: none`** because siphon-pbx stores each recording itself, from the session's events. The
+/// built-in backends run after the session's channel has ended, so `file` would put a `metadata.json` with
+/// the participants' addresses back into a session directory siphon-pbx has already imported and removed.
+#[derive(Serialize)]
+struct Srs<'a> {
+    enabled: bool,
+    app: &'a str,
+    recording_dir: &'a str,
+    backend: &'static str,
 }
 
 #[derive(Serialize)]
@@ -2483,6 +2507,12 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 handoff_deadline_ms: HANDOFF_DEADLINE_MS,
             },
         },
+        srs: Srs {
+            enabled: true,
+            app: &telephony.control_app,
+            recording_dir: &telephony.recordings_dir,
+            backend: "none",
+        },
         media: Media {
             backend: "siphon-rtp",
             siphon_rtp: Engine {
@@ -2615,7 +2645,32 @@ mod tests {
             teams: None,
             cluster_listen: None,
             registrar_store: None,
+            recordings_dir: "/recordings".to_owned(),
         }
+    }
+
+    #[test]
+    fn every_siprec_session_is_offered_to_this_app_and_siphon_sip_stores_nothing_itself() {
+        let config = parse(&telephony());
+        let srs = &config["srs"];
+        assert_eq!(srs["enabled"].as_bool(), Some(true));
+        // The same app the calls reach, so the offer arrives on the connection siphon-pbx holds.
+        assert_eq!(
+            text(&srs["app"]),
+            text(&config["control"]["apps"][0]["name"])
+        );
+        assert_eq!(text(&srs["recording_dir"]), "/recordings");
+        assert_eq!(text(&srs["backend"]), "none");
+        // Nothing else is set: a profile, a session limit or a file/http block would each be a setting
+        // nothing here decided.
+        let mut keys: Vec<&str> = srs
+            .as_object()
+            .expect("srs is a mapping")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["app", "backend", "enabled", "recording_dir"]);
     }
 
     /// The same settings for a deployment that is a Teams Direct Routing SBC.
@@ -3057,6 +3112,7 @@ mod tests {
                 "security",
                 "server",
                 "session_timer",
+                "srs",
                 "tls",
                 "tracing"
             ]

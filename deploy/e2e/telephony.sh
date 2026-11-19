@@ -9014,6 +9014,110 @@ api_call GET /recording-delivery | jq -e '.in_use == "none" and .own == null' >/
 api_call DELETE "/calls/$recorded_call/recording" >/dev/null
 
 fi
+if step 3 "a SIPREC recording session: refused until the organisation switches it on and lists the source, then recorded as a stereo call and delivered like one"; then
+cp "$here/siprec_src_uac.xml" "$work/scenarios/siprec_src_uac.xml"
+cp "$here/siprec_src_refused_uac.xml" "$work/scenarios/siprec_src_refused_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/recording_receiver.py" "$work/scenarios/recording_receiver.py"
+# The organisation's own receiver for this step, its signing secret shown once; the step before removed its own.
+receiver_dir="$work/receiver-siprec"
+receiver_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+siprec_receiver="$(api_call PUT /recording-delivery "$(jq -cn --arg url "http://$stack_address:$RECEIVER_PORT/in" \
+  --arg token "$receiver_token" '{url: $url, token: $token}')")"
+receiver_secret="$(jq -r .signing_secret <<<"$siprec_receiver")"
+[ "${#receiver_secret}" = 64 ] || fail "the receiver for the SIPREC step was not set up: $siprec_receiver"
+start_receiver "$receiver_secret"
+# refused_siprec <domain> <call id> <code>: a recording session that is refused with <code> before it is answered,
+# and leaves no call behind.
+refused_siprec() {
+  local domain="$1" call_id="$2" refusal="$3"
+  if ! docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$sipp_image" \
+    -sf /scenarios/siprec_src_refused_uac.xml -key domain "$domain" \
+    -i "$stack_address" -p 5160 -mi "$stack_address" -mp 6280 -cid_str "$call_id" \
+    -trace_logs -log_file "/out/sipp-$call_id.log" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-run-$call_id.log" 2>&1; then
+    tail -n 30 "$work/sipp-run-$call_id.log" >&2
+    fail "the SIPREC session $call_id was not refused before it was answered"
+  fi
+  grep -q "refused with $refusal" "$work/sipp-$call_id.log" ||
+    fail "the SIPREC session $call_id was refused, but not with $refusal: $(cat "$work/sipp-$call_id.log")"
+  [ -z "$(api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')" ] ||
+    fail "the refused SIPREC session $call_id was kept as a call"
+}
+refused_before="$(metric 'siphon_pbx_calls_ended_total{outcome="siprec_refused"}')"
+# ── 1. Off, as every organisation starts: refused 403, though the domain is the organisation's.
+operator_call GET "/operator/organisations/$organisation/siprec" | jq -e '.enabled == false and .sources == []' \
+  >/dev/null || fail "an organisation does not start with SIPREC off and no networks listed"
+refused_siprec office.test "e2e-siprec-off-$run@example.invalid" 403
+# ── 2. On, but listing only a network the client is not in: refused 403.
+operator_call PUT "/operator/organisations/$organisation/siprec" \
+  '{"enabled": true, "sources": [{"network": "192.0.2.0/24", "note": "another recorder"}]}' >/dev/null
+refused_siprec office.test "e2e-siprec-unlisted-$run@example.invalid" 403
+# ── 3. The client's own address listed, but the session sent to a domain no organisation has: refused 404.
+operator_call PUT "/operator/organisations/$organisation/siprec" "$(jq -cn --arg network "$stack_address/32" \
+  '{enabled: true, sources: [{network: $network, note: "the e2e recorder"}]}')" | jq -e --arg network "$stack_address/32" \
+  '.enabled and (.sources | map(.network) == [$network])' >/dev/null ||
+  fail "the organisation's SIPREC networks were not set"
+refused_siprec nobody.test "e2e-siprec-nobody-$run@example.invalid" 404
+refused_after="$(metric 'siphon_pbx_calls_ended_total{outcome="siprec_refused"}')"
+[ "$((refused_after - ${refused_before:-0}))" = 3 ] ||
+  fail "three refused SIPREC sessions are counted as $((refused_after - ${refused_before:-0}))"
+# ── 4. THE CONTROL for every refusal above: the same session, to the organisation's domain, from the listed
+# address, is taken, recorded and kept.
+recorded_before="$(metric 'siphon_pbx_calls_ended_total{outcome="siprec_recorded"}')"
+call_id="e2e-siprec-$run@example.invalid"
+if ! docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/siprec_src_uac.xml -key domain office.test \
+  -i "$stack_address" -p 5161 -mi "$stack_address" -mp 6282 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the SIPREC session from the listed address was not answered as a recording server answers"
+fi
+record="$(call_record "$call_id")"
+jq -e '.origin == "siprec" and .outcome == {outcome: "siprec_recorded"} and .final_code == 200
+  and .flow_id == null and .direction == null
+  and .caller_number == "+15550100001" and .caller_name == "Alice" and .dialled_number == "+15550100002"
+  and (.siprec.participants | map(.name) == ["Alice", "Bob"])' <<<"$record" >/dev/null ||
+  fail "the SIPREC session was kept as $record"
+siprec_call="$(jq -r .id <<<"$record")"
+parts="$(api_call GET "/calls/$siprec_call/recording")"
+jq -e 'length == 1 and .[0].position == 1 and .[0].format == "ogg_opus" and .[0].channels == 2
+  and .[0].duration_ms > 1000' <<<"$parts" >/dev/null ||
+  fail "the SIPREC session is not one stereo Ogg Opus part of some length: $parts"
+api_call GET "/recordings?source=siprec" | jq -e --arg call "$siprec_call" \
+  'any(.[]; .call.id == $call and .call.direction == null and .source == "siprec")' >/dev/null ||
+  fail "the SIPREC session is not listed among the organisation's recordings from another PBX"
+api_call GET "/calls/$siprec_call/recording/1" >"$work/siprec-part-1.opus"
+# The client sends audio on the first stream only, so one side of the stereo part carries sound.
+assert_recorded_part "$work/siprec-part-1.opus" "$(jq -r '.[0].duration_ms' <<<"$parts")" 2 some
+wait_for_upload "$siprec_call" '.status == 200'
+upload="$(jq -s -c --arg call "$siprec_call" '[.[] | select(.call_id == $call and .status == 200)] | .[0]' \
+  "$receiver_dir/received.jsonl")"
+jq -e '.bearer_ok and .timestamp_ok and .signature_ok and ([.parts[].name] == ["metadata", "audio_1"])' \
+  <<<"$upload" >/dev/null || fail "the SIPREC session's upload is not signed and laid out as a recorded call's: $upload"
+jq -e '.metadata | .source == "siprec" and .direction == null and .outcome.detail == "siprec_recorded"
+  and .caller.number == "+15550100001" and .called.number == "+15550100002"
+  and .siprec.session_id == "ZTJlLXNpcHJlYy1zZXNzaW9u"
+  and (.siprec.participants | map([.name, .side]) == [["Alice", "left"], ["Bob", "right"]])
+  and (.recordings | length == 1) and .recordings[0].channels == 2 and .complete == true' <<<"$upload" >/dev/null ||
+  fail "the SIPREC session's upload does not say what it is and who took part: $upload"
+cmp -s "$work/siprec-part-1.opus" "$receiver_dir/$siprec_call-audio_1.opus" ||
+  fail "the audio the receiver was sent for the SIPREC session is not the part the PBX stores"
+recorded_after="$(metric 'siphon_pbx_calls_ended_total{outcome="siprec_recorded"}')"
+[ "$((recorded_after - ${recorded_before:-0}))" = 1 ] ||
+  fail "the recorded SIPREC session is counted as $((recorded_after - ${recorded_before:-0}))"
+# Nothing of the session is left on the volume: its file is imported and its directory gone, and siphon-sip wrote
+# no metadata file of its own there (srs.backend: none).
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -name "siprec-*" -print)" && test -z "$(find /recordings -name metadata.json -print)"' ||
+  fail "the SIPREC session left files on the recordings volume"
+# Put back: SIPREC off, no networks, no receiver.
+operator_call PUT "/operator/organisations/$organisation/siprec" '{"enabled": false, "sources": []}' >/dev/null
+stop_receiver
+api_call DELETE /recording-delivery >/dev/null
+api_call DELETE "/calls/$siprec_call/recording" >/dev/null
+fi
+
 if step 3 "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"; then
 # **An organisation's own backend asks the PBX to place a call**, with an API token that may, and the PBX
 # places it itself: the bot it is handed to holds no control-plane access of its own. What is proven on the

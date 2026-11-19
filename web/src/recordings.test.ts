@@ -87,6 +87,8 @@ describe("naming a recording", () => {
     expect(formatLabel("ogg_opus", 2)).toBe("Ogg Opus, stereo");
     expect(formatLabel("wav", 4)).toBe("WAV, 4 channels");
     expect(directionLabel("outbound")).toBe("Out");
+    // A recording session another PBX sent says nothing of direction, and none is made up for it.
+    expect(directionLabel(null)).toBe("Not known");
     expect(directionLabel("internal")).toBe("Internal");
     expect(sourceLabel("siprec")).toBe("SIPREC");
     expect(storage(24044)).toBe("23 KB");

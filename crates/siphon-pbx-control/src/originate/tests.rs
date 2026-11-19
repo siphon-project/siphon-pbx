@@ -371,6 +371,17 @@ impl CallHistory for FakeHistory {
         Box::pin(async move { Ok(id) })
     }
 
+    fn record_siprec<'a>(
+        &'a self,
+        _call: &'a siphon_pbx_core::calls::SiprecCall,
+    ) -> crate::history::RecordFuture<'a> {
+        Box::pin(async {
+            Err(siphon_pbx_core::Error::Invalid(
+                "a placed call is not a recording session".to_owned(),
+            ))
+        })
+    }
+
     fn store_recording_part<'a>(
         &'a self,
         _tenant: &'a TenantId,

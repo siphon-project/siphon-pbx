@@ -58,8 +58,10 @@ export function callPartFileName(callId: string, part: Pick<CallRecordingPart, "
   return `call-${callId}-part-${part.position}.${recordingExtension(part.format)}`;
 }
 
-export function directionLabel(direction: CallDirection): string {
+export function directionLabel(direction: CallDirection | null): string {
   switch (direction) {
+    case null:
+      return "Not known";
     case "inbound":
       return "In";
     case "outbound":

@@ -12109,6 +12109,7 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
                 started_at: at,
                 key: "carve-out-call-recording",
                 format: siphon_pbx_core::call_recordings::Format::Wav,
+                source: siphon_pbx_core::call_recordings::Source::Own,
                 audio: &wav(),
             },
         )
@@ -19073,6 +19074,49 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
     call["started_at"] = json!("2026-09-29T09:00:00Z");
     call["ended_at"] = json!("2026-09-29T09:00:30Z");
     call["answered_at"] = json!("2026-09-29T09:00:02Z");
+    calls.push(call);
+    // A recording session another PBX sent (SIPREC), with its metadata, so the client's reading of a call that
+    // ran no flow and of who took part is checked against what the server emits.
+    siphon_pbx_core::calls::record_siprec(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &siphon_pbx_core::calls::SiprecCall {
+            tenant: tenant.clone(),
+            sip_call_id: "siprec@example.invalid".to_owned(),
+            caller_number: "+15550100001".to_owned(),
+            caller_name: "Alice".to_owned(),
+            dialled_number: "+15550100002".to_owned(),
+            started_at: at,
+            ended_at: at
+                .checked_add(jiff::SignedDuration::from_secs(60))
+                .expect("time"),
+            recorded_parts: 0,
+            metadata: json!({
+                "session_id": "c2Vzc2lvbg==",
+                "sip_session_ids": ["call-1@example.test"],
+                "datamode": "complete",
+                "participants": [
+                    {"participant_id": "p-a", "aor": "sip:+15550100001@example.test", "name": "Alice"},
+                    {"participant_id": "p-b", "aor": "sip:+15550100002@example.test", "name": null},
+                ],
+                "streams": [{"stream_id": "s-0", "label": "1", "media": "audio"}],
+                "participant_stream": [{"participant_id": "p-a", "send": ["s-0"], "recv": []}],
+            }),
+        },
+    )
+    .await
+    .expect("record the recording session");
+    let reply = office
+        .get("/api/v1/calls?call_id=siprec@example.invalid")
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let mut call = reply.body[0].clone();
+    assert_eq!(call["origin"], "siprec");
+    assert_eq!(call["outcome"]["outcome"], "siprec_recorded");
+    call["id"] = json!("00000000-0000-4000-8000-000000000004");
+    call["started_at"] = json!("2026-09-29T09:00:00Z");
+    call["ended_at"] = json!("2026-09-29T09:01:00Z");
+    call["answered_at"] = json!("2026-09-29T09:00:00Z");
     calls.push(call);
     let expected = format!("{}\n", serde_json::to_string_pretty(&calls).expect("json"));
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -27090,6 +27134,7 @@ async fn a_recorded_call(
             started_at: at,
             key: &format!("key-{sip_call_id}"),
             format: siphon_pbx_core::call_recordings::Format::Wav,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: &wav(),
         },
     )
@@ -28876,6 +28921,7 @@ async fn an_organisation_sets_its_own_receiver_lists_its_uploads_and_sends_one_a
             started_at: "2026-09-16T15:28:00Z".parse().expect("timestamp"),
             key: "api-part",
             format: siphon_pbx_core::call_recordings::Format::OggOpus,
+            source: siphon_pbx_core::call_recordings::Source::Own,
             audio: include_bytes!("../../siphon-pbx-core/tests/fixtures/ogg_opus/stereo_48k.opus"),
         },
     )

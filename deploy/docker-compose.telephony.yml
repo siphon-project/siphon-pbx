@@ -252,6 +252,11 @@ services:
       - sip-tls:/etc/siphon/tls:ro
       # Read-only, for the registration token the script presents (like siphon-rtp's secret).
       - secrets:/secrets:ro
+      # The recordings volume at the same path as in siphon-rtp and siphon-pbx: a SIPREC session is recorded
+      # into a directory siphon-pbx makes and names in its accept, and siphon-sip passes that path to the
+      # engine. Read-only, because siphon-sip writes nothing there (srs.backend: none); its own check that
+      # the directory exists only reads.
+      - recordings:/recordings:ro
     ulimits:
       nofile:
         soft: 65536

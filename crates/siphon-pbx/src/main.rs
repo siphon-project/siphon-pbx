@@ -1032,6 +1032,13 @@ async fn serve(
                     sip_notifier.clone(),
                     voicemail_email_wake.clone(),
                 )),
+                // The same caches the resolver reads, so a rule saved through this node's console counts for a
+                // recording session at once, as it does for a call.
+                siprec: Arc::new(siphon_pbx_control::siprec::DatabaseSiprecDecider::new(
+                    database.clone(),
+                    Arc::clone(&geo),
+                    Arc::clone(&access_rules),
+                )),
                 resolver: Arc::new(
                     DatabaseResolver::new(
                         database.clone(),
