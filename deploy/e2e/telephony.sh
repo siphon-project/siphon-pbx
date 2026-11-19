@@ -2793,11 +2793,17 @@ set_stub_bot_prepare() {
 }
 
 # The epoch second SIPp logged the first message of `$2` (the start of a message, such as "SIP/2.0 180"), read
-# from the message log `$1`. SIPp stamps each logged message with a line ending in the epoch and a colon.
+# from the message log `$1`. The message log (`-trace_msg`, unlike the error log) heads each message with a
+# rule of dashes and the wall clock, `----- 2026-01-01 12:00:00.123456` (UTC in the container) or, from newer
+# SIPp, `----- 2026-01-01T12:00:00.123456Z`; either is turned into an epoch to compare with the stub's. Prints
+# nothing when no such message was logged.
 sipp_logged_epoch() {
-  awk -v want="$2" '
-    /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ \t]/ { stamp = $NF; sub(/:$/, "", stamp); next }
-    index($0, want) == 1 { print stamp; exit }' "$1"
+  local stamp
+  stamp="$(awk -v want="$2" '
+    /^-+ [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ T]/ { stamp = $0; sub(/^-+ /, "", stamp); next }
+    index($0, want) == 1 { print stamp; exit }' "$1")"
+  [ -n "$stamp" ] || return 0
+  date -u -d "$stamp" +%s.%N
 }
 
 # Run the stub bot with `$4` flags for `$5` connections, place the call `$1` to `$2` as `$3`, and leave SIPp's
