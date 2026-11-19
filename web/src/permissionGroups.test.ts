@@ -23,6 +23,9 @@ const person = (id: string, name: string, role: "admin" | "member"): Organisatio
   email: `${id}@example.com`,
   role,
   extensions: [],
+  identity_provider: false,
+  admin_from_identity_provider: false,
+  identity_provider_groups: [],
   created_at: "2026-11-01T09:00:00Z",
 });
 
