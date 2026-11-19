@@ -6820,7 +6820,7 @@ jq -e --arg a "$handling_a" '.final_code == 200 and .dialled_number == $a
 printf '   (the carrier received the call with Diversion naming extension %s, unconditional)\n' "$handling_a"
 
 fi
-if step 2 "an extension that forwards a busy call, and one it rang for its own time without an answer"; then
+if step 2+1 "an extension that forwards a busy call, and one it rang for its own time without an answer"; then
 # Busy: A's phone answers 486, which is the phone's own word for "on another call", and the call goes on to B.
 api_call PUT "/extensions/$handling_a/forwarding" "$(jq -cn --arg target "$handling_b" '{busy: $target}')" |
   jq -e --arg target "$handling_b" '.forwarding.always == null and .forwarding.busy == $target' >/dev/null ||

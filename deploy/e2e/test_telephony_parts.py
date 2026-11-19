@@ -44,6 +44,7 @@ REGISTER_PHONE = re.compile(
 )
 CALL_OUT_FROM = re.compile(r"call_out_from\s+(\S+)\s+\S+\s+(\d{4})")
 HANDLING_REGISTER = re.compile(r'handling_register\s+("?\$\w+"?)\s+\S+\s+(\d{4})')
+FORWARD_PUT = re.compile(r'api_call PUT "/extensions/\$handling_a/forwarding"\s+(\S+)')
 FLOW_PUBLISHED = re.compile(r'^(\w+)="\$\(publish_flow', re.M)
 FLOW_DELETED = re.compile(r'api_call DELETE "/flows/\$(\w+)"')
 NAMED_EXTENSION = re.compile(r"POST /extensions '\{\"number\":\"\d+\"")
@@ -254,6 +255,29 @@ class TelephonyParts(unittest.TestCase):
             for match in FLOW_PUBLISHED.finditer(scenario.text):
                 published[match.group(1)] = scenario
         self.assertEqual([], problems)
+
+    def test_an_extensions_forward_is_cleared_before_a_scenario_that_expects_a_plain_ring(self):
+        # The scenarios that set a forward on the call-handling extension each end by setting or clearing it, and
+        # a later scenario that sets none of its own takes the extension as it finds it, plain. A part that runs
+        # one that leaves a forward set and skips the one that clears it hands that scenario a forwarded phone.
+        def state(scenario, before):
+            for body in FORWARD_PUT.findall(scenario.text):
+                before = "dirty" if body.strip() != "'{}'" else "clean"
+            return before
+
+        for part in [None] + list(range(1, self.parts + 1)):
+            now = "clean"
+            for scenario in self.scenarios:
+                if part is not None and part not in scenario.parts:
+                    continue
+                if "$handling_a" in scenario.text and not FORWARD_PUT.search(scenario.text):
+                    self.assertEqual(
+                        "clean",
+                        now,
+                        f"{'the full run' if part is None else f'part {part}'} leaves a forward set on the "
+                        f"call-handling extension before '{scenario.name}', which expects a plain ring",
+                    )
+                now = state(scenario, now)
 
 
 if __name__ == "__main__":
