@@ -2965,7 +2965,8 @@ timeout_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
     {from: "inbound", port: "next", to: "prepare"},
     {from: "prepare", port: "ready", to: "talk"},
     {from: "prepare", port: "unavailable", to: "no-bot"},
-    {from: "talk", port: "completed", to: "done"}
+    {from: "talk", port: "completed", to: "done"},
+    {from: "talk", port: "unavailable", to: "no-bot"}
   ]
 }')")"
 call_id="e2e-prepare-bot-silent-$run@example.invalid"
