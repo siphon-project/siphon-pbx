@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { FlowSummary } from "./api/types";
-import { outboundFlowChoices } from "./outboundFlows";
+import {
+  extensionsUsingFlow,
+  organisationDefaultHint,
+  organisationDefaultLabel,
+  organisationOutbound,
+  outboundFlowChoices,
+} from "./outboundFlows";
 
 function flow(id: string, name: string, direction: "inbound" | "outbound", live: number | null = 1): FlowSummary {
   return {
@@ -43,5 +49,37 @@ describe("the outbound flows an extension may be given", () => {
 
   it("adds nothing for a stored flow that is listed", () => {
     expect(outboundFlowChoices([flow("b", "No abroad", "outbound")], "b")).toHaveLength(1);
+  });
+});
+
+describe("which flow is the organisation's outbound flow", () => {
+  const flows = [flow("b", "No abroad", "outbound"), flow("c", "Draft only", "outbound", null)];
+
+  it("names the flow the first option stands for", () => {
+    expect(organisationDefaultLabel(organisationOutbound(flows, "b"))).toBe("The organisation's: No abroad");
+    expect(organisationDefaultLabel(organisationOutbound(flows, "c"))).toBe("The organisation's: Draft only (not published)");
+  });
+
+  it("says when none is chosen, and what that means", () => {
+    const none = organisationOutbound(flows, null);
+    expect(organisationDefaultLabel(none)).toBe("The organisation's (none chosen)");
+    expect(organisationDefaultHint(none)).toContain("refused");
+    // The positive control: a chosen flow is not described as none.
+    expect(organisationDefaultLabel(organisationOutbound(flows, "b"))).not.toContain("none chosen");
+    expect(organisationDefaultHint(organisationOutbound(flows, "b"))).not.toContain("refused");
+  });
+
+  it("does not claim to know what a viewer without the settings section cannot read", () => {
+    const unknown = organisationOutbound(flows, undefined);
+    expect(unknown.state).toBe("unknown");
+    expect(organisationDefaultLabel(unknown)).toBe("The organisation's outbound flow");
+    expect(organisationDefaultLabel(unknown)).not.toContain("none chosen");
+    expect(organisationOutbound(flows, "gone").state).toBe("unknown");
+  });
+
+  it("counts the extensions that run a flow of their own", () => {
+    const extensions = [{ outbound_flow_id: "b" }, { outbound_flow_id: null }, { outbound_flow_id: "b" }];
+    expect(extensionsUsingFlow(extensions, "b")).toBe(2);
+    expect(extensionsUsingFlow(extensions, "c")).toBe(0);
   });
 });

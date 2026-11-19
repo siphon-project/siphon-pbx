@@ -16,7 +16,7 @@ import { Field, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
-import { OutboundFlowSelect } from "../components/OutboundFlowSelect";
+import { OrganisationOutboundHint, OutboundFlowSelect } from "../components/OutboundFlowSelect";
 import { CallsIn } from "../components/CallsIn";
 import { OwnNumberSelect } from "../components/OwnNumberSelect";
 import { Empty, Topbar } from "../components/Page";
@@ -26,6 +26,7 @@ import { Link } from "../router";
 import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
 import { callHandlingLabels } from "../callHandling";
+import { organisationOutbound, useFlows, useOrganisationOutboundFlow } from "../outboundFlows";
 import { registrationOff } from "../extensionRegistration";
 import { accessLabel, deviceLabel, registeredDevices } from "../imsRegistration";
 import { holds, missing, useAccess } from "../sections";
@@ -509,6 +510,7 @@ function ExtensionDetail({
 }) {
   const viewing = useViewing();
   const access = useAccess();
+  const organisationFlow = organisationOutbound(useFlows(), useOrganisationOutboundFlow(holds(access, "settings")));
   const contacts = registration?.contacts ?? [];
   const registered = contacts.length > 0 || ims?.registered === true;
   const realm = credential?.realm;
@@ -556,9 +558,10 @@ function ExtensionDetail({
               <OutboundFlowSelect
                 label={`Outbound flow for calls from extension ${extension.number}`}
                 value={extension.outbound_flow_id ?? ""}
-                none="The organisation's outbound flow"
+                organisation={organisationFlow}
                 onChange={onOutboundFlow}
               />
+              <OrganisationOutboundHint organisation={organisationFlow} />
               <span className="hint">
                 A flow that refuses a destination, abroad for one, keeps this extension from calling it. Emergency
                 numbers always go through the organisation's own.

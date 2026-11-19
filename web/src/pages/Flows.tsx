@@ -9,17 +9,22 @@ import { toast, toastError } from "../components/Toasts";
 import { claimed } from "../flow/model";
 import { ago } from "../format";
 import { navigate } from "../router";
+import { extensionsUsingFlow } from "../outboundFlows";
 import { holds, missing, useAccess } from "../sections";
 
 export function Flows() {
   const [flows, setFlows] = useState<FlowSummary[] | null>(null);
   const [creating, setCreating] = useState(false);
   const [outbound, setOutbound] = useState<string | null>(null);
+  // Which extensions run a flow of their own: read only where the viewer may list extensions, and left out
+  // where not, since it is a note beside a flow and not something the page depends on.
+  const [extensions, setExtensions] = useState<{ outbound_flow_id: string | null }[]>([]);
   // Which flow calls go out through is the organisation's setting, the settings section's.
   const mayChooseOutbound = holds(useAccess(), "settings");
 
   useEffect(() => {
     api.flows.list().then(setFlows, toastError);
+    api.extensions.list().then(setExtensions, () => {});
     if (mayChooseOutbound) api.organisation.outboundFlow().then((state) => setOutbound(state.flow_id), toastError);
   }, [mayChooseOutbound]);
 
@@ -28,7 +33,7 @@ export function Flows() {
     try {
       const state = await api.organisation.setOutboundFlow(id);
       setOutbound(state.flow_id);
-      toast(id ? "Outbound calls run this flow" : "Outbound calls have no flow");
+      toast(id ? "This flow is now the default for calls out" : "The organisation has no default flow for calls out");
     } catch (error) {
       toastError(error);
     }
@@ -64,7 +69,7 @@ export function Flows() {
                 <tr>
                   <th>Flow</th>
                   <th>Numbers</th>
-                  <th style={{ width: 120 }}>Calls out</th>
+                  <th style={{ width: 170 }}>Default</th>
                   <th style={{ width: 150 }}>Live</th>
                   <th style={{ width: 150 }}>Draft</th>
                   <th style={{ width: 130 }}>Edited</th>
@@ -81,19 +86,13 @@ export function Flows() {
                       {claimed(flow).length ? claimed(flow).join(", ") : <span className="faint">no numbers</span>}
                     </td>
                     <td onClick={(event) => event.stopPropagation()}>
-                      {flow.direction === "outbound" && !mayChooseOutbound ? (
-                        <span className="faint" title={missing("settings")}>
-                          —
-                        </span>
-                      ) : flow.direction === "outbound" ? (
-                        <Switch
-                          on={outbound === flow.id}
-                          onChange={(on) => void chooseOutbound(on ? flow.id : null)}
-                          label="Calls go out through this flow"
-                        />
-                      ) : (
-                        <span className="faint">—</span>
-                      )}
+                      <DefaultCell
+                        flow={flow}
+                        outbound={outbound}
+                        mayChooseOutbound={mayChooseOutbound}
+                        extensionCount={extensionsUsingFlow(extensions, flow.id)}
+                        onChoose={(on) => void chooseOutbound(on ? flow.id : null)}
+                      />
                     </td>
                     <td>
                       {flow.live_version !== null ? (
@@ -115,6 +114,59 @@ export function Flows() {
       </div>
       {creating ? <NewFlow onClose={() => setCreating(false)} /> : null}
     </>
+  );
+}
+
+/**
+ * The Default column: an outbound flow's switch for being the organisation's default for calls out (an
+ * extension may run an outbound flow of its own instead, and how many do is said beside a flow that is not the
+ * default), and a marker on the inbound flow that takes the numbers no flow claims. The marker has no switch:
+ * it follows from the Inbound block's catch-all setting in the live version.
+ */
+export function DefaultCell({
+  flow,
+  outbound,
+  mayChooseOutbound,
+  extensionCount,
+  onChoose,
+}: {
+  flow: FlowSummary;
+  /** The organisation's default outbound flow; null when none is chosen or it cannot be read. */
+  outbound: string | null;
+  mayChooseOutbound: boolean;
+  extensionCount: number;
+  onChoose: (on: boolean) => void;
+}) {
+  if (flow.direction === "inbound") {
+    return flow.catch_all ? (
+      <span
+        className="pill ok"
+        title="The default for numbers no flow claims. To change it, edit the Inbound block's catch-all setting and publish."
+      >
+        Default in
+      </span>
+    ) : (
+      <span className="faint">—</span>
+    );
+  }
+  const isDefault = outbound === flow.id;
+  return (
+    <span className="stack-tight" style={{ gap: 2 }}>
+      {mayChooseOutbound ? (
+        <Switch
+          on={isDefault}
+          onChange={onChoose}
+          label="The organisation's default for calls out. An extension can run its own outbound flow instead."
+        />
+      ) : (
+        <span className="faint" title={missing("settings")}>
+          —
+        </span>
+      )}
+      {!isDefault && extensionCount > 0 ? (
+        <span className="hint">{extensionCount === 1 ? "1 extension uses it" : `${extensionCount} extensions use it`}</span>
+      ) : null}
+    </span>
   );
 }
 

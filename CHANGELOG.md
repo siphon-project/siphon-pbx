@@ -953,6 +953,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   picker hid it and the outbound pickers offered it. The direction is now the entry block of the live version, or of
   the draft while nothing is published (an Inbound block wins), read by one expression for the flow list and the
   directory, and the designer takes the edited flow's direction from the server's summary.
+- **The extension page says which flow is the organisation's outbound flow, and the Flows page says what its switch
+  means.** An extension's outbound flow picker names the flow its default runs ("The organisation's: <name>"), says
+  when none is chosen and that calls from an extension with no flow of its own are then refused, and where it cannot
+  be read (without the settings section) says only that it is chosen on the Flows page. The Flows page's column is
+  now Default: the switch is the organisation's default for calls out, which an extension can override, with a count
+  of the extensions using another outbound flow, and the inbound flow taking unclaimed numbers is marked Default in.
 
 - **The mail client is lettre 0.11.24**, which fixes the SMTP advisories reported against 0.11.23 (among them
   RUSTSEC-2026-0565). Voicemail-to-email and invitation mail are otherwise unchanged.
