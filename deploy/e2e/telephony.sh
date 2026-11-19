@@ -2999,6 +2999,9 @@ late="$(curl --silent --output /dev/null --write-out '%{http_code}' --request PO
   "http://office.test:$port/voice/sessions/$session/ready")"
 [ "$late" = "404" ] || fail "a ready callback for a call that was given up on answered $late, not 404"
 
+# Both flows name the Assistant, and a bot a live flow names cannot be deleted, which a later step does.
+api_call DELETE "/flows/$prepare_flow" >/dev/null || fail "the prepared flow could not be removed"
+api_call DELETE "/flows/$timeout_flow" >/dev/null || fail "the never-ready prepared flow could not be removed"
 set_stub_bot_prepare "$bot_id" Assistant "$BOT_PORT" "$bot_secret" "" none
 
 step "the bot hands the caller back, and the flow plays and then records on the leg it gets"
