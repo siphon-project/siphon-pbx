@@ -902,6 +902,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 100,
         sql: include_str!("../migrations/0100_sign_in_switches.sql"),
     },
+    // Expanding: a nullable column on the sign-in ceremonies for who started a link, and a new table of
+    // the verified results waiting to be completed by that user. An older release ignores both. It carries
+    // 100 from the contracting migration 100.
+    Migration {
+        version: 101,
+        name: "link identity provider",
+        compatible_from: 100,
+        sql: include_str!("../migrations/0101_link_identity_provider.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

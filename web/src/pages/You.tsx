@@ -1,21 +1,36 @@
 // The signed-in user's own page: who they are here, what they may do, the extensions they hold, and the
 // ways to change how they sign in. Every user has it; for a member it is half of what there is.
 
-import { useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { CallForwarding, Extension, Me } from "../api/types";
+import type { CallForwarding, Extension, LinkStatus, Me } from "../api/types";
 import { CallsIn } from "../components/CallsIn";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { type Account, AccountActions } from "../components/SignedIn";
+import { Confirm, Modal } from "../components/Modal";
+import { Field } from "../components/Fields";
 import { avatarTint, initials } from "../format";
+import { LINK_START_URL, linkOffer, linkReturn, nameProblem } from "../identityLink";
+import { oidcErrorMessage } from "../oidc";
 import { sectionDescription, sectionLabel } from "../sections";
 
 export function You({ me, account }: { me: Me; account: Account }) {
   const user = me.user;
+  const [renaming, setRenaming] = useState(false);
   if (!user) return null;
   return (
     <>
+      {renaming ? (
+        <RenameSelf
+          current={user.name}
+          onClose={(changed) => {
+            setRenaming(false);
+            // The name is read once with the session: reload to show it everywhere it appears.
+            if (changed) window.location.reload();
+          }}
+        />
+      ) : null}
       <Topbar title="You" note={me.organisation.name} />
       <div className="page stack">
         <div className="card panel stack">
@@ -29,7 +44,10 @@ export function You({ me, account }: { me: Me; account: Account }) {
                 {user.email}
               </span>
             </span>
-            <span className={user.role === "admin" ? "pill ok" : "pill idle"} style={{ marginLeft: "auto" }}>
+            <button className="link" type="button" style={{ marginLeft: "auto" }} onClick={() => setRenaming(true)}>
+              Rename
+            </button>
+            <span className={user.role === "admin" ? "pill ok" : "pill idle"}>
               {user.role === "admin" ? "Administrator" : "Member"}
             </span>
           </div>
@@ -74,6 +92,7 @@ export function You({ me, account }: { me: Me; account: Account }) {
             Signing in
           </div>
           <AccountActions {...account} />
+          <IdentityProviderLink />
         </div>
       </div>
     </>
@@ -127,5 +146,128 @@ function YourCalls({ numbers }: { numbers: string[] }) {
         </div>
       ))}
     </>
+  );
+}
+
+/** Link the account to the organisation's identity provider, or unlink it. The provider sends the browser
+ *  back to `/you?link=<state>` (or `?link_error=<code>`), and the link is finished from this session. */
+function IdentityProviderLink() {
+  const [status, setStatus] = useState<LinkStatus | null>(null);
+  const [unlinking, setUnlinking] = useState(false);
+
+  const load = useCallback(() => {
+    api.identityLink.status().then(setStatus, toastError);
+  }, []);
+  useEffect(() => {
+    const returned = linkReturn(window.location.search);
+    if (returned.state || returned.error) {
+      // Cleared first, so a reload does not try the same answer again.
+      window.history.replaceState(null, "", `${window.location.pathname}${returned.rest}`);
+    }
+    if (returned.error) toastError(new Error(oidcErrorMessage(returned.error)));
+    if (returned.state) {
+      api.identityLink.complete(returned.state).then(
+        (linked) => {
+          setStatus(linked);
+          toast("Your account is linked to the identity provider");
+        },
+        (error) => {
+          toastError(error);
+          load();
+        },
+      );
+    } else {
+      load();
+    }
+  }, [load]);
+
+  if (!status || (!status.linked && !status.offered)) return null;
+  const offer = linkOffer(status);
+  const unlink = async () => {
+    try {
+      setStatus(await api.identityLink.unlink());
+      toast("Your account is no longer linked to the identity provider");
+    } catch (error) {
+      toastError(error);
+      load();
+    }
+  };
+  return (
+    <div className="stack-tight">
+      <div className="nav-label" style={{ padding: 0 }}>
+        Identity provider
+      </div>
+      {status.linked ? (
+        <span className="muted">
+          You sign in through your organisation's identity provider.
+          {offer.unlinkBlocked ? " It is your only way in that the organisation allows, so it cannot be unlinked." : ""}
+        </span>
+      ) : (
+        <span className="muted">
+          If your identity provider uses a different address from this account's, link it here so signing in through
+          it reaches this account and does not make a second one.
+        </span>
+      )}
+      <div className="row">
+        {offer.canLink ? (
+          <a className="btn" href={LINK_START_URL}>
+            Link sign-in through the identity provider
+          </a>
+        ) : null}
+        {status.linked ? (
+          <button className="btn" type="button" disabled={!offer.canUnlink} onClick={() => setUnlinking(true)}>
+            Unlink
+          </button>
+        ) : null}
+      </div>
+      {unlinking ? (
+        <Confirm
+          title="Unlink the identity provider?"
+          message="You will sign in with your password or a passkey instead. You can link it again later."
+          confirm="Unlink"
+          onConfirm={() => void unlink()}
+          onClose={() => setUnlinking(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function RenameSelf({ current, onClose }: { current: string; onClose: (changed: boolean) => void }) {
+  const [name, setName] = useState(current);
+  const [busy, setBusy] = useState(false);
+  const problem = nameProblem(name);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (problem) return;
+    setBusy(true);
+    try {
+      await api.rename(name.trim());
+      toast("Name changed");
+      onClose(true);
+    } catch (error) {
+      toastError(error);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="Rename yourself" onClose={() => onClose(false)}>
+      <form className="stack" onSubmit={submit}>
+        <Field label="Name" hint="How your name shows to the rest of the organisation.">
+          <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus />
+        </Field>
+        <div className="panel-foot">
+          <span className="faint" style={{ marginRight: "auto", fontSize: 12.5 }}>
+            {problem ?? ""}
+          </span>
+          <button className="btn" type="button" onClick={() => onClose(false)}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={busy || problem !== null}>
+            Save
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }

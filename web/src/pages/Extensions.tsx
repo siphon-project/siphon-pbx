@@ -29,6 +29,7 @@ import { callHandlingLabels } from "../callHandling";
 import { organisationOutbound, useFlows } from "../outboundFlows";
 import { registrationOff } from "../extensionRegistration";
 import { accessLabel, deviceLabel, registeredDevices } from "../imsRegistration";
+import { personLabel } from "../identityLink";
 import { holds, missing, useAccess } from "../sections";
 import { unavailable, useViewing } from "../view";
 
@@ -349,7 +350,7 @@ export function Extensions() {
                             <option value="">Nobody</option>
                             {users.map((user) => (
                               <option key={user.id} value={user.id}>
-                                {user.name}
+                                {personLabel(user)}
                               </option>
                             ))}
                           </select>

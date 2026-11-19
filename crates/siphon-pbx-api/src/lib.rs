@@ -285,6 +285,20 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/session/password", put(routes::system::change_password))
         .route("/session/locale", put(routes::system::set_own_locale))
+        .route("/session/name", put(routes::system::rename_self))
+        .route(
+            "/session/identity-provider",
+            get(routes::identity_providers::link_status)
+                .delete(routes::identity_providers::unlink_own),
+        )
+        .route(
+            "/session/identity-provider/link/start",
+            get(routes::identity_providers::link_start),
+        )
+        .route(
+            "/session/identity-provider/link",
+            post(routes::identity_providers::link_complete),
+        )
         .route(
             "/session/second-factor",
             get(routes::second_factor::status)
@@ -748,6 +762,11 @@ pub fn router(state: AppState) -> Router {
             delete(routes::users::withdraw_invite),
         )
         .route("/users/{id}/role", put(routes::users::set_role))
+        .route("/users/{id}/name", put(routes::users::rename))
+        .route(
+            "/users/{id}/identity-provider",
+            delete(routes::identity_providers::unlink_user),
+        )
         .route("/users/{id}", delete(routes::users::remove))
         .route("/audit", get(routes::audit::list))
         .route(

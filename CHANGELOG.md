@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A signed-in person can link their account to the organisation's identity provider, and people can be
+  renamed.** A person whose provider address differs from their account's was given a second account with the
+  same name on their first provider sign-in. The You page now links the signed-in account through the same
+  ceremony as a sign-in, bound to the user who started it. The provider's redirect carries no `SameSite=Strict`
+  cookie, so the callback only verifies the ID token and parks the result, and a same-site request of the
+  starting user completes it; anybody else finds nothing and uses nothing up. An identity already linked to
+  another account is refused, saying so. Unlinking (by the person or an administrator) is refused when it
+  would leave no sign-in method the organisation allows. Administrators rename anybody and each person renames
+  themselves (1 to 80 characters, audited), and the extension "Held by" picker and the group member lists show
+  the address beside the name. Migration 0101 (expanding).
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,
   the switch for organisations adding their own, and removal that says why it is refused). An organisation's

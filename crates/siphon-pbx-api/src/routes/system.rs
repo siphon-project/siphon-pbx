@@ -419,6 +419,24 @@ pub async fn set_own_locale(
     Ok(Json(LocaleChoice { locale }))
 }
 
+/// Change the signed-in user's own display name. A user of either role changes their own.
+pub async fn rename_self(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    ApiJson(body): ApiJson<crate::routes::users::NameBody>,
+) -> ApiResult<Json<users::User>> {
+    Ok(Json(
+        users::rename(
+            &state.database,
+            siphon_pbx_core::audit::Actor::User(&user),
+            &user.tenant_id,
+            &user.user_id,
+            &body.name,
+        )
+        .await?,
+    ))
+}
+
 /// Set the language the organisation's people see until they choose one, or clear it with a null. An
 /// organisation setting, so an administrator's (or an operator acting as the organisation); a member is
 /// refused. Every one of its people reads it from their session, which is why it has no route of its own.

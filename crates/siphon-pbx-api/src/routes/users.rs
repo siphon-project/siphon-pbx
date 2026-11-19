@@ -207,3 +207,28 @@ pub async fn join(
         signed_in(&state, &tenant, &session.token).await?,
     ))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameBody {
+    pub name: String,
+}
+
+/// Change somebody's display name. Trimmed, not empty, at most 80 characters.
+pub async fn rename(
+    State(state): State<AppState>,
+    acting: Acting<section::AdminOnly>,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<NameBody>,
+) -> ApiResult<Json<User>> {
+    let renamed = users::rename(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &UserId::new(id),
+        &body.name,
+    )
+    .await?;
+    tracing::info!(organisation = %acting.organisation(), user = %renamed.id, "user renamed");
+    Ok(Json(renamed))
+}

@@ -21,25 +21,26 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, LOCATION, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use siphon_pbx_core::TenantId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames;
 use siphon_pbx_core::identity_providers::{
-    self, Callback, Finished, IdentityProvider, Settings, SignInMethods, Start,
+    self, Callback, Finished, IdentityProvider, LinkStatus, Settings, SignInMethods, Start,
 };
 use siphon_pbx_core::sessions::SESSION_LIFETIME;
 use siphon_pbx_core::tenants;
+use siphon_pbx_core::{TenantId, UserId};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::operator::organisation_id;
 use crate::section;
 use crate::session::{
-    Acting, ApiJson, CurrentOperator, Destroying, HandlingASecret, session_cookie, start_cookie,
+    Acting, ApiJson, CurrentOperator, Destroying, HandlingASecret, SignedIn, session_cookie,
+    start_cookie,
 };
 use crate::site::{RequestHost, TenantSite};
 use crate::{ClientAddress, sign_in_throttle};
@@ -281,6 +282,7 @@ pub async fn callback(
         tracing::info!(organisation = %tenant, "an identity provider callback carried no state");
         return sign_in_page_with("oidc_expired");
     };
+    let callback_state_for_link = callback_state.clone();
     let finished = identity_providers::finish(
         &state.database,
         &state.identity_providers,
@@ -317,5 +319,142 @@ pub async fn callback(
             state.metrics.sign_in(false);
             sign_in_page_with(refusal.code())
         }
+        // A link is no sign-in: the person is already signed in, and the answer is not theirs to finish
+        // from here, because the cookie did not come with the provider's redirect.
+        Finished::LinkReady { return_path } => {
+            state.sign_in_throttle.hand_back(admitted);
+            // A state is base64url, so it needs no encoding in a query.
+            same_site_hop(&format!("{return_path}?link={callback_state_for_link}"))
+        }
+        Finished::LinkRefused(refusal) => same_site_hop(&format!(
+            "{}?link_error={}",
+            identity_providers::LINK_RETURN_PATH,
+            refusal.code()
+        )),
     }
+}
+
+/// A page that sends the browser on from our own site. The provider's redirect is a cross-site navigation, and
+/// a `SameSite=Strict` cookie is withheld from every request of a navigation that began cross-site,
+/// redirects included, so a 302 would arrive at the console signed out. A document of ours that navigates
+/// on its own is a same-site initiator, and the next request carries the cookie. `location` is a path of this
+/// site made of what the server wrote (a state is base64url, a code is one of ours), never the provider's text.
+fn same_site_hop(location: &str) -> ApiResult<Response> {
+    let escaped: String = location
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || "/?=&-_.%".contains(*character))
+        .collect();
+    let page = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Continue</title>\
+         <meta http-equiv=\"refresh\" content=\"0;url={escaped}\"></head>\
+         <body><p><a href=\"{escaped}\">Continue</a></p></body></html>"
+    );
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        page,
+    )
+        .into_response())
+}
+
+/// Whether the signed-in person is linked to the organisation's identity provider, whether a link can be
+/// made, and whether unlinking would leave them a way in.
+pub async fn link_status(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+) -> ApiResult<Json<LinkStatus>> {
+    Ok(Json(
+        identity_providers::link_status(&state.database, &user.tenant_id, &user.user_id).await?,
+    ))
+}
+
+/// Start linking the signed-in person to the identity provider: a navigation, answered with a redirect to the
+/// provider like a sign-in. The ceremony is bound to this user.
+pub async fn link_start(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    RequestHost(host): RequestHost,
+) -> ApiResult<Response> {
+    let started = identity_providers::start_link(
+        &state.database,
+        &state.identity_providers,
+        state.master_key.as_deref(),
+        &state.public_address,
+        &host,
+        &user,
+        jiff::Timestamp::now(),
+    )
+    .await?;
+    let back = |code: &str| {
+        redirect(&format!(
+            "{}?link_error={code}",
+            identity_providers::LINK_RETURN_PATH
+        ))
+    };
+    match started {
+        Start::Redirect(url) => redirect(&url),
+        Start::NotAvailable => back("oidc_not_allowed"),
+        Start::TooMany => back("oidc_busy"),
+        Start::Unavailable => back("oidc_unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkBody {
+    state: String,
+}
+
+/// Complete the link the signed-in person started: only the user who started it can.
+pub async fn link_complete(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    ApiJson(body): ApiJson<LinkBody>,
+) -> ApiResult<Json<LinkStatus>> {
+    identity_providers::complete_link(&state.database, &user, &body.state, jiff::Timestamp::now())
+        .await?;
+    tracing::info!(organisation = %user.tenant_id, user = %user.user_id, "linked to the identity provider");
+    Ok(Json(
+        identity_providers::link_status(&state.database, &user.tenant_id, &user.user_id).await?,
+    ))
+}
+
+/// Unlink the signed-in person from the identity provider.
+pub async fn unlink_own(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+) -> ApiResult<Json<LinkStatus>> {
+    identity_providers::unlink(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &user.user_id,
+    )
+    .await?;
+    tracing::info!(organisation = %user.tenant_id, user = %user.user_id, "unlinked from the identity provider");
+    Ok(Json(
+        identity_providers::link_status(&state.database, &user.tenant_id, &user.user_id).await?,
+    ))
+}
+
+/// Unlink somebody from the identity provider, as an administrator.
+pub async fn unlink_user(
+    State(state): State<AppState>,
+    acting: Acting<section::AdminOnly>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    identity_providers::unlink(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &UserId::new(id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

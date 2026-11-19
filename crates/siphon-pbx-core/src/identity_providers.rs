@@ -899,6 +899,60 @@ pub async fn start(
     return_path: &str,
     now: Timestamp,
 ) -> Result<Start> {
+    start_ceremony(
+        database,
+        runtime,
+        master_key,
+        public_address,
+        tenant,
+        host,
+        return_path,
+        None,
+        now,
+    )
+    .await
+}
+
+/// Start linking the signed-in `user` to the organisation's identity provider on `host`: the same ceremony
+/// as a sign-in, but it records who started it, and finishing it ([`finish`], then [`complete_link`]) attaches
+/// the provider's identity to that user and signs nobody in. The ceremony comes back to the You page.
+pub async fn start_link(
+    database: &Database,
+    runtime: &Runtime,
+    master_key: Option<&MasterKey>,
+    public_address: &PublicAddress,
+    host: &Hostname,
+    user: &SessionUser,
+    now: Timestamp,
+) -> Result<Start> {
+    start_ceremony(
+        database,
+        runtime,
+        master_key,
+        public_address,
+        &user.tenant_id,
+        host,
+        LINK_RETURN_PATH,
+        Some(&user.user_id),
+        now,
+    )
+    .await
+}
+
+/// Where the browser is sent once a link has been completed or has failed: the page the person started it on.
+pub const LINK_RETURN_PATH: &str = "/you";
+
+async fn start_ceremony(
+    database: &Database,
+    runtime: &Runtime,
+    master_key: Option<&MasterKey>,
+    public_address: &PublicAddress,
+    tenant: &TenantId,
+    host: &Hostname,
+    return_path: &str,
+    link_user: Option<&UserId>,
+    now: Timestamp,
+) -> Result<Start> {
     let key = sealing_key(master_key)?;
     let provider = {
         let connection = database.get().await?;
@@ -941,6 +995,12 @@ pub async fn start(
             &[&time::system_time(now)],
         )
         .await?;
+    transaction
+        .execute(
+            "DELETE FROM oidc_link_completions WHERE expires_at <= $1",
+            &[&time::system_time(now)],
+        )
+        .await?;
     let waiting: i64 = transaction
         .query_one(
             "SELECT count(*) FROM oidc_sign_ins WHERE tenant_id = $1::text::uuid",
@@ -956,8 +1016,9 @@ pub async fn start(
     transaction
         .execute(
             "INSERT INTO oidc_sign_ins
-                 (state_hash, tenant_id, hostname, nonce_hash, code_verifier, return_path, expires_at)
-             VALUES ($1, $2::text::uuid, $3, $4, $5, $6, $7)",
+                 (state_hash, tenant_id, hostname, nonce_hash, code_verifier, return_path, expires_at,
+                  link_user_id)
+             VALUES ($1, $2::text::uuid, $3, $4, $5, $6, $7, $8::text::uuid)",
             &[
                 &secrets.state_hash,
                 &tenant.as_str(),
@@ -966,6 +1027,7 @@ pub async fn start(
                 &sealed_verifier,
                 &clean_return_path(return_path),
                 &expires_at,
+                &link_user.map(UserId::as_str),
             ],
         )
         .await?;
@@ -1058,6 +1120,14 @@ pub enum Finished {
         return_path: String,
     },
     Refused(Refusal),
+    /// The ceremony was a link and the provider vouched for the person: nothing is attached yet. The
+    /// signed-in user it was started by completes it with [`complete_link`], from a same-site request,
+    /// because this one arrived from the provider without the session cookie.
+    LinkReady {
+        return_path: String,
+    },
+    /// The ceremony was a link and it was refused; the person goes back to the page they started it on.
+    LinkRefused(Refusal),
 }
 
 /// A person the ID token identified, in an organisation: who they are and what happened to get there.
@@ -1084,29 +1154,37 @@ pub async fn finish(
 ) -> Result<Finished> {
     let key = sealing_key(master_key)?;
     let state_hash = oidc::sha256(&callback.state);
-    let (nonce_hash, sealed_verifier, return_path) = {
+    let (nonce_hash, sealed_verifier, return_path, linking, expires_at) = {
         let connection = database.get().await?;
         let Some(row) = connection
             .query_opt(
                 "DELETE FROM oidc_sign_ins
                  WHERE state_hash = $1 AND tenant_id = $2::text::uuid AND hostname = $3
-                 RETURNING nonce_hash, code_verifier, return_path, expires_at",
+                 RETURNING nonce_hash, code_verifier, return_path, expires_at, link_user_id::text",
                 &[&state_hash, &tenant.as_str(), &host.as_str()],
             )
             .await?
         else {
             return Ok(Finished::Refused(Refusal::Expired));
         };
-        if row.get::<_, SystemTime>(3) <= time::system_time(now) {
-            return Ok(Finished::Refused(Refusal::Expired));
-        }
         (
             row.get::<_, Vec<u8>>(0),
             row.get::<_, Vec<u8>>(1),
             row.get::<_, String>(2),
+            row.get::<_, Option<String>>(4).map(UserId::new),
+            row.get::<_, SystemTime>(3),
         )
     };
-    let refused = |refusal: Refusal| Ok(Finished::Refused(refusal));
+    let refused = |refusal: Refusal| {
+        Ok(if linking.is_some() {
+            Finished::LinkRefused(refusal)
+        } else {
+            Finished::Refused(refusal)
+        })
+    };
+    if expires_at <= time::system_time(now) {
+        return refused(Refusal::Expired);
+    }
 
     if let Some(error) = &callback.error {
         // The provider's own word, shown nowhere but here and cut short, since it is not ours to trust.
@@ -1211,6 +1289,29 @@ pub async fn finish(
         Err(_) => return refused(Refusal::Failed),
     };
 
+    if let Some(user) = &linking {
+        // Nothing is attached here: the provider's answer is parked, bound to the user who started the
+        // ceremony, for a same-site request of theirs to complete.
+        let connection = database.get().await?;
+        connection
+            .execute(
+                "INSERT INTO oidc_link_completions
+                     (state_hash, tenant_id, user_id, issuer, subject, return_path, expires_at)
+                 VALUES ($1, $2::text::uuid, $3::text::uuid, $4, $5, $6, $7)",
+                &[
+                    &state_hash,
+                    &tenant.as_str(),
+                    &user.as_str(),
+                    &provider.issuer,
+                    &claims.subject,
+                    &return_path,
+                    &(time::system_time(now) + CEREMONY_LIFETIME),
+                ],
+            )
+            .await?;
+        return Ok(Finished::LinkReady { return_path });
+    }
+
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     users::lock_administrators(&transaction, tenant).await?;
@@ -1243,6 +1344,207 @@ pub async fn finish(
         session,
         return_path,
     })
+}
+
+/// Complete a link `user` started: attach the provider's identity to their account.
+///
+/// The parked answer is found by the state's hash **and the user it is bound to**, so anybody else who
+/// holds the state finds nothing and consumes nothing. It is ended before anything else is checked, so it
+/// cannot be tried twice. Refused, with nothing changed, when the account is linked already, when the same
+/// identity is linked to another account in the organisation (an administrator removes or unlinks that
+/// one first), or when the organisation's provider is no longer the one the answer came from.
+pub async fn complete_link(
+    database: &Database,
+    user: &SessionUser,
+    state: &str,
+    now: Timestamp,
+) -> Result<()> {
+    let tenant = &user.tenant_id;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let parked = transaction
+        .query_opt(
+            "DELETE FROM oidc_link_completions
+             WHERE state_hash = $1 AND tenant_id = $2::text::uuid AND user_id = $3::text::uuid
+             RETURNING issuer, subject, expires_at",
+            &[
+                &oidc::sha256(state),
+                &tenant.as_str(),
+                &user.user_id.as_str(),
+            ],
+        )
+        .await?;
+    let refuse = |message: &str| Err(Error::Conflict(message.to_owned()));
+    let Some(parked) = parked else {
+        return Err(Error::Invalid(
+            "this link has expired, was already used, or was started by somebody else; start it again"
+                .to_owned(),
+        ));
+    };
+    let (issuer, subject): (String, String) = (parked.get(0), parked.get(1));
+    let outcome = 'checks: {
+        if parked.get::<_, SystemTime>(2) <= time::system_time(now) {
+            break 'checks Err(Error::Invalid(
+                "this link has expired; start it again".to_owned(),
+            ));
+        }
+        let provider = stored(&transaction, tenant).await?;
+        if !provider.is_some_and(|provider| provider.issuer == issuer && provider.methods.oidc) {
+            break 'checks refuse(
+                "the organisation's identity provider is not available any more, or is another one",
+            );
+        }
+        let already: bool = transaction
+            .query_opt(
+                "SELECT oidc_subject IS NOT NULL FROM users
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
+                &[&tenant.as_str(), &user.user_id.as_str()],
+            )
+            .await?
+            .ok_or(Error::NotFound("user"))?
+            .get(0);
+        if already {
+            break 'checks refuse(
+                "this account is linked to the identity provider already; unlink it first to link another",
+            );
+        }
+        let elsewhere: bool = transaction
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM users
+                     WHERE tenant_id = $1::text::uuid AND oidc_issuer = $2 AND oidc_subject = $3)",
+                &[&tenant.as_str(), &issuer, &subject],
+            )
+            .await?
+            .get(0);
+        let message = "that identity is already linked to another account in this organisation; an administrator has to remove or unlink that one first";
+        if elsewhere {
+            break 'checks refuse(message);
+        }
+        match transaction
+            .execute(
+                "UPDATE users SET oidc_issuer = $3, oidc_subject = $4
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                &[&tenant.as_str(), &user.user_id.as_str(), &issuer, &subject],
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if is_unique_violation(&error) => break 'checks refuse(message),
+            Err(error) => return Err(error.into()),
+        }
+        audit::record(
+            &transaction,
+            Some(tenant),
+            Actor::User(user),
+            "user.linked_to_identity_provider",
+            &user.email,
+        )
+        .await?;
+        Ok(())
+    };
+    // A refusal still ends the parked answer: it commits the delete and nothing else.
+    transaction.commit().await?;
+    outcome
+}
+
+/// What a person's link to the identity provider looks like to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LinkStatus {
+    /// They are linked to a person at the provider.
+    pub linked: bool,
+    /// The organisation has a provider and allows signing in through it, so a link can be made.
+    pub offered: bool,
+    /// Unlinking would leave them a way to sign in that the organisation allows.
+    pub can_unlink: bool,
+}
+
+/// Whether `user` would still have a way in the organisation allows once the identity provider is not one.
+async fn keeps_a_way_in(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    user: &UserId,
+) -> Result<(bool, bool)> {
+    let row = client
+        .query_opt(
+            "SELECT oidc_subject IS NOT NULL, password_hash IS NOT NULL,
+                    EXISTS (SELECT 1 FROM passkeys WHERE passkeys.user_id = users.id)
+             FROM users WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &user.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("user"))?;
+    let methods = sign_in_methods_in(client, tenant).await?;
+    let linked: bool = row.get(0);
+    let remains =
+        (row.get::<_, bool>(1) && methods.password) || (row.get::<_, bool>(2) && methods.passkey);
+    Ok((linked, remains))
+}
+
+/// The state of `user`'s link, for the page that offers it.
+pub async fn link_status(
+    database: &Database,
+    tenant: &TenantId,
+    user: &UserId,
+) -> Result<LinkStatus> {
+    let connection = database.get().await?;
+    let (linked, remains) = keeps_a_way_in(&*connection, tenant, user).await?;
+    let methods = sign_in_methods_in(&*connection, tenant).await?;
+    Ok(LinkStatus {
+        linked,
+        offered: methods.oidc && stored(&*connection, tenant).await?.is_some(),
+        can_unlink: linked && remains,
+    })
+}
+
+/// Unlink `user` from the identity provider, by themselves or by an administrator. Refused when that
+/// would leave them no way to sign in that the organisation allows (a password with passwords allowed, or a
+/// passkey with passkeys allowed), and when they are not linked.
+pub async fn unlink(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    user: &UserId,
+) -> Result<()> {
+    if !is_uuid(user.as_str()) {
+        return Err(Error::NotFound("user"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    users::lock_administrators(&transaction, tenant).await?;
+    if !matches!(by, Actor::User(actor) if &actor.user_id == user) {
+        users::still_an_administrator(&transaction, tenant, by).await?;
+    }
+    let (linked, remains) = keeps_a_way_in(&transaction, tenant, user).await?;
+    if !linked {
+        return Err(Error::Conflict(
+            "this account is not linked to an identity provider".to_owned(),
+        ));
+    }
+    if !remains {
+        return Err(Error::Conflict(
+            "unlinking would leave this account with no way to sign in that the organisation allows: \
+             give it a password or a passkey first, and only where the organisation allows them"
+                .to_owned(),
+        ));
+    }
+    let email: String = transaction
+        .query_one(
+            "UPDATE users SET oidc_issuer = NULL, oidc_subject = NULL
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid RETURNING email",
+            &[&tenant.as_str(), &user.as_str()],
+        )
+        .await?
+        .get(0);
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "user.unlinked_from_identity_provider",
+        &email,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 /// The ID token's claims once it verifies. A key the set does not hold fetches the set again, once, since

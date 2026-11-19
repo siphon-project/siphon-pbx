@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
         ]
     );
     drop(connection);
@@ -3795,7 +3795,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3803,7 +3803,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
             ]
         );
     }
@@ -36401,23 +36401,22 @@ mod identity_provider_sign_in {
     fn refused(finished: &Finished) -> Option<Refusal> {
         match finished {
             Finished::Refused(refusal) => Some(*refusal),
-            Finished::Done { .. } => None,
+            Finished::Done { .. } | Finished::LinkReady { .. } | Finished::LinkRefused(_) => None,
         }
     }
 
     #[tokio::test]
     async fn the_identity_provider_migration_is_contracting_and_makes_a_password_optional() {
-        let last = MIGRATIONS
-            .iter()
-            .find(|migration| migration.version == 99)
-            .unwrap();
+        let last = MIGRATIONS.iter().find(|m| m.version == 99).unwrap();
         assert_eq!((last.version, last.name), (99, "identity providers"));
         assert_eq!(
             last.compatible_from, 99,
             "an older release reads the password as a String"
         );
-        let before = &MIGRATIONS[MIGRATIONS.len() - 3];
+        let before = MIGRATIONS.iter().find(|m| m.version == 98).unwrap();
         assert_eq!((before.version, before.compatible_from), (98, 97));
+        let linking = MIGRATIONS.last().unwrap();
+        assert_eq!((linking.version, linking.compatible_from), (101, 100));
 
         let (test, tenant, _) = set_up().await;
         let connection = test.database.get().await.unwrap();
@@ -37992,6 +37991,389 @@ mod identity_provider_sign_in {
         .await
         .unwrap();
         assert_eq!(changed, PasswordChanged::Changed);
+        f.test.finish().await.expect("cleanup");
+    }
+    impl Federation {
+        /// A started link of `user`, as the provider saw its authorization request.
+        async fn begin_link(&self, user: &sessions::SessionUser) -> Authorization {
+            let started = identity_providers::start_link(
+                &self.test.database,
+                &self.runtime,
+                Some(&self.key),
+                &self.address,
+                &self.host,
+                user,
+                real_now(),
+            )
+            .await
+            .expect("start the link");
+            match started {
+                Start::Redirect(url) => Authorization::from_location(&url),
+                other => panic!("the link did not start: {other:?}"),
+            }
+        }
+
+        /// The provider's answer to a link: the callback finishes it, and nothing is attached yet.
+        async fn answer_link(
+            &self,
+            authorization: &Authorization,
+            subject: &str,
+            email: &str,
+        ) -> Finished {
+            let claims = self.double.claims(authorization, subject, email);
+            let code = self
+                .double
+                .grant_signed(authorization, &self.signer, &claims);
+            self.finish_on(&self.host, authorization, Some(code), None, real_now())
+                .await
+        }
+
+        async fn link(
+            &self,
+            user: &sessions::SessionUser,
+            subject: &str,
+            email: &str,
+        ) -> Result<(), Error> {
+            let authorization = self.begin_link(user).await;
+            let answered = self.answer_link(&authorization, subject, email).await;
+            assert!(
+                matches!(answered, Finished::LinkReady { .. }),
+                "the callback did not park the link: {answered:?}"
+            );
+            identity_providers::complete_link(
+                &self.test.database,
+                user,
+                &authorization.state,
+                real_now(),
+            )
+            .await
+        }
+
+        async fn subject_of(&self, user: &UserId) -> Option<String> {
+            self.test
+                .database
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT oidc_subject FROM users WHERE id = $1::text::uuid",
+                    &[&user.as_str()],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_person_links_an_identity_with_another_address_and_signs_in_through_it() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Member,
+        )
+        .await;
+        f.link(&sam, "subject-sam", "sam@corp.example")
+            .await
+            .expect("link");
+        assert_eq!(
+            f.subject_of(&sam.user_id).await.as_deref(),
+            Some("subject-sam")
+        );
+        // The provider's address differs from the account's, and it is the same account that signs in, with
+        // no second one made even though the organisation creates accounts.
+        f.save(SignInMethods::ALL, true).await;
+        let signed = f
+            .sign_in_as("subject-sam", "sam@corp.example", |_| {})
+            .await;
+        assert_eq!(f.finish_for_session(signed).await.user_id, sam.user_id);
+        assert!(f.user_by_email("sam@corp.example").await.is_none());
+        let log = audit::list(&f.test.database, AuditScope::Tenant(&f.tenant), None, 100)
+            .await
+            .unwrap();
+        assert!(
+            log.iter()
+                .any(|entry| entry.action == "user.linked_to_identity_provider")
+        );
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn linking_an_identity_that_belongs_to_another_account_is_refused_and_changes_nothing() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Member,
+        )
+        .await;
+        let kim = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "kim@example.com",
+            users::Role::Member,
+        )
+        .await;
+        f.link(&kim, "subject-shared", "kim@corp.example")
+            .await
+            .expect("kim links");
+        let refused = f.link(&sam, "subject-shared", "kim@corp.example").await;
+        assert!(
+            matches!(&refused, Err(Error::Conflict(message)) if message.contains("already linked to another account")),
+            "{refused:?}"
+        );
+        assert_eq!(f.subject_of(&sam.user_id).await, None);
+        assert_eq!(
+            f.subject_of(&kim.user_id).await.as_deref(),
+            Some("subject-shared")
+        );
+        // THE POSITIVE CONTROL: the same person links a different identity fine, so the refusal was the
+        // identity being taken and not linking being unavailable.
+        f.link(&sam, "subject-sam", "sam@corp.example")
+            .await
+            .expect("sam links another");
+        assert_eq!(
+            f.subject_of(&sam.user_id).await.as_deref(),
+            Some("subject-sam")
+        );
+        // And an account already linked cannot link a second identity before unlinking.
+        let again = f.link(&sam, "subject-other", "sam@corp.example").await;
+        assert!(matches!(again, Err(Error::Conflict(_))), "{again:?}");
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_link_cannot_be_completed_by_somebody_who_did_not_start_it() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Member,
+        )
+        .await;
+        let kim = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "kim@example.com",
+            users::Role::Member,
+        )
+        .await;
+        let authorization = f.begin_link(&sam).await;
+        let answered = f
+            .answer_link(&authorization, "subject-sam", "sam@corp.example")
+            .await;
+        assert!(matches!(answered, Finished::LinkReady { .. }));
+        let by_kim = identity_providers::complete_link(
+            &f.test.database,
+            &kim,
+            &authorization.state,
+            real_now(),
+        )
+        .await;
+        assert!(matches!(by_kim, Err(Error::Invalid(_))), "{by_kim:?}");
+        assert_eq!(f.subject_of(&kim.user_id).await, None);
+        assert_eq!(f.subject_of(&sam.user_id).await, None);
+        // THE POSITIVE CONTROL: the user who started it completes the very same link afterwards, so kim's
+        // attempt neither attached it nor used it up.
+        identity_providers::complete_link(&f.test.database, &sam, &authorization.state, real_now())
+            .await
+            .expect("sam completes");
+        assert_eq!(
+            f.subject_of(&sam.user_id).await.as_deref(),
+            Some("subject-sam")
+        );
+        // The same answer cannot be completed twice.
+        let twice = identity_providers::complete_link(
+            &f.test.database,
+            &sam,
+            &authorization.state,
+            real_now(),
+        )
+        .await;
+        assert!(matches!(twice, Err(Error::Invalid(_))));
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_link_ceremony_signs_nobody_in_and_a_sign_in_ceremony_cannot_be_completed_as_a_link()
+    {
+        let f = federation(Signer::elliptic_curve()).await;
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Member,
+        )
+        .await;
+        // A sign-in's state is no link's: completing it as one finds nothing parked.
+        let authorization = f.begin().await;
+        let claims = f
+            .double
+            .claims(&authorization, "subject-sam", "sam@example.com");
+        let code = f.double.grant_signed(&authorization, &f.signer, &claims);
+        let finished = f
+            .finish_on(&f.host, &authorization, Some(code), None, real_now())
+            .await;
+        assert!(matches!(finished, Finished::Done { .. }));
+        let attempt = identity_providers::complete_link(
+            &f.test.database,
+            &sam,
+            &authorization.state,
+            real_now(),
+        )
+        .await;
+        assert!(matches!(attempt, Err(Error::Invalid(_))));
+        // A denied link goes back to the page it started on, not the sign-in page.
+        let denied = f.begin_link(&sam).await;
+        let finished = f
+            .finish_on(&f.host, &denied, None, Some("access_denied"), real_now())
+            .await;
+        assert_eq!(finished, Finished::LinkRefused(Refusal::Denied));
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn unlinking_is_refused_when_no_allowed_way_in_remains() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Member,
+        )
+        .await;
+        f.link(&sam, "subject-sam", "sam@corp.example")
+            .await
+            .expect("link");
+        // Passwords are not allowed when the organisation signs in through its provider only.
+        f.save(SignInMethods::PROVIDER_ONLY, false).await;
+        let by = Actor::User(&f.administrator);
+        let refused =
+            identity_providers::unlink(&f.test.database, by, &f.tenant, &sam.user_id).await;
+        assert!(
+            matches!(&refused, Err(Error::Conflict(message)) if message.contains("no way to sign in")),
+            "{refused:?}"
+        );
+        let status = identity_providers::link_status(&f.test.database, &f.tenant, &sam.user_id)
+            .await
+            .unwrap();
+        assert!(status.linked && !status.can_unlink);
+        assert_eq!(
+            f.subject_of(&sam.user_id).await.as_deref(),
+            Some("subject-sam")
+        );
+        // THE POSITIVE CONTROL: with passwords allowed again, the same unlink by the same administrator
+        // goes through, and the person can unlink themselves the other way round.
+        f.save(SignInMethods::ALL, false).await;
+        identity_providers::unlink(&f.test.database, by, &f.tenant, &sam.user_id)
+            .await
+            .expect("unlink");
+        assert_eq!(f.subject_of(&sam.user_id).await, None);
+        f.link(&sam, "subject-sam", "sam@corp.example")
+            .await
+            .expect("link again");
+        identity_providers::unlink(&f.test.database, Actor::User(&sam), &f.tenant, &sam.user_id)
+            .await
+            .expect("self unlink");
+        let not_linked =
+            identity_providers::unlink(&f.test.database, by, &f.tenant, &sam.user_id).await;
+        assert!(matches!(not_linked, Err(Error::Conflict(_))));
+        let log = audit::list(&f.test.database, AuditScope::Tenant(&f.tenant), None, 100)
+            .await
+            .unwrap();
+        assert!(
+            log.iter()
+                .any(|entry| entry.action == "user.unlinked_from_identity_provider")
+        );
+        f.test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_person_is_renamed_by_an_administrator_or_themselves_within_the_bounds() {
+        let f = federation(Signer::elliptic_curve()).await;
+        let sam = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "sam@example.com",
+            users::Role::Member,
+        )
+        .await;
+        let kim = joined(
+            &f.test,
+            &f.tenant,
+            &f.administrator,
+            "kim@example.com",
+            users::Role::Member,
+        )
+        .await;
+        let database = &f.test.database;
+        let renamed = users::rename(
+            database,
+            Actor::User(&f.administrator),
+            &f.tenant,
+            &sam.user_id,
+            "  Sam Carter ",
+        )
+        .await
+        .expect("rename");
+        assert_eq!(renamed.name, "Sam Carter");
+        let renamed = users::rename(
+            database,
+            Actor::User(&sam),
+            &f.tenant,
+            &sam.user_id,
+            "Samantha Carter",
+        )
+        .await
+        .expect("self");
+        assert_eq!(renamed.name, "Samantha Carter");
+        for bad in ["   ".to_owned(), "x".repeat(81)] {
+            let refused =
+                users::rename(database, Actor::User(&sam), &f.tenant, &sam.user_id, &bad).await;
+            assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        }
+        // A member renaming somebody else is not an administrator under the lock: refused, nothing changed.
+        let refused = users::rename(
+            database,
+            Actor::User(&sam),
+            &f.tenant,
+            &kim.user_id,
+            "Not Kim",
+        )
+        .await;
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+        let people = users::list(database, &f.tenant).await.unwrap();
+        let names: Vec<&str> = people
+            .users
+            .iter()
+            .filter(|user| user.email != "admin@example.com")
+            .map(|user| user.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"Samantha Carter") && names.contains(&"Joined kim@example.com"),
+            "{names:?}"
+        );
+        let log = audit::list(database, AuditScope::Tenant(&f.tenant), None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.action == "user.renamed")
+                .count(),
+            2
+        );
         f.test.finish().await.expect("cleanup");
     }
 }

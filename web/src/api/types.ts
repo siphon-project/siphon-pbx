@@ -206,6 +206,16 @@ export interface SignInMethods {
   oidc: boolean;
 }
 
+/** Where the signed-in person stands with the organisation's identity provider. */
+export interface LinkStatus {
+  /** They are linked to a person at the provider. */
+  linked: boolean;
+  /** The organisation has a provider and allows signing in through it, so a link can be made. */
+  offered: boolean;
+  /** Unlinking would leave them a way to sign in that the organisation allows. */
+  can_unlink: boolean;
+}
+
 /** An identity-provider group mapped to a permission group. */
 export interface IdentityProviderGroupMapping {
   idp_group: string;

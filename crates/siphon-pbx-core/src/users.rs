@@ -258,7 +258,7 @@ pub(crate) async fn lock_administrators(
 /// lock. Their request was let in while they were one; an administrator demoted a moment ago must not
 /// finish a change they no longer have the right to make. An operator acting as the organisation is not a
 /// user of it and is not asked.
-async fn still_an_administrator(
+pub(crate) async fn still_an_administrator(
     client: &impl GenericClient,
     tenant: &TenantId,
     by: Actor<'_>,
@@ -573,6 +573,46 @@ pub async fn set_role(
     let changed = user_in(&transaction, tenant, user).await?;
     transaction.commit().await?;
     Ok(changed)
+}
+
+/// Change `user`'s display name, by themselves or by an administrator. Trimmed, not empty and at most 80
+/// characters like every name here, and recorded in the audit log.
+pub async fn rename(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    user: &UserId,
+    name: &str,
+) -> Result<User> {
+    if !is_uuid(user.as_str()) {
+        return Err(Error::NotFound("user"));
+    }
+    let name = clean_name("user", name)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // Somebody renaming another person is an administrator, still, under the lock.
+    if !matches!(by, Actor::User(actor) if &actor.user_id == user) {
+        lock_administrators(&transaction, tenant).await?;
+        still_an_administrator(&transaction, tenant, by).await?;
+    }
+    let current = user_in(&transaction, tenant, user).await?;
+    transaction
+        .execute(
+            "UPDATE users SET name = $3 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &user.as_str(), &name],
+        )
+        .await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "user.renamed",
+        &format!("{}: {} to {}", current.email, current.name, name),
+    )
+    .await?;
+    let renamed = user_in(&transaction, tenant, user).await?;
+    transaction.commit().await?;
+    Ok(renamed)
 }
 
 /// Remove `user` from the organisation. Their sessions, second factor and passkeys go with the account,

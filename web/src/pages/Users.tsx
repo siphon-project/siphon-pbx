@@ -12,6 +12,7 @@ import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { avatarTint, day, initials } from "../format";
 import { inviteNotice } from "../invites";
+import { nameProblem } from "../identityLink";
 import { groupsOf } from "../permissionGroups";
 import { unavailable, useViewing } from "../view";
 
@@ -37,6 +38,8 @@ export function Users({ me }: { me: Me }) {
   const [people, setPeople] = useState<People | null>(null);
   const [inviting, setInviting] = useState(false);
   const [removing, setRemoving] = useState<OrganisationUser | null>(null);
+  const [renaming, setRenaming] = useState<OrganisationUser | null>(null);
+  const [unlinking, setUnlinking] = useState<OrganisationUser | null>(null);
 
   const [groups, setGroups] = useState<PermissionGroup[] | null>(null);
   const [offered, setOffered] = useState<Section[]>([]);
@@ -65,6 +68,16 @@ export function Users({ me }: { me: Me }) {
     try {
       await api.users.remove(user.id);
       toast(`${user.name} removed`);
+    } catch (error) {
+      toastError(error);
+    }
+    load();
+  };
+
+  const unlink = async (user: OrganisationUser) => {
+    try {
+      await api.users.unlinkIdentityProvider(user.id);
+      toast(`${user.name} is no longer linked to the identity provider`);
     } catch (error) {
       toastError(error);
     }
@@ -169,6 +182,14 @@ export function Users({ me }: { me: Me }) {
                       </td>
                       <td className="mono muted">{day(user.created_at)}</td>
                       <td className="actions">
+                        <button className="link" type="button" onClick={() => setRenaming(user)}>
+                          Rename
+                        </button>
+                        {user.identity_provider ? (
+                          <button className="link" type="button" onClick={() => setUnlinking(user)}>
+                            Unlink provider
+                          </button>
+                        ) : null}
                         {yourself ? (
                           <span className="pill idle">You</span>
                         ) : (
@@ -240,6 +261,24 @@ export function Users({ me }: { me: Me }) {
           }}
         />
       ) : null}
+      {renaming ? (
+        <RenameUser
+          user={renaming}
+          onClose={() => {
+            setRenaming(null);
+            load();
+          }}
+        />
+      ) : null}
+      {unlinking ? (
+        <Confirm
+          title={`Unlink ${unlinking.name} from the identity provider?`}
+          message={`${unlinking.email} no longer signs in through the provider until somebody links it again. The server refuses this when it would leave them no way to sign in.`}
+          confirm="Unlink"
+          onConfirm={() => void unlink(unlinking)}
+          onClose={() => setUnlinking(null)}
+        />
+      ) : null}
       {removing ? (
         <Confirm
           title={`Remove ${removing.name}?`}
@@ -254,6 +293,45 @@ export function Users({ me }: { me: Me }) {
         />
       ) : null}
     </>
+  );
+}
+
+function RenameUser({ user, onClose }: { user: OrganisationUser; onClose: () => void }) {
+  const [name, setName] = useState(user.name);
+  const [busy, setBusy] = useState(false);
+  const problem = nameProblem(name);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (problem) return;
+    setBusy(true);
+    try {
+      await api.users.rename(user.id, name.trim());
+      toast("Name changed");
+      onClose();
+    } catch (error) {
+      toastError(error);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`Rename ${user.name}`} onClose={onClose}>
+      <form className="stack" onSubmit={submit}>
+        <Field label="Name" hint={`Shown in pickers beside ${user.email}.`}>
+          <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus />
+        </Field>
+        <div className="panel-foot">
+          <span className="faint" style={{ marginRight: "auto", fontSize: 12.5 }}>
+            {problem ?? ""}
+          </span>
+          <button className="btn" type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={busy || problem !== null}>
+            Save
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

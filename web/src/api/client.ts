@@ -104,6 +104,7 @@ import type {
   IdentityProviderState,
   PermissionGroup,
   PermissionGroupSettings,
+  LinkStatus,
   SignInMethods,
   Role,
   Section,
@@ -328,6 +329,20 @@ export const api = {
     withdrawInvite: (id: string) => remove(`/users/invites/${segment(id)}`),
     setRole: (id: string, role: Role) => put<OrganisationUser>(`/users/${segment(id)}/role`, { role }),
     remove: (id: string) => remove(`/users/${segment(id)}`),
+    /** An administrator changes anybody's display name. */
+    rename: (id: string, name: string) => put<OrganisationUser>(`/users/${segment(id)}/name`, { name }),
+    /** An administrator unlinks somebody from the identity provider; 409 when that leaves them no way in. */
+    unlinkIdentityProvider: (id: string) => remove(`/users/${segment(id)}/identity-provider`),
+  },
+  /** Change the signed-in user's own display name. */
+  rename: (name: string) => put<OrganisationUser>("/session/name", { name }),
+  /** The signed-in user's link to the organisation's identity provider. Starting one is a navigation to
+   *  \`/api/v1/session/identity-provider/link/start\`; the provider's answer comes back to \`/you?link=<state>\`,
+   *  which \`completeLink\` finishes from this session. */
+  identityLink: {
+    status: () => get<LinkStatus>("/session/identity-provider"),
+    complete: (state: string) => post<LinkStatus>("/session/identity-provider/link", { state }),
+    unlink: () => remove("/session/identity-provider"),
   },
   secondFactor: secondFactor("/session"),
   passkeys: passkeys("/session"),

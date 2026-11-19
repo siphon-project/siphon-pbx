@@ -30191,3 +30191,194 @@ async fn a_member_who_holds_flows_alone_is_told_whether_the_copilot_is_available
     );
     test.finish().await.expect("cleanup");
 }
+
+/// A member starts linking their account to the organisation's provider, and the provider's answer (which
+/// reaches the browser with no session cookie, as a cross-site redirect does) is what `state` is.
+async fn parked_link(
+    member: &mut App,
+    double: &IdentityProviderDouble,
+    signer: &Signer,
+    subject: &str,
+) -> String {
+    let started = member
+        .get("/api/v1/session/identity-provider/link/start")
+        .await;
+    let authorization = Authorization::from_location(&location(&started));
+    let claims = double.claims(&authorization, subject, "person@corp.example");
+    let mut cross_site = member.at("office.test");
+    let answered = cross_site
+        .get(&callback_url(double, &authorization, signer, &claims))
+        .await;
+    // Not a redirect: a page of ours that moves on by itself, so the next request is same-site and the
+    // cookie comes with it.
+    assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+    assert!(answered.set_cookie.is_none(), "a link signs nobody in");
+    let page = answered.body.as_str().expect("an html page");
+    assert!(
+        page.contains(&format!("url=/you?link={}", authorization.state)),
+        "{page}"
+    );
+    authorization.state
+}
+
+#[tokio::test]
+async fn a_member_links_their_account_to_the_provider_and_only_they_can_finish_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let mut office = office.signing_in_through_a_local_provider();
+    let signer = Arc::new(Signer::elliptic_curve());
+    let double =
+        IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let mut kim = invite_and_join(&mut office, "kim@example.com", "Kim Hale", "member").await;
+
+    // No provider yet: nothing to link to.
+    let none = sam.get("/api/v1/session/identity-provider").await;
+    assert_eq!(
+        none.body,
+        json!({ "linked": false, "offered": false, "can_unlink": false })
+    );
+    let saved = office
+        .json(
+            "PUT",
+            "/api/v1/identity-provider",
+            provider_json(&double, "all", false),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let before = sam.get("/api/v1/session/identity-provider").await;
+    assert_eq!(
+        before.body,
+        json!({ "linked": false, "offered": true, "can_unlink": false })
+    );
+
+    // A visitor with no session is sent nowhere: starting a link needs one.
+    let anonymous = office
+        .at("office.test")
+        .get("/api/v1/session/identity-provider/link/start")
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    // Sam's link, finished by Kim: refused and nothing attached to either.
+    let state = parked_link(&mut sam, &double, &signer, "subject-sam").await;
+    let by_kim = kim
+        .json(
+            "POST",
+            "/api/v1/session/identity-provider/link",
+            json!({ "state": state }),
+        )
+        .await;
+    assert_eq!(
+        by_kim.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        by_kim.body
+    );
+    let kim_status = kim.get("/api/v1/session/identity-provider").await;
+    assert_eq!(kim_status.body["linked"], false);
+    // THE POSITIVE CONTROL: Sam finishes the very same link.
+    let by_sam = sam
+        .json(
+            "POST",
+            "/api/v1/session/identity-provider/link",
+            json!({ "state": state }),
+        )
+        .await;
+    assert_eq!(by_sam.status, StatusCode::OK, "{}", by_sam.body);
+    assert_eq!(
+        by_sam.body,
+        json!({ "linked": true, "offered": true, "can_unlink": true })
+    );
+    let list = office.get("/api/v1/users").await;
+    let linked: Vec<&Value> = list.body["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .filter(|user| user["identity_provider"] == true)
+        .collect();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0]["email"], "sam@example.com");
+
+    // The same identity on Kim's account is refused, saying why, and Kim stays unlinked.
+    let state = parked_link(&mut kim, &double, &signer, "subject-sam").await;
+    let taken = kim
+        .json(
+            "POST",
+            "/api/v1/session/identity-provider/link",
+            json!({ "state": state }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+    assert!(taken.body.to_string().contains("already linked"));
+
+    // An administrator unlinks Sam; so could Sam, who has a password.
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let gone = office
+        .delete(&format!("/api/v1/users/{sam_id}/identity-provider"))
+        .await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.body);
+    let again = office
+        .delete(&format!("/api/v1/users/{sam_id}/identity-provider"))
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    // A member may not unlink somebody else.
+    let kim_id = user_id(&mut office, "kim@example.com").await;
+    let by_member = kim
+        .delete(&format!("/api/v1/users/{sam_id}/identity-provider"))
+        .await;
+    assert_eq!(
+        by_member.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        by_member.body
+    );
+    let _ = kim_id;
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_renames_anybody_and_a_member_only_themselves() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+
+    let renamed = office
+        .json(
+            "PUT",
+            &format!("/api/v1/users/{sam_id}/name"),
+            json!({ "name": "  Samuel Carter " }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["name"], "Samuel Carter");
+    let own = sam
+        .json("PUT", "/api/v1/session/name", json!({ "name": "Sam C." }))
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["name"], "Sam C.");
+    let me = sam.get("/api/v1/session").await;
+    assert_eq!(me.body["user"]["name"], "Sam C.");
+    for bad in ["   ".to_owned(), "x".repeat(81)] {
+        let refused = sam
+            .json("PUT", "/api/v1/session/name", json!({ "name": bad }))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.body
+        );
+    }
+    // A member is refused the administrator's route; the positive control is the rename above.
+    let refused = sam
+        .json(
+            "PUT",
+            &format!("/api/v1/users/{sam_id}/name"),
+            json!({ "name": "Nope" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "admin_only");
+    test.finish().await.expect("cleanup");
+}

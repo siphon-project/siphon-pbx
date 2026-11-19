@@ -7,6 +7,7 @@ import type { OrganisationUser, PermissionGroup, Section } from "../api/types";
 import { groupProblem, sameSet, sectionChoices, sectionsSummary, withSection } from "../permissionGroups";
 import { Field } from "./Fields";
 import { Icon } from "./Icon";
+import { personLabel } from "../identityLink";
 import { Confirm, Modal } from "./Modal";
 import { toast, toastError } from "./Toasts";
 
@@ -25,7 +26,7 @@ export function PermissionGroups({
 }) {
   const [editing, setEditing] = useState<PermissionGroup | "new" | null>(null);
   const [removing, setRemoving] = useState<PermissionGroup | null>(null);
-  const names = new Map(users.map((user) => [user.id, user.name]));
+  const names = new Map(users.map((user) => [user.id, personLabel(user)]));
 
   const remove = async (group: PermissionGroup) => {
     try {
