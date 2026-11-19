@@ -19,6 +19,7 @@ const directory: Directory = {
   trunks: [],
   voiceBots: [],
   announcementEndpoints: [],
+  providedAnnouncementEndpoint: [],
   providedVoiceBot: [],
   transferDestinations: [],
 };
