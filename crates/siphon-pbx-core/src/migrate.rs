@@ -911,6 +911,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 100,
         sql: include_str!("../migrations/0101_link_identity_provider.sql"),
     },
+    // Contracting: the `recordings` permission section, written into every group that held `calls`. An older
+    // release reads a group's sections into a closed enum, so a stored `recordings` fails the read.
+    Migration {
+        version: 102,
+        name: "recordings section",
+        compatible_from: 102,
+        sql: include_str!("../migrations/0102_recordings_section.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -1810,7 +1810,9 @@ and its own hostnames.
     (flows, simulator, copilot, and the read-only `/directory` the designer picks from), `schedules`
     (schedules, toggles), `prompts`, `queues`, `extensions` (extensions, credentials, provisioning links,
     registrations), `mailboxes` (every mailbox and its messages, not only the member's own), `calls` (every
-    call, recording and transcript, not only the member's own), `feature_codes`, `trunks`, `settings`
+    call in the call log, its path trace and transcript, not only the member's own), `recordings` (every
+    recording: list, play, download, delete; a transcript lives with its call, so it follows `calls`),
+    `feature_codes`, `trunks`, `settings`
     (organisation settings, languages, dialling plan, outbound flow, mail server, version information),
     `integrations` (Teams, transfer destinations) and `data_sharing` (where caller data and audio can go:
     AI providers, the transcriber, recording delivery, announcement endpoints and voice bots, whose address

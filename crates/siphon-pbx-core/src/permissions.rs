@@ -39,8 +39,11 @@ pub enum Section {
     Extensions,
     /// Every mailbox and its messages, not only the member's own.
     Mailboxes,
-    /// Every call, recording and transcript, not only the member's own.
+    /// Every call in the call log, its path trace and transcript, not only the member's own.
     Calls,
+    /// Every recording (listing, playing, downloading and deleting), not only the member's own. Its own
+    /// section so that reading the call log never carries the power to hear what was said.
+    Recordings,
     /// Feature codes.
     FeatureCodes,
     /// Trunks.
@@ -59,7 +62,7 @@ pub enum Section {
 
 impl Section {
     /// Every section that can be granted.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Flows,
         Self::Schedules,
         Self::Prompts,
@@ -67,6 +70,7 @@ impl Section {
         Self::Extensions,
         Self::Mailboxes,
         Self::Calls,
+        Self::Recordings,
         Self::FeatureCodes,
         Self::Trunks,
         Self::Settings,
@@ -84,6 +88,7 @@ impl Section {
             Self::Extensions => "extensions",
             Self::Mailboxes => "mailboxes",
             Self::Calls => "calls",
+            Self::Recordings => "recordings",
             Self::FeatureCodes => "feature_codes",
             Self::Trunks => "trunks",
             Self::Settings => "settings",
@@ -502,7 +507,7 @@ mod tests {
             let json = serde_json::to_string(&section).expect("json");
             assert_eq!(json, format!("\"{}\"", section.as_str()));
         }
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 13);
     }
 
     #[test]

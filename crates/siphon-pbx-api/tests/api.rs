@@ -14993,7 +14993,11 @@ fn member_route(method: &str, path: &str) -> bool {
 fn route_section(path: &str) -> &'static str {
     let path = path.trim_start_matches("/api/v1");
     let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
-    let table: [(&[&str], &str); 13] = [
+    // A call's own recording routes are the recordings section's, though they sit under `/calls`.
+    if path.starts_with("/calls/") && path.contains("/recording") {
+        return "recordings";
+    }
+    let table: [(&[&str], &str); 14] = [
         (
             &[
                 "/permission-groups",
@@ -15012,7 +15016,8 @@ fn route_section(path: &str) -> &'static str {
         (&["/queues"], "queues"),
         (&["/extensions", "/credentials"], "extensions"),
         (&["/mailboxes"], "mailboxes"),
-        (&["/calls", "/recordings"], "calls"),
+        (&["/calls"], "calls"),
+        (&["/recordings"], "recordings"),
         (&["/feature-codes"], "feature_codes"),
         (&["/trunks"], "trunks"),
         (&["/organisation", "/system", "/mail"], "settings"),
@@ -15167,7 +15172,7 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
 // ── permission groups ────────────────────────────────────────────────────────────────────────────────
 
 /// The names of the sections a group can grant, as the API says them.
-const GRANTABLE_SECTIONS: [&str; 12] = [
+const GRANTABLE_SECTIONS: [&str; 13] = [
     "flows",
     "schedules",
     "prompts",
@@ -15175,6 +15180,7 @@ const GRANTABLE_SECTIONS: [&str; 12] = [
     "extensions",
     "mailboxes",
     "calls",
+    "recordings",
     "feature_codes",
     "trunks",
     "settings",
@@ -15304,10 +15310,10 @@ async fn a_group_lets_a_member_into_exactly_its_sections_routes_and_no_others() 
             }
         }
         // The positive control that makes the refusals above mean something: the section opened routes.
-        // `calls` opens none of the routes swept here, because everything of it is a route members already
-        // reach and the section only widens what they show; its control is the test of what a member
-        // granted calls sees.
-        if section != "calls" {
+        // `calls` and `recordings` open none of the routes swept here, because everything of them is a route
+        // members already reach and the section only widens what they show; their control is the test of
+        // what a member granted either sees.
+        if section != "calls" && section != "recordings" {
             assert!(through > 0, "{section} opened no route at all");
         }
     }
@@ -15315,7 +15321,7 @@ async fn a_group_lets_a_member_into_exactly_its_sections_routes_and_no_others() 
     // Holding every section there is still leaves out what no group can grant: users, tokens, access
     // rules, the audit log, captures and the groups themselves.
     grant_sections(&mut office, &group, "Helpers", &GRANTABLE_SECTIONS).await;
-    assert_eq!(session_sections(&mut member).await.len(), 12);
+    assert_eq!(session_sections(&mut member).await.len(), 13);
     let (mut administrators, mut opened) = (0, 0);
     for (method, path) in &routes {
         let reply = probe(&mut member, method, path).await;
@@ -15383,7 +15389,7 @@ async fn permission_groups_are_an_administrators_and_their_sessions_and_audit_sa
     let kim_id = user_id(&mut office, "kim@example.com").await;
 
     // An administrator holds every section, a member in no group none.
-    assert_eq!(session_sections(&mut office).await.len(), 12);
+    assert_eq!(session_sections(&mut office).await.len(), 13);
     assert!(session_sections(&mut sam).await.is_empty());
 
     // The union over several groups, each section once.
@@ -30380,5 +30386,63 @@ async fn an_administrator_renames_anybody_and_a_member_only_themselves() {
         .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     assert_eq!(refused.body["error"]["code"], "admin_only");
+    test.finish().await.expect("cleanup");
+}
+
+/// `calls` shows a member the call log and `recordings` the recordings, each without the other: the split is
+/// what lets an administrator let somebody see who rang whom without letting them hear what was said.
+#[tokio::test]
+async fn calls_and_recordings_are_granted_separately() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut lee = invite_and_join(&mut office, "lee@example.com", "Lee Hale", "member").await;
+    let lee_id = user_id(&mut office, "lee@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(2);
+    let call = a_recorded_call(&test, &tenant, "split@example.invalid", at).await;
+    let recording = format!("/api/v1/calls/{call}/recording");
+    let audio = format!("/api/v1/calls/{call}/recording/1");
+    let listed_recordings = |body: &Value| body["recordings"].as_array().expect("recordings").len();
+
+    // In no group Lee sees none of it.
+    assert!(listed_calls(&mut lee).await.is_empty());
+    let none = lee.get("/api/v1/recordings").await;
+    assert_eq!(listed_recordings(&none.body), 0, "{}", none.body);
+    assert_eq!(lee.audio_bytes(&audio, None).await.0, StatusCode::NOT_FOUND);
+
+    // `calls` alone: the call log, and no recording of it, by either route.
+    let group = permission_group(&mut office, "Supervisors", &["calls"], &[&lee_id]).await;
+    assert_eq!(listed_calls(&mut lee).await.len(), 1);
+    let none = lee.get("/api/v1/recordings").await;
+    assert_eq!(listed_recordings(&none.body), 0, "{}", none.body);
+    assert_eq!(
+        lee.get(&recording).await.body,
+        json!([]),
+        "a member granted calls alone saw the parts of a recording"
+    );
+    assert_eq!(lee.audio_bytes(&audio, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        lee.delete(&recording).await.status,
+        StatusCode::NOT_FOUND,
+        "calls alone must not delete a recording"
+    );
+
+    // THE POSITIVE CONTROL, the same member and the same requests: `recordings` alone shows the recording,
+    // plays it, and no longer shows the call log.
+    grant_sections(&mut office, &group, "Supervisors", &["recordings"]).await;
+    assert!(listed_calls(&mut lee).await.is_empty());
+    let all = lee.get("/api/v1/recordings").await;
+    assert_eq!(listed_recordings(&all.body), 1, "{}", all.body);
+    assert_eq!(
+        lee.get(&recording).await.body.as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(lee.audio_bytes(&audio, None).await.0, StatusCode::OK);
+    assert_eq!(lee.delete(&recording).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        listed_recordings(&lee.get("/api/v1/recordings").await.body),
+        0,
+        "the delete took the recording"
+    );
     test.finish().await.expect("cleanup");
 }

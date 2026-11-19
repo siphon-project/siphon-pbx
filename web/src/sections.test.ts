@@ -42,7 +42,7 @@ describe("the words for a section", () => {
       expect(info.label, name).not.toBe("");
       expect(info.description, name).not.toBe("");
     }
-    expect(Object.keys(SECTION_INFO)).toHaveLength(12);
+    expect(Object.keys(SECTION_INFO)).toHaveLength(13);
   });
 
   it("shows a section it does not know by the name the server gave it", () => {
@@ -71,5 +71,17 @@ describe("a refusal that names a section", () => {
   it("leaves every other refusal as the server worded it, admin_only included", () => {
     expect(sectionRefusalMessage("admin_only", "this needs an administrator of the organisation")).toBeNull();
     expect(sectionRefusalMessage("http", sent)).toBeNull();
+  });
+});
+
+describe("the call log and the recordings", () => {
+  it("are two sections, each with its own words, and holding one does not hold the other", () => {
+    expect(sectionLabel("calls")).toBe("Calls");
+    expect(sectionLabel("recordings")).toBe("Recordings");
+    expect(sectionDescription("recordings")).toContain("play");
+    const access = accessOf(as("member", ["calls"]));
+    expect(holds(access, "calls")).toBe(true);
+    expect(holds(access, "recordings")).toBe(false);
+    expect(holds(accessOf(as("member", ["recordings"])), "recordings")).toBe(true);
   });
 });

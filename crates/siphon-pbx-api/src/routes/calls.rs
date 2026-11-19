@@ -119,7 +119,7 @@ pub async fn transcript(
 /// was recording it, so the recording carries on as a new part. See `siphon_pbx_control::media_intent`.
 pub async fn recording(
     State(state): State<AppState>,
-    MembersToo(acting): MembersToo<Acting<section::Calls>>,
+    MembersToo(acting): MembersToo<Acting<section::Recordings>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<Part>>> {
     Ok(Json(
@@ -138,7 +138,9 @@ pub async fn recording(
 /// exactly as an unrecorded call is, so the answer does not say that anything was recorded.
 pub async fn recording_audio(
     State(state): State<AppState>,
-    MembersToo(ReachingCallContent(user, granted)): MembersToo<ReachingCallContent<section::Calls>>,
+    MembersToo(ReachingCallContent(user, granted)): MembersToo<
+        ReachingCallContent<section::Recordings>,
+    >,
     Path((id, position)): Path<(String, i32)>,
 ) -> ApiResult<axum::response::Response> {
     let audio =
@@ -165,7 +167,7 @@ pub async fn recording_audio(
 /// recording split by how the media engine works, not separate things an operator chose to keep.
 pub async fn delete_recording(
     State(state): State<AppState>,
-    MembersToo(Destroying(user, granted)): MembersToo<Destroying<section::Calls>>,
+    MembersToo(Destroying(user, granted)): MembersToo<Destroying<section::Recordings>>,
     Path(id): Path<String>,
 ) -> ApiResult<axum::http::StatusCode> {
     call_recordings::delete(&state.database, &granted.viewer(&user), &id).await?;

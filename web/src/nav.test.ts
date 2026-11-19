@@ -45,6 +45,7 @@ describe("what the app offers", () => {
       // These two widen pages a member already has: no page of their own.
       ["mailboxes", []],
       ["calls", []],
+      ["recordings", []],
     ];
     const always = paths(NO_SECTIONS);
     for (const [section, pages] of sections) {
@@ -57,7 +58,7 @@ describe("what the app offers", () => {
   });
 
   it("never offers a member what no group can grant, whatever they hold", () => {
-    const everything = member("flows", "schedules", "prompts", "queues", "extensions", "mailboxes", "calls", "feature_codes", "trunks", "settings", "integrations", "data_sharing");
+    const everything = member("flows", "schedules", "prompts", "queues", "extensions", "mailboxes", "calls", "recordings", "feature_codes", "trunks", "settings", "integrations", "data_sharing");
     for (const page of ["/users", "/tokens"]) {
       expect(offers(everything, page), page).toBe(false);
       expect(offers(EVERYTHING, page), page).toBe(true);
@@ -137,5 +138,23 @@ describe("how the directory loads", () => {
     expect(listedParts(member("schedules"))).toEqual(["schedules", "toggles"]);
     expect(listedParts(member("flows"))).toEqual([]);
     expect(listedParts(EVERYTHING)).toHaveLength(12);
+  });
+});
+
+describe("which section widens the calls and recordings pages", () => {
+  const widened = (path: string) =>
+    navFor(NO_SECTIONS)
+      .flatMap((section) => section.entries)
+      .find((entry) => entry.to === path)?.widenedBy;
+
+  it("is calls for the call log and recordings for the recordings, each its own", () => {
+    expect(widened("/calls")).toBe("calls");
+    expect(widened("/recordings")).toBe("recordings");
+  });
+
+  it("opens no page of its own, since a member already has both for their own calls", () => {
+    for (const section of ["calls", "recordings"] as const) {
+      expect(paths(member(section))).toEqual(paths(NO_SECTIONS));
+    }
   });
 });

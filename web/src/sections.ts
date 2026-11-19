@@ -24,7 +24,8 @@ export const SECTION_INFO: Record<Section, SectionInfo> = {
   queues: { label: "Queues", description: "Who rings when a queue is called, and for how long." },
   extensions: { label: "Extensions", description: "Phones, their sign-in credentials and provisioning links." },
   mailboxes: { label: "Mailboxes", description: "Every mailbox and its messages, not only the member's own." },
-  calls: { label: "Calls", description: "Every call, recording and transcript, not only the member's own." },
+  calls: { label: "Calls", description: "Every call in the call log, its path and transcript, not only the member's own." },
+  recordings: { label: "Recordings", description: "Every recording: list, play, download and delete, not only the member's own." },
   feature_codes: { label: "Feature codes", description: "The codes callers dial from a phone." },
   trunks: { label: "Trunks", description: "The carriers calls come in from and go out to." },
   settings: {

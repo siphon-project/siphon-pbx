@@ -18,6 +18,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   would leave no sign-in method the organisation allows. Administrators rename anybody and each person renames
   themselves (1 to 80 characters, audited), and the extension "Held by" picker and the group member lists show
   the address beside the name. Migration 0101 (expanding).
+- **Recordings are granted separately from the call log.** The `calls` permission section used to widen both the
+  call log and every recording to a member. It now covers the call log, path traces and transcripts, and a new
+  `recordings` section covers listing, playing, downloading and deleting recordings. A transcript lives with
+  its call (it is read at `/calls/{id}/transcript` and exists without a recording), so it stays with `calls`.
+  Migration 0102 gives every group that held `calls` the new section, so nobody loses access; it is
+  contracting (`compatible_from` 102). A member's own calls and recordings are unchanged.
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,
   the switch for organisations adding their own, and removal that says why it is refused). An organisation's

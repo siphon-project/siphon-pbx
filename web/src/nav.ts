@@ -82,7 +82,7 @@ const NAVIGATION: NavSection[] = [
     label: "Overview",
     entries: [
       { to: "/calls", label: "Calls", icon: "pulse", needs: "everyone", widenedBy: "calls" },
-      { to: "/recordings", label: "Recordings", icon: "record", needs: "everyone", widenedBy: "calls" },
+      { to: "/recordings", label: "Recordings", icon: "record", needs: "everyone", widenedBy: "recordings" },
     ],
   },
   {
@@ -189,6 +189,7 @@ const PARTS_OF: Record<Section, DirectoryPart[]> = {
   extensions: ["extensions"],
   mailboxes: ["mailboxes"],
   calls: [],
+  recordings: [],
   feature_codes: ["featureCodes"],
   trunks: ["trunks"],
   settings: [],

@@ -90,7 +90,7 @@ impl FromRequestParts<AppState> for ReadingRecordings {
             return Ok(Self(viewer));
         }
         let MembersToo(acting) =
-            MembersToo::<Acting<section::Calls>>::from_request_parts(parts, state).await?;
+            MembersToo::<Acting<section::Recordings>>::from_request_parts(parts, state).await?;
         Ok(Self(acting.viewer()))
     }
 }
@@ -107,8 +107,10 @@ impl FromRequestParts<AppState> for HearingRecordings {
             return Ok(Self(viewer));
         }
         let MembersToo(ReachingCallContent(user, granted)) =
-            MembersToo::<ReachingCallContent<section::Calls>>::from_request_parts(parts, state)
-                .await?;
+            MembersToo::<ReachingCallContent<section::Recordings>>::from_request_parts(
+                parts, state,
+            )
+            .await?;
         Ok(Self(granted.viewer(&user)))
     }
 }

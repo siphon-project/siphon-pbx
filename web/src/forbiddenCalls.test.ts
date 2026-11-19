@@ -88,7 +88,7 @@ const member = (...sections: Section[]): Access => ({ administrator: false, sect
 const meOf = (sections: Section[]): Me => ({ ...(memberSession as Me), user: { ...(memberSession as Me).user!, sections } });
 
 describe("the directory, for every shape of member", () => {
-  const shapes: Section[][] = [[], ["flows"], ["prompts"], ["schedules", "queues"], ["flows", "schedules"], ["settings", "calls", "mailboxes"], ["data_sharing", "integrations", "trunks", "feature_codes", "extensions"]];
+  const shapes: Section[][] = [[], ["flows"], ["prompts"], ["schedules", "queues"], ["flows", "schedules"], ["settings", "calls", "recordings", "mailboxes"], ["data_sharing", "integrations", "trunks", "feature_codes", "extensions"]];
 
   for (const sections of shapes) {
     it(`asks no route that a member holding [${sections.join(", ")}] is refused`, async () => {

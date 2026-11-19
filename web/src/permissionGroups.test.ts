@@ -6,7 +6,7 @@ import type { OrganisationUser, PermissionGroup, Section } from "./api/types";
 import { groupProblem, groupsOf, sameSet, sectionChoices, sectionsSummary, withSection } from "./permissionGroups";
 
 const OFFERED: Section[] = [
-  "flows", "schedules", "prompts", "queues", "extensions", "mailboxes", "calls", "feature_codes", "trunks", "settings", "integrations", "data_sharing",
+  "flows", "schedules", "prompts", "queues", "extensions", "mailboxes", "calls", "recordings", "feature_codes", "trunks", "settings", "integrations", "data_sharing",
 ];
 
 const group = (id: string, name: string, sections: Section[], members: string[]): PermissionGroup => ({

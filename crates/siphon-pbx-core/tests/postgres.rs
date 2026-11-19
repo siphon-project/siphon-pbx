@@ -1726,7 +1726,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1734,7 +1734,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
         ]
     );
     drop(connection);
@@ -3795,7 +3795,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3803,7 +3803,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
             ]
         );
     }
@@ -36415,7 +36415,7 @@ mod identity_provider_sign_in {
         );
         let before = MIGRATIONS.iter().find(|m| m.version == 98).unwrap();
         assert_eq!((before.version, before.compatible_from), (98, 97));
-        let linking = MIGRATIONS.last().unwrap();
+        let linking = MIGRATIONS.iter().find(|m| m.version == 101).unwrap();
         assert_eq!((linking.version, linking.compatible_from), (101, 100));
 
         let (test, tenant, _) = set_up().await;
@@ -38376,4 +38376,84 @@ mod identity_provider_sign_in {
         );
         f.test.finish().await.expect("cleanup");
     }
+}
+
+/// Migration 102 splits recordings out of `calls`: a group that held `calls` keeps what it could do by gaining
+/// `recordings`, and one that did not is left as it was.
+#[tokio::test]
+async fn the_recordings_migration_gives_every_group_that_held_calls_the_recordings_section() {
+    use siphon_pbx_core::permissions::Section;
+    let last = MIGRATIONS.iter().find(|m| m.version == 102).unwrap();
+    assert_eq!((last.version, last.name), (102, "recordings section"));
+    assert_eq!(
+        last.compatible_from, 102,
+        "an older release reads sections as a closed enum"
+    );
+    let test = TestDatabase::migrated_to(101).await.expect("test database");
+    let mut connection = test.database.get().await.expect("connection");
+    let tenant: String = connection
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'UTC') RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("organisation")
+        .get(0);
+    for (name, sections) in [
+        ("Supervisors", vec!["calls", "queues"]),
+        ("Desk", vec!["queues"]),
+        ("Nothing", vec![]),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO permission_groups (tenant_id, name, sections)
+                 VALUES ($1::text::uuid, $2, $3::text[])",
+                &[&tenant, &name, &sections],
+            )
+            .await
+            .expect("a group as the release before stored it");
+    }
+    // The database refused the new name before the migration.
+    assert!(
+        connection
+            .execute(
+                "UPDATE permission_groups SET sections = ARRAY['recordings']::text[] WHERE name = 'Desk'",
+                &[],
+            )
+            .await
+            .is_err()
+    );
+    migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    let read = |name: &'static str| {
+        let connection = &connection;
+        async move {
+            let mut held: Vec<String> = connection
+                .query_one(
+                    "SELECT sections FROM permission_groups WHERE name = $1",
+                    &[&name],
+                )
+                .await
+                .expect("group")
+                .get(0);
+            held.sort();
+            held
+        }
+    };
+    assert_eq!(
+        read("Supervisors").await,
+        vec!["calls", "queues", "recordings"]
+    );
+    // THE CONTROLS: a group without `calls` gained nothing, and the new name is accepted now.
+    assert_eq!(read("Desk").await, vec!["queues"]);
+    assert!(read("Nothing").await.is_empty());
+    connection
+        .execute(
+            "UPDATE permission_groups SET sections = ARRAY['recordings']::text[] WHERE name = 'Desk'",
+            &[],
+        )
+        .await
+        .expect("the new section is accepted");
+    assert_eq!(Section::ALL.len(), 13);
+    drop(connection);
+    test.finish().await.expect("cleanup");
 }

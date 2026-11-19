@@ -18,7 +18,8 @@
 //! | [`Queues`]       | `/queues*` |
 //! | [`Extensions`]   | `/extensions*` (incl. credential, holder, mailbox, registrations), `/credentials`, `/extensions/{number}/provisioning` |
 //! | [`Mailboxes`]    | `/mailboxes*` (create, update, delete, members; reading and message handling are the member's own routes, widened to every mailbox) |
-//! | [`Calls`]        | `/calls` (read), `/calls/{id}/transcript`, `/calls/{id}/recording*`, `/recordings*` (members' own routes, widened to every call) |
+//! | [`Calls`]        | `/calls` (read), `/calls/{id}/transcript` (members' own routes, widened to every call) |
+//! | [`Recordings`]   | `/calls/{id}/recording*`, `/recordings*` (members' own routes, widened to every recording) |
 //! | [`FeatureCodes`] | `/feature-codes*` |
 //! | [`Trunks`]       | `/trunks*` |
 //! | [`Settings`]     | `/organisation`, `/organisation/default-locale`, `/organisation/dialling-plan(s)`, `/organisation/outbound-flow`, `/system`, `/mail*` |
@@ -72,8 +73,10 @@ sections! {
     Extensions => Need::Section(Section::Extensions),
     /// Mailboxes.
     Mailboxes => Need::Section(Section::Mailboxes),
-    /// Calls, recordings and transcripts.
+    /// The call log, path traces and transcripts.
     Calls => Need::Section(Section::Calls),
+    /// Recordings: listing, playing, downloading and deleting them.
+    Recordings => Need::Section(Section::Recordings),
     /// Feature codes.
     FeatureCodes => Need::Section(Section::FeatureCodes),
     /// Trunks.
@@ -104,6 +107,7 @@ mod tests {
             Extensions::NEED,
             Mailboxes::NEED,
             Calls::NEED,
+            Recordings::NEED,
             FeatureCodes::NEED,
             Trunks::NEED,
             Settings::NEED,

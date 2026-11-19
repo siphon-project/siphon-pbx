@@ -176,6 +176,7 @@ export type Section =
   | "extensions"
   | "mailboxes"
   | "calls"
+  | "recordings"
   | "feature_codes"
   | "trunks"
   | "settings"
