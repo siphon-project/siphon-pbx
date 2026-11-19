@@ -30084,3 +30084,53 @@ async fn the_flow_list_says_which_outbound_flow_is_the_default_to_a_member_holdi
     let _ = reception;
     test.finish().await.expect("cleanup");
 }
+
+/// Using the copilot is a `flows` capability, so the editor can ask whether it is available of a member who
+/// holds only that, and configuring the model stays another section's.
+#[tokio::test]
+async fn a_member_who_holds_flows_alone_is_told_whether_the_copilot_is_available_and_is_refused_when_it_is_not()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+    permission_group(&mut office, "Designers", &["flows"], &[&sam]).await;
+
+    // Nothing set up: the answer says so, and drafting is refused in words rather than answered hollow.
+    let none = member.get("/api/v1/flows/copilot").await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(none.body["available"], false);
+    let refused = member
+        .json(
+            "POST",
+            "/api/v1/flows/draft",
+            json!({ "brief": "Ring reception." }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body.to_string().contains("AI providers"),
+        "{}",
+        refused.body
+    );
+
+    // THE POSITIVE CONTROL: once an administrator sets a model up, the same member is told it is
+    // available, without holding the section that configures it.
+    let (base_url, _requests) = stub_endpoint_answering(Vec::new()).await;
+    copilot_model_at(&mut office, &base_url, "Copilot").await;
+    let ready = member.get("/api/v1/flows/copilot").await;
+    assert_eq!(ready.body["available"], true, "{}", ready.body);
+    let configuring = member.get("/api/v1/ai/models").await;
+    assert_eq!(
+        configuring.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        configuring.body
+    );
+    test.finish().await.expect("cleanup");
+}

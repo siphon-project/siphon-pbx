@@ -965,6 +965,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **Permission groups are no longer hidden from administrators.** The group editor lists every person; an
   administrator's box is disabled with a hint that they hold every section and groups take effect when the role
   is member.
+- **The flow editor shows the Copilot tab only where it can answer.** An organisation with no copilot model set
+  up used to get the tab and a form that could not be used. The editor now asks `/flows/copilot` (open to
+  anybody who may edit flows, so a member holding only that section is told too) and leaves the tab out until
+  the server says a model is set up. Drafting with none set up is still refused in words.
 - **The mail client is lettre 0.11.24**, which fixes the SMTP advisories reported against 0.11.23 (among them
   RUSTSEC-2026-0565). Voicemail-to-email and invitation mail are otherwise unchanged.
 
