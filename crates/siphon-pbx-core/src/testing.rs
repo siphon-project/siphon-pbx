@@ -36,26 +36,162 @@ async fn connect(config: &tokio_postgres::Config) -> Result<tokio_postgres::Clie
     Ok(client)
 }
 
-impl TestDatabase {
-    /// Create an empty database, without running migrations.
-    pub async fn empty() -> Result<Self, String> {
-        let url = std::env::var(TEST_DATABASE_URL).map_err(|_| {
-            format!(
-                "{TEST_DATABASE_URL} must name a Postgres server for the postgres-tests feature"
-            )
-        })?;
-        let server: tokio_postgres::Config = url
-            .parse()
-            .map_err(|error| format!("{TEST_DATABASE_URL} is not a Postgres URL: {error}"))?;
-        let name = format!(
-            "siphon_pbx_test_{}",
-            random_hex(6).map_err(|error| error.to_string())?
-        );
-        connect(&server)
-            .await?
-            .batch_execute(&format!("CREATE DATABASE {name}"))
+/// Every template database's name starts with this, so stale ones can be found and dropped.
+const TEMPLATE_PREFIX: &str = "siphon_pbx_template_";
+
+/// The scratch name a template is built under before it is renamed to its digest name.
+const TEMPLATE_BUILDING: &str = "siphon_pbx_template_building";
+
+/// The advisory lock that guards the template. Clones hold it shared (many at once), a build or a
+/// stale-template drop holds it exclusively, so nothing is dropped while another process clones it.
+const TEMPLATE_LOCK: i64 = 0x7069_7062_7874_706c;
+
+/// The name of the template database for `migrations`: a digest over every migration's version, name,
+/// compatibility and SQL text, so a changed migration never reuses a template built from the old one.
+pub fn template_name(migrations: &[Migration]) -> String {
+    let mut context = digest::Context::new(&digest::SHA256);
+    for migration in migrations {
+        context.update(&migration.version.to_be_bytes());
+        context.update(&migration.compatible_from.to_be_bytes());
+        // Length-prefixed, so moving a byte from the name into the SQL changes the digest.
+        context.update(&(migration.name.len() as u64).to_be_bytes());
+        context.update(migration.name.as_bytes());
+        context.update(&(migration.sql.len() as u64).to_be_bytes());
+        context.update(migration.sql.as_bytes());
+    }
+    let mut name = String::from(TEMPLATE_PREFIX);
+    for byte in context.finish().as_ref().iter().take(8) {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name
+}
+
+fn server_config() -> Result<tokio_postgres::Config, String> {
+    let url = std::env::var(TEST_DATABASE_URL).map_err(|_| {
+        format!("{TEST_DATABASE_URL} must name a Postgres server for the postgres-tests feature")
+    })?;
+    url.parse()
+        .map_err(|error| format!("{TEST_DATABASE_URL} is not a Postgres URL: {error}"))
+}
+
+async fn database_exists(client: &tokio_postgres::Client, name: &str) -> Result<bool, String> {
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)",
+            &[&name],
+        )
+        .await
+        .map(|row| row.get(0))
+        .map_err(|error| format!("cannot look for {name}: {error}"))
+}
+
+/// Build the template for `migrations`, called with the lock held exclusively: drop every other template
+/// (stale digests and a half-built leftover), migrate a scratch database, and rename it once nothing is
+/// connected to it, because `CREATE DATABASE ... TEMPLATE` refuses a source that has sessions.
+async fn build_template(
+    server: &tokio_postgres::Config,
+    client: &tokio_postgres::Client,
+    migrations: &[Migration],
+) -> Result<(), String> {
+    let template = template_name(migrations);
+    if database_exists(client, &template).await? {
+        return Ok(());
+    }
+    let stale = client
+        .query(
+            "SELECT datname FROM pg_database WHERE datname LIKE $1",
+            &[&format!("{}%", TEMPLATE_PREFIX.replace('_', "\\_"))],
+        )
+        .await
+        .map_err(|error| format!("cannot list templates: {error}"))?;
+    for row in stale {
+        let old: String = row.get(0);
+        client
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {old} WITH (FORCE)"))
             .await
-            .map_err(|error| format!("cannot create {name}: {error}"))?;
+            .map_err(|error| format!("cannot drop {old}: {error}"))?;
+    }
+    client
+        .batch_execute(&format!("CREATE DATABASE {TEMPLATE_BUILDING}"))
+        .await
+        .map_err(|error| format!("cannot create {TEMPLATE_BUILDING}: {error}"))?;
+    let mut config = server.clone();
+    config.dbname(TEMPLATE_BUILDING);
+    let mut connection = connect(&config).await?;
+    migrate(&mut connection, migrations)
+        .await
+        .map_err(|error| error.to_string())?;
+    drop(connection);
+    // The session ends when its connection task sees the close; wait for the server to agree.
+    for _ in 0..200 {
+        let sessions: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1",
+                &[&TEMPLATE_BUILDING],
+            )
+            .await
+            .map_err(|error| format!("cannot count sessions: {error}"))?
+            .get(0);
+        if sessions == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    client
+        .batch_execute(&format!(
+            "ALTER DATABASE {TEMPLATE_BUILDING} RENAME TO {template}"
+        ))
+        .await
+        .map_err(|error| format!("cannot rename the template to {template}: {error}"))
+}
+
+/// Create database `name` as a copy of the template for `migrations`, building the template first when
+/// this server has none. Safe to call from many tests and many test binaries at once.
+async fn clone_template(
+    server: &tokio_postgres::Config,
+    name: &str,
+    migrations: &[Migration],
+) -> Result<(), String> {
+    let template = template_name(migrations);
+    let client = connect(server).await?;
+    // Another process may drop this template between building it and cloning it (a different digest
+    // being built there), so look again rather than trust one build.
+    for _ in 0..5 {
+        client
+            .execute("SELECT pg_advisory_lock_shared($1)", &[&TEMPLATE_LOCK])
+            .await
+            .map_err(|error| format!("cannot take the template lock: {error}"))?;
+        if database_exists(&client, &template).await? {
+            let created = client
+                .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {template}"))
+                .await
+                .map_err(|error| format!("cannot create {name} from {template}: {error}"));
+            client
+                .execute("SELECT pg_advisory_unlock_shared($1)", &[&TEMPLATE_LOCK])
+                .await
+                .map_err(|error| format!("cannot release the template lock: {error}"))?;
+            return created;
+        }
+        client
+            .execute("SELECT pg_advisory_unlock_shared($1)", &[&TEMPLATE_LOCK])
+            .await
+            .map_err(|error| format!("cannot release the template lock: {error}"))?;
+        client
+            .execute("SELECT pg_advisory_lock($1)", &[&TEMPLATE_LOCK])
+            .await
+            .map_err(|error| format!("cannot take the template lock: {error}"))?;
+        let built = build_template(server, &client, migrations).await;
+        client
+            .execute("SELECT pg_advisory_unlock($1)", &[&TEMPLATE_LOCK])
+            .await
+            .map_err(|error| format!("cannot release the template lock: {error}"))?;
+        built?;
+    }
+    Err(format!("the template {template} keeps disappearing"))
+}
+
+impl TestDatabase {
+    async fn from_name(server: tokio_postgres::Config, name: String) -> Result<Self, String> {
         let mut config = server.clone();
         config.dbname(&name);
         Ok(Self {
@@ -66,14 +202,47 @@ impl TestDatabase {
         })
     }
 
-    /// Create a database with this release's migrations applied.
+    fn fresh_name() -> Result<String, String> {
+        Ok(format!(
+            "siphon_pbx_test_{}",
+            random_hex(6).map_err(|error| error.to_string())?
+        ))
+    }
+
+    /// Create an empty database, without running migrations.
+    pub async fn empty() -> Result<Self, String> {
+        let server = server_config()?;
+        let name = Self::fresh_name()?;
+        connect(&server)
+            .await?
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await
+            .map_err(|error| format!("cannot create {name}: {error}"))?;
+        Self::from_name(server, name).await
+    }
+
+    /// Create a database with this release's migrations applied: a copy of a template database that is
+    /// migrated once per migration list and server, not a migration run per test.
     pub async fn migrated() -> Result<Self, String> {
-        Self::migrated_to(latest_version()).await
+        let server = server_config()?;
+        let name = Self::fresh_name()?;
+        clone_template(&server, &name, MIGRATIONS).await?;
+        Self::from_name(server, name).await
     }
 
     /// Create a database with this release's migrations applied up to schema `version`, as an older
     /// release left it, so a test can store what that release wrote before the later migrations run.
+    /// The latest version is the template copy; an older one is migrated here, since a test that wants
+    /// one is about to run the later migrations itself.
     pub async fn migrated_to(version: i32) -> Result<Self, String> {
+        if version == latest_version() {
+            return Self::migrated().await;
+        }
+        Self::migrated_by_running(version).await
+    }
+
+    /// Migrate a fresh database up to `version` by running the migrations, with no template involved.
+    async fn migrated_by_running(version: i32) -> Result<Self, String> {
         let test = Self::empty().await?;
         let mut connection = test
             .database
@@ -359,5 +528,135 @@ impl SoftwareAuthenticator {
             "clientExtensionResults": {},
             "authenticatorAttachment": "platform",
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrate::schema_version;
+
+    /// A digest of the public schema (every column with its type, nullability and default) and of the
+    /// applied-migration rows, so two databases can be compared for being the same schema.
+    async fn catalog_digest(test: &TestDatabase) -> (String, String) {
+        let connection = test.database.get().await.expect("connection");
+        let columns: String = connection
+            .query_one(
+                "SELECT coalesce(md5(string_agg(concat_ws('|', table_name, column_name, data_type, \
+                 is_nullable, column_default), E'\\n' ORDER BY table_name, column_name)), '') \
+                 FROM information_schema.columns WHERE table_schema = 'public'",
+                &[],
+            )
+            .await
+            .expect("columns")
+            .get(0);
+        let migrations: String = connection
+            .query_one(
+                "SELECT coalesce(string_agg(concat_ws('|', version, name, compatible_from), E'\\n' \
+                 ORDER BY version), '') FROM schema_migrations",
+                &[],
+            )
+            .await
+            .expect("schema_migrations")
+            .get(0);
+        (columns, migrations)
+    }
+
+    #[test]
+    fn a_changed_migration_gives_a_different_template_name() {
+        let original = template_name(MIGRATIONS);
+        assert!(original.starts_with(TEMPLATE_PREFIX));
+        assert!(original.len() <= 63, "a Postgres identifier is 63 bytes");
+        assert_eq!(original, template_name(MIGRATIONS), "the name is stable");
+
+        let mut changed = MIGRATIONS.to_vec();
+        let last = changed.last_mut().expect("migrations");
+        last.sql = "SELECT 1";
+        assert_ne!(original, template_name(&changed));
+
+        let mut renamed = MIGRATIONS.to_vec();
+        renamed.last_mut().expect("migrations").name = "renamed";
+        assert_ne!(original, template_name(&renamed));
+
+        assert_ne!(original, template_name(&MIGRATIONS[..MIGRATIONS.len() - 1]));
+    }
+
+    #[tokio::test]
+    async fn a_template_copy_is_the_same_schema_as_a_migrated_database() {
+        let cloned = TestDatabase::migrated().await.expect("clone");
+        let migrated = TestDatabase::migrated_by_running(latest_version())
+            .await
+            .expect("migrated");
+        assert_eq!(
+            catalog_digest(&cloned).await,
+            catalog_digest(&migrated).await
+        );
+        let connection = cloned.database.get().await.expect("connection");
+        assert_eq!(
+            schema_version(&*connection).await.expect("version"),
+            latest_version()
+        );
+        drop(connection);
+        cloned.finish().await.expect("finish");
+        migrated.finish().await.expect("finish");
+    }
+
+    #[tokio::test]
+    async fn concurrent_migrated_calls_get_independent_current_databases() {
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            tasks.push(tokio::spawn(TestDatabase::migrated()));
+        }
+        let mut databases = Vec::new();
+        for task in tasks {
+            databases.push(task.await.expect("join").expect("database"));
+        }
+        for database in &databases {
+            let connection = database.database.get().await.expect("connection");
+            assert_eq!(
+                schema_version(&*connection).await.expect("version"),
+                latest_version()
+            );
+        }
+        // A write in one is invisible in the others.
+        databases[0]
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .batch_execute("CREATE TABLE only_in_the_first (id integer)")
+            .await
+            .expect("create");
+        for database in &databases[1..] {
+            let present: bool = database
+                .database
+                .get()
+                .await
+                .expect("connection")
+                .query_one("SELECT to_regclass('only_in_the_first') IS NOT NULL", &[])
+                .await
+                .expect("query")
+                .get(0);
+            assert!(!present);
+        }
+        let mut names: Vec<&str> = databases
+            .iter()
+            .map(|database| database.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 8);
+        for database in databases {
+            database.finish().await.expect("finish");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_version_is_still_migrated_by_running_the_migrations() {
+        let older = TestDatabase::migrated_to(1).await.expect("older");
+        let connection = older.database.get().await.expect("connection");
+        assert_eq!(schema_version(&*connection).await.expect("version"), 1);
+        drop(connection);
+        older.finish().await.expect("finish");
     }
 }
