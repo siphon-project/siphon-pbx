@@ -30009,3 +30009,78 @@ async fn a_disabled_organisation_signs_nobody_in_through_its_provider_and_too_ma
     assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
     test.finish().await.expect("cleanup");
 }
+
+/// Which outbound flow is the organisation's default is part of the flow list, so a member who holds `flows`
+/// without `settings` can see it, while choosing it stays the settings section's.
+#[tokio::test]
+async fn the_flow_list_says_which_outbound_flow_is_the_default_to_a_member_holding_flows_alone() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+    permission_group(&mut office, "Designers", &["flows"], &[&sam]).await;
+    let restricted = create_flow(&mut office, "No abroad", "outbound").await;
+    let everything = create_flow(&mut office, "All calls out", "outbound").await;
+    let reception = create_flow(&mut office, "Reception", "inbound").await;
+    let defaults = |reply: &Reply| -> Vec<String> {
+        let mut names: Vec<String> = reply
+            .body
+            .as_array()
+            .expect("flows")
+            .iter()
+            .filter(|flow| flow["default_outbound"] == true)
+            .map(|flow| flow["id"].as_str().expect("id").to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Nothing chosen: no flow is the default, and every entry says so rather than leaving the field out.
+    let before = member.get("/api/v1/flows").await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert!(defaults(&before).is_empty(), "{}", before.body);
+    assert!(
+        before
+            .body
+            .as_array()
+            .expect("flows")
+            .iter()
+            .all(|flow| flow["default_outbound"] == false)
+    );
+
+    let chosen = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/outbound-flow",
+            json!({ "flow_id": restricted }),
+        )
+        .await;
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+    // Exactly the chosen flow is the default for the member, and the other outbound flow is not.
+    let after = member.get("/api/v1/flows").await;
+    assert_eq!(defaults(&after), vec![restricted.clone()], "{}", after.body);
+    assert_eq!(
+        defaults(&office.get("/api/v1/flows").await),
+        vec![restricted.clone()]
+    );
+
+    // The member still cannot read or change the setting itself.
+    assert_eq!(
+        error_code(&member.get("/api/v1/organisation/outbound-flow").await),
+        "section_required"
+    );
+    // Choosing another moves the flag with it.
+    office
+        .json(
+            "PUT",
+            "/api/v1/organisation/outbound-flow",
+            json!({ "flow_id": everything }),
+        )
+        .await;
+    assert_eq!(
+        defaults(&member.get("/api/v1/flows").await),
+        vec![everything.clone()]
+    );
+    let _ = reception;
+    test.finish().await.expect("cleanup");
+}

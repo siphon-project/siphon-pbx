@@ -15,7 +15,6 @@ import { holds, missing, useAccess } from "../sections";
 export function Flows() {
   const [flows, setFlows] = useState<FlowSummary[] | null>(null);
   const [creating, setCreating] = useState(false);
-  const [outbound, setOutbound] = useState<string | null>(null);
   // Which extensions run a flow of their own: read only where the viewer may list extensions, and left out
   // where not, since it is a note beside a flow and not something the page depends on.
   const [extensions, setExtensions] = useState<{ outbound_flow_id: string | null }[]>([]);
@@ -25,14 +24,14 @@ export function Flows() {
   useEffect(() => {
     api.flows.list().then(setFlows, toastError);
     api.extensions.list().then(setExtensions, () => {});
-    if (mayChooseOutbound) api.organisation.outboundFlow().then((state) => setOutbound(state.flow_id), toastError);
-  }, [mayChooseOutbound]);
+  }, []);
 
   /** Choose the flow this organisation's outbound calls run, or take it away. */
   const chooseOutbound = async (id: string | null) => {
     try {
-      const state = await api.organisation.setOutboundFlow(id);
-      setOutbound(state.flow_id);
+      await api.organisation.setOutboundFlow(id);
+      // Which flow is the default is carried by the list, so read it again rather than keep a second copy.
+      setFlows(await api.flows.list());
       toast(id ? "This flow is now the default for calls out" : "The organisation has no default flow for calls out");
     } catch (error) {
       toastError(error);
@@ -88,7 +87,6 @@ export function Flows() {
                     <td onClick={(event) => event.stopPropagation()}>
                       <DefaultCell
                         flow={flow}
-                        outbound={outbound}
                         mayChooseOutbound={mayChooseOutbound}
                         extensionCount={extensionsUsingFlow(extensions, flow.id)}
                         onChoose={(on) => void chooseOutbound(on ? flow.id : null)}
@@ -125,14 +123,11 @@ export function Flows() {
  */
 export function DefaultCell({
   flow,
-  outbound,
   mayChooseOutbound,
   extensionCount,
   onChoose,
 }: {
   flow: FlowSummary;
-  /** The organisation's default outbound flow; null when none is chosen or it cannot be read. */
-  outbound: string | null;
   mayChooseOutbound: boolean;
   extensionCount: number;
   onChoose: (on: boolean) => void;
@@ -149,16 +144,22 @@ export function DefaultCell({
       <span className="faint">—</span>
     );
   }
-  const isDefault = outbound === flow.id;
+  const isDefault = flow.default_outbound;
   return (
     <span className="stack-tight" style={{ gap: 2 }}>
+      {/* Anybody who may read flows sees which one it is; the switch below is the settings section's. */}
+      {isDefault ? (
+        <span className="pill ok" title="The organisation's default for calls out. An extension can run its own outbound flow instead.">
+          Default out
+        </span>
+      ) : null}
       {mayChooseOutbound ? (
         <Switch
           on={isDefault}
           onChange={onChoose}
           label="The organisation's default for calls out. An extension can run its own outbound flow instead."
         />
-      ) : (
+      ) : isDefault ? null : (
         <span className="faint" title={missing("settings")}>
           —
         </span>

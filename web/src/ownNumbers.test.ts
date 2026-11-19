@@ -15,6 +15,7 @@ function flow(numbers: string[], ranges: { from: string; to: string }[] = []): F
     draft_changed: false,
     updated_at: "2026-11-18T10:00:00Z",
     direction: "inbound",
+    default_outbound: false,
   };
 }
 

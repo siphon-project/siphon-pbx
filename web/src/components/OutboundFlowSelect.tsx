@@ -24,7 +24,7 @@ export function OutboundFlowSelect({
   label: string;
   disabled?: boolean;
 }) {
-  const choices = outboundFlowChoices(useFlows(), value || null);
+  const choices = outboundFlowChoices(useFlows() ?? [], value || null);
   return (
     <select
       className="select"

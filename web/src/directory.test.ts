@@ -69,7 +69,7 @@ describe("the directory for somebody who may not load it", () => {
       provided_announcement_endpoint: { id: "e2", name: "Provided", organisations_may_add_endpoints: true },
       provided_voice_bot: null,
       transfer_destinations: [{ name: "sales", description: "The sales desk" }],
-      flows: [{ id: "f1", name: "Dutch line", direction: "inbound" as const, live_version: 2 }],
+      flows: [{ id: "f1", name: "Dutch line", direction: "inbound" as const, live_version: 2, default_outbound: false }],
     };
     const fetch = vi.fn(async () => new Response(JSON.stringify(choices), { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetch);

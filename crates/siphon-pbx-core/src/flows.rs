@@ -52,6 +52,10 @@ pub struct FlowSummary {
     /// Which way its calls go, from the live version's entry block, else the draft's. Read in the query rather than by parsing
     /// the document, so listing flows stays one round trip.
     pub direction: FlowDirection,
+    /// Whether this is the organisation's default outbound flow (`tenants.outbound_flow_id`). Carried in
+    /// the list so anybody who may read flows can see which one it is: the setting itself is the settings
+    /// section's, and a flows-only member could not otherwise tell.
+    pub default_outbound: bool,
     pub updated_at: jiff::Timestamp,
 }
 
@@ -282,7 +286,9 @@ const SUMMARY: &str = concat!("
                                                  'to', (upper(span) - 1)::text)
                                ORDER BY lower(span))
               FROM flow_number_ranges WHERE flow_id = flows.id), '[]'::jsonb)::text,
-    EXISTS (SELECT 1 FROM flow_catch_all WHERE flow_id = flows.id)");
+    EXISTS (SELECT 1 FROM flow_catch_all WHERE flow_id = flows.id),
+    EXISTS (SELECT 1 FROM tenants
+            WHERE tenants.id = flows.tenant_id AND tenants.outbound_flow_id = flows.id)");
 
 const FROM: &str = "
     FROM flows
@@ -301,6 +307,7 @@ fn summary_from_row(row: &tokio_postgres::Row) -> Result<FlowSummary> {
         numbers: row.get(5),
         ranges: parse_stored("flow number blocks", row.get(10))?,
         catch_all: row.get(11),
+        default_outbound: row.get(12),
         draft_changed: row.get(6),
         direction: match row.get::<_, String>(9).as_str() {
             "outbound" => FlowDirection::Outbound,

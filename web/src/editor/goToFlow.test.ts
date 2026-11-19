@@ -31,6 +31,7 @@ function summary(id: string, name: string, direction: FlowSummary["direction"], 
     draft_changed: false,
     updated_at: "2026-09-16T16:05:00Z",
     direction,
+    default_outbound: false,
   };
 }
 

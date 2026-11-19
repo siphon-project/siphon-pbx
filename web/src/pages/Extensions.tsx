@@ -26,7 +26,7 @@ import { Link } from "../router";
 import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
 import { callHandlingLabels } from "../callHandling";
-import { organisationOutbound, useFlows, useOrganisationOutboundFlow } from "../outboundFlows";
+import { organisationOutbound, useFlows } from "../outboundFlows";
 import { registrationOff } from "../extensionRegistration";
 import { accessLabel, deviceLabel, registeredDevices } from "../imsRegistration";
 import { holds, missing, useAccess } from "../sections";
@@ -510,7 +510,7 @@ function ExtensionDetail({
 }) {
   const viewing = useViewing();
   const access = useAccess();
-  const organisationFlow = organisationOutbound(useFlows(), useOrganisationOutboundFlow(holds(access, "settings")));
+  const organisationFlow = organisationOutbound(useFlows());
   const contacts = registration?.contacts ?? [];
   const registered = contacts.length > 0 || ims?.registered === true;
   const realm = credential?.realm;

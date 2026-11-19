@@ -323,6 +323,8 @@ export interface FlowChoice {
   direction: FlowDirection;
   /** The version that is live, or null while none is published. */
   live_version: number | null;
+  /** Whether it is the organisation's default outbound flow. */
+  default_outbound: boolean;
 }
 
 /** The signed-in user of an organisation. */
@@ -2162,6 +2164,9 @@ export interface FlowSummary {
   updated_at: string;
   /** Which way its calls go, from its entry block. */
   direction: FlowDirection;
+  /** Whether it is the organisation's default outbound flow. Read from the list by anybody who may read
+   *  flows; choosing it is the settings section's. */
+  default_outbound: boolean;
 }
 
 export interface FlowRecord extends FlowSummary {

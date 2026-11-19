@@ -103,6 +103,8 @@ pub struct FlowChoice {
     name: String,
     direction: FlowDirection,
     live_version: Option<i32>,
+    /// Whether it is the organisation's default outbound flow, so the choices say it as the flow list does.
+    default_outbound: bool,
 }
 
 /// The announcement endpoint the deployment provides, as a block names it: its id and name, and whether
@@ -256,6 +258,7 @@ pub async fn get(
                 name: flow.name,
                 direction: flow.direction,
                 live_version: flow.live_version,
+                default_outbound: flow.default_outbound,
             })
             .collect(),
     }))
