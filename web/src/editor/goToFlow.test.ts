@@ -6,7 +6,7 @@ import type { FlowSummary, Simulation, TraceEntry } from "../api/types";
 import type { Directory } from "../directory";
 import { blockInfo, newBlock } from "../flow/catalogue";
 import { type Block, type Flow, type FlowNode, ports } from "../flow/model";
-import { directionOf, flowChoices, flowLabel, flowTarget } from "../goToFlow";
+import { directionOf, directionOfEdited, flowChoices, flowLabel, flowTarget } from "../goToFlow";
 import { BlockForm } from "./BlockForm";
 import { pathThrough } from "./simulationPath";
 import { steps } from "./SimulationPanel";
@@ -104,6 +104,23 @@ describe("which flows the picker offers", () => {
     const entry = (block: Block): Flow => ({ name: "f", nodes: [{ id: "a", position: { x: 0, y: 0 }, block }], edges: [] });
     expect(directionOf(entry({ type: "outbound" } as Block))).toBe("outbound");
     expect(directionOf(entry({ type: "hang_up" } as Block))).toBe("inbound");
+  });
+
+  it("does not turn an inbound flow round for an outbound block left on its canvas", () => {
+    const node = (id: string, block: Block) => ({ id, position: { x: 0, y: 0 }, block });
+    const stray = node("b", { type: "outbound" } as Block);
+    const mixed: Flow = { name: "f", nodes: [node("a", { type: "inbound" } as Block), stray], edges: [] };
+    expect(directionOf(mixed)).toBe("inbound");
+    // The positive control: without the inbound block the same outbound block does decide it.
+    expect(directionOf({ ...mixed, nodes: [stray] })).toBe("outbound");
+  });
+
+  it("takes the way the edited flow goes from the server's summary, and the draft only without one", () => {
+    const outboundDraft: Flow = { name: "f", nodes: [{ id: "a", position: { x: 0, y: 0 }, block: { type: "outbound" } as Block }], edges: [] };
+    // Listed inbound although the draft in hand has only an outbound block: the server's word stands.
+    expect(directionOfEdited(flows, THIS_FLOW, outboundDraft)).toBe("inbound");
+    expect(directionOfEdited([], THIS_FLOW, outboundDraft)).toBe("outbound");
+    expect(directionOfEdited(flows, undefined, outboundDraft)).toBe("outbound");
   });
 
   it("tells a flow that is there from one that is gone and from none named", () => {

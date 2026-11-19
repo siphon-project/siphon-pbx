@@ -49,7 +49,7 @@ pub struct FlowSummary {
     pub catch_all: bool,
     /// Whether the draft differs from the newest published version (always true before the first).
     pub draft_changed: bool,
-    /// Which way its calls go, from the draft's entry block. Read in the query rather than by parsing
+    /// Which way its calls go, from the live version's entry block, else the draft's. Read in the query rather than by parsing
     /// the document, so listing flows stays one round trip.
     pub direction: FlowDirection,
     pub updated_at: jiff::Timestamp,
@@ -246,7 +246,28 @@ pub fn inbound_claims(flow: &Flow) -> Result<Claims> {
     Ok(claims)
 }
 
-const SUMMARY: &str = "
+/// The way a flow goes, as one SQL expression over a row of `flows`: the entry block of the version that is
+/// live, because a published version is validated and so is never mixed, or of the draft while nothing is
+/// published. A document with an `inbound` block is inbound, otherwise one with an `outbound` block is
+/// outbound, otherwise inbound: a stray, unconnected outbound block dragged onto an inbound flow's draft
+/// does not turn it round. The flow list and the directory both read it from here.
+macro_rules! flow_direction_sql {
+    () => {
+        "(SELECT CASE
+                    WHEN COALESCE(bool_or(node -> 'block' ->> 'type' = 'inbound'), false) THEN 'inbound'
+                    WHEN COALESCE(bool_or(node -> 'block' ->> 'type' = 'outbound'), false) THEN 'outbound'
+                    ELSE 'inbound'
+                END
+         FROM jsonb_array_elements(COALESCE(
+                  (SELECT version_row.document FROM flow_versions version_row
+                   WHERE version_row.flow_id = flows.id AND version_row.version = flows.live_version),
+                  flows.draft) -> 'nodes') node)"
+    };
+}
+
+pub(crate) use flow_direction_sql;
+
+const SUMMARY: &str = concat!("
     flows.id::text,
     flows.name,
     flows.revision,
@@ -256,15 +277,12 @@ const SUMMARY: &str = "
     flows.draft IS DISTINCT FROM latest.document,
     flows.updated_at,
     flows.draft::text,
-    CASE WHEN EXISTS (
-        SELECT 1 FROM jsonb_array_elements(flows.draft -> 'nodes') node
-        WHERE node -> 'block' ->> 'type' = 'outbound'
-    ) THEN 'outbound' ELSE 'inbound' END,
+    ", flow_direction_sql!(), ",
     COALESCE((SELECT jsonb_agg(jsonb_build_object('from', lower(span)::text,
                                                  'to', (upper(span) - 1)::text)
                                ORDER BY lower(span))
               FROM flow_number_ranges WHERE flow_id = flows.id), '[]'::jsonb)::text,
-    EXISTS (SELECT 1 FROM flow_catch_all WHERE flow_id = flows.id)";
+    EXISTS (SELECT 1 FROM flow_catch_all WHERE flow_id = flows.id)");
 
 const FROM: &str = "
     FROM flows

@@ -948,6 +948,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A flow's direction comes from what it answers, not from a stray block.** An inbound flow whose draft held an
+  unconnected Outbound block, left over from dragging blocks onto the canvas, was listed as outbound: the Go to flow
+  picker hid it and the outbound pickers offered it. The direction is now the entry block of the live version, or of
+  the draft while nothing is published (an Inbound block wins), read by one expression for the flow list and the
+  directory, and the designer takes the edited flow's direction from the server's summary.
+
 - **The mail client is lettre 0.11.24**, which fixes the SMTP advisories reported against 0.11.23 (among them
   RUSTSEC-2026-0565). Voicemail-to-email and invitation mail are otherwise unchanged.
 

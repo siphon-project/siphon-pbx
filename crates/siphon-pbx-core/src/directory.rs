@@ -159,16 +159,15 @@ pub async fn load(
         directory = directory.with_toggle(ToggleId::from(row.get::<_, String>(0)), row.get(1));
     }
     // The organisation's flows, with the way each goes and whether a version is live: what a go-to-flow
-    // block is validated against, and nothing of what is in them. The way a flow goes is read off its
-    // draft's entry block, the same expression the flow list uses.
+    // block is validated against, and nothing of what is in them. The way a flow goes is the one expression the
+    // flow list uses: the live version's entry block, else the draft's.
     for row in connection
         .query(
-            "SELECT id::text, live_version IS NOT NULL,
-                    CASE WHEN EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(draft -> 'nodes') node
-                        WHERE node -> 'block' ->> 'type' = 'outbound'
-                    ) THEN 'outbound' ELSE 'inbound' END
-             FROM flows WHERE tenant_id = $1::text::uuid",
+            concat!(
+                "SELECT flows.id::text, flows.live_version IS NOT NULL, ",
+                crate::flows::flow_direction_sql!(),
+                " FROM flows WHERE flows.tenant_id = $1::text::uuid"
+            ),
             &[&tenant_param],
         )
         .await?

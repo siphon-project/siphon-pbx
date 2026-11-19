@@ -35627,6 +35627,140 @@ async fn a_flow_another_flow_hands_calls_to_is_in_the_directory_and_cannot_be_de
     test.finish().await.expect("cleanup");
 }
 
+/// An inbound flow whose draft holds an unconnected outbound block, dragged onto the canvas and left there, is
+/// still an inbound flow: the live version's entry decides, and a draft is read by its entry block. A go-to-flow
+/// block of another inbound flow may name it, and a real outbound flow is listed outbound beside it.
+#[tokio::test]
+async fn a_stray_outbound_block_does_not_turn_an_inbound_flow_round() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let direction_listed = |listed: &[flows::FlowSummary], id: &siphon_pbx_core::FlowId| {
+        listed
+            .iter()
+            .find(|summary| &summary.id == id)
+            .map(|summary| summary.direction)
+            .expect("listed")
+    };
+    let stray = |mut flow: Flow| {
+        flow.nodes.push(Node {
+            id: NodeId::from("stray"),
+            position: Position::default(),
+            label: None,
+            block: Block::Outbound,
+        });
+        flow
+    };
+
+    // Published inbound, then a stray outbound block lands in the draft.
+    let main = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &main,
+        1,
+        &ring_flow("Main line", "+15550100", "201"),
+    )
+    .await
+    .expect("save");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(matches!(
+        flows::publish(database, by, &tenant, &main, 2, &seen)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published { .. }
+    ));
+    flows::save_draft(
+        database,
+        &tenant,
+        &main,
+        2,
+        &stray(ring_flow("Main line", "+15550100", "201")),
+    )
+    .await
+    .expect("save");
+
+    // Never published, with the stray block in its draft: the entry block still says inbound.
+    let draft_only = flows::create(database, by, &tenant, "Night line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &draft_only,
+        1,
+        &stray(ring_flow("Night line", "+15550101", "202")),
+    )
+    .await
+    .expect("save");
+
+    // The positive control: a real outbound flow is outbound, published or not.
+    let going_out = flows::create(database, by, &tenant, "Going out", FlowDirection::Outbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+
+    let listed = flows::list(database, &tenant).await.expect("list");
+    assert_eq!(direction_listed(&listed, &main), FlowDirection::Inbound);
+    assert_eq!(
+        direction_listed(&listed, &draft_only),
+        FlowDirection::Inbound
+    );
+    assert_eq!(
+        direction_listed(&listed, &going_out),
+        FlowDirection::Outbound
+    );
+    let record = flows::get(database, &tenant, &main).await.expect("get");
+    assert_eq!(record.summary.direction, FlowDirection::Inbound);
+
+    // The directory a go-to-flow block is validated against says the same, so another inbound flow may name it.
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let direction_in_directory = |id: &siphon_pbx_core::FlowId| {
+        seen.flow(&siphon_pbx_flow::ids::FlowId::from(id))
+            .expect("listed")
+            .direction
+    };
+    assert_eq!(direction_in_directory(&main), FlowDirection::Inbound);
+    assert_eq!(direction_in_directory(&draft_only), FlowDirection::Inbound);
+    assert_eq!(direction_in_directory(&going_out), FlowDirection::Outbound);
+    let caller = flows::create(database, by, &tenant, "Front desk", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &caller,
+        1,
+        &go_to_flow_flow("Front desk", "+15550102", main.as_str()),
+    )
+    .await
+    .expect("save");
+    assert!(
+        matches!(
+            flows::publish(database, by, &tenant, &caller, 2, &seen)
+                .await
+                .expect("publish"),
+            PublishOutcome::Published { .. }
+        ),
+        "an inbound flow may hand calls to the inbound flow with a stray block in its draft"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// A group of an organisation, its members and the sections they hold through it: the union over their
 /// groups, a deleted group or a removed user taking its part away, another organisation's groups and users
 /// untouched, and a group that is refused what no group may grant, whichever way it is written.

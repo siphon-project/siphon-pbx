@@ -36,7 +36,7 @@ import {
 } from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
 import { describeSubset, withSubset } from "../transferDestinations";
-import { directionOf, flowChoices, flowTarget } from "../goToFlow";
+import { directionOfEdited, flowChoices, flowTarget } from "../goToFlow";
 import { Link } from "../router";
 import { offers } from "../nav";
 import { holds, missing, useAccess } from "../sections";
@@ -1027,7 +1027,7 @@ function Settings({
       return (
         <FlowPicker
           flows={directory.flows}
-          direction={directionOf(editing)}
+          direction={directionOfEdited(directory.flows, flowId, editing)}
           own={flowId}
           value={block.flow}
           onChange={(target) => onChange({ ...block, flow: target })}

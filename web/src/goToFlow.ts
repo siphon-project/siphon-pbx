@@ -4,9 +4,24 @@
 import type { FlowDirection, FlowSummary } from "./api/types";
 import type { Flow } from "./flow/model";
 
-/** Which way the calls of a flow go, read off its entry block the way the server reads it. */
+/**
+ * Which way the calls of a flow go, for a draft the server has not summarised: the same rule the server
+ * applies to a flow with no published version. An `inbound` block makes it inbound, otherwise an `outbound`
+ * block makes it outbound, otherwise inbound, so an outbound block left unconnected on an inbound flow's
+ * canvas does not turn it round.
+ */
 export function directionOf(flow: Flow): FlowDirection {
+  if (flow.nodes.some((node) => node.block.type === "inbound")) return "inbound";
   return flow.nodes.some((node) => node.block.type === "outbound") ? "outbound" : "inbound";
+}
+
+/**
+ * The way the flow being edited goes: what the server says of it (its live version's entry, else its draft's),
+ * and only for a flow it has no summary of, the draft in hand.
+ */
+export function directionOfEdited(flows: FlowSummary[], own: string | undefined, draft: Flow): FlowDirection {
+  const summary = own ? flows.find((candidate) => candidate.id === own) : undefined;
+  return summary ? summary.direction : directionOf(draft);
 }
 
 export interface FlowChoice {
