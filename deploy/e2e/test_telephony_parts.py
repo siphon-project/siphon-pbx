@@ -44,6 +44,7 @@ REGISTER_PHONE = re.compile(
 )
 CALL_OUT_FROM = re.compile(r"call_out_from\s+(\S+)\s+\S+\s+(\d{4})")
 HANDLING_REGISTER = re.compile(r'handling_register\s+("?\$\w+"?)\s+\S+\s+(\d{4})')
+NAMED_EXTENSION = re.compile(r"POST /extensions '\{\"number\":\"\d+\"")
 PORT = re.compile(r"\b(5[01]\d\d)\b")
 
 
@@ -215,6 +216,24 @@ class TelephonyParts(unittest.TestCase):
                             MAX_CONTACTS,
                             f"part {part}: {sorted(bindings)} are 201's bindings by '{scenario.name}'",
                         )
+
+    def test_a_part_creates_the_extensions_the_script_names_before_it_derives_a_free_number(self):
+        # `max + 1` hands out the next free extension number, so a part that skips the scenario creating a
+        # numbered extension (a lift at 204) derives that very number for its own, and a later scenario that
+        # expects the number to be unregistered finds a phone on it. Every part that derives a number after
+        # a scenario creating a named one runs that scenario too, which keeps the numbers off each other.
+        creators = [s for s in self.scenarios if NAMED_EXTENSION.search(s.text)]
+        problems = []
+        for deriver in self.scenarios:
+            if "max + 1" not in deriver.text:
+                continue
+            for creator in creators:
+                if creator.index < deriver.index and deriver.parts - creator.parts:
+                    problems.append(
+                        f"parts {sorted(deriver.parts - creator.parts)} run '{deriver.name}', which derives a free "
+                        f"extension number, but not '{creator.name}', which creates one by its number"
+                    )
+        self.assertEqual([], problems)
 
 
 if __name__ == "__main__":

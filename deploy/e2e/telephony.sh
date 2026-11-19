@@ -1449,7 +1449,7 @@ own_messages="$(api_call GET "/mailboxes/$own_mailbox/messages")"
 api_call DELETE "/mailboxes/$own_mailbox/messages/$(jq -r '.[0].id' <<<"$own_messages")" >/dev/null
 
 fi
-if step 1 "an extension with no mailbox of its own: a call nobody answers ends there instead of recording"; then
+if step 1+23 "an extension with no mailbox of its own: a call nobody answers ends there instead of recording"; then
 # The few extensions that want no mailbox (a lift, a door entry). The same internal call as above ends
 # at the hang up the synthesised flow draws instead of a mailbox, so nothing answers and nothing records.
 api_call POST /extensions '{"number":"204","name":"Goods lift","voicemail":false}' >/dev/null
