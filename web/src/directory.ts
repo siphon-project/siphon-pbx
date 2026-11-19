@@ -112,7 +112,15 @@ export function allowDirectory(source: "lists" | "choices" | "none"): void {
 export function fromChoices(choices: Choices): Omit<Directory, "loaded"> {
   const stamp = "";
   return {
-    extensions: choices.extensions.map((extension) => ({ ...extension, holder: null })),
+    extensions: choices.extensions.map((extension) => ({
+      ...extension,
+      holder: null,
+      outbound_caller_id: null,
+      outbound_flow_id: null,
+      registration_allowed: true,
+      do_not_disturb: false,
+      forwarding: { always: null, busy: null, no_answer: null, no_answer_seconds: 20 },
+    })),
     prompts: choices.prompts.map((prompt) => ({ ...prompt, sample_rate: 0, channels: 0, size_bytes: 0, created_at: stamp })),
     mailboxes: choices.mailboxes.map(
       (mailbox) =>
@@ -151,8 +159,19 @@ export function fromChoices(choices: Choices): Omit<Directory, "loaded"> {
     trunks: choices.trunks as unknown as Trunk[],
     voiceBots: choices.voice_bots as unknown as VoiceBot[],
     announcementEndpoints: choices.announcement_endpoints as unknown as AnnouncementEndpoint[],
+    providedAnnouncementEndpoint: choices.provided_announcement_endpoint ? [choices.provided_announcement_endpoint] : [],
     providedVoiceBot: choices.provided_voice_bot ? [choices.provided_voice_bot] : [],
     transferDestinations: choices.transfer_destinations as unknown as TransferDestination[],
+    flows: choices.flows.map((flow) => ({
+      ...flow,
+      revision: 0,
+      latest_version: flow.live_version,
+      numbers: [],
+      ranges: [],
+      catch_all: false,
+      draft_changed: false,
+      updated_at: stamp,
+    })),
   };
 }
 

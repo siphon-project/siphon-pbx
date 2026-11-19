@@ -15589,6 +15589,10 @@ async fn flows_lets_a_member_read_the_designers_names_and_nothing_behind_them() 
         )
         .await;
     assert_eq!(toggle.status, StatusCode::CREATED, "{}", toggle.body);
+    let flow = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Dutch line" }))
+        .await;
+    assert_eq!(flow.status, StatusCode::CREATED, "{}", flow.body);
     let group = permission_group(&mut office, "Designers", &["trunks"], &[&sam_id]).await;
 
     // Without `flows` the route is refused, even to a member who may read the trunks themselves.
@@ -15606,6 +15610,14 @@ async fn flows_lets_a_member_read_the_designers_names_and_nothing_behind_them() 
     assert_eq!(directory.body["trunks"][0]["name"], "Carrier");
     assert_eq!(directory.body["toggles"][0]["name"], "Closed");
     assert_eq!(directory.body["extensions"][0]["number"], "201");
+    // What a go-to-flow block picks from, and the operator's announcement endpoint (none is set here).
+    assert_eq!(directory.body["flows"][0]["name"], "Dutch line");
+    assert_eq!(directory.body["flows"][0]["direction"], "inbound");
+    assert_eq!(directory.body["flows"][0]["live_version"], Value::Null);
+    assert_eq!(
+        directory.body["provided_announcement_endpoint"],
+        Value::Null
+    );
     let text = directory.body.to_string();
     for setting in [
         "sip.example.com",

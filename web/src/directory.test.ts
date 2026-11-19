@@ -66,8 +66,10 @@ describe("the directory for somebody who may not load it", () => {
       trunks: [{ id: "k1", name: "Carrier" }],
       voice_bots: [{ id: "b1", name: "Assistant" }],
       announcement_endpoints: [{ id: "e1", name: "Weather" }],
+      provided_announcement_endpoint: { id: "e2", name: "Provided", organisations_may_add_endpoints: true },
       provided_voice_bot: null,
       transfer_destinations: [{ name: "sales", description: "The sales desk" }],
+      flows: [{ id: "f1", name: "Dutch line", direction: "inbound" as const, live_version: 2 }],
     };
     const fetch = vi.fn(async () => new Response(JSON.stringify(choices), { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetch);
@@ -82,5 +84,7 @@ describe("the directory for somebody who may not load it", () => {
     expect(built.schedules[0]?.summary).toEqual(["Mon-Fri 08:30-17:30"]);
     expect(built.mailboxes[0]?.greeting).not.toBeNull();
     expect(built.trunks).toEqual([{ id: "k1", name: "Carrier" }]);
+    expect(built.flows.map((flow) => [flow.name, flow.direction, flow.live_version])).toEqual([["Dutch line", "inbound", 2]]);
+    expect(built.providedAnnouncementEndpoint.map((endpoint) => endpoint.id)).toEqual(["e2"]);
   });
 });

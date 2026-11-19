@@ -12,9 +12,11 @@ use axum::extract::State;
 use serde::Serialize;
 use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::{
-    announcement_endpoints, deployment_voice_bot, extensions, feature_codes, mailboxes, prompts,
-    queues, schedules, toggles, transfer_destinations, trunks, voice_bots,
+    announcement_endpoints, deployment_announcement_endpoint, deployment_voice_bot, extensions,
+    feature_codes, flows, mailboxes, prompts, queues, schedules, toggles, transfer_destinations,
+    trunks, voice_bots,
 };
+use siphon_pbx_flow::model::FlowDirection;
 
 use crate::AppState;
 use crate::error::ApiResult;
@@ -93,6 +95,25 @@ pub struct ProvidedBotChoice {
     organisations_may_add_bots: bool,
 }
 
+/// A flow as a go-to-flow block's picker shows it: its name, which way its calls go and the version that
+/// is live, which a hand-over needs one of.
+#[derive(Serialize)]
+pub struct FlowChoice {
+    id: String,
+    name: String,
+    direction: FlowDirection,
+    live_version: Option<i32>,
+}
+
+/// The announcement endpoint the deployment provides, as a block names it: its id and name, and whether
+/// the organisation may add endpoints of its own. Nothing about where it is or what it is signed with.
+#[derive(Serialize)]
+pub struct ProvidedEndpointChoice {
+    id: String,
+    name: String,
+    organisations_may_add_endpoints: bool,
+}
+
 /// Everything a flow can name, by id and name.
 #[derive(Serialize)]
 pub struct Choices {
@@ -106,8 +127,10 @@ pub struct Choices {
     trunks: Vec<Named>,
     voice_bots: Vec<Named>,
     announcement_endpoints: Vec<Named>,
+    provided_announcement_endpoint: Option<ProvidedEndpointChoice>,
     provided_voice_bot: Option<ProvidedBotChoice>,
     transfer_destinations: Vec<TransferChoice>,
+    flows: Vec<FlowChoice>,
 }
 
 pub async fn get(
@@ -203,6 +226,13 @@ pub async fn get(
             .into_iter()
             .map(|endpoint| named(endpoint.id.to_string(), endpoint.name))
             .collect(),
+        provided_announcement_endpoint: deployment_announcement_endpoint::provided(database)
+            .await?
+            .map(|endpoint| ProvidedEndpointChoice {
+                id: endpoint.id.to_string(),
+                name: endpoint.name,
+                organisations_may_add_endpoints: endpoint.organisations_may_add_endpoints,
+            }),
         provided_voice_bot: deployment_voice_bot::provided(database).await?.map(|bot| {
             ProvidedBotChoice {
                 name: bot.name,
@@ -216,6 +246,16 @@ pub async fn get(
             .map(|destination| TransferChoice {
                 name: destination.name.to_string(),
                 description: destination.description,
+            })
+            .collect(),
+        flows: flows::list(database, tenant)
+            .await?
+            .into_iter()
+            .map(|flow| FlowChoice {
+                id: flow.id.to_string(),
+                name: flow.name,
+                direction: flow.direction,
+                live_version: flow.live_version,
             })
             .collect(),
     }))

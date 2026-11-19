@@ -260,8 +260,19 @@ export interface Choices {
   trunks: Named[];
   voice_bots: Named[];
   announcement_endpoints: Named[];
+  provided_announcement_endpoint: ProvidedAnnouncementEndpoint | null;
   provided_voice_bot: ProvidedVoiceBotChoice | null;
   transfer_destinations: TransferChoice[];
+  flows: FlowChoice[];
+}
+
+/** A flow as a go to flow block's picker shows it. */
+export interface FlowChoice {
+  id: string;
+  name: string;
+  direction: FlowDirection;
+  /** The version that is live, or null while none is published. */
+  live_version: number | null;
 }
 
 /** The signed-in user of an organisation. */
