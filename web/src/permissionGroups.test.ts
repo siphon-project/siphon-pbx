@@ -89,10 +89,20 @@ describe("the group form", () => {
     expect(markup).toContain("where caller audio and data go");
   });
 
-  it("offers members to put in a group and not administrators, who hold every section already", () => {
+  it("lists a member as editable and an administrator disabled with a hint that groups apply to members", () => {
     const markup = form(null);
+    const boxes = markup.match(/<input type="checkbox"[^>]*>/g) ?? [];
+    const memberBox = boxes.filter((box) => !box.includes("style="));
+    // Sections carry a style attribute; the two people's boxes do not.
+    expect(memberBox).toHaveLength(2);
+    expect(memberBox.filter((box) => box.includes("disabled"))).toHaveLength(1);
     expect(markup).toContain("Sam Carter");
-    expect(markup).not.toContain("Robin Hale");
+    expect(markup).toContain("Robin Hale");
+    expect(markup).toContain("Groups take effect when the role is member");
+    // The control: Sam's box is the enabled one, so the disabled one is Robin's by role, not by accident.
+    expect(markup.indexOf("Sam Carter")).toBeLessThan(markup.indexOf("Robin Hale"));
+    expect(memberBox[0]).not.toContain("disabled");
+    expect(memberBox[1]).toContain("disabled");
   });
 
   it("opens an existing group with its sections and members ticked, and a new one with none", () => {

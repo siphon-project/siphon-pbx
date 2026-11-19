@@ -154,7 +154,9 @@ export function Users({ me }: { me: Me }) {
                       </td>
                       <td className="muted">
                         {user.role === "admin" ? (
-                          <span className="faint">every section</span>
+                          <span className="faint">
+                            every section; groups apply when the role is member
+                          </span>
                         ) : groups === null ? (
                           <span className="faint">…</span>
                         ) : groupsOf(groups, user.id).length ? (

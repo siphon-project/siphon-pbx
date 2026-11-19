@@ -130,8 +130,9 @@ export function GroupForm({
   const [sections, setSections] = useState<Section[]>(group?.sections ?? []);
   const [members, setMembers] = useState<string[]>(group?.members ?? []);
   const [busy, setBusy] = useState(false);
-  // An administrator holds every section already, so only members are worth putting in a group.
-  const candidates = users.filter((user) => user.role === "member");
+  // Every person is listed, so an administrator looking for where groups apply finds them; an administrator's
+  // box is disabled because they hold every section already and a group takes effect once their role is member.
+  const candidates = users;
   const problem = groupProblem(name);
 
   const submit = async (event: FormEvent) => {
@@ -174,7 +175,7 @@ export function GroupForm({
             ))}
           </div>
         </Field>
-        <Field label="Members" hint="Administrators already hold every section.">
+        <Field label="Members" hint="Groups apply to members. Administrators already hold every section.">
           {candidates.length === 0 ? (
             <span className="hint">The organisation has no members yet.</span>
           ) : (
@@ -184,12 +185,16 @@ export function GroupForm({
                   <input
                     type="checkbox"
                     checked={members.includes(user.id)}
+                    disabled={user.role === "admin"}
                     onChange={(event) =>
                       setMembers(event.target.checked ? [...members.filter((member) => member !== user.id), user.id] : members.filter((member) => member !== user.id))
                     }
                   />
                   <span>{user.name}</span>
                   <span className="faint">{user.email}</span>
+                  {user.role === "admin" ? (
+                    <span className="faint">Administrator: holds every section. Groups take effect when the role is member.</span>
+                  ) : null}
                 </label>
               ))}
             </div>
