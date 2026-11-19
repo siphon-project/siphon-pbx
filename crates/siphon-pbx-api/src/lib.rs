@@ -622,6 +622,16 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/transfer-destinations",
             get(routes::transfer::operator_get).put(routes::transfer::operator_put),
         )
+        // Whether an organisation takes SIPREC recording sessions and from which networks, which the operator
+        // can always set; and whether organisations may set it themselves, for all of them at once.
+        .route(
+            "/operator/organisations/{id}/siprec",
+            get(routes::siprec::operator_get).put(routes::siprec::operator_put),
+        )
+        .route(
+            "/operator/siprec",
+            get(routes::siprec::operator_policy).put(routes::siprec::operator_set_policy),
+        )
         // Whether organisations may let their voice bot send a caller to any number: one setting for all of them.
         .route(
             "/operator/transfer-policy",
@@ -1184,6 +1194,9 @@ pub fn router(state: AppState) -> Router {
                 .put(routes::transcription::set)
                 .delete(routes::transcription::remove),
         )
+        // Whether the organisation takes SIPREC recording sessions, and from which networks. Written here only
+        // while the operator lets organisations manage their own.
+        .route("/siprec", get(routes::siprec::get).put(routes::siprec::put))
         // Where the organisation's recorded calls are sent, with the same rules for the secrets, and the
         // uploads waiting or done: a dead one is kept and can be sent again.
         .route(

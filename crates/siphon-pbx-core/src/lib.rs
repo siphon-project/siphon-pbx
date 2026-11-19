@@ -98,6 +98,7 @@ pub mod setup;
 pub mod sip_credentials;
 pub mod siphon_sip;
 pub mod siphon_sip_reload;
+pub mod siprec;
 #[cfg(any(test, feature = "postgres-tests"))]
 pub mod smtp_sink;
 pub mod system;

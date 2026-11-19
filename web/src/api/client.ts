@@ -5,6 +5,9 @@ import type { Locale } from "../i18n";
 import { sectionRefusalMessage } from "../sections";
 import type {
   AccessRule,
+  SiprecPolicy,
+  SiprecSettings,
+  SiprecView,
   TransferPolicy,
   TransferSettings,
   TransferSettingsView,
@@ -372,6 +375,12 @@ export const api = {
     get: () => get<TransferSettingsView>("/settings/transfer-destinations"),
     set: (settings: TransferSettings) => put<TransferSettingsView>("/settings/transfer-destinations", settings),
   },
+  /** Whether the organisation takes SIPREC recording sessions, and from which networks. A write is a 409 while
+   *  the operator does not let organisations manage their own, and a 422 for a network that is not one. */
+  siprec: {
+    get: () => get<SiprecView>("/siprec"),
+    set: (settings: SiprecSettings) => put<SiprecView>("/siprec", settings),
+  },
   organisation: {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
@@ -507,6 +516,10 @@ export const api = {
         get<TransferSettingsView>(`/operator/organisations/${segment(id)}/transfer-destinations`),
       setTransferDestinations: (id: string, settings: TransferSettings) =>
         put<TransferSettingsView>(`/operator/organisations/${segment(id)}/transfer-destinations`, settings),
+      /** Its SIPREC settings, which the operator can always set, recorded in its own audit log as the operator. */
+      siprec: (id: string) => get<SiprecView>(`/operator/organisations/${segment(id)}/siprec`),
+      setSiprec: (id: string, settings: SiprecSettings) =>
+        put<SiprecView>(`/operator/organisations/${segment(id)}/siprec`, settings),
       addHostname: (id: string, hostname: string) =>
         post<OrganisationRecord>(`/operator/organisations/${segment(id)}/hostnames`, { hostname }),
       removeHostname: (id: string, hostname: string) =>
@@ -579,6 +592,11 @@ export const api = {
     transferPolicy: {
       get: () => get<TransferPolicy>("/operator/transfer-policy"),
       set: (policy: TransferPolicy) => put<TransferPolicy>("/operator/transfer-policy", policy),
+    },
+    /** Whether organisations may manage their own SIPREC settings: one setting for all of them. */
+    siprecPolicy: {
+      get: () => get<SiprecPolicy>("/operator/siprec"),
+      set: (policy: SiprecPolicy) => put<SiprecPolicy>("/operator/siprec", policy),
     },
     /** The voice bot the deployment provides for every organisation. Its secret goes in and never comes
      *  back out; the first save needs one. */

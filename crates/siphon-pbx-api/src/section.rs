@@ -24,7 +24,7 @@
 //! | [`Trunks`]       | `/trunks*` |
 //! | [`Settings`]     | `/organisation`, `/organisation/default-locale`, `/organisation/dialling-plan(s)`, `/organisation/outbound-flow`, `/system`, `/mail*` |
 //! | [`Integrations`] | `/teams*`, `/settings/transfer-destinations` |
-//! | [`DataSharing`]  | `/ai/*`, `/voice-bots*`, `/voice-runtime`, `/provided-voice-bot`, `/provided-announcement-endpoint`, `/voice-bot-*`, `/announcement-endpoints*`, `/transcriber`, `/recording-delivery*`, `/recording-deliveries*` |
+//! | [`DataSharing`]  | `/ai/*`, `/voice-bots*`, `/voice-runtime`, `/provided-voice-bot`, `/provided-announcement-endpoint`, `/voice-bot-*`, `/announcement-endpoints*`, `/transcriber`, `/recording-delivery*`, `/recording-deliveries*`, `/siprec` |
 //! | [`AdminOnly`]    | `/users*`, `/tokens*`, `/settings/access*`, `/audit`, `/captures*`, `/identity-provider`, and the permission groups themselves |
 //!
 //! A mailbox's *own* message routes and a call's own routes stay open to every member through

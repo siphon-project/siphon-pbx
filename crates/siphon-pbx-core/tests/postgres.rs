@@ -1763,7 +1763,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
     // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
-    // token's trunk routes need. No mailbox
+    // token's trunk routes need, and the networks an organisation takes SIPREC recordings from. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1771,7 +1771,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
         ]
     );
     drop(connection);
@@ -3833,7 +3833,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
         // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
-        // token's trunk routes need, none of which
+        // token's trunk routes need, and the networks an organisation takes SIPREC recordings from, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3841,7 +3841,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             ]
         );
     }
@@ -40843,7 +40843,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
 
     let mut connection = database.get().await.expect("connection");
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![105, 106]);
+    assert_eq!(report.applied, vec![105, 106, 107]);
     drop(connection);
 
     for (flow, canonical) in [
@@ -41239,13 +41239,17 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         let mut connection = test.database.get().await.expect("connection");
         migrate(&mut connection, MIGRATIONS).await.expect("upgrade")
     };
-    assert_eq!(report.applied, vec![106]);
+    assert_eq!(report.applied, vec![106, 107]);
     assert_eq!(report.schema_version, latest_version());
 
     let connection = test.database.get().await.expect("connection");
-    // Everything moved and every row came with it, bookkeeping included (it now holds 106 as well).
+    // Everything moved and every row came with it, bookkeeping included (it now holds 106 and every later
+    // one as well), and the tables later migrations made are beside them in the schema, not in public.
     let mut expected = public_counts.clone();
-    expected.insert("schema_migrations".to_owned(), 106);
+    expected.insert("schema_migrations".to_owned(), MIGRATIONS.len() as i64);
+    expected.insert("deployment_siprec".to_owned(), 1);
+    expected.insert("tenant_siprec".to_owned(), 0);
+    expected.insert("tenant_siprec_sources".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(

@@ -190,6 +190,10 @@ pub const ROUTES: &[Route] = &[
         "/operator/organisations/{id}/transfer-destinations",
         WRITE,
     ),
+    // Whether it takes SIPREC recording sessions and from where: part of setting it up, which a provisioning
+    // system does from its own records.
+    route("GET", "/operator/organisations/{id}/siprec", READ),
+    route("PUT", "/operator/organisations/{id}/siprec", WRITE),
     route("POST", "/operator/organisations/{id}/invite", WRITE),
     // Its trunks, from a provisioning system. Reading and writing have scopes of their own, and a trunk's
     // password a third (`trunks:secrets`) that is checked beside `trunks:write` in the write itself: setting
@@ -347,6 +351,9 @@ pub const ROUTES: &[Route] = &[
         SESSION,
     ),
     // Whether organisations may let their voice bot send a caller to any number, for every organisation at once.
+    // Whether organisations may manage their own SIPREC settings, for every organisation at once.
+    route("GET", "/operator/siprec", SESSION),
+    route("PUT", "/operator/siprec", SESSION),
     route("GET", "/operator/transfer-policy", SESSION),
     route("PUT", "/operator/transfer-policy", SESSION),
     // The brand.
@@ -701,6 +708,7 @@ mod tests {
             ("PUT", "/operator/security/certificate"),
             ("DELETE", "/operator/security/certificate"),
             ("PUT", "/operator/transfer-policy"),
+            ("PUT", "/operator/siprec"),
         ] {
             assert_eq!(access(method, path), Access::Session, "{method} {path}");
         }

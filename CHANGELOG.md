@@ -97,6 +97,14 @@ All notable changes to siphon-pbx are documented here. The format follows
     through that node.
   - Unset renders exactly what it did before.
   - A phone registered over TCP or TLS still has to register again after a restart.
+- **Which organisations take SIPREC recording sessions, and from where.** Each organisation has a switch and a list of
+  networks a recording client may send from (`/api/v1/siprec`; the operator at
+  `/api/v1/operator/organisations/{id}/siprec`, with `organisations:read` / `organisations:write` tokens too). A
+  session is attributed by its Request-URI host, the organisation's SIP domain, and refused 404 for a domain nobody
+  has and 403 when the organisation is disabled, has SIPREC off, or the source is in no listed network. **An empty
+  list refuses every session.** Organisations may change their own only while the operator allows it
+  (`/api/v1/operator/siprec`, off by default). The operator sets it on an organisation's page, and the
+  organisation sees it on its Recording delivery page. Migration 0107 (expanding).
 
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,

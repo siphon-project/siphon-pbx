@@ -15064,6 +15064,7 @@ fn route_section(path: &str) -> &'static str {
                 "/transcriber",
                 "/recording-delivery",
                 "/recording-deliveries",
+                "/siprec",
             ],
             "data_sharing",
         ),
@@ -28498,6 +28499,91 @@ async fn trunk_health_says_so_when_siphon_sip_cannot_be_asked() {
     assert_eq!(read.body["unavailable"], Value::Null, "{}", read.body);
     assert_eq!(read.body["value"].as_array().map(Vec::len), Some(1));
     test.finish().await.expect("cleanup");
+}
+
+// ── SIPREC recording sources ─────────────────────────────────────────────────────────────────────────
+
+/// The operator sets an organisation's SIPREC settings; the organisation reads them, and may change them only
+/// once the operator lets organisations manage their own.
+#[tokio::test]
+async fn an_organisation_manages_its_siprec_sources_only_once_the_operator_lets_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let path = format!("/api/v1/operator/organisations/{id}/siprec");
+
+    let empty = office.get("/api/v1/siprec").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["enabled"], false);
+    assert_eq!(empty.body["sources"], json!([]));
+    assert_eq!(empty.body["organisations_may_manage_their_own"], false);
+
+    let set = operator
+        .json(
+            "PUT",
+            &path,
+            json!({ "enabled": true, "sources": [{ "network": "198.51.100.0/24", "note": "recorder" }] }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["sources"][0]["network"], "198.51.100.0/24");
+    assert_eq!(set.body["sources"][0]["note"], "recorder");
+    let seen = office.get("/api/v1/siprec").await;
+    assert_eq!(seen.body["enabled"], true);
+    assert_eq!(seen.body["sources"][0]["network"], "198.51.100.0/24");
+
+    // Refused while the operator does not let organisations manage their own...
+    let refused = office
+        .json(
+            "PUT",
+            "/api/v1/siprec",
+            json!({ "enabled": false, "sources": [] }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(office.get("/api/v1/siprec").await.body["enabled"], true);
+
+    // ...and THE CONTROL: the same write once the operator does.
+    let policy = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/siprec",
+            json!({ "organisations_may_manage_their_own": true }),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{}", policy.body);
+    assert_eq!(
+        operator.get("/api/v1/operator/siprec").await.body["organisations_may_manage_their_own"],
+        true
+    );
+    let written = office
+        .json(
+            "PUT",
+            "/api/v1/siprec",
+            json!({ "enabled": false, "sources": [] }),
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    assert_eq!(written.body["enabled"], false);
+    assert_eq!(written.body["sources"], json!([]));
+
+    // A network that is not one, or too wide, is 422 and changes nothing.
+    for network in ["not a network", "10.0.0.0/8", "198.51.100.1/24"] {
+        let invalid = operator
+            .json(
+                "PUT",
+                &path,
+                json!({ "enabled": true, "sources": [{ "network": network }] }),
+            )
+            .await;
+        assert_eq!(
+            invalid.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{network}: {}",
+            invalid.body
+        );
+    }
+    assert_eq!(operator.get(&path).await.body["enabled"], false);
 }
 
 // ── recorded calls' receiver ─────────────────────────────────────────────────────────────────────────

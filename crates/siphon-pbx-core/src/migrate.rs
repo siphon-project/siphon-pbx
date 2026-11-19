@@ -978,6 +978,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0106_siphon_pbx_schema.sql"),
     },
+    // Expanding: new tables for SIPREC recording sources, which a release that knows nothing of them neither
+    // reads nor writes. `compatible_from` stays at 106.
+    Migration {
+        version: 107,
+        name: "siprec sources",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0107_siprec_sources.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

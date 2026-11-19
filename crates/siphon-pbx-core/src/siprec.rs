@@ -1,0 +1,451 @@
+//! Recording calls another PBX sends us (SIPREC, RFC 7866): which organisation a recording session belongs
+//! to, whether it is taken, and who may change that.
+//!
+//! **A session is attributed by the Request-URI host it was sent to**, the organisation's SIP domain, the same
+//! way an extension of that organisation is reached. It is taken only when that organisation has switched
+//! SIPREC on **and** the session comes from a network listed for it. An empty list refuses every session:
+//! keeping the audio of somebody else's calls is something an organisation asks for, never something a
+//! stranger who knows its domain can start ([`decide`]).
+//!
+//! **Who may change it** is the operator's call ([`DeploymentView::organisations_may_manage_their_own`]):
+//! the operator can always set an organisation's settings, and an organisation's administrators can set
+//! their own only while the operator lets them. Off by default.
+
+use std::net::IpAddr;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use tokio_postgres::GenericClient;
+
+use crate::audit::{self, Actor};
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::hostnames::Hostname;
+use crate::operators::SessionOperator;
+use crate::trunks::SourceNetwork;
+use crate::{TenantId, is_uuid, tenants, time};
+
+/// The most networks one organisation may list. Generous for the recording clients of one PBX or SBC
+/// cluster, and a bound on what one decision reads.
+pub const MAX_SOURCES: usize = 50;
+
+/// The longest note a network may carry, in characters. The database holds the same limit.
+pub const MAX_NOTE_CHARS: usize = 200;
+
+/// The operator's say over SIPREC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeploymentView {
+    /// Whether an organisation's administrators may switch SIPREC on and edit its networks themselves.
+    /// While false only the operator can.
+    pub organisations_may_manage_their_own: bool,
+}
+
+/// A network an organisation's recording client may send from, as read back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Source {
+    pub network: SourceNetwork,
+    pub note: String,
+    pub created_at: jiff::Timestamp,
+}
+
+/// An organisation's SIPREC settings, with whether it may change them itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrganisationView {
+    pub enabled: bool,
+    pub sources: Vec<Source>,
+    pub organisations_may_manage_their_own: bool,
+}
+
+/// A network as an administrator lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewSource {
+    /// A network in CIDR form, or one address.
+    pub network: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// An organisation's settings as written: the whole of them, so the networks given replace the ones there.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrganisationSettings {
+    pub enabled: bool,
+    #[serde(default)]
+    pub sources: Vec<NewSource>,
+}
+
+/// Why a recording session is refused, each with the SIP final response it is answered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// No organisation has the SIP domain the session was sent to.
+    UnknownDomain,
+    /// The organisation is disabled.
+    OrganisationDisabled,
+    /// The organisation has not switched SIPREC on.
+    NotEnabled,
+    /// The session came from no network the organisation listed, or it listed none.
+    SourceNotListed,
+}
+
+impl Refusal {
+    /// The SIP status code the session is refused with: 404 for a domain nobody has, 403 otherwise.
+    pub fn code(self) -> u16 {
+        match self {
+            Self::UnknownDomain => 404,
+            Self::OrganisationDisabled | Self::NotEnabled | Self::SourceNotListed => 403,
+        }
+    }
+
+    /// The reason phrase, which says nothing about the organisation beyond what the client sent.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::UnknownDomain => "Not Found",
+            Self::OrganisationDisabled | Self::NotEnabled => "Recording Not Enabled",
+            Self::SourceNotListed => "Source Not Allowed",
+        }
+    }
+
+    /// What the log says, naming the cause.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::UnknownDomain => "no organisation has the SIP domain the session was sent to",
+            Self::OrganisationDisabled => "the organisation is disabled",
+            Self::NotEnabled => "the organisation has not switched SIPREC recording on",
+            Self::SourceNotListed => {
+                "the session came from no network the organisation lists for recording"
+            }
+        }
+    }
+}
+
+/// What a recording session gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Record it for this organisation.
+    Accept { tenant: TenantId },
+    /// Answer it with `code` and record nothing.
+    Refuse { code: u16, reason: Refusal },
+}
+
+impl Decision {
+    fn refuse(reason: Refusal) -> Self {
+        Self::Refuse {
+            code: reason.code(),
+            reason,
+        }
+    }
+}
+
+/// Decide a recording session sent to `domain` (the Request-URI host) from `source` (the client's own
+/// address). An IPv4 address written as IPv6 is read as the IPv4 address it is.
+pub async fn decide(database: &Database, domain: &str, source: IpAddr) -> Result<Decision> {
+    let Ok(hostname) = Hostname::parse(domain) else {
+        return Ok(Decision::refuse(Refusal::UnknownDomain));
+    };
+    let Some(tenant) = tenants::with_sip_domain(database, &hostname).await? else {
+        return Ok(Decision::refuse(Refusal::UnknownDomain));
+    };
+    if tenants::is_disabled(database, &tenant).await? {
+        return Ok(Decision::refuse(Refusal::OrganisationDisabled));
+    }
+    let connection = database.get().await?;
+    if !enabled(&*connection, &tenant).await? {
+        return Ok(Decision::refuse(Refusal::NotEnabled));
+    }
+    let source = source.to_canonical();
+    let listed = sources_of(&*connection, &tenant)
+        .await?
+        .iter()
+        .any(|listed| listed.network.contains(source));
+    if !listed {
+        return Ok(Decision::refuse(Refusal::SourceNotListed));
+    }
+    Ok(Decision::Accept { tenant })
+}
+
+/// The operator's settings.
+pub async fn deployment(client: &impl GenericClient) -> Result<DeploymentView> {
+    let row = client
+        .query_one(
+            "SELECT organisations_may_manage_their_own FROM deployment_siprec",
+            &[],
+        )
+        .await?;
+    Ok(DeploymentView {
+        organisations_may_manage_their_own: row.get(0),
+    })
+}
+
+/// Let organisations manage their own SIPREC settings, or stop them. Stopping them leaves what they set in
+/// force: it is the right to change it that goes, not the settings.
+pub async fn set_deployment(
+    database: &Database,
+    by: &SessionOperator,
+    organisations_may_manage_their_own: bool,
+) -> Result<DeploymentView> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let before: bool = transaction
+        .query_one(
+            "SELECT organisations_may_manage_their_own FROM deployment_siprec FOR UPDATE",
+            &[],
+        )
+        .await?
+        .get(0);
+    if before != organisations_may_manage_their_own {
+        transaction
+            .execute(
+                "UPDATE deployment_siprec
+                 SET organisations_may_manage_their_own = $1, updated_at = now()",
+                &[&organisations_may_manage_their_own],
+            )
+            .await?;
+        audit::record(
+            &transaction,
+            None,
+            Actor::Operator(by),
+            "deployment_siprec.organisations_may_manage_their_own",
+            if organisations_may_manage_their_own {
+                "on"
+            } else {
+                "off"
+            },
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(DeploymentView {
+        organisations_may_manage_their_own,
+    })
+}
+
+/// An organisation's settings.
+pub async fn organisation(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<OrganisationView> {
+    let deployment = deployment(client).await?;
+    Ok(OrganisationView {
+        enabled: enabled(client, tenant).await?,
+        sources: sources_of(client, tenant).await?,
+        organisations_may_manage_their_own: deployment.organisations_may_manage_their_own,
+    })
+}
+
+/// Write an organisation's settings, replacing its networks with the ones given. An organisation's own
+/// administrator is refused while the operator does not let organisations manage their own; the operator
+/// never is.
+pub async fn set_organisation(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    settings: &OrganisationSettings,
+) -> Result<OrganisationView> {
+    let sources = check_sources(&settings.sources)?;
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let allowed: bool = transaction
+        .query_one(
+            "SELECT organisations_may_manage_their_own FROM deployment_siprec FOR SHARE",
+            &[],
+        )
+        .await?
+        .get(0);
+    if matches!(by, Actor::User(_)) && !allowed {
+        return Err(Error::Conflict(
+            "the operator does not let organisations manage their own SIPREC recording; ask the operator to change it"
+                .to_owned(),
+        ));
+    }
+    transaction
+        .query_opt(
+            "SELECT 1 FROM tenants WHERE id = $1::text::uuid FOR NO KEY UPDATE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    transaction
+        .execute(
+            "INSERT INTO tenant_siprec (tenant_id, enabled) VALUES ($1::text::uuid, $2)
+             ON CONFLICT (tenant_id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()",
+            &[&tenant.as_str(), &settings.enabled],
+        )
+        .await?;
+    transaction
+        .execute(
+            "DELETE FROM tenant_siprec_sources WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    for (network, note) in &sources {
+        transaction
+            .execute(
+                "INSERT INTO tenant_siprec_sources (tenant_id, network, note)
+                 VALUES ($1::text::uuid, $2::text::cidr, $3)",
+                &[&tenant.as_str(), &network.to_string(), note],
+            )
+            .await?;
+    }
+    let listed = sources
+        .iter()
+        .map(|(network, _)| network.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "siprec.changed",
+        &format!(
+            "{}; networks: {}",
+            if settings.enabled { "on" } else { "off" },
+            if listed.is_empty() { "none" } else { &listed }
+        ),
+    )
+    .await?;
+    let view = organisation(&transaction, tenant).await?;
+    transaction.commit().await?;
+    Ok(view)
+}
+
+/// Parse and check the networks given, refusing the whole write on the first fault. The same floor as a
+/// trunk's source networks (`/16` for IPv4, `/32` for IPv6): a recording client is a few known hosts, and a
+/// wider network would take recordings from addresses nobody named.
+fn check_sources(given: &[NewSource]) -> Result<Vec<(SourceNetwork, String)>> {
+    if given.len() > MAX_SOURCES {
+        return Err(Error::Invalid(format!(
+            "an organisation may list at most {MAX_SOURCES} recording networks"
+        )));
+    }
+    let mut checked: Vec<(SourceNetwork, String)> = Vec::with_capacity(given.len());
+    for source in given {
+        let network = SourceNetwork::parse(&source.network)?;
+        if checked.iter().any(|(held, _)| *held == network) {
+            return Err(Error::Invalid(format!("{network} is listed twice")));
+        }
+        let note = source.note.trim();
+        if note.chars().count() > MAX_NOTE_CHARS {
+            return Err(Error::Invalid(format!(
+                "a recording network's note may have at most {MAX_NOTE_CHARS} characters"
+            )));
+        }
+        if note.chars().any(char::is_control) {
+            return Err(Error::Invalid(
+                "a recording network's note is one line of text".to_owned(),
+            ));
+        }
+        checked.push((network, note.to_owned()));
+    }
+    Ok(checked)
+}
+
+async fn enabled(client: &impl GenericClient, tenant: &TenantId) -> Result<bool> {
+    if !is_uuid(tenant.as_str()) {
+        return Ok(false);
+    }
+    Ok(client
+        .query_opt(
+            "SELECT enabled FROM tenant_siprec WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .is_some_and(|row| row.get(0)))
+}
+
+async fn sources_of(client: &impl GenericClient, tenant: &TenantId) -> Result<Vec<Source>> {
+    if !is_uuid(tenant.as_str()) {
+        return Ok(Vec::new());
+    }
+    let rows = client
+        .query(
+            "SELECT network::text, note, created_at FROM tenant_siprec_sources
+             WHERE tenant_id = $1::text::uuid ORDER BY network",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let network: String = row.get(0);
+            Ok(Source {
+                network: SourceNetwork::parse(&network).map_err(|error| Error::Corrupt {
+                    what: "SIPREC recording network",
+                    reason: error.to_string(),
+                })?,
+                note: row.get(1),
+                created_at: time::timestamp(row.get::<_, SystemTime>(2))?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(network: &str) -> NewSource {
+        NewSource {
+            network: network.to_owned(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_a_domain_nobody_has_is_not_found_and_every_other_is_forbidden() {
+        assert_eq!(Refusal::UnknownDomain.code(), 404);
+        for refusal in [
+            Refusal::OrganisationDisabled,
+            Refusal::NotEnabled,
+            Refusal::SourceNotListed,
+        ] {
+            assert_eq!(refusal.code(), 403, "{refusal:?}");
+        }
+    }
+
+    #[test]
+    fn networks_are_checked_as_a_trunks_are() {
+        assert!(check_sources(&[source("198.51.100.0/24"), source("192.0.2.7")]).is_ok());
+        for refused in [
+            "",
+            "not a network",
+            "198.51.100.1/24",
+            "10.0.0.0/8",
+            "0.0.0.0/0",
+        ] {
+            assert!(
+                matches!(check_sources(&[source(refused)]), Err(Error::Invalid(_))),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_network_listed_twice_is_refused() {
+        assert!(matches!(
+            check_sources(&[source("192.0.2.0/24"), source("192.0.2.0/24")]),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn more_networks_than_the_limit_are_refused_and_the_limit_itself_is_not() {
+        let at_limit: Vec<NewSource> = (0..MAX_SOURCES)
+            .map(|index| source(&format!("192.0.2.{index}")))
+            .collect();
+        assert!(check_sources(&at_limit).is_ok());
+        let over: Vec<NewSource> = (0..=MAX_SOURCES)
+            .map(|index| source(&format!("192.0.2.{index}")))
+            .collect();
+        assert!(matches!(check_sources(&over), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn a_note_on_more_than_one_line_is_refused() {
+        let mut given = source("192.0.2.0/24");
+        given.note = "first\nsecond".to_owned();
+        assert!(matches!(check_sources(&[given]), Err(Error::Invalid(_))));
+    }
+}

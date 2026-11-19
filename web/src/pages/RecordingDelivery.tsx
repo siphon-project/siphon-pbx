@@ -12,12 +12,14 @@ import type {
   RecordingDeliveryRead,
   RecordingUpload,
   RecordingUploadState,
+  SiprecView,
 } from "../api/types";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { SigningSecret } from "../components/SigningSecret";
+import { SiprecCard } from "../components/SiprecCard";
 import { toast, toastError } from "../components/Toasts";
 import { ago } from "../format";
 import {
@@ -117,8 +119,9 @@ export function RecordingDelivery() {
           ) : null}
         </div>
         <Uploads />
+        <OwnSiprec />
         <span className="hint" style={{ maxWidth: 760 }}>
-          Only a call a flow <Link to="/flows">recorded</Link> is sent. The receiver gets one upload per call:
+          Only a call a flow <Link to="/flows">recorded</Link>, or a SIPREC session another PBX sent, is sent. The receiver gets one upload per call:
           the call's facts as JSON, then every part of its audio, with an{" "}
           <span className="mono">Authorization: Bearer</span> token and an{" "}
           <span className="mono">X-Siphon-Signature</span> it checks with the signing secret.
@@ -340,6 +343,41 @@ function Uploads() {
           message="Its facts and audio go to the receiver once more, from the start, with the attempts counted afresh."
         />
       ) : null}
+    </div>
+  );
+}
+
+/** The organisation's SIPREC settings: editable while the operator lets organisations manage their own. */
+function OwnSiprec() {
+  const [view, setView] = useState<SiprecView | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api.siprec.get().then(
+      (loaded) => {
+        if (active) setView(loaded);
+      },
+      (error) => {
+        if (active) toastError(error);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <div style={{ maxWidth: 760 }}>
+      <SiprecCard
+        view={view}
+        editable={view?.organisations_may_manage_their_own ?? false}
+        readOnlyNote="The operator sets this for the organisation. Ask them to change it."
+        onSave={async (settings) => {
+          const written = await api.siprec.set(settings);
+          setView(written);
+          return written;
+        }}
+      />
     </div>
   );
 }

@@ -7,7 +7,7 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { DeploymentRecordingDelivery } from "../api/types";
+import type { DeploymentRecordingDelivery, SiprecPolicy } from "../api/types";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -58,7 +58,7 @@ export function RecordingDeliveryPage() {
   return (
     <>
       <Topbar title="Recording delivery" />
-      <div className="page">
+      <div className="page stack">
         {stored === undefined ? (
           <div className="loading">Loading…</div>
         ) : (
@@ -94,6 +94,7 @@ export function RecordingDeliveryPage() {
             ) : null}
           </div>
         )}
+        <SiprecPolicyCard />
       </div>
       {removing ? (
         <Confirm
@@ -190,5 +191,64 @@ function ReceiverForm({
         </button>
       </div>
     </form>
+  );
+}
+
+/** Whether organisations may switch SIPREC recording on and list its networks themselves. The operator sets an
+ *  organisation's on its own page either way. */
+function SiprecPolicyCard() {
+  const [policy, setPolicy] = useState<SiprecPolicy | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api.operator.siprecPolicy.get().then(
+      (loaded) => {
+        if (active) setPolicy(loaded);
+      },
+      (error) => {
+        if (active) toastError(error);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const change = async (on: boolean) => {
+    setBusy(true);
+    try {
+      setPolicy(await api.operator.siprecPolicy.set({ organisations_may_manage_their_own: on }));
+      toast(on ? "Organisations may manage their own SIPREC recording" : "Only you manage SIPREC recording now");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card panel stack" style={{ maxWidth: 720 }}>
+      <div className="panel-head">
+        <h2>Recordings from another PBX (SIPREC)</h2>
+      </div>
+      <p className="muted" style={{ margin: 0 }}>
+        An organisation can take the recording sessions a PBX or SBC sends it (RFC 7866), each kept as a recorded
+        call and sent through the receiver above. Switch it on and list the networks it may come from on the
+        organisation's own page; a session from anywhere else is refused before it is answered.
+      </p>
+      {policy ? (
+        <SwitchRow
+          label="Organisations may manage their own"
+          hint="Off leaves it to you: an organisation sees its settings read only. What it set stays in force either way."
+          on={policy.organisations_may_manage_their_own}
+          onChange={(on) => {
+            if (!busy) void change(on);
+          }}
+        />
+      ) : (
+        <div className="loading">Loading…</div>
+      )}
+    </div>
   );
 }

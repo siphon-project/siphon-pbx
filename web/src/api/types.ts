@@ -2651,6 +2651,31 @@ export interface TransferPolicy {
   organisations_may_allow_any_number: boolean;
 }
 
+/** A network a recording client of the organisation's may send SIPREC sessions from, as read back. */
+export interface SiprecSource {
+  network: string;
+  note: string;
+  created_at: string;
+}
+
+/** An organisation's SIPREC settings, and whether the operator lets it change them itself. */
+export interface SiprecView {
+  enabled: boolean;
+  sources: SiprecSource[];
+  organisations_may_manage_their_own: boolean;
+}
+
+/** An organisation's SIPREC settings as written: the whole of them, so the networks replace the ones there. */
+export interface SiprecSettings {
+  enabled: boolean;
+  sources: { network: string; note: string }[];
+}
+
+/** Whether organisations may manage their own SIPREC settings: one setting for all of them. */
+export interface SiprecPolicy {
+  organisations_may_manage_their_own: boolean;
+}
+
 /** A rule as an administrator adds it. `network` may be one address. */
 export interface NewAccessRule {
   action: RuleAction;
