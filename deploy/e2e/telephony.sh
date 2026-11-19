@@ -7106,7 +7106,7 @@ password_204="$(api_call POST /extensions/204/credential | jq -r .password)"
 subscribe_refused 404 no-mailbox office.test 204 204 "$password_204" subscribe_refused_uac.xml
 
 fi
-if step 1 "a phone subscribes to its own mailbox: the counts now, and a fresh NOTIFY whenever they change"; then
+if step 1+3 "a phone subscribes to its own mailbox: the counts now, and a fresh NOTIFY whenever they change"; then
 # 202's own mailbox, the one it was created with: a phone is told about the mailbox its extension owns,
 # so there is nothing to link and nothing to configure. It is empty here (the earlier internal call left
 # a message in it and that message was deleted), so the light starts out. Each later NOTIFY is one
@@ -7208,7 +7208,7 @@ curl --silent --show-error --fail-with-body --resolve "office.test:$port:$stack_
   fail "the link a page could not spend stopped working"
 
 fi
-if step 1 "a ring group keeps one leg per branch, each under its own Call-ID, with what that phone did"; then
+if step 1+3 "a ring group keeps one leg per branch, each under its own Call-ID, with what that phone did"; then
 # The gap this closes: a call detail could show only the leg the call arrived on. Every phone a ring reaches
 # is its own SIP dialog under a Call-ID siphon-sip generated, and nothing on the wire ties it to the call
 # that placed it — so the console held every one of those legs in its capture and could not say which call
