@@ -1,0 +1,144 @@
+"""The parts deploy/e2e/telephony.sh is split into, checked without a stack.
+
+The script runs as parallel CI jobs, each one part (SIPHON_PBX_E2E_PART=<part>/<parts>), and every scenario
+is written `if step <tag> "<name>"; then ... fi`, where the tag is the part that owns it and, after a `+`,
+the other parts that also run it. What is proven here is what a job cannot see for itself:
+
+  * every scenario has a well-formed tag, so none is left to no part and none to two;
+  * every part owns at least one, so the union of the parts is exactly the scenarios in the file;
+  * a part runs whatever one of its scenarios takes from an earlier one: a variable that earlier scenario
+    assigned or a function it defined. That is a reading of the text, not a run, so it finds the
+    dependencies a person adds without thinking of the split; state a scenario leaves in the stack is not
+    visible to it, and CI running each part is what proves that.
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("telephony.sh")
+
+STEP = re.compile(r'^if step (\S+) "(.*)"; then$')
+TAG = re.compile(r"^([1-9])(?:\+([1-9]+))?$")
+ASSIGN = re.compile(r"(?:^|[\s;(])(?:local\s+|declare\s+(?:-\w+\s+)?|read\s+(?:-\w+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)=")
+FOR = re.compile(r"^\s*for\s+(\w+)\s+in")
+USE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
+FUNCTION = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) *\{")
+# A jq definition that happens to share its name with a shell function defined further down.
+NOT_SHELL_FUNCTIONS = {"seconds"}
+
+
+def code(lines):
+    return [line for line in lines if not line.lstrip().startswith("#")]
+
+
+class Scenario:
+    def __init__(self, index, name, owner, setup, lines):
+        self.index = index
+        self.name = name
+        self.owner = owner
+        self.parts = {owner} | {int(digit) for digit in setup}
+        self.lines = lines
+        body = code(lines[1:])
+        self.assigned = set()
+        for line in body:
+            self.assigned.update(match.group(1) for match in ASSIGN.finditer(line))
+            loop = FOR.match(line)
+            if loop:
+                self.assigned.add(loop.group(1))
+        self.used = {m.group(1) for line in body for m in USE.finditer(line)}
+        self.defined = {m.group(1) for line in body if (m := FUNCTION.match(line))}
+        self.text = "\n".join(body)
+
+
+def load():
+    lines = SCRIPT.read_text().split("\n")
+    parts = int(re.search(r"^e2e_parts=(\d+)$", "\n".join(lines), re.M).group(1))
+    starts = [i for i, line in enumerate(lines) if line.startswith("if step ")]
+    prelude = lines[: starts[0]]
+    bounds = starts + [len(lines)]
+    scenarios = []
+    malformed = []
+    for index, (begin, end) in enumerate(zip(bounds, bounds[1:])):
+        match = STEP.match(lines[begin])
+        tag = TAG.match(match.group(1)) if match else None
+        if not tag:
+            malformed.append(lines[begin])
+            continue
+        scenarios.append(Scenario(index, match.group(2), int(tag.group(1)), tag.group(2) or "", lines[begin:end]))
+    return parts, prelude, scenarios, malformed
+
+
+class TelephonyParts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.parts, cls.prelude, cls.scenarios, cls.malformed = load()
+
+    def test_every_scenario_has_a_part_tag(self):
+        self.assertEqual([], self.malformed)
+        bare = [
+            line
+            for line in SCRIPT.read_text().split("\n")
+            if line.startswith("step ") and not line.startswith('step "passed"')
+        ]
+        self.assertEqual([], bare, "a scenario written without the if/fi form is never left out of a part")
+
+    def test_every_part_owns_scenarios_and_every_scenario_has_one_owner(self):
+        self.assertGreater(len(self.scenarios), 100)
+        for part in range(1, self.parts + 1):
+            owned = [s for s in self.scenarios if s.owner == part]
+            self.assertTrue(owned, f"part {part}/{self.parts} owns no scenario")
+        for scenario in self.scenarios:
+            self.assertLessEqual(scenario.owner, self.parts, scenario.name)
+            self.assertTrue(
+                all(1 <= part <= self.parts for part in scenario.parts),
+                f"{scenario.name}: a tag names a part this script does not have",
+            )
+
+    def test_the_union_of_the_parts_is_every_scenario(self):
+        for scenario in self.scenarios:
+            self.assertTrue(scenario.parts, scenario.name)
+        ran = set()
+        for part in range(1, self.parts + 1):
+            ran |= {s.index for s in self.scenarios if part in s.parts}
+        self.assertEqual({s.index for s in self.scenarios}, ran)
+
+    def test_the_stack_is_started_and_set_up_by_every_part(self):
+        for scenario in self.scenarios[:3]:
+            self.assertEqual(set(range(1, self.parts + 1)), scenario.parts, scenario.name)
+
+    def test_a_part_runs_what_its_scenarios_take_from_earlier_ones(self):
+        in_prelude = set()
+        for line in code(self.prelude):
+            in_prelude.update(m.group(1) for m in ASSIGN.finditer(line))
+            function = FUNCTION.match(line)
+            if function:
+                in_prelude.add(function.group(1))
+        writer = {}
+        definer = {}
+        wants = {s.index: {} for s in self.scenarios}
+        for scenario in self.scenarios:
+            for name in scenario.used - scenario.assigned:
+                if name in writer and name not in in_prelude:
+                    wants[scenario.index].setdefault(writer[name], []).append(name)
+            for name, index in definer.items():
+                if index != scenario.index and re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", scenario.text):
+                    wants[scenario.index].setdefault(index, []).append(name)
+            for name in scenario.assigned - in_prelude:
+                writer[name] = scenario.index
+            for name in scenario.defined - NOT_SHELL_FUNCTIONS:
+                definer[name] = scenario.index
+        problems = []
+        for scenario in self.scenarios:
+            for index, names in wants[scenario.index].items():
+                missing = scenario.parts - self.scenarios[index].parts
+                if missing:
+                    problems.append(
+                        f"parts {sorted(missing)} run '{scenario.name}' but not '{self.scenarios[index].name}',"
+                        f" which gives it {sorted(set(names))}"
+                    )
+        self.assertEqual([], problems)
+
+
+if __name__ == "__main__":
+    unittest.main()

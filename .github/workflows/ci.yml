@@ -181,10 +181,18 @@ jobs:
   # The telephony stack end to end: siphon-pbx's image built from this commit, siphon-sip and
   # siphon-rtp from their digest-pinned release images, calls placed with SIPp. Nothing is mocked;
   # the script asserts the final responses, the call history and the capture.
+  #
+  # The scenarios run in three parts, each a job with a stack of its own, so the wall time is the longest
+  # part and not the sum. deploy/e2e/telephony.sh says how the parts are cut and the `sip script` job checks
+  # that between them they run every scenario; a part that runs none of its own fails.
   telephony:
-    name: telephony stack (siphon-sip, siphon-rtp, SIPp)
+    name: telephony stack (siphon-sip, siphon-rtp, SIPp) ${{ matrix.part }}/3
     runs-on: [self-hosted, pbx-lab]
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
       # A recorded call is stored as Ogg Opus, and the script decodes it with ffmpeg, which shares no code
@@ -196,14 +204,16 @@ jobs:
             sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
           fi
           ffmpeg -version | sed -n 1p
+      # Each part is its own project: the parts share a runner's Docker and run side by side.
       - run: deploy/e2e/telephony.sh
         env:
-          SIPHON_PBX_E2E_PROJECT: siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_PART: ${{ matrix.part }}/3
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
       # Runs even when the job is cancelled or times out, which is the one case the script's own
       # trap cannot cover, and sweeps what an earlier run left behind.
       - name: tear the stack down
         if: always()
-        run: deploy/e2e/teardown.sh siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+        run: deploy/e2e/teardown.sh siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
 
   # The stack as a Microsoft Teams Direct Routing SBC, against a fake Microsoft: TLS both ways with
   # certificates from a throwaway authority, real SDES-SRTP, calls from a Teams user and to one. Its own
@@ -252,10 +262,17 @@ jobs:
   # real host ports, which is what the group was for. Find the bind that did not follow the address instead
   # — deploy/e2e/telephony.sh's address block, deploy/docker-compose.host.yml and the two variables
   # init-telephony reads are the whole of it.
+  #
+  # Split into the same three parts as the job above. Each part takes a /24 of its own, and the project name
+  # carries the part so two of them on one runner share no containers.
   telephony-host:
-    name: telephony stack (host namespace)
+    name: telephony stack (host namespace) ${{ matrix.part }}/3
     runs-on: [self-hosted, pbx-lab]
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
       # A recorded call is stored as Ogg Opus, and the script decodes it with ffmpeg, which shares no code
@@ -270,10 +287,11 @@ jobs:
       - run: deploy/e2e/telephony.sh
         env:
           HOST_NETWORK: 1
-          SIPHON_PBX_E2E_PROJECT: siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_PART: ${{ matrix.part }}/3
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
       - name: tear the stack down
         if: always()
-        run: deploy/e2e/teardown.sh siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+        run: deploy/e2e/teardown.sh siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.part }}
 
   # Two siphon-pbx nodes on one database, each a whole host-namespace stack on a /24 of its own, with the
   # second on the first one's Postgres and secrets: each registering trunk is registered from exactly one

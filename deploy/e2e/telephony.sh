@@ -524,10 +524,50 @@ sipp_network() {
   fi
 }
 
-step() { printf '== %s\n' "$*"; }
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
   exit 1
+}
+
+# The scenarios below are split into parts that run as parallel CI jobs, each on a stack of its own.
+# SIPHON_PBX_E2E_PART=<part>/<parts>, e.g. 2/3, runs one part; unset it runs every scenario, in order,
+# as one run always did. Every scenario is written `if step <tag> "<name>"; then ... fi`. The tag is the
+# part that owns it (a scenario is owned by exactly one) and, after a +, the other parts that run it too
+# because a later scenario of theirs reads a variable or calls a function it defines. Scenarios always run
+# in their original order, so a part is the full run with the scenarios outside it left out.
+# deploy/e2e/test_telephony_parts.py checks the tags in CI: one owner each, every part owns some, and a part
+# runs whatever its scenarios take from an earlier one. A part that ends having run none of its own fails
+# here, so a filter that matches nothing cannot pass.
+e2e_parts=3
+part_selected=""
+if [ -n "${SIPHON_PBX_E2E_PART:-}" ]; then
+  [[ "$SIPHON_PBX_E2E_PART" =~ ^([1-9])/([1-9])$ ]] ||
+    fail "SIPHON_PBX_E2E_PART is <part>/<parts>, not '$SIPHON_PBX_E2E_PART'"
+  [ "${BASH_REMATCH[2]}" = "$e2e_parts" ] ||
+    fail "SIPHON_PBX_E2E_PART names ${BASH_REMATCH[2]} parts and this script has $e2e_parts"
+  part_selected="${BASH_REMATCH[1]}"
+  [ "$part_selected" -le "$e2e_parts" ] || fail "SIPHON_PBX_E2E_PART names part $part_selected of $e2e_parts"
+fi
+scenarios_seen=0
+scenarios_owned=0
+scenarios_setup=0
+# step <tag> <name>: announces a scenario and says, by its status, whether this run takes it.
+step() {
+  local tag="$1" owner setup
+  shift
+  [[ "$tag" =~ ^([1-9])(\+([1-9]+))?$ ]] || fail "scenario '$*' has no part tag (got '$tag')"
+  owner="${BASH_REMATCH[1]}"
+  setup="${BASH_REMATCH[3]}"
+  scenarios_seen=$((scenarios_seen + 1))
+  if [ -z "$part_selected" ] || [ "$owner" = "$part_selected" ]; then
+    scenarios_owned=$((scenarios_owned + 1))
+  elif [[ "$setup" == *"$part_selected"* ]]; then
+    scenarios_setup=$((scenarios_setup + 1))
+  else
+    printf -- '-- left to part %s: %s\n' "$owner" "$*"
+    return 1
+  fi
+  printf '== %s\n' "$*"
 }
 
 # A rung phone's own verdict on the call it took, read from its exit status and nowhere else.
@@ -1069,7 +1109,7 @@ reset_password() {
   grep -m 1 -E '^    [^ ]+$' <<<"$output" | tr -d ' '
 }
 
-step "starting the telephony stack"
+if step 1+23 "starting the telephony stack"; then
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 # Pulling is its own step so it has its own exit status, and deliberately not quiet: see the same
 # step in tls.sh for what --quiet-pull hid.
@@ -1101,7 +1141,8 @@ else
   port="${published##*:}"
 fi
 
-step "setting siphon-pbx up through its API: the first operator, then an organisation on its hostname and its administrator by invite"
+fi
+if step 1+23 "setting siphon-pbx up through its API: the first operator, then an organisation on its hostname and its administrator by invite"; then
 code=""
 for _ in $(seq 60); do
   code="$(compose logs --no-color siphon-pbx | grep -o 'setup?code=[0-9a-f]\{16\}' | tail -n 1 | cut -d= -f2)" || true
@@ -1130,7 +1171,8 @@ api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invit
 # to dial, and the realm the credential's digests are made for. Set once, up front.
 operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
 
-step "publishing a flow that hangs up, one that rings an extension, and one that plays a prompt"
+fi
+if step 1+23 "publishing a flow that hangs up, one that rings an extension, and one that plays a prompt"; then
 prompt_id="$(upload_prompt "Welcome" "$here/prompt.wav")"
 [ -n "$prompt_id" ] && [ "$prompt_id" != null ] || fail "the prompt was not created"
 announcement_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
@@ -1196,7 +1238,8 @@ ring_flow="$(publish_flow '{
 }')"
 wait_until_connected
 
-step "a number no flow owns, from a source nothing here knows: no final response at all, and counted"
+fi
+if step 1 "a number no flow owns, from a source nothing here knows: no final response at all, and counted"; then
 # No trunk exists yet and nothing has registered, so this INVITE's source has no relationship with any
 # organisation — which is the whole of why it is dropped rather than refused. The step that creates the
 # loopback carrier trunk later makes every loopback source a configured peer, and asserts the 404 comes
@@ -1229,7 +1272,8 @@ done
 [ "$(api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq 'length')" = 0 ] ||
   fail "the dropped call was written to the call log"
 
-step "a carrier configured by a DNS name, with no source network declared: the same number gets its 404"
+fi
+if step 1 "a carrier configured by a DNS name, with no source network declared: the same number gets its 404"; then
 # The trunk shape nothing in the database names an address for. Its host is a name that resolves to the
 # address these calls come from: `localhost` where the stack has a namespace to itself, and a name mapped
 # onto siphon-pbx where it does not (the address block above explains why they differ). Nothing is looked
@@ -1270,7 +1314,8 @@ done
   fail "the call was not dropped again once the trunk named by DNS was gone: the drop counter went from \
 $dropped_before to $dropped_after"
 
-step "a carrier published only through SRV, with no port: calls from its SRV target get the 404, a source in no record is still dropped"
+fi
+if step 1 "a carrier published only through SRV, with no port: calls from its SRV target get the 404, a source in no record is still dropped"; then
 # The same shape as the step above, with a host that has no address record. `carrier.test` is served by the
 # run's own DNS (docker-compose.srv-dns.yml, srv-dns/carrier.test.zone): `_sip._udp.carrier.test` names
 # `sbc1.carrier.test`, and `sbc1` is 127.0.0.1, the address the calls below come from. The trunk is given no
@@ -1332,7 +1377,8 @@ else
     fail "the SRV target was not dropped again once the trunk was gone: the drop counter went from $dropped_before to $dropped_after"
 fi
 
-step "a flow that hangs up: 480, kept with its path, its SIP captured"
+fi
+if step 1 "a flow that hangs up: 480, kept with its path, its SIP captured"; then
 call_id="e2e-480-$run@example.invalid"
 place_call +15550100 480 "$call_id"
 record="$(call_record "$call_id")"
@@ -1346,7 +1392,8 @@ jq -e '.answered_at == null and .ended_by == "flow" and .direction == "inbound"
   <<<"$record" >/dev/null || fail "the refused call did not keep its facts: $record"
 captured api_call /captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 480"))'
 
-step "a flow that rings an offline extension: the dial finds no contact, so it takes the unavailable port to a 480"
+fi
+if step 1 "a flow that rings an offline extension: the dial finds no contact, so it takes the unavailable port to a 480"; then
 call_id="e2e-ring-$run@example.invalid"
 place_call +15550101 480 "$call_id"
 record="$(call_record "$call_id")"
@@ -1357,7 +1404,8 @@ jq -e --arg flow "$ring_flow" '.final_code == 480 and .flow_id == $flow
   and (.trace | map(.node) | any(. == "reception"))' \
   <<<"$record" >/dev/null || fail "the ring call was kept as $record"
 
-step "a directly-dialled extension no flow owns: it is rung as an internal call, and its own mailbox takes the message"
+fi
+if step 1 "a directly-dialled extension no flow owns: it is rung as an internal call, and its own mailbox takes the message"; then
 call_id="e2e-ext-$run@example.invalid"
 # 202 is an extension of the organisation but no stored flow claims it. Placed to office.test, it is
 # recognised as an internal call and rung; the extension is offline, so the synthesised flow falls
@@ -1388,7 +1436,8 @@ own_messages="$(api_call GET "/mailboxes/$own_mailbox/messages")"
 [ "$(jq length <<<"$own_messages")" = 1 ] || fail "202's own mailbox holds $own_messages"
 api_call DELETE "/mailboxes/$own_mailbox/messages/$(jq -r '.[0].id' <<<"$own_messages")" >/dev/null
 
-step "an extension with no mailbox of its own: a call nobody answers ends there instead of recording"
+fi
+if step 1 "an extension with no mailbox of its own: a call nobody answers ends there instead of recording"; then
 # The few extensions that want no mailbox (a lift, a door entry). The same internal call as above ends
 # at the hang up the synthesised flow draws instead of a mailbox, so nothing answers and nothing records.
 api_call POST /extensions '{"number":"204","name":"Goods lift","voicemail":false}' >/dev/null
@@ -1406,7 +1455,8 @@ jq -e '.final_code == 480 and .flow_id == null and .flow_version == 0 and .diall
   and .outcome.outcome == "hung_up"' \
   <<<"$record" >/dev/null || fail "the call to an extension with no mailbox was kept as $record"
 
-step "a flow that answers and plays a prompt: 200, the prompt plays, then it hangs up"
+fi
+if step 1 "a flow that answers and plays a prompt: 200, the prompt plays, then it hangs up"; then
 call_id="e2e-200-$run@example.invalid"
 place_answered_call +15550102 "$call_id"
 record="$(call_record "$call_id")"
@@ -1422,7 +1472,8 @@ jq -e "$JQ_SECONDS"' .answered_at != null and .ended_by == "flow" and .direction
   and (.answered_at | seconds) >= (.started_at | seconds) and (.answered_at | seconds) <= (.ended_at | seconds)' \
   <<<"$record" >/dev/null || fail "the answered call did not keep when it was answered and who ended it: $record"
 
-step "a flow that hands the call to another flow: the other flow plays its prompt, and the record names both"
+fi
+if step 1 "a flow that hands the call to another flow: the other flow plays its prompt, and the record names both"; then
 # **What this proves that no unit test can:** a go-to-flow block on the real stack. The department's flow
 # claims no number, so it publishes with the warning that only another flow's block reaches it, and nothing
 # but the hand-over can lead a call into it. The first flow hangs up at its own node if the hand-over fails
@@ -1484,7 +1535,8 @@ unused_flow="$(publish_flow '{
 status="$(office_status_for DELETE "/flows/$unused_flow")"
 [ "$status" = 204 ] || fail "deleting a flow nobody hands calls to answered $status, not 204"
 
-step "a caller that offers video: the engine declines the video stream rather than echoing it back"
+fi
+if step 1 "a caller that offers video: the engine declines the video stream rather than echoing it back"; then
 call_id="e2e-video-declined-$run@example.invalid"
 cp "$here/invite_with_video_uac.xml" "$work/scenarios/invite_with_video_uac.xml"
 # The assertion is INSIDE the scenario: two `ereg check_it` on the 200 OK, so SIPp fails the call
@@ -1511,7 +1563,8 @@ jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up"' \
   <<<"$record" >/dev/null || fail "the call offering video was kept as $record"
 
-step "an IVR menu: the caller presses 1 and the call takes that option's branch"
+fi
+if step 1 "an IVR menu: the caller presses 1 and the call takes that option's branch"; then
 call_id="e2e-menu-$run@example.invalid"
 cp "$here/invite_menu_digit_uac.xml" "$work/scenarios/invite_menu_digit_uac.xml"
 cp "$here/menu_digit_one.pcap" "$work/scenarios/menu_digit_one.pcap"
@@ -1534,7 +1587,8 @@ jq -e --arg flow "$menu_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | any(.node == "menu" and .step == "left" and .port == "1"))' \
   <<<"$record" >/dev/null || fail "the IVR menu call was kept as $record"
 
-step "the engine allocates media inside the window the stack publishes"
+fi
+if step 1 "the engine allocates media inside the window the stack publishes"; then
 # A relayed call is passive: it forwards what it receives and never transmits first, the way a played
 # prompt does, so nothing opens a return mapping on its behalf. Its RTP arrives only if the port the
 # engine bound is a port the stack published, which holds only while the engine allocates from
@@ -1572,7 +1626,8 @@ else
     fail "the stack publishes no host mapping for media port $SIPHON_PBX_MEDIA_PORT_MIN"
 fi
 
-step "voicemail: recording limit, hash key and caller hangup save playable messages"
+fi
+if step 1 "voicemail: recording limit, hash key and caller hangup save playable messages"; then
 mailbox_id="$(api_call POST /mailboxes '{"name":"Messages","max_message_secs":10}' | jq -r .id)"
 publish_flow "$(jq -cn --arg mailbox "$mailbox_id" '{name:"Voicemail line",nodes:[
   {id:"inbound",position:{x:0,y:0},block:{type:"inbound",numbers:["+15550103"]}},
@@ -1622,16 +1677,18 @@ api_call DELETE "/mailboxes/$mailbox_id/messages/$message_id" >/dev/null
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f -name "*.wav" -print)"' || fail "completed recordings leaked engine files"
 
-step "siphon-pbx restarted: it reconnects, and calls reach the flows again"
+fi
+if step 1 "siphon-pbx restarted: it reconnects, and calls reach the flows again"; then
 compose restart siphon-pbx >/dev/null
 wait_until_connected
 place_call +15550100 480 "e2e-480-again-$run@example.invalid"
 
+fi
 # The way it would stop after a crash: restarted by Docker, not through compose, so nothing else is
 # restarted along with it. The call waits for siphon-pbx's handshake rather than racing it — written when the
 # release under test did not survive a call arriving before that handshake, and kept because waiting is what
 # makes this step about the restart instead of about the race.
-step "siphon-sip restarted on its own: it reaches siphon-rtp again, siphon-pbx reconnects, calls get through"
+if step 1 "siphon-sip restarted on its own: it reaches siphon-rtp again, siphon-pbx reconnects, calls get through"; then
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
 handshakes="$(logged siphon-pbx "control: handshake complete")"
 docker restart "$(compose ps --quiet siphon-sip)" >/dev/null
@@ -1669,6 +1726,7 @@ options_server() {
     -m 1 -timeout 15s -timeout_error "$stack_address:5060" >"$work/sipp-options-$port_local.log" 2>&1
 }
 
+fi
 # siphon-sip reads what it calls itself from the file init-telephony renders, and since 1.15.0 it applies a
 # new value of it on `POST /admin/config/reload` without a restart. So the brand is saved through the
 # operator API the console uses and then `docker compose up` is run again, exactly as a deploy runs it:
@@ -1677,7 +1735,7 @@ options_server() {
 # the same before and after, and the wire carries the new name. The step after this one is the other side,
 # a change siphon-sip takes only on a restart. The brand stays set for the rest of the run: the trunk step
 # reads it back off the REGISTER the carrier receives.
-step "a brand saved in the console is what siphon-sip calls itself on the wire, from the next up, with no restart"
+if step 1 "a brand saved in the console is what siphon-sip calls itself on the wire, from the next up, with no restart"; then
 brand_product="Example-Voice/7.3 (e2e-$run)"
 # The stock name first, so the check below is seen to pass for the right value before it is seen to fail
 # for the wrong one.
@@ -1722,6 +1780,7 @@ if options_server "SIPhon PBX" 5074; then
   fail "siphon-sip still answers OPTIONS as the stock product after the rebrand"
 fi
 
+fi
 # The other side of the reload: a change siphon-sip 1.15.0 applies only on a restart. Naming an S-CSCF
 # renders a header policy for it (`b2bua.default_header_policy`, `header_policies`), which siphon-sip
 # reports as `restart_required`, so apply-telephony must fall back to the restart. The advertised address
@@ -1730,7 +1789,7 @@ fi
 # siphon-sip once more for the same reason: the rest of the run sees the stack it saw before. siphon-pbx
 # reads the same variable, so each up recreates it as well, which is why the control plane is waited for by
 # the connection rather than by a count of log lines a recreated container starts again from zero.
-step "a change siphon-sip applies only on a restart still restarts it, from the next up"
+if step 1 "a change siphon-sip applies only on a restart still restarts it, from the next up"; then
 restart_for() { # <S-CSCF sources, or empty>: up with them, and check siphon-sip was restarted onto it
   local started_before engine_connections upped rendered applied
   started_before="$(sip_started)"
@@ -1764,9 +1823,10 @@ restart_for() { # <S-CSCF sources, or empty>: up with them, and check siphon-sip
 restart_for 192.0.2.10
 restart_for ""
 
+fi
 # And the other side: `up` again with nothing changed leaves siphon-sip running, its registrations and
 # calls with it. Beside the restart above, so a check that could not see a restart cannot pass here.
-step "docker compose up with nothing changed leaves siphon-sip running"
+if step 1 "docker compose up with nothing changed leaves siphon-sip running"; then
 started_before="$(sip_started)"
 upped="$(compose up --detach 2>&1)" || {
   printf '%s\n' "$upped" >&2
@@ -1789,13 +1849,14 @@ esac
   fail "siphon-sip restarted on an up that changed nothing"
 place_call +15550100 480 "e2e-480-after-rebrand-$run@example.invalid"
 
+fi
 # The brand one-shot is profiled out of `up`, so nothing else in this run starts it, and in the
 # host-namespace shape it is the one place a database client could be left on a network where `postgres`
 # resolves to nothing. So it is run here, in both shapes, against the brand the step above saved: naming
 # that same SIP product is unchanged, naming another would change it. The second is the control, since a
 # command that printed "unchanged" without reaching the database would pass the first alone. --check
 # throughout, so the brand the later steps read back is left exactly as the step above set it.
-step "the brand one-shot reaches the database and reads the brand the console saved"
+if step 1 "the brand one-shot reaches the database and reads the brand the console saved"; then
 brand_check() { # <sip product>: what `brand apply --check` prints for a brand.yaml naming that product
   mkdir -p "$work/brand"
   jq -cn --arg product "$1" '{sip_product: $product}' >"$work/brand/brand.yaml"
@@ -1821,7 +1882,8 @@ checked="$(brand_check "Another-Product/1.0")" || {
 [ "$(operator_call GET /operator/branding | jq -r '.sip_product')" = "$brand_product" ] ||
   fail "brand apply --check changed the brand"
 
-step "the call log lists the calls flows took, newest first, and neither the refused nor the dropped one"
+fi
+if step 1 "the call log lists the calls flows took, newest first, and neither the refused nor the dropped one"; then
 expected="$(jq -cn --arg run "$run" '[
   ["e2e-480-after-rebrand-\($run)@example.invalid", "Closed line"],
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
@@ -1848,7 +1910,8 @@ for _ in $(seq 20); do
 done
 [ "$listed" = "$expected" ] || fail "the call log lists $listed, not $expected"
 
-step "a call to the DID without its leading + still reaches the flow that claims the + form"
+fi
+if step 1 "a call to the DID without its leading + still reaches the flow that claims the + form"; then
 # The hang-up flow claims +15550100; a carrier delivering 15550100 (no +) must reach it, not 404.
 call_id="e2e-noplus-$run@example.invalid"
 place_call 15550100 480 "$call_id"
@@ -1856,7 +1919,8 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "15550100"' \
   <<<"$record" >/dev/null || fail "the +-less DID was kept as $record"
 
-step "a caller delivered without its leading + matches a Match case written in E.164, and another caller does not"
+fi
+if step 1 "a caller delivered without its leading + matches a Match case written in E.164, and another caller does not"; then
 # caller.number is the caller's number read into E.164 against the organisation's plan, so a carrier that
 # leaves the + off its From still reaches the case written +15550142. Each port ends at its own hang-up, so
 # the node the record names is the port the Match block took. The control is a different number delivered
@@ -1897,7 +1961,8 @@ for caller in 15550142 15550143; do
     fail "the call from $caller should have ended at $expected_node, and was kept as $record"
 done
 
-step "a voicemail recording with no audio in it: a caller who left nothing, and one whose message went missing"
+fi
+if step 1 "a voicemail recording with no audio in it: a caller who left nothing, and one whose message went missing"; then
 # The two ends of the same empty WAV. A media engine that writes no audio for a caller whose packets are
 # arriving produces exactly this file, and so does a caller who hangs up on the beep; nothing on the
 # control rail says which, so the flow reads it from how long the recording was open. Neither may leave
@@ -1951,7 +2016,8 @@ compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||
   fail "an empty recording left its engine file on the volume"
 
-step "a spoken menu hands the caller's audio to a bot and routes on what the bot reports"
+fi
+if step 2+13 "a spoken menu hands the caller's audio to a bot and routes on what the bot reports"; then
 # The bot is a stub: it speaks the media engine's WebSocket wire, reads its brief from siphon-pbx and
 # answers with a fixed option. No model, no API key, no network beyond this stack — what is being proved
 # is the path, which is the part that breaks.
@@ -2142,7 +2208,8 @@ printf '   (the bot heard %s frames and spoke %s, at %s Hz; the call left by %s)
   "$(jq -r '.start.media.sampleRate' <<<"$seen")" \
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
-step "a bot set to run its own turns gets no speech events from the engine, and one the engine runs does"
+fi
+if step 2 "a bot set to run its own turns gets no speech events from the engine, and one the engine runs does"; then
 # Two calls with the same bot, the same flow and the same caller, who speaks: voiced audio the engine's
 # neural detector takes for speech (`speech_like.pcap`; the tone the other steps play is one it is built to
 # ignore). The first, under `engine_turns`, is the positive control and has to carry the engine's speech
@@ -2203,7 +2270,8 @@ jq -e '.final_code == 200 and .outcome.node == "chose-sales"' <<<"$record" >/dev
 printf '   (engine_turns events %s; bot_turns events %s)\n' "$(jq -c '.events' <<<"$engine_turns_seen")" \
   "$(jq -c '.events' <<<"$bot_turns_seen")"
 
-step "a bot's own audio setting reaches the engine per call, with no siphon-sip restart"
+fi
+if step 2 "a bot's own audio setting reaches the engine per call, with no siphon-sip restart"; then
 # The acceptance of the per-bot Advanced settings: a bot on `bot_turns` that turns the canceller off is
 # answered under the `bot_turns` profile with `media_flags` carrying that one key, the engine builds no echo
 # canceller for its leg and sends no speech events, and siphon-sip is the same process before and after.
@@ -2261,7 +2329,8 @@ else
     "$cancellers_before" "$cancellers_after_control" "$cancellers_after"
 fi
 
-step "a bot on a private network the operator names is reached over plain ws://, and refused while none is named"
+fi
+if step 2+13 "a bot on a private network the operator names is reached over plain ws://, and refused while none is named"; then
 # A deployment whose bot runs on another machine on its own private subnet, with no certificate, names that
 # subnet in SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS. Proved here with the stub bot listening on the shared
 # namespace's own address on the compose network (a private address Docker assigned, read rather than
@@ -2376,7 +2445,8 @@ configure_stub_bots
 with_private_networks ""
 unset SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS
 
-step "a remote announcement: the PBX POSTs the call's context over HTTPS, plays the WAV that comes back, and takes unavailable when the endpoint fails"
+fi
+if step 2 "a remote announcement: the PBX POSTs the call's context over HTTPS, plays the WAV that comes back, and takes unavailable when the endpoint fails"; then
 # **What this proves that no unit test can:** the whole path of a remote announcement block on the real
 # stack. The operator's YAML (`remote_announcements`, read from the file SIPHON_PBX_CONFIG names) lets the PBX
 # reach an endpoint on this run's own address and trust the throwaway authority that signed its certificate;
@@ -2735,7 +2805,8 @@ compose up --detach --no-build --no-deps siphon-pbx >/dev/null 2>&1 ||
   fail "siphon-pbx could not be recreated without the remote announcement settings"
 wait_until_connected
 
-step "a flow naming one of two configured bots reaches that bot and not the other"
+fi
+if step 2+13 "a flow naming one of two configured bots reaches that bot and not the other"; then
 # **The assertion that routing is by name rather than by luck.** Both bots listen at once, at ports of their
 # own, and each reports a different option; the option the call routes on is which bot was dialled. With one
 # bot configured this step would pass with the name ignored altogether, which is why there are two.
@@ -2851,7 +2922,8 @@ for result in "$work/bot-one.json" "$work/bot-two.json"; do
 done
 printf '   (each bot read its own session with its own secret, and got 404 with its sibling secret)\n'
 
-step "an option the menu does not declare cannot route a live call, and takes its no-match port"
+fi
+if step 2 "an option the menu does not declare cannot route a live call, and takes its no-match port"; then
 # THE POINT OF THE BLOCK, on the wire: the bot answers with a department that exists in the world and not
 # in this flow. The PBX checks the answer against the ports the block draws, so the call leaves by
 # `no_match` — the same path it would take for a caller nobody understood.
@@ -2873,7 +2945,8 @@ printf '   (the bot reported an option the menu does not draw; the call left by 
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")" \
   "finance"
 
-step "a bot that cannot serve the call takes the block's unavailable port"
+fi
+if step 2 "a bot that cannot serve the call takes the block's unavailable port"; then
 call_id="e2e-voice-failed-$run@example.invalid"
 seen="$(serve_one_bot_call sales "$call_id" "--fail")"
 record="$(call_record "$call_id")"
@@ -2882,7 +2955,8 @@ jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | any(.node == "ask" and .step == "left" and .port == "unavailable"))' \
   <<<"$record" >/dev/null || fail "a bot that refused the call was kept as $record"
 
-step "a greeting plays and then the bot is given the leg the media engine already holds"
+fi
+if step 2+13 "a greeting plays and then the bot is given the leg the media engine already holds"; then
 # siphon-rtp 0.10.0's `attach_ws_bridge`, live. Before it, the engine refused a takeover of any leg it had
 # answered itself (`ws-takeover-not-answered`), so a voice block had to be the block that answered the
 # call and the commonest flow anybody draws — greet the caller, then let the assistant take over — could
@@ -2951,7 +3025,8 @@ jq -e '.start.media.sampleRate == 16000 and .start.media.encoding == "L16"' <<<"
 printf '   (greeted, then attached: the bot heard %s frames at %s Hz — the same media as the answering path)\n' \
   "$(jq -r '.audio_frames_in' <<<"$seen")" "$(jq -r '.start.media.sampleRate' <<<"$seen")"
 
-step "a Prepare bot block rings the caller while the bot gets ready, and the bot then takes the call on the session it was told about"
+fi
+if step 2+13 "a Prepare bot block rings the caller while the bot gets ready, and the bot then takes the call on the session it was told about"; then
 # The Prepare bot block keeps the call unanswered and ringing (a bare 180) while the bot is told about the call
 # over a signed POST and gets ready. Only when the bot says so does the flow go on, and the Voice bot block
 # after it dials the same bot on the SAME session token, so its brief, its ready callback and a load balancer
@@ -3194,7 +3269,8 @@ api_call DELETE "/flows/$prepare_flow" >/dev/null || fail "the prepared flow cou
 api_call DELETE "/flows/$timeout_flow" >/dev/null || fail "the never-ready prepared flow could not be removed"
 set_stub_bot_prepare "$bot_id" Assistant "$BOT_PORT" "$bot_secret" "" none
 
-step "the bot hands the caller back, and the flow plays and then records on the leg it gets"
+fi
+if step 2+13 "the bot hands the caller back, and the flow plays and then records on the leg it gets"; then
 # siphon-rtp 0.10.0's `detach_ws_bridge`, live. Until it, a negotiated takeover could not be handed back at
 # all, so nothing could follow a voice block but another one or the end of the call. Both blocks after the
 # bot here are chosen because they cannot pass without the hand-back: a prompt has to play to something,
@@ -3248,7 +3324,8 @@ jq -e 'length == 1 and (.[0].duration_ms > 500)' <<<"$messages" >/dev/null ||
 printf '   (the bot let go; the prompt played and %s ms of the caller was recorded)\n' \
   "$(jq -r '.[0].duration_ms' <<<"$messages")"
 
-step "a bot cannot read or report on a call without its own secret"
+fi
+if step 2 "a bot cannot read or report on a call without its own secret"; then
 # The session token in the address names a call and grants nothing; the secret is the credential. Both
 # halves are checked here, and a wrong one is answered exactly as an unknown token is — otherwise a bot
 # could tell which tokens exist. That a *sibling* bot's real secret is refused too is asserted on a live
@@ -3265,7 +3342,8 @@ for attempt in "no-secret" "wrong-secret"; do
   [ "$status" = 404 ] || fail "a brief read with $attempt answered $status, not 404"
 done
 
-step "a bot a flow names cannot be deleted, and a bot nothing names can"
+fi
+if step 2 "a bot a flow names cannot be deleted, and a bot nothing names can"; then
 # What happens to a flow whose bot is deleted, on the wire: it does not happen. A published version is
 # immutable, so a bot taken out from under one could never be put back into it, and every call reaching that
 # block would take its unavailable port with nothing on the canvas saying why.
@@ -3278,7 +3356,8 @@ spare_bot_id="$(upsert_stub_bot Spare 9103 "$bot_secret")"
 api_call DELETE "/voice-bots/$spare_bot_id" >/dev/null ||
   fail "a voice bot nothing names could not be deleted"
 
-step "with no bot at all, a voice block that names none takes the unavailable port without waiting"
+fi
+if step 2+13 "with no bot at all, a voice block that names none takes the unavailable port without waiting"; then
 # The ordinary state of a PBX that does not use this. Nothing is dialled, and the caller is not left through
 # the block's whole deadline to find out.
 #
@@ -3328,7 +3407,8 @@ seconds() { jq -r "$1 | sub(\"[.][0-9]+\"; \"\") | fromdateiso8601" <<<"$record"
 [ "$(( $(seconds .ended_at) - $(seconds .started_at) ))" -lt 20 ] ||
   fail "a voice block with no bot configured waited for one: $record"
 
-step "an organisation with no bot of its own reaches the voice bot the operator set with voice-bot apply"
+fi
+if step 2+3 "an organisation with no bot of its own reaches the voice bot the operator set with voice-bot apply"; then
 # The same organisation, the same unnamed flow, the same number as the step above, which took the unavailable
 # port. The one thing that changes is the operator setting a bot for the whole deployment, through the
 # configuration-management one-shot rather than the console, so the call reaching it proves both the command
@@ -3488,7 +3568,8 @@ api_call PUT /organisation/default-locale '{"locale": null}' >/dev/null ||
 printf '   (no bot of its own: the unnamed block reached the operator'"'"'s bot, which heard %s frames)\n' \
   "$(jq -r '.[0].audio_frames_in' <"$work/bot-operator.json")"
 
-step "an organisation created with the setting on answers its first number through the operator's bot"
+fi
+if step 2 "an organisation created with the setting on answers its first number through the operator's bot"; then
 # Nobody draws a flow here. The operator turns the setting on with the YAML key, creates an organisation, and
 # that organisation's administrator only adds a trunk. A call from the trunk's address, for a number no flow
 # of anybody's names, then has to reach the operator's bot through the flow the organisation started with.
@@ -3603,7 +3684,8 @@ printf '   (a new organisation with only a trunk: its catch-all reached the oper
   "$(jq -r '.[0].audio_frames_in' <"$work/bot-fresh.json")"
 fresh_call DELETE "/trunks/$fresh_trunk" >/dev/null || fail "the new organisation's trunk could not be removed"
 
-step "with organisations kept to the operator's bot, a call to a block its own bot would take reaches the operator's"
+fi
+if step 2 "with organisations kept to the operator's bot, a call to a block its own bot would take reaches the operator's"; then
 # The first organisation adds a bot of its own while it may, so its unnamed voice block (the step above's
 # flow) now resolves to that bot. Then the operator turns "organisations may add their own voice bot" off with
 # the YAML key, and the same call on the same published version reaches the operator's stub instead. Adding a
@@ -3689,7 +3771,8 @@ operator_call DELETE /operator/voice-bot >/dev/null ||
 api_call GET /provided-voice-bot | jq -e '. == null' >/dev/null ||
   fail "the operator's bot was still offered after it was removed"
 
-step "a second bot is refused while a live flow leaves a voice block unnamed"
+fi
+if step 2 "a second bot is refused while a live flow leaves a voice block unnamed"; then
 # The other half of the compatibility rule. That flow resolves to the organisation's bot while there is
 # exactly one to mean; adding a second would send every call reaching it to the unavailable port, and the
 # operator adding the bot is not watching those calls. So it is refused where somebody is looking.
@@ -3706,7 +3789,8 @@ upsert_stub_bot "After hours" "$SECOND_BOT_PORT" "$second_bot_secret" >/dev/null
   fail "with no unnamed voice block left, a second bot was still refused"
 api_call GET /voice-bots | jq -e 'length == 2' >/dev/null || fail "the second bot was not stored"
 
-step "a voice bot this PBX runs itself: the brief carries the organisation's own providers and their key"
+fi
+if step 2 "a voice bot this PBX runs itself: the brief carries the organisation's own providers and their key"; then
 # **The whole vertical slice of a hosted bot, with no API key and no call off this machine.**
 #
 # It is provable because one of the provider kinds the PBX offers is *any* OpenAI-compatible base URL — that
@@ -3852,7 +3936,8 @@ if ! docker run --rm $(sipp_network) \
   fail "the call to the hosted bot's flow did not complete"
 fi
 
-step "the caller heard the hosted bot, and the bot's audio came from the organisation's own provider"
+fi
+if step 2 "the caller heard the hosted bot, and the bot's audio came from the organisation's own provider"; then
 # **The assertion that this is a working bot and not a socket that opened.** The engine's own per-leg
 # summary counts what it sent to the caller, and on this leg the bot is the only thing that can produce a
 # byte: there is no prompt, no tone and no ringback on a leg a voice block answered with a bot. So
@@ -3907,7 +3992,8 @@ jq -e '[.[] | select(.path == "/v1/audio/speech")] | length > 0
   and all(.[]; .voice == "alloy" and .model == "a-voice-model")' <<<"$provider_seen" >/dev/null ||
   fail "the voice the organisation set up was not the one used: $provider_seen"
 
-step "the hosted bot's report routes the call, and it is the report the flow acts on rather than the words"
+fi
+if step 2 "the hosted bot's report routes the call, and it is the report the flow acts on rather than the words"; then
 record="$(call_record "$call_id")"
 jq -e --arg flow "$hosted_voice_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "chose-sales"
@@ -3918,7 +4004,8 @@ printf '   (the caller sent %s packets and heard %s; the bot asked its provider 
   "$hosted_in" "$hosted_out" "$(jq -r 'length' <<<"$provider_seen")" \
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
-step "a hosted bot whose model names no option leaves by no-match, not by whichever port ran first"
+fi
+if step 2 "a hosted bot whose model names no option leaves by no-match, not by whichever port ran first"; then
 # The other half of "the flow's option list decides, not the model". The provider is told to answer in
 # words and call nothing, so the model has plenty to say and reports nothing: the deadline passes and the
 # block takes its unavailable port rather than a port the conversation happened to be about.
@@ -3969,7 +4056,8 @@ jq -e '[.[] | select(.path == "/v1/chat/completions")] | length > 0' \
   <"$work/provider-silent.json" >/dev/null ||
   fail "the silent hosted bot never asked its model: $(cat "$work/provider-silent.json")"
 
-step "the local models are not in this image, and a bot asking for one says so instead of half-serving the call"
+fi
+if step 2 "the local models are not in this image, and a bot asking for one says so instead of half-serving the call"; then
 # **The honest half of the local-model story, live.** The models that run inside the runtime's own process
 # are shipped and configurable and have never held a call on any host this project has. What is provable
 # without one is the refusal: this image is built without them, so a bot whose voice is a local model is
@@ -4035,7 +4123,8 @@ compose logs --no-color voice-runtime | grep -q "built without the models that r
 api_call DELETE "/voice-bots/$local_bot" >/dev/null 2>&1 || true
 api_call DELETE "/flows/$local_flow" >/dev/null 2>&1 || true
 
-step "a model a hosted bot uses cannot be deleted out from under it, and one nothing uses can"
+fi
+if step 2 "a model a hosted bot uses cannot be deleted out from under it, and one nothing uses can"; then
 # The reference guard, with its control. A bot whose recogniser vanished would be a bot with nothing to
 # hear the caller with, and the refusal names the bots rather than surfacing a constraint.
 used="$(office_status_for DELETE "/ai/models/$ai_recogniser" "")"
@@ -4051,7 +4140,8 @@ spare_status="$(office_status_for DELETE "/ai/models/$spare_model" "")"
 [ "$spare_status" = 204 ] ||
   fail "a model no bot uses answered $spare_status rather than being deleted"
 
-step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
+fi
+if step 1+23 "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"; then
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
 [ -n "$password_201" ] && [ "$password_201" != null ] || fail "no credential was issued for extension 201"
 register_phone office.test 201 "$password_201" || {
@@ -4062,7 +4152,8 @@ if register_phone office.test 201 "not-the-password" 5s; then
   fail "a wrong password registered extension 201"
 fi
 
-step "a changed credential is the one siphon-sip checks at once, with its cache on: a number deleted and created again, then a reset password"
+fi
+if step 1 "a changed credential is the one siphon-sip checks at once, with its cache on: a number deleted and created again, then a reset password"; then
 # Each change is followed straight away by a REGISTER with the new password, with no wait in between, and
 # then by the old password being refused. Every change comes after a REGISTER that succeeded with the old
 # password, because that success is what filled siphon-sip's credential cache.
@@ -4142,7 +4233,8 @@ rotate_flushes="$(( $(logged siphon-pbx "siphon-sip dropped the cached credentia
 [ "$(logged siphon-pbx "siphon-sip caches no credentials")" -eq 0 ] ||
   fail "siphon-sip answered that it caches no credentials, so nothing above exercised a flush"
 
-step "the phone's registration reaches siphon-pbx and shows for the organisation"
+fi
+if step 1 "the phone's registration reaches siphon-pbx and shows for the organisation"; then
 # siphon-sip reports the binding over the control plane as a numbered RegistrationChanged, which
 # siphon-pbx applies asynchronously, so poll until the organisation's API shows extension 201 registered.
 registered=""
@@ -4158,7 +4250,8 @@ api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
 
-step "registration state comes over the control plane: each binding names its node, the whole state is read again on reconnecting, and the old push route is gone"
+fi
+if step 1 "registration state comes over the control plane: each binding names its node, the whole state is read again on reconnecting, and the old push route is gone"; then
 # siphon-pbx read siphon-sip's whole registration state when it connected, which only an app subscribed to
 # the class may: siphon-sip answers `forbidden` otherwise, and this line is never written.
 [ "$(logged siphon-pbx "read every registration siphon-sip holds")" -ge 1 ] ||
@@ -4206,7 +4299,8 @@ for _ in $(seq 30); do
 done
 [ "$reread" = true ] || fail "after reconnecting, siphon-pbx did not read 201's binding back from siphon-sip"
 
-step "the operator console's System view reads the rendered admin API, and it is the rendered file that says so"
+fi
+if step 1 "the operator console's System view reads the rendered admin API, and it is the rendered file that says so"; then
 # Read the block back off the volume siphon-sip actually loads, rather than trusting the renderer's own
 # tests: the file is written by init-telephony into a volume only siphon-sip mounts, so the only honest
 # check is to open the file that is there. The siphon-sip image has no shell, so siphon-pbx's image reads
@@ -4267,7 +4361,8 @@ authenticated="$(admin_probe GET /admin/registrations "$admin_token")"
 [ "$authenticated" = 200 ] ||
   fail "siphon-sip's admin API answered $authenticated to a read carrying the token"
 
-step "the System view reports each component's real state, and says so where a component has nothing to report"
+fi
+if step 1 "the System view reports each component's real state, and says so where a component has nothing to report"; then
 sip_system="$(operator_call GET /operator/system/sip)"
 jq -e '.health.configured == true and .health.value.status == "ok"' <<<"$sip_system" >/dev/null ||
   fail "siphon-sip's health did not come back: $sip_system"
@@ -4311,7 +4406,8 @@ jq -e '.live_calls.configured == true and .live_calls.connected == true' <<<"$pb
 jq -e '.counts.value.schema_version == .schema_version' <<<"$pbx_system" >/dev/null ||
   fail "the schema siphon-pbx expects and the one in the database disagree: $pbx_system"
 
-step "the node siphon-pbx runs as is the identity siphon-sip claims, and that node leads"
+fi
+if step 1 "the node siphon-pbx runs as is the identity siphon-sip claims, and that node leads"; then
 # Read off the volume siphon-sip loads, like the admin block above: the renderer's own tests cannot show the
 # variable crossed from the compose file into init-telephony.
 rendered_server="$(compose run --rm --no-deps -T --entrypoint sh init-telephony \
@@ -4336,7 +4432,8 @@ done
 [ -n "$leader_seen" ] ||
   fail "this node does not hold the leader lease alone (leaders: $leaders): $pbx_system"
 
-step "siphon-sip's retained log and siphon-pbx's own both reach the console, filtered"
+fi
+if step 1 "siphon-sip's retained log and siphon-pbx's own both reach the console, filtered"; then
 sip_log="$(operator_call GET /operator/system/sip/log)"
 jq -e '.records.configured == true and (.records.value.records | type == "array")' <<<"$sip_log" >/dev/null ||
   fail "siphon-sip's log did not come back: $sip_log"
@@ -4388,7 +4485,8 @@ jq -e '[.records[] | select(.level == "INFO")] | length == 0' \
 jq -e 'any(.records[]; .level == "INFO")' <<<"$(operator_call GET /operator/system/pbx/log)" >/dev/null ||
   fail "filtering the log consumed the records it filtered out"
 
-step "a ringing call is listed with the leg it is ringing, and an operator ends it from the console"
+fi
+if step 1 "a ringing call is listed with the leg it is ringing, and an operator ends it from the console"; then
 # The one thing a list of live calls is for, and the one thing `dial` never reports: which leg is being rung
 # and what it answered. Exercised on a real ringing call rather than asserted about a shape, because a panel
 # that renders a field nothing has ever produced is the shape this repository keeps being bitten by.
@@ -4458,7 +4556,8 @@ again="$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://pbx.test:$port/api/v1/operator/system/calls/hangup")"
 [ "$again" = 404 ] || fail "ending a call that is over answered $again"
 
-step "the registration extension 201 holds is listed through siphon-sip, and an operator can drop it"
+fi
+if step 1 "the registration extension 201 holds is listed through siphon-sip, and an operator can drop it"; then
 listed_aor="$(operator_call GET /operator/system/registrations |
   jq -r 'first(.value[] | select(.aor | test("201")) | .aor) // empty')"
 [ -n "$listed_aor" ] || fail "extension 201's binding is not in siphon-sip's registration list"
@@ -4481,7 +4580,8 @@ again="$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://pbx.test:$port/api/v1/operator/system/registrations")"
 [ "$again" = 404 ] || fail "dropping a binding nobody holds answered $again"
 
-step "the three actions are the only ones, and nothing in the console can drain siphon-sip"
+fi
+if step 1 "the three actions are the only ones, and nothing in the console can drain siphon-sip"; then
 # siphon-sip really serves POST and DELETE /admin/drain: a drain stops it admitting new calls, which is
 # every inbound call for as long as nobody notices. Proven reachable with the token here, so that the
 # absence from siphon-pbx's own surface below is a decision and not an accident of the API being smaller
@@ -4506,7 +4606,8 @@ done
 jq -e '.draining.value == false' <<<"$(operator_call GET /operator/system/sip)" >/dev/null ||
   fail "siphon-sip is draining after the System view was exercised"
 
-step "a graph comes from Prometheus, and a series nobody defined is refused"
+fi
+if step 1 "a graph comes from Prometheus, and a series nobody defined is refused"; then
 window="$(operator_call GET '/operator/system/series/calls_started?hours=1')"
 jq -e '.configured == true and (.value.points | type == "array")' <<<"$window" >/dev/null ||
   fail "a graph did not come back from Prometheus: $window"
@@ -4515,7 +4616,8 @@ jq -e '.value.series == "calls_started" and .value.step_secs >= 15' <<<"$window"
 refused="$(operator_status '/operator/system/series/up')"
 [ "$refused" = 422 ] || fail "a series nobody defined answered $refused"
 
-step "a call out from a phone behind NAT: its media arrives from an address its SDP never named, and the relay carries it both ways"
+fi
+if step 2+13 "a call out from a phone behind NAT: its media arrives from an address its SDP never named, and the relay carries it both ways"; then
 # The one property no other scenario here has, and the whole of a week's one-way audio: the caller's
 # media arrives from a source address its own SDP does not name. A desk phone signals its LAN address in
 # `c=` and sends from its NAT's public binding; a call out anchors the caller's leg as well as the
@@ -4557,7 +4659,8 @@ carrier_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stack_address" '{
 }')" | jq -r .id)"
 [ -n "$carrier_trunk" ] && [ "$carrier_trunk" != null ] || fail "the loopback carrier trunk was not created"
 
-step "the same unclaimed number, now that a trunk is configured at its source: 404 comes back"
+fi
+if step 2+13 "the same unclaimed number, now that a trunk is configured at its source: 404 comes back"; then
 # The trunk above declares this run's own address as a source network, so every call in this stack comes from a
 # configured peer. The identical INVITE that was dropped at the top of this run must be refused properly
 # now: a carrier offering a number we do not host needs the 404, or it retries and then marks us down.
@@ -4654,7 +4757,8 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
   <<<"$record" >/dev/null || fail "the call out was kept as $record"
 
-step "a phone dialling a short number that is nobody's extension is refused 404 and never sent to the carrier"
+fi
+if step 2 "a phone dialling a short number that is nobody's extension is refused 404 and never sent to the carrier"; then
 # 250 is shaped like an extension (two to six digits, no leading 0) and no extension, flow or feature code owns
 # it, so it is a wrong extension, not a call out: the outbound flow, which is real and published above, must not
 # take it. Asserted on the wire at the carrier rather than in a log: the carrier is listening, logs every
@@ -4704,7 +4808,8 @@ if grep -qE '^INVITE sip:\+?250@' <<<"$short_received"; then
 fi
 printf '   (250 was refused 404; the carrier received the control call and nothing for 250)\n'
 
-step "a trunk set to carry extensions takes an unclaimed short number out, and no other trunk is offered one"
+fi
+if step 2 "a trunk set to carry extensions takes an unclaimed short number out, and no other trunk is offered one"; then
 # The option's whole claim, on the wire. The phone, the number (250, shaped like an extension, owned by nobody)
 # and the carrier listening are the step above's; what changes is a second trunk, to "another phone system",
 # set to carry extensions.
@@ -4819,7 +4924,8 @@ if ! docker run --rm $(sipp_network) \
 fi
 printf '   (250: stopped by the flow through a plain carrier, carried to the other system, refused 404 once off)\n'
 
-step "what a carrier is offered for its media comes from its own trunk, and the trunk can override the inference"
+fi
+if step 2+13 "what a carrier is offered for its media comes from its own trunk, and the trunk can override the inference"; then
 # The structural claim of the trunk media setting, asserted on what the carrier actually received rather
 # than on the rendered YAML: those are two different claims and only the second is what a carrier sees.
 # The renderer's own halves are covered by the unit tests in `siphon_sip.rs`; this is the wire.
@@ -4958,7 +5064,8 @@ media_call srtp RTP/SAVP +15550182
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$media_previous_flow" '{flow_id: $flow}')" >/dev/null
 
-step "a trunk with no port is found by DNS SRV: a carrier that publishes only SRV records is dialled, and the same trunk given a port is not found"
+fi
+if step 2 "a trunk with no port is found by DNS SRV: a carrier that publishes only SRV records is dialled, and the same trunk given a port is not found"; then
 # **A carrier whose name has no A or AAAA record**, served by the run's own authoritative DNS
 # (docker-compose.srv-dns.yml; the zone is srv-dns/carrier.test.zone). `_sip._udp.carrier.test` names
 # `sbc1.carrier.test` on port 5095, and `sbc1` is the loopback address inside the stack's namespace, where the
@@ -5094,7 +5201,8 @@ else
   wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((srv_resolutions + 1))
 fi
 
-step "a transcribed conversation: the copy of the call's audio is re-issued after the bridge, and both parties are in the transcript"
+fi
+if step 2 "a transcribed conversation: the copy of the call's audio is re-issued after the bridge, and both parties are in the transcript"; then
 # **The thing that has never worked, and the one shape that proves it.** A tee on the caller's anchored leg
 # carries the caller alone — the engine has no second party to interleave, so it degrades a request for
 # both legs to caller-only and forces mono — and siphon-sip's own bridge plan detaches that tee when a
@@ -5369,7 +5477,8 @@ printf '   (streams %s; conversation %s frames, peaks %s)\n' \
   "$(jq -r '.streams[1].frames' <<<"$transcriber_saw")" \
   "$(jq -c '.streams[1].peaks' <<<"$transcriber_saw")"
 
-step "the same transcriber, a flow with no transcribe step: nothing is copied at all"
+fi
+if step 2 "the same transcriber, a flow with no transcribe step: nothing is copied at all"; then
 # **The consent rule, with the control the obvious version of this step would lack.** A call to a number
 # nobody claims would also copy nothing — because no flow runs at all — so it would pass with the whole
 # feature removed and with the step wired to everything. This call reaches a published flow, is answered
@@ -5407,7 +5516,8 @@ jq -e --arg flow "$no_transcript_flow" '.flow_id == $flow' <<<"$(call_record "$c
 [ "$(logged siphon-pbx "a copy of the call's audio is on its way")" -eq "$attaches_before" ] ||
   fail "a call through a flow with no transcribe step started a copy of its audio"
 
-step "a transcriber this PBX runs itself: the same conversation, recognised through the organisation's own provider"
+fi
+if step 2 "a transcriber this PBX runs itself: the same conversation, recognised through the organisation's own provider"; then
 # **The other kind of transcriber, held to the bar the first one set.** Everything about the call is the
 # step above's — the same greeting-then-bridge shape, the same fake carrier, the same re-issued copy of the
 # audio — and the only difference is who is on the other end of the engine's socket: the deployment's own
@@ -5696,7 +5806,8 @@ printf '   (stretches %s; engine handed %s frames; recogniser took %s bytes of a
   "$(jq '[.[] | select(.path == "/v1/audio/transcriptions") | .audio_bytes] | add' "$hosted_provider_seen")" \
   "$(jq -c '[.[] | select(.path == "/v1/audio/transcriptions") | .audio_bytes]' "$hosted_provider_seen")"
 
-step "a transcribe step at the top of a flow, before anything answers: the copy starts at the answer and the step is not failed"
+fi
+if step 2 "a transcribe step at the top of a flow, before anything answers: the copy starts at the answer and the step is not failed"; then
 # **Where an author puts the step to have the whole call transcribed, and the shape that failed on a real
 # call.** Every flow above transcribes *after* a greeting has answered. Here the step runs first, on a call
 # nothing has answered, so the engine has no audio to copy. That used to be read as a refusal: the flow took
@@ -5792,7 +5903,8 @@ api_call GET "/calls/$early_id/transcript" >"$work/early-transcript-$run.json"
 python3 "$here/transcript_check.py" "$work/early-transcript-$run.json" --callee-after-the-start ||
   fail "the stored transcript is not a transcript of this conversation (the faults are above)"
 
-step "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"
+fi
+if step 2 "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"; then
 # What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the
 # ten consecutive numbers +15550140 to +15550149, and every call below is the same shape as a real inbound
 # one — from the configured carrier, to a number no row names.
@@ -5823,7 +5935,8 @@ for outside in 15550139 15550150; do
   place_call "$outside" 404 "$call_id"
 done
 
-step "a number named outright beats the block that holds it, live"
+fi
+if step 2 "a number named outright beats the block that holds it, live"; then
 # The reason exact and block are ordered rather than left to whichever row is found first: "the block goes
 # to sales except this one desk" is the ordinary thing to want, and getting it wrong connects the call to
 # the wrong department without anybody noticing.
@@ -5848,7 +5961,8 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$block_flow" '.flow_id == $flow' <<<"$record" >/dev/null ||
   fail "the neighbour of the direct line stopped reaching the block: $record"
 
-step "every other number of the organisation: the 404 above becomes the catch-all, and a stranger is still dropped"
+fi
+if step 2 "every other number of the organisation: the 404 above becomes the catch-all, and a stranger is still dropped"; then
 # +15550199 was refused 404 from this very source a few steps ago, and is refused again at the end of this
 # step once the catch-all is taken away. That pair is the assertion: on its own, "it reached the flow" would
 # read the same with the whole lookup taken out.
@@ -5904,7 +6018,8 @@ api_call DELETE "/flows/$direct_flow" >/dev/null
 call_id="e2e-404-without-block-$run@example.invalid"
 place_call 15550143 404 "$call_id"
 
-step "a phone behind NAT reaches a mailbox: the message it leaves has audio in it"
+fi
+if step 2 "a phone behind NAT reaches a mailbox: the message it leaves has audio in it"; then
 # The same property as the call out above, on the anchored path instead of the bridged one: the caller's
 # media arrives from a source address its own SDP does not name. A leg the engine answers itself — a
 # voicemail greeting, an announcement, an IVR menu — is gated on one address, and if that is the LAN
@@ -6002,7 +6117,8 @@ jq -e '.[0].duration_ms > 1000' <<<"$anchor_messages" >/dev/null ||
   fail "the message stored for the NAT'd caller holds no audio: $anchor_messages"
 api_call DELETE "/mailboxes/$anchor_mailbox/messages/$(jq -r '.[0].id' <<<"$anchor_messages")" >/dev/null
 
-step "a call forwarded out through a trunk: the carrier is told the call was diverted, by whom and why"
+fi
+if step 2+13 "a call forwarded out through a trunk: the carrier is told the call was diverted, by whom and why"; then
 # The headers are the whole point of a divert, and only the far end can say whether they arrived: the
 # assertions below read the INVITE the SIPp carrier itself received, written by `-trace_msg`, not anything
 # this PBX logged about what it meant to send. It is the same carrier scenario the call out uses, not a
@@ -6114,7 +6230,8 @@ jq -e --arg flow "$divert_flow" '.flow_id == $flow and .dialled_number == "+1555
   and (.legs[0].sip_call_id | length) > 0 and .legs[0].sip_call_id != .sip_call_id' \
   <<<"$record" >/dev/null || fail "the forwarded call was kept as $record"
 
-step "a carrier that takes only one of the two diversion headers is sent only that one"
+fi
+if step 2 "a carrier that takes only one of the two diversion headers is sent only that one"; then
 # The knob, on the wire. A carrier that chokes on one of them is a real failure mode, and the way round it
 # has to be a setting rather than a release. Narrowing the trunk and placing the same call again must drop
 # Diversion and keep History-Info; the step above is the positive control that both were there before.
@@ -6153,7 +6270,8 @@ if grep -q '^Diversion: ' <<<"$invite"; then
 fi
 printf '   (the carrier was sent History-Info alone)\n'
 
-step "an extension's outbound caller ID is the number its call out presents, and never the bare extension"
+fi
+if step 2+13 "an extension's outbound caller ID is the number its call out presents, and never the bare extension"; then
 # What the carrier receives is what this asserts, read from the INVITE the SIPp carrier itself logged. A flow
 # whose dial out says "whoever is calling" used to send the INVITE's From user, which for a desk phone is its
 # extension (201): a number no carrier can place. Now an extension that was given one of the organisation's own
@@ -6290,7 +6408,8 @@ api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":null}' |
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 
-step "an extension's own outbound flow keeps that extension from calling abroad, and no other"
+fi
+if step 2 "an extension's own outbound flow keeps that extension from calling abroad, and no other"; then
 # The same international call from two extensions of one organisation, and the same extension before and after
 # it names a flow. A refusal on its own proves nothing (a carrier that was never listening, or a number nothing
 # can route, is refused too), so the carrier is up for every call, each refused call is paired with an
@@ -6371,7 +6490,8 @@ api_call PUT /extensions/201/outbound-flow '{"outbound_flow_id":null}' |
   jq -e '.outbound_flow_id == null' >/dev/null || fail "201's outbound flow would not clear"
 call_out_from 201 "$password_201" 5079 abroad-after "$international"
 
-step "an extension with registration off: its phone is dropped, refused and not rung, and registers again with the same password once it is on"
+fi
+if step 2 "an extension with registration off: its phone is dropped, refused and not rung, and registers again with the same password once it is on"; then
 # The phone of an extension an administrator switches registration off for must stop receiving calls at once
 # (not when its binding would have lapsed) and must not be able to register again, and switching it back on
 # must restore it with the password it already has. Each refusal has the same thing succeeding beside it, so a
@@ -6488,7 +6608,8 @@ registration_registers "switched back on, with the password it had"
 registration_rings "on again"
 printf '   (switched back on: the same password registers and the phone is rung again)\n'
 
-step "an extension on do not disturb is not rung: the caller reaches its own mailbox, and its phone sees no INVITE"
+fi
+if step 2+13 "an extension on do not disturb is not rung: the caller reaches its own mailbox, and its phone sees no INVITE"; then
 # Two extensions of their own for this and the steps after it, so nothing here leans on state another step left:
 # A has a mailbox and is the one whose calls are handled, B is where they are forwarded to. Each phone registers
 # from a port of its own and is run as a SIPp UAS on that port, which is also where it logs what reaches it, so
@@ -6604,7 +6725,8 @@ phone_passed "$phone_container" "extension $handling_a rung once do not disturb 
 handling_stop "$phone_container"
 printf '   (off again: the phone is rung and answers)\n'
 
-step "an extension that forwards every call: another extension of the organisation is rung instead, and the phone that was dialled is not"
+fi
+if step 2 "an extension that forwards every call: another extension of the organisation is rung instead, and the phone that was dialled is not"; then
 handling_register "$handling_b" "$handling_b_password" 5193
 # The control was the call above, before anything was set: A rang its own phone. Now every call goes to B, so
 # the absence of an INVITE at A's phone is the setting's doing and B's phone answering is where the call went.
@@ -6631,7 +6753,8 @@ jq -e --arg a "$handling_a" --arg b "$handling_b" '.final_code == 200 and .diall
   <<<"$record" >/dev/null || fail "the call forwarded from extension $handling_a to $handling_b was kept as $record"
 printf '   (the call to extension %s was answered by extension %s, and the first phone was not rung)\n' "$handling_a" "$handling_b"
 
-step "an extension that forwards every call to a number outside: the carrier is told whose call it was, and why"
+fi
+if step 2+3 "an extension that forwards every call to a number outside: the carrier is told whose call it was, and why"; then
 # The carrier is told what only its own log can say, as in the divert step above: the INVITE it received, not
 # anything this PBX logged about what it meant to send. That step narrowed the trunk to History-Info alone, so
 # it is put back to both headers first, and the Diversion header asserted below is then the trunk's to send.
@@ -6684,7 +6807,8 @@ jq -e --arg a "$handling_a" '.final_code == 200 and .dialled_number == $a
   <<<"$record" >/dev/null || fail "the call forwarded out through the trunk was kept as $record"
 printf '   (the carrier received the call with Diversion naming extension %s, unconditional)\n' "$handling_a"
 
-step "an extension that forwards a busy call, and one it rang for its own time without an answer"
+fi
+if step 2 "an extension that forwards a busy call, and one it rang for its own time without an answer"; then
 # Busy: A's phone answers 486, which is the phone's own word for "on another call", and the call goes on to B.
 api_call PUT "/extensions/$handling_a/forwarding" "$(jq -cn --arg target "$handling_b" '{busy: $target}')" |
   jq -e --arg target "$handling_b" '.forwarding.always == null and .forwarding.busy == $target' >/dev/null ||
@@ -6757,7 +6881,8 @@ api_call PUT "/extensions/$handling_a/forwarding" '{}' >/dev/null
     or (.forwarding.busy != null) or (.forwarding.no_answer != null))')" = false ] ||
   fail "extension $handling_a was left with call handling set"
 
-step "a desk phone switches its own do not disturb and forwarding with feature codes, and nothing else's"
+fi
+if step 2+1 "a desk phone switches its own do not disturb and forwarding with feature codes, and nothing else's"; then
 # The same two extensions and phones as the steps above, now driven from the keypad rather than the API. Phone A
 # dials the codes from the port it registered from (5192): a feature code is only ever found for a registered
 # phone, and the binding that says so is the one `handling_register` already waited for. The effect is read back
@@ -6910,7 +7035,8 @@ office_status_for DELETE "/prompts/$handling_prompt" >/dev/null
     or (.forwarding.busy != null) or (.forwarding.no_answer != null))')" = false ] ||
   fail "extension $handling_a was left with call handling set"
 
-step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
+fi
+if step 1 "the extension's own SIP trace holds its REGISTER, called a registration and not a call"; then
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain
 # and, in its To, extension 201. Nothing claimed it — a REGISTER reaches no flow — so this is the whole
 # path, from HEP through the attribution to the extension's page. The refused REGISTER above named 201
@@ -6927,7 +7053,8 @@ for _ in $(seq 40); do
 done
 [ -n "$trace" ] || fail "extension 201's SIP trace does not hold its REGISTER"
 
-step "a registering phone is challenged with the algorithms its credential can be checked against, and no other"
+fi
+if step 1 "a registering phone is challenged with the algorithms its credential can be checked against, and no other"; then
 # Read from the 401s siphon-sip really sent, not from the rendered file. The credential view holds an MD5
 # and a SHA-256 hash, so a third challenge is one a phone can answer correctly and still be refused for,
 # and a client that cannot take it may abandon the whole 401. 201 registered above with the right
@@ -6947,7 +7074,8 @@ api_call GET '/captures/extension?number=203&kind=registration' | jq -e 'length 
 [ "$(office_status '/captures/extension?number=987')" = 404 ] ||
   fail "a number the organisation does not have should not be traceable"
 
-step "a SUBSCRIBE is refused properly: an event package that is not served, a body type that cannot be taken, another extension's mailbox, an extension with no mailbox, another organisation's domain"
+fi
+if step 1 "a SUBSCRIBE is refused properly: an event package that is not served, a body type that cannot be taken, another extension's mailbox, an extension with no mailbox, another organisation's domain"; then
 # All four before any subscription is accepted, so none of them can pass because something else worked.
 # 489 and 406 are answered before the digest (the phone is told what is wrong, not asked for a password
 # again); 403 is the policy; and a domain this phone has no credential in never authenticates at all.
@@ -6965,7 +7093,8 @@ subscribe_refused 401 another-domain other.invalid 201 201 "$password_201" subsc
 password_204="$(api_call POST /extensions/204/credential | jq -r .password)"
 subscribe_refused 404 no-mailbox office.test 204 204 "$password_204" subscribe_refused_uac.xml
 
-step "a phone subscribes to its own mailbox: the counts now, and a fresh NOTIFY whenever they change"
+fi
+if step 1 "a phone subscribes to its own mailbox: the counts now, and a fresh NOTIFY whenever they change"; then
 # 202's own mailbox, the one it was created with: a phone is told about the mailbox its extension owns,
 # so there is nothing to link and nothing to configure. It is empty here (the earlier internal call left
 # a message in it and that message was deleted), so the light starts out. Each later NOTIFY is one
@@ -7025,7 +7154,8 @@ wait "$subscriber" || {
 # The subscription is gone with it: the script drops what it holds when the phone unsubscribes.
 wait_for_logged siphon-sip "message-summary subscription 202@office.test from" 2
 
-step "a provisioning link hands a phone the very credential this stack just accepted, and only once"
+fi
+if step 1 "a provisioning link hands a phone the very credential this stack just accepted, and only once"; then
 # The digest in the document has to be the one siphon-sip authenticated the REGISTER above against:
 # that is the whole claim of the feature, and nothing short of the real stack proves it.
 # The link is minted with the public URL the stack is configured with, exactly as an invite link is,
@@ -7065,7 +7195,8 @@ curl --silent --show-error --fail-with-body --resolve "office.test:$port:$stack_
   "http://office.test:$port$fresh_path" >/dev/null ||
   fail "the link a page could not spend stopped working"
 
-step "a ring group keeps one leg per branch, each under its own Call-ID, with what that phone did"
+fi
+if step 1 "a ring group keeps one leg per branch, each under its own Call-ID, with what that phone did"; then
 # The gap this closes: a call detail could show only the leg the call arrived on. Every phone a ring reaches
 # is its own SIP dialog under a Call-ID siphon-sip generated, and nothing on the wire ties it to the call
 # that placed it — so the console held every one of those legs in its capture and could not say which call
@@ -7179,7 +7310,8 @@ api_call GET "/captures/exchange.pcap?id=$(uri_encoded "$answered_leg")" >"$work
 [ "$(wc -c <"$work/answered-leg.pcap")" -gt 24 ] ||
   fail "the answering leg's pcap holds no packets"
 
-step "a flow that plays a prompt and then rings: the caller is answered, and the phone it rings is bridged onto it"
+fi
+if step 1 "a flow that plays a prompt and then rings: the caller is answered, and the phone it rings is bridged onto it"; then
 # The gap that let the fault ship. This script had an announcement flow (answers, plays, hangs up) and a
 # ring flow (rings a caller that is still waiting) and never combined them — and prompt-then-ring is the
 # commonest shape a PBX flow has. Live, every such call reached voicemail instantly with the phone idle:
@@ -7253,7 +7385,8 @@ jq -e --arg call "$call_id" '(.legs | length) == 1
   and .legs[0].sip_call_id != $call' <<<"$record" >/dev/null ||
   fail "the bridged phone's leg was kept as $(jq -c .legs <<<"$record")"
 
-step "a busy lamp: one phone watches another, and is told it ringing, talking and idle again"
+fi
+if step 1 "a busy lamp: one phone watches another, and is told it ringing, talking and idle again"; then
 # The feature's whole claim, against the real stack: a phone subscribes to the `dialog` event package for
 # an extension that is not its own, and the states siphon-sip observes on that extension's own leg reach
 # it as RFC 4235 documents without it asking for any of them.
@@ -7314,7 +7447,8 @@ wait "$lamp" || {
 logged siphon-sip "dialog subscription 202@office.test from" ||
   fail "siphon-sip logged nothing about the dialog subscription ending"
 
-step "a call the extension places itself reaches no lamp, which is measured here rather than assumed"
+fi
+if step 1 "a call the extension places itself reaches no lamp, which is measured here rather than assumed"; then
 # **The measurement this feature's honesty depends on, and it is not symmetrical with the step above.**
 #
 # A call *to* an extension is attributed to it by the `{aor}` target the dial resolved from, which is
@@ -7425,7 +7559,8 @@ grep -q 'receive timeout on message' "$work/sipp-subscribe-dialog-out-errors.log
   fail "the outgoing-direction watcher failed for some reason other than being told nothing; its error \
 file should show a receive timeout and does not"
 
-step "a ring group after a prompt: both phones ring, the one that answers is bridged and the other is stopped"
+fi
+if step 1 "a ring group after a prompt: both phones ring, the one that answers is bridged and the other is stopped"; then
 # The user's own flow shape, and the only shape in which the ordering a bridging dial introduces can be
 # seen at all: an answer is kept only once its phone is bridged, so the phones still ringing ring on
 # through the bridge and are CANCELled when it forms. With one phone in the group there is nothing to
@@ -7489,7 +7624,8 @@ jq -e '(.legs | length) == 2
 jq -e '.legs | map(select(.extension_number == "203"))[0] | .outcome == "cancelled"' <<<"$record" >/dev/null ||
   fail "the phone stopped because another was bridged is not recorded as cancelled: $(jq -c .legs <<<"$record")"
 
-step "a transfer that is refused: the one with no registration behind it and the one nothing can carry out are answered differently"
+fi
+if step 3 "a transfer that is refused: the one with no registration behind it and the one nothing can carry out are answered differently"; then
 # The pair is the step, and what makes it a pair has changed now that a transfer is carried out. "A
 # transfer is refused" used to be true of every input, so the two halves had to be told apart by their
 # status; they still are, and there is now a third fact beside them — the steps below carry an identical
@@ -7563,7 +7699,8 @@ transfer_declines_after="$(logged siphon-pbx "a phone asked to transfer this cal
   fail "siphon-pbx logged $transfer_declines_before then $transfer_declines_after declined transfers, so \
 it did not decide both of them"
 
-step "a phone transfers the call it answered to another extension: the other party is moved onto it and the transferor is released"
+fi
+if step 3 "a phone transfers the call it answered to another extension: the other party is moved onto it and the transferor is released"; then
 # **THE TRANSFER AN OFFICE ACTUALLY MAKES, and the only step here that exercises it.** A phone handing on
 # a call it ANSWERED is a B-leg of a dial, whose REFER travels on a dialog with a Call-ID siphon-sip
 # generated; before siphon-sip 1.13.0 the interception was keyed on that Call-ID, no channel stood on it,
@@ -7681,7 +7818,8 @@ jq -e --arg flow "$transfer_flow" --arg from "$transfer_from" \
    and ([.legs[] | select(.extension_number == $from) | .outcome] == ["answered"])' <<<"$record" >/dev/null ||
   fail "the transferred call was kept as $record"
 
-step "a phone transfers a call to an outside number: the organisation's own outbound flow chooses the trunk and the number shown"
+fi
+if step 3 "a phone transfers a call to an outside number: the organisation's own outbound flow chooses the trunk and the number shown"; then
 # **THE ARCHITECTURAL CLAIM OF THE FEATURE, on the wire.** A transfer out is a call this PBX pays for, so
 # it may not be a second dial plan: which trunk it leaves by, what number it shows and whether the
 # destination is called at all are read out of the flow an administrator published for the calls their own
@@ -7812,7 +7950,8 @@ jq -e --arg flow "$transfer_out_line" --arg from "$transfer_from" \
 # after this step is placing calls out through a flow it did not set.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
-step "a voice bot transfers the caller: cold to an extension, refused where it is not allowed, to a number through the outbound flow, and by REFER"
+fi
+if step 3 "a voice bot transfers the caller: cold to an extension, refused where it is not allowed, to a number through the outbound flow, and by REFER"; then
 # **The bot names; the organisation decides.** The stub bot asks over its own session route
 # (`POST /voice/sessions/{token}/transfer`) and is held until the call settles the transfer. Everything it is
 # answered with is read from the stub's own summary of what came back, and everything the call did is read
@@ -8122,7 +8261,8 @@ jq -e '.outcome.node == "done"
   <<<"$record" >/dev/null || fail "the call whose REFER was refused was kept as $record"
 bot_transfers_audited "$call_id" '[["transfer.refused", "support (refer)"]]'
 
-step "a voice bot's warm transfer: the caller on hold music while the bot consults the destination, joined on accept, given back on decline and on no answer"
+fi
+if step 3 "a voice bot's warm transfer: the caller on hold music while the bot consults the destination, joined on accept, given back on decline and on no answer"; then
 # **Consult, then connect.** The bot asks for `support` warm. The caller is taken off the bot and hears the
 # organisation's hold prompt looping on its own anchor (never siphon-sip's `hold`), while the same bot is dialled
 # again for a consult the PBX places to the destination's extension, on a session of its own whose brief says
@@ -8313,7 +8453,8 @@ bot_transfers_audited "$call_id" '[["transfer.no_answer", "support (warm)"]]'
 # The hold prompt is unset again, so nothing after this step holds the prompt and cannot delete it.
 warm_settings "" | jq -e '.hold_prompt == null' >/dev/null || fail "the hold prompt could not be unset"
 
-step "a recorded call a voice bot takes over: one stereo Ogg Opus part holding both sides, and a transfer to a phone adds a second"
+fi
+if step 3 "a recorded call a voice bot takes over: one stereo Ogg Opus part holding both sides, and a transfer to a phone adds a second"; then
 # **A Record step may now come before a voice block.** siphon-rtp 0.15.4 records a call a bot has taken over
 # (the caller decoded on the left, the bot as rendered on the right) and carries ONE recording across the
 # takeover, a re-point and the hand-back, so `Inbound, Record, Voice bot, Hang up` publishes and records the
@@ -8684,7 +8825,8 @@ api_call GET /recording-delivery | jq -e '.in_use == "none" and .own == null' >/
   fail "the organisation's receiver was not removed"
 api_call DELETE "/calls/$recorded_call/recording" >/dev/null
 
-step "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"
+fi
+if step 3 "a call placed through the API: through a digest trunk the outbound flow names, handed to a bot that speaks first, and a busy number recorded busy"; then
 # **An organisation's own backend asks the PBX to place a call**, with an API token that may, and the PBX
 # places it itself: the bot it is handed to holds no control-plane access of its own. What is proven on the
 # wire, rather than in a log: the call left by the trunk the organisation's outbound flow names, it answered
@@ -8854,7 +8996,8 @@ invites="$(cat "$work"/carrier/carrier_busy_uas_*_messages.log 2>/dev/null | tr 
 # The organisation's own outbound flow goes back to the one the rest of this run published.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
-step "a recorded call joined to a plain-RTP carrier: the recording carries on across the bridge as a second part, and both parts hold audio"
+fi
+if step 3 "a recorded call joined to a plain-RTP carrier: the recording carries on across the bridge as a second part, and both parts hold audio"; then
 # **THE STEP THIS FEATURE EXISTS FOR.** A recording is attached to the media engine's session for a call,
 # and bridging a second party onto an answered caller REPLACES that session: siphon-sip mints a fresh
 # engine call-id, re-offers the pair onto it, and deletes the one the caller had, which closes whatever was
@@ -9031,7 +9174,8 @@ api_call DELETE "/calls/$recorded_call/recording" >/dev/null
 [ "$(office_status "/calls/$recorded_call/recording/1")" = 404 ] ||
   fail "a deleted recording still plays"
 
-step "a recorded call joined to an SRTP phone: the recording carries on across the crypto bridge as a second part, and the engine says it tapped the plaintext to do it"
+fi
+if step 3 "a recorded call joined to an SRTP phone: the recording carries on across the crypto bridge as a second part, and the engine says it tapped the plaintext to do it"; then
 # **The case a real deployment meets most, and it records now.** Every phone here answers SRTP, which is the
 # point of offering it TLS, so a phone-to-anything call joins two encrypted parties. The engine used to
 # refuse to record that pair outright: it relayed their packets without ever decoding them, so there was
@@ -9148,7 +9292,8 @@ compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
   fail "the recorded call left engine files on the volume"
 
-step "a trunk that registers, created through the API: it registers at once, with no restart and no re-render, and stops when it is deleted"
+fi
+if step 1 "a trunk that registers, created through the API: it registers at once, with no restart and no re-render, and stops when it is deleted"; then
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 # The whole claim of this step is "no restart", so what siphon-sip was doing before the trunk existed is
 # recorded first: the same process has to still be running at the end for any of this to mean anything.
@@ -9355,7 +9500,8 @@ registrants_query="$(compose run --rm --no-deps -T --entrypoint sh init-telephon
   "http://$stack_address:$port/internal/registrants")" = 409 ] ||
   fail "a named node serves its trunks to a poll that does not name it"
 
-step "a feature code dialled from one of the organisation's own phones flips an override, and the same code from a stranger does nothing"
+fi
+if step 1 "a feature code dialled from one of the organisation's own phones flips an override, and the same code from a stranger does nothing"; then
 # Everything here is on the wire against the real stack. The flipping is proved by reading the override
 # back through the API after the call, not by a log line: a handler that answered the call and wrote
 # nothing would pass every assertion about the SIP ladder, which is exactly the hollow-handler shape.
@@ -9514,7 +9660,8 @@ api_call GET /extensions |
   jq -e --arg number "$code_extension" 'all(.[]; .number != $number)' >/dev/null ||
   fail "the feature code's own extension $code_extension outlived its step"
 
-step "call pickup: a call ringing at one desk is taken at another, the phone that was rung is stopped, and the two talk"
+fi
+if step 1 "call pickup: a call ringing at one desk is taken at another, the phone that was rung is stopped, and the two talk"; then
 # **THE STEP CALL PICKUP EXISTS FOR, and the one thing no unit test can reach: a pickup is one call
 # commanding another.** A caller is rung at one extension; while it is still ringing, a second phone dials
 # the pickup code; and what has to come out of that is three things at once — the phone that was rung
@@ -9808,7 +9955,8 @@ done
 api_call DELETE "/feature-codes/$(uri_encoded '*8')" >/dev/null ||
   fail "the pickup code was not given up"
 
-step "a call queue: the caller waits with hold music, an agent is rung, and the one who answers is bridged onto the caller"
+fi
+if step 1 "a call queue: the caller waits with hold music, an agent is rung, and the one who answers is bridged onto the caller"; then
 # **THE STEP A LIVE QUEUE EXISTS FOR, and the first of four that are one feature between them.** A queue is
 # the only block whose state is not the call's own — several callers wait in one line and several agents
 # staff it — so it is driven by a host beside the calls, which asks each caller's own actor for the hold
@@ -9961,7 +10109,8 @@ jq -e --arg agent "$queue_agent" --arg call "$call_id" '(.legs | length) == 1
   fail "the hold music was armed as a playback that ends, so a waiting caller hears it once and then \
 silence"
 
-step "a queued caller whose wait runs out: the agent's phone is stopped ringing first, and only then does the caller take the failover route"
+fi
+if step 1 "a queued caller whose wait runs out: the agent's phone is stopped ringing first, and only then does the caller take the failover route"; then
 # **THE RACE THE PUBLISH REFUSAL EXISTED FOR.** A queue's maximum wait can run out at any instant, routinely
 # while an agent's phone is ringing — and with no way to stop that ring, the agent who picked up a moment
 # later was bridged onto a caller who was already somewhere else in the flow: into a voicemail recording, or
@@ -10028,7 +10177,8 @@ jq -e 'all(.legs[]; .outcome != "answered")' <<<"$record" >/dev/null ||
 [ "$(logged_field siphon-sip "queue_offer_withdrawn")" -ge 1 ] ||
   fail "siphon-sip was not told why the dial was cancelled, so its own log and CDR cannot say"
 
-step "a queued caller who presses the breakout key: the same ring is stopped, under its own cause, before the caller goes anywhere"
+fi
+if step 1 "a queued caller who presses the breakout key: the same ring is stopped, under its own cause, before the caller goes anywhere"; then
 # The second way a caller leaves a line with a phone ringing, and the one with the sharper ordering: the
 # flow leaves the queue block in the same breath as it is told about the keypress, and the commands of
 # whatever the caller is going to instead are in the same batch. So the ring has to be stopped *inside*
@@ -10085,7 +10235,8 @@ jq -e --arg agent "$queue_agent" '(.legs | length) == 1 and .legs[0].extension_n
 [ "$(logged_field siphon-sip "queue_caller_left")" -gt "$caller_left_before" ] ||
   fail "siphon-sip was not told the ring was stopped because the caller left the line"
 
-step "a queue nobody is staffing: the caller is turned away at once, with nothing rung at all"
+fi
+if step 1 "a queue nobody is staffing: the caller is turned away at once, with nothing rung at all"; then
 # The fourth ending, and the control for the three above: a queue that admits nobody when it is unstaffed
 # sends the caller straight out of its failover port. It is the one shape in which NO ring is placed, so it
 # is what says the three steps above were really ringing somebody — and it is the one that depends on a
@@ -10141,7 +10292,8 @@ api_call GET /extensions | jq -e --arg agent "$queue_agent" --arg nobody "$queue
   'all(.[]; .number != $agent and .number != $nobody)' >/dev/null ||
   fail "the queue's own extensions outlived its steps"
 
-step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
+fi
+if step 3 "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"; then
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
 [ "$(operator_status /operator/session)" = 200 ] || fail "the operator was not signed in before the reset"
 office_password="$(reset_password --organisation office.test admin@example.com)"
@@ -10168,13 +10320,14 @@ operator_call GET '/operator/audit?limit=20' |
   jq -e 'any(.[]; .action == "password.reset" and .subject == "operator@example.com")' >/dev/null ||
   fail "the audit log does not show the operator's reset"
 
+fi
 # The operator-token one-shot is profiled out of `up` like brand-apply, and in the host-namespace shape it
 # is another database client that could be left where `postgres` resolves to nothing, so it runs here in
 # both shapes. What it proves end to end: the token lands in a file made new with mode 0600 and nowhere in
 # what the command prints, a second run refuses to overwrite it, and a program holding it creates an
 # organisation with no cookie and no X-Requested-With, is refused 403 where only a session may go, and is
 # named in the audit log beside the operator it acts as.
-step "an operator token from the one-shot creates an organisation, and is refused where only a session may go"
+if step 3 "an operator token from the one-shot creates an organisation, and is refused where only a session may go"; then
 operator_token_dir="$work/operator-token"
 mkdir -p "$operator_token_dir"
 issue_operator_token() {
@@ -10235,12 +10388,13 @@ operator_call GET '/operator/audit?limit=50' |
     | .actor == "Robin Hale" and (.token | startswith("issued by siphon-pbx operator-token"))' >/dev/null ||
   fail "the audit log does not name the token beside the operator for the organisation it created"
 
+fi
 # What a provisioning system does with that token: make sure an organisation exists, by its own reference, in
 # one request, as often as it runs. The first run creates it with its hostname, SIP domain and invite, and is
 # the only answer that carries the invite's link; every run after is answered with the same organisation,
 # unchanged, whatever its body says. The link then really sets the organisation up, on the hostname the same
 # request gave it, and its administrator starts in the language the invite named.
-step "an organisation provisioned by reference is created once with its hostname, SIP domain and invite, then answered unchanged"
+if step 3 "an organisation provisioned by reference is created once with its hostname, SIP domain and invite, then answered unchanged"; then
 provision_ref="E2E-PROVISION-$run"
 provision_path="/operator/organisations/by-ref/$(uri_encoded "$provision_ref")"
 provision_body='{"name": "Provisioned Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}, "hostname": "provisioned.test",
@@ -10276,6 +10430,7 @@ request provisioned.test "$provisioned_cookies" POST /setup "$(jq -cn --arg invi
 request provisioned.test "$provisioned_cookies" GET /session | jq -e '.locale == "nl"' >/dev/null ||
   fail "the administrator did not start in the language the invite named"
 
+fi
 # An organisation's own access rules on the wire. The run's two addresses are the two sources: the stack's own,
 # and the second address of its /24, which calls and registers in this step and the geo step after it, and
 # nowhere else. In one step, so each refusal stands beside the same thing succeeding: the denied source's
@@ -10286,7 +10441,7 @@ request provisioned.test "$provisioned_cookies" GET /session | jq -e '.locale ==
 # The first call, before the rule, fills the resolver's copy of the office's rules. The refusal straight after
 # the rule is saved therefore also proves the API and the call path share one copy: on a copy of its own the
 # resolver would still hold the empty rules for up to five seconds and let the call through.
-step "an organisation's access rules refuse a denied source's calls and registrations and nobody else's, and never another organisation's"
+if step 3 "an organisation's access rules refuse a denied source's calls and registrations and nobody else's, and never another organisation's"; then
 refused_before="$(metric 'siphon_pbx_calls_ended_total{outcome="access_refused"}')"
 [ -n "$refused_before" ] || fail "siphon-pbx serves no counter for calls its organisations' access rules refuse"
 # The other organisation's number: the provisioned branch from the step above claims one of its own.
@@ -10356,6 +10511,7 @@ api_call DELETE "/settings/access/$access_rule" >/dev/null || fail "the office's
 office_status_for DELETE "/extensions/$access_extension" >/dev/null
 access_branch DELETE "/flows/$access_flow" >/dev/null || fail "the branch's access flow could not be deleted"
 
+fi
 # The deployment's own country and network rules on the wire. The run's own addresses are loopback or a
 # private bridge, which no database places, so on SIP they are `UNK` in both dimensions: that is the shape a
 # real deployment's own containers have too, and the rules name `UNK` explicitly. The web side uses the
@@ -10368,7 +10524,7 @@ access_branch DELETE "/flows/$access_flow" >/dev/null || fail "the branch's acce
 # Every request while the rules stand names an NL address, since the run's own (UNK, and its network denied)
 # is refused like any other: which is also what makes saving them from NL, rather than from UNK, the only
 # write the self-lockout check lets through.
-step "the deployment's geo rules refuse a denied country on every site and a denied network's calls and registrations, until they are cleared"
+if step 3 "the deployment's geo rules refuse a denied country on every site and a denied network's calls and registrations, until they are cleared"; then
 geo_from() { # <x-forwarded-for> <host> <cookie jar> <method> <path> [body]: the status, then the body
   local from="$1" host="$2" jar="$3" method="$4" path="$5" body="${6:-}"
   local arguments=(--silent --show-error --cookie "$jar" --resolve "$host:$port:$stack_address"
@@ -10452,12 +10608,13 @@ register_phone office.test "$geo_extension" "$geo_password" 30s 5120 "$stranger_
   fail "DE is still refused once the geo rules were cleared"
 office_status_for DELETE "/extensions/$geo_extension" >/dev/null
 
+fi
 # Disabling refuses an organisation's calls and closes its hostnames, and keeps everything; enabling restores
 # it on the same paths. What only the live stack proves: a carrier's INVITE to its number gets the 403 the
 # resolver chose, a REGISTER from one of its phones is still accepted (registration is deliberately left
 # alone, so the office's address is never scored toward a ban by phones that cannot authenticate), and a
 # call from that phone is refused 403 too. Deleting it is refused while one of its flows claims a number.
-step "a disabled organisation's calls are refused 403 and its hostname is closed; enabled, the same calls go through"
+if step 3 "a disabled organisation's calls are refused 403 and its hostname is closed; enabled, the same calls go through"; then
 disabled_before="$(metric 'siphon_pbx_calls_ended_total{outcome="organisation_disabled"}')"
 [ -n "$disabled_before" ] || fail "siphon-pbx serves no counter for calls refused as a disabled organisation's"
 # A number no earlier step has used, rather than `max + 1`: steps before this one create and delete their
@@ -10533,7 +10690,8 @@ phone_call 480 "e2e-reenabled-phone-$run@example.invalid"
 [ "$(office_status /session)" = 200 ] || fail "the administrator's session did not work again once the organisation was enabled"
 office_status_for DELETE "/extensions/$disabled_extension" >/dev/null
 
-step "an organisation is deleted only once disabled and free of numbers, and its reference then creates a new one"
+fi
+if step 3 "an organisation is deleted only once disabled and free of numbers, and its reference then creates a new one"; then
 # The provisioned branch from the step above: its administrator publishes a flow claiming a number.
 branch_call() { request provisioned.test "$provisioned_cookies" "$@"; }
 branch_flow="$(branch_call POST /flows '{"name": "Branch line"}' | jq -r .id)"
@@ -10603,7 +10761,8 @@ recreated="$(token_call PUT "$provision_path" "$provision_body")"
 head -n -1 <<<"$recreated" | jq -e --arg id "$provisioned_id" '.id != $id and .disabled_at == null' >/dev/null ||
   fail "provisioning the deleted organisation's reference answered the deleted organisation: $recreated"
 
-step "a trunk's health is what siphon-sip's OPTIONS probes see: healthy while its carrier answers, down once it stops"
+fi
+if step 2 "a trunk's health is what siphon-sip's OPTIONS probes see: healthy while its carrier answers, down once it stops"; then
 # One trunk, both halves. The carrier answers every probe, so the health endpoint reads the trunk healthy;
 # the same carrier is then removed and the same trunk must go down, after siphon-sip has missed
 # `failure_threshold` probes in a row. Without the second half a trunk that always read healthy would pass.
@@ -10662,4 +10821,16 @@ api_call GET /trunks/health |
   fail "the down trunk does not report its missed probes against the threshold"
 api_call DELETE "/trunks/$probed_trunk" >/dev/null
 
-step "passed"
+fi
+# What this run took, so a part that quietly ran nothing shows up here rather than as a green job.
+if [ -n "$part_selected" ]; then
+  printf '== part %s/%s ran %s of %s scenarios: %s its own, %s for the others to build on\n' \
+    "$part_selected" "$e2e_parts" "$((scenarios_owned + scenarios_setup))" "$scenarios_seen" \
+    "$scenarios_owned" "$scenarios_setup"
+  [ "$scenarios_owned" -gt 0 ] || fail "part $part_selected/$e2e_parts ran none of its own scenarios"
+else
+  printf '== ran all %s scenarios\n' "$scenarios_seen"
+  [ "$scenarios_owned" -gt 0 ] || fail "no scenario ran"
+fi
+
+printf '== passed\n'
