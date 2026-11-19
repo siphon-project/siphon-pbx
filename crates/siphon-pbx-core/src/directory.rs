@@ -72,7 +72,7 @@ pub async fn load(
         // a flow republished without it, or a number since handed to another organisation, is no longer one
         // this extension may present, and the call then shows the trunk's own number instead.
         if let Some(caller_id) = row.get::<_, Option<String>>(1) {
-            if crate::flows::claims_number(&*connection, tenant, &caller_id).await? {
+            if crate::numbers::owns(&*connection, tenant, &caller_id).await? {
                 directory =
                     directory.with_extension_outbound_caller_id(extension.clone(), caller_id);
             } else {
@@ -205,6 +205,12 @@ pub async fn load(
     if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
         directory = directory.with_number_plan(plan);
     }
+    // The numbers the organisation owns, which a flow may claim and nothing else.
+    let owned = {
+        let connection = database.get().await?;
+        crate::numbers::owned(&*connection, tenant).await?
+    };
+    directory = directory.with_owned_numbers(owned);
     // Which bots exist, never where any of them is: a flow names a bot, and what the validator and the
     // executor have to settle is which bot a voice block resolves to. The endpoint is read on the call's
     // own path, by the adapter, once that is settled.

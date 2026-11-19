@@ -133,6 +133,9 @@ pub struct Choices {
     provided_voice_bot: Option<ProvidedBotChoice>,
     transfer_destinations: Vec<TransferChoice>,
     flows: Vec<FlowChoice>,
+    /// The numbers the organisation owns, which an inbound block may claim and a fixed caller ID is chosen
+    /// from. The numbers only: which trunk holds each, and its label, are the Trunks section's.
+    numbers: Vec<siphon_pbx_core::numbers::NumberChoice>,
 }
 
 pub async fn get(
@@ -261,5 +264,9 @@ pub async fn get(
                 default_outbound: flow.default_outbound,
             })
             .collect(),
+        numbers: {
+            let connection = database.get().await?;
+            siphon_pbx_core::numbers::choices(&*connection, tenant).await?
+        },
     }))
 }

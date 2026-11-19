@@ -866,7 +866,8 @@ pub async fn delete(
                        AND NOT EXISTS (SELECT 1 FROM call_legs JOIN calls ON calls.id = call_legs.call_id
                                        WHERE calls.tenant_id = tenants.id
                                          AND call_legs.sip_call_id = capture_claims.call_id)),
-                    sip_domain
+                    sip_domain,
+                    (SELECT count(*) FROM organisation_numbers WHERE tenant_id = tenants.id)
              FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
             &[
                 &id.as_str(),
@@ -882,7 +883,10 @@ pub async fn delete(
             "{name} is enabled; disable it first, then delete it"
         )));
     }
-    let blockers: [(i64, &str, &str); 5] = [
+    let blockers: [(i64, &str, &str); 6] = [
+        // The list a flow's claims are held to: numbers the organisation still owns are released first, as the
+        // ones its flows claim are, so none is left held by an organisation that no longer exists to answer it.
+        (row.get(10), "owned number", "owned numbers"),
         (row.get(3), "number", "numbers"),
         (row.get(4), "block of numbers", "blocks of numbers"),
         (row.get(5), "catch-all flow", "catch-all flows"),
@@ -901,7 +905,7 @@ pub async fn delete(
     if !named.is_empty() {
         refusals.push(format!(
             "{name} still has {}: another system routes calls here by them, so release them first (unpublish \
-             or change the flows that claim numbers, delete the trunks, unbind the IMS lines)",
+             or change the flows that claim numbers, remove its owned numbers, delete the trunks, unbind the IMS lines)",
             named.join(", ")
         ));
     }

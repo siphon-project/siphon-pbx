@@ -45,6 +45,7 @@ function directoryWith(bots: VoiceBot[], provided: string | null = null): Direct
     featureCodes: [],
     queues: [],
     trunks: [],
+    numbers: [],
     voiceBots: bots,
     announcementEndpoints: [],
     providedAnnouncementEndpoint: [],

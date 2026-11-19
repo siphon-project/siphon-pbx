@@ -137,7 +137,9 @@ describe("how the directory loads", () => {
     expect(listedParts(member("prompts", "queues"))).toEqual(["prompts", "queues"]);
     expect(listedParts(member("schedules"))).toEqual(["schedules", "toggles"]);
     expect(listedParts(member("flows"))).toEqual([]);
-    expect(listedParts(EVERYTHING)).toHaveLength(12);
+    // The trunks section owns the numbers beside the trunks.
+    expect(listedParts(member("trunks"))).toEqual(["trunks", "numbers"]);
+    expect(listedParts(EVERYTHING)).toHaveLength(13);
   });
 });
 

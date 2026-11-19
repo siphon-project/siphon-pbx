@@ -700,7 +700,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         | IssueCode::InvalidRange
         // Whether a block of numbers overlaps another flow's needs every other flow of the
         // organisation, which no amount of the flow language supplies.
-        | IssueCode::OverlappingRanges => true,
+        | IssueCode::OverlappingRanges
+        // Which numbers the organisation owns is its own list, which the flow language does not carry.
+        | IssueCode::NumberNotOwned => true,
         // Everything else is the flow language: the model has the schema and the catalogue, so it could
         // have got these right from what it was given, whatever it was told about the organisation.
         //
@@ -1594,6 +1596,7 @@ mod tests {
             IssueCode::EmergencyNumberClaimed,
             IssueCode::InvalidRange,
             IssueCode::OverlappingRanges,
+            IssueCode::NumberNotOwned,
         ] {
             assert!(
                 needs_the_organisations_own_data(code),

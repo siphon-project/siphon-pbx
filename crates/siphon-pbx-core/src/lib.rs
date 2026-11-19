@@ -63,6 +63,7 @@ pub mod message_waiting;
 pub mod migrate;
 pub mod multipart;
 pub mod new_organisation_flow;
+pub mod numbers;
 pub mod ogg_opus;
 pub mod oidc;
 #[cfg(any(test, feature = "postgres-tests"))]
@@ -203,6 +204,10 @@ uuid_id!(
 uuid_id!(
     /// A trunk of an organisation.
     TrunkId
+);
+uuid_id!(
+    /// A number or block of numbers an organisation owns ([`numbers`]).
+    OrganisationNumberId
 );
 uuid_id!(
     /// An AI provider an organisation has configured.

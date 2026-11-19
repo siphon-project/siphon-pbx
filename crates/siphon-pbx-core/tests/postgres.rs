@@ -36,6 +36,7 @@ use siphon_pbx_core::mailboxes::{self, EmailDelivery, MailboxSettings};
 use siphon_pbx_core::migrate::{
     MIGRATIONS, Migration, MigrationError, latest_version, migrate, schema_version,
 };
+use siphon_pbx_core::numbers::{self, NumberEntry};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::passkeys::{self, Finished, PasskeyRefusal, RelyingParty};
@@ -200,7 +201,42 @@ async fn set_up_on(test: TestDatabase) -> (TestDatabase, TenantId, UserId) {
     )
     .await
     .expect("accept");
+    // The organisation owns the numbers its flows in these tests claim: a flow may claim only numbers in its
+    // organisation's list. The block 15550000 to 15559999 holds every `+1555xxxx` number a test uses; a test
+    // about the list itself uses numbers outside it, and one with a second organisation gives that
+    // organisation numbers of its own.
+    if schema >= 103 {
+        owned_block(database, &tenant, "+15550000", "+15559999").await;
+    }
     (test, tenant, user)
+}
+
+/// Give `tenant` a number, or a block of consecutive numbers (both ends included), written straight to the
+/// table: no audit entry, so a test that reads the whole audit log is not changed by the numbers it needs.
+async fn owned_block(
+    database: &siphon_pbx_core::db::Database,
+    tenant: &TenantId,
+    from: &str,
+    to: &str,
+) {
+    let digits = |number: &str| {
+        number
+            .trim_start_matches('+')
+            .parse::<i64>()
+            .expect("a number")
+    };
+    let (first, last) = (digits(from), digits(to));
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO organisation_numbers (tenant_id, span)
+             VALUES ($1::text::uuid, int8range($2::bigint, $3::bigint + 1, '[)'))",
+            &[&tenant.as_str(), &first, &last],
+        )
+        .await
+        .expect("an owned number");
 }
 
 /// A WAV file of `milliseconds` of silence at 8 kHz mono, built from the RIFF layout.
@@ -1734,7 +1770,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
         ]
     );
     drop(connection);
@@ -3803,7 +3839,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
             ]
         );
     }
@@ -4453,16 +4489,17 @@ async fn two_flows_may_not_claim_blocks_that_hold_the_same_number() {
         other => panic!("{other:?}"),
     }
 
-    // And across organisations, where the other flow's name is not theirs to see: a number leads to one
-    // flow on the whole system, blocks included.
-    let refused = publish_claiming(
-        &test,
-        &other,
+    // And across organisations: a number leads to one flow on the whole system, so another organisation cannot
+    // even own a block that overlaps one the office owns, and with it cannot claim the block.
+    let refused = numbers::add(
+        database,
         for_them,
-        "Their block",
-        Inbound {
-            ranges: vec![block_of("+15550100", "+15550145")],
-            ..Inbound::default()
+        &other,
+        &NumberEntry {
+            from: "+15550100".to_owned(),
+            to: Some("+15550145".to_owned()),
+            label: None,
+            trunk: None,
         },
     )
     .await
@@ -4470,33 +4507,32 @@ async fn two_flows_may_not_claim_blocks_that_hold_the_same_number() {
     match &refused {
         siphon_pbx_core::Error::Conflict(message) => {
             assert!(
-                message.contains("in use elsewhere on this system")
-                    && !message.contains("Sales block"),
+                message.contains("already held") && !message.contains("Sales block"),
                 "{message}"
             );
         }
         other => panic!("{other:?}"),
     }
-
-    // The positive control: a block that touches the first without overlapping it publishes, so what was
+    // The positive control: a block of their own, which overlaps nothing, is owned and publishes, so what was
     // refused above was the overlap and not any second block.
+    owned_block(database, &other, "+15560150", "+15560159").await;
     publish_claiming(
         &test,
         &other,
         for_them,
         "Their other block",
         Inbound {
-            ranges: vec![block_of("+15550150", "+15550159")],
+            ranges: vec![block_of("+15560150", "+15560159")],
             ..Inbound::default()
         },
     )
     .await
-    .expect("an adjacent block is allowed");
+    .expect("a block of their own is allowed");
     assert_eq!(
-        flows::live_for_number(database, "15550150")
+        flows::live_for_number(database, "15560150")
             .await
             .expect("lookup")
-            .expect("the adjacent block leads somewhere")
+            .expect("their block leads somewhere")
             .tenant,
         other
     );
@@ -19265,17 +19301,19 @@ async fn an_extension_shows_one_of_its_organisations_own_numbers_and_no_other() 
     )
     .await
     .expect("publish");
-    // Another organisation's number, claimed by its own flow: the number is real and claimed, just not ours.
+    // Another organisation's number, owned and claimed by its own flow: the number is real and claimed, just
+    // not ours.
     let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
         .await
         .expect("second organisation");
+    owned_block(database, &other, "+15560166", "+15560166").await;
     publish_claiming(
         &test,
         &other,
         Actor::Operator(&operator),
         "Their line",
         Inbound {
-            numbers: vec!["+15550166".to_owned()],
+            numbers: vec!["+15560166".to_owned()],
             ..Inbound::default()
         },
     )
@@ -19289,6 +19327,8 @@ async fn an_extension_shows_one_of_its_organisations_own_numbers_and_no_other() 
         ("15550123", "15550123"),
         ("+15550143", "+15550143"),
         ("  +15550123  ", "+15550123"),
+        // Owned and claimed by no flow: a number used only for calls out needs no flow behind it.
+        ("+15550150", "+15550150"),
     ] {
         let set = extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some(written))
             .await
@@ -19309,11 +19349,12 @@ async fn an_extension_shows_one_of_its_organisations_own_numbers_and_no_other() 
         .await
         .expect("set");
     for refused in [
-        // Another organisation's, a number nobody claims, the number just outside our block, an extension,
-        // and things that are not numbers.
-        "+15550166",
-        "+15550199",
-        "+15550150",
+        // Another organisation's, a number nobody owns, the numbers just outside the block we own on either
+        // side, an extension, and things that are not numbers.
+        "+15560166",
+        "+15560199",
+        "+15560000",
+        "+15549999",
         "201",
         "not a number",
         "+1555 0123",
@@ -19362,7 +19403,7 @@ async fn an_extension_shows_one_of_its_organisations_own_numbers_and_no_other() 
 }
 
 #[tokio::test]
-async fn an_organisation_with_only_a_catch_all_has_no_number_of_its_own_to_show() {
+async fn an_organisations_catch_all_is_no_number_of_its_own_to_show_only_its_list_is() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
     let alex = the_administrator(&test, &tenant).await;
@@ -19379,17 +19420,27 @@ async fn an_organisation_with_only_a_catch_all_has_no_number_of_its_own_to_show(
     )
     .await
     .expect("publish");
-    assert!(matches!(
-        extensions::set_outbound_caller_id(
-            database,
-            by,
-            &tenant,
-            &ExtensionId::from("201"),
-            Some("+15550123")
-        )
-        .await,
-        Err(Error::Invalid(_))
-    ));
+    let ours = ExtensionId::from("201");
+    let show = |number: &'static str| {
+        extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some(number))
+    };
+    // The positive control: the organisation owns the block, and no flow claims a number of it, so the number
+    // is accepted because it is owned and not because anything claims it.
+    show("+15550123").await.expect("an owned number");
+    // Without numbers of its own the same organisation, with the same catch-all, has none to show. The number
+    // is let go of first, since the list will not give up one an extension is showing.
+    extensions::set_outbound_caller_id(database, by, &tenant, &ExtensionId::from("201"), None)
+        .await
+        .expect("cleared");
+    let connection = database.get().await.expect("connection");
+    let owned = numbers::list(&*connection, &tenant).await.expect("numbers");
+    drop(connection);
+    for entry in &owned {
+        numbers::remove(database, by, &tenant, &entry.id)
+            .await
+            .expect("the number is claimed by no flow");
+    }
+    assert!(matches!(show("+15550123").await, Err(Error::Invalid(_))));
     test.finish().await.expect("cleanup");
 }
 
@@ -19594,11 +19645,35 @@ async fn the_directory_a_call_runs_against_holds_an_outbound_caller_id_only_whil
         None
     );
 
-    // The flow that claimed the number goes, and the number is nobody's of ours any more: the extension
-    // may not keep presenting it, though its row still says so.
+    // Removing the number is refused while an extension presents it, so it is taken out of the list under
+    // the code's feet, as a release that did not know the rule could: the number is nobody's of ours any
+    // more, and the extension may not keep presenting it, though its row still says so.
+    let block = {
+        let connection = database.get().await.expect("connection");
+        numbers::list(&*connection, &tenant).await.expect("numbers")[0]
+            .id
+            .clone()
+    };
+    let refused = numbers::remove(database, by, &tenant, &block).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(message)) if message.contains("Main line")),
+        "{refused:?}"
+    );
     flows::delete(database, by, &tenant, &line)
         .await
         .expect("delete the flow");
+    let refused = numbers::remove(database, by, &tenant, &block).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(message)) if message.contains("201")),
+        "{refused:?}"
+    );
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute("DELETE FROM organisation_numbers", &[])
+        .await
+        .expect("take the numbers away");
     let later = directory::load(database, &tenant, now())
         .await
         .expect("directory");
@@ -29757,13 +29832,15 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
     )
     .await
     .expect("token");
+    // A number of its own outside the block the office holds, which a flow of its own can then claim.
+    owned_block(database, &tenant, "+15560190", "+15560190").await;
     let flow = publish_claiming(
         &test,
         &tenant,
         by,
         "Main line",
         Inbound {
-            numbers: vec!["+15550190".to_owned()],
+            numbers: vec!["+15560190".to_owned()],
             ..Inbound::default()
         },
     )
@@ -29781,7 +29858,7 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
             details: Default::default(),
             tenant: tenant.clone(),
             sip_call_id: "doomed-1@example.invalid".to_owned(),
-            dialled_number: "+15550190".to_owned(),
+            dialled_number: "+15560190".to_owned(),
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
             caller_extension: None,
@@ -29832,6 +29909,7 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
         "flows",
         "flow_versions",
         "flow_numbers",
+        "organisation_numbers",
         "trunks",
         "calls",
         "audit_log",
@@ -29873,6 +29951,22 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
     trunks::delete(database, by, &tenant, &trunk)
         .await
         .expect("the trunk");
+    // The number the flow claimed is still the organisation's, in its list, and the carrier may still route
+    // here by it: refused until it is removed, and then nothing is left to refuse on.
+    match tenants::delete(database, &operator, &tenant, 0).await {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("1 owned number"), "{message}");
+            assert!(!message.contains("1 trunk"), "{message}");
+        }
+        result => panic!("an organisation that still owns a number was deleted: {result:?}"),
+    }
+    let owned = numbers::list(&*database.get().await.expect("connection"), &tenant)
+        .await
+        .expect("numbers");
+    assert_eq!(owned.len(), 1, "{owned:?}");
+    numbers::remove(database, by, &tenant, &owned[0].id)
+        .await
+        .expect("the number");
     let refused = rows_by_table(database, &tenant).await;
 
     tenants::delete(database, &operator, &tenant, 0)
@@ -34542,9 +34636,11 @@ async fn the_validator_accepts_the_operators_announcement_endpoint_in_any_organi
     .endpoint
     .id;
 
+    // The second organisation's number is its own, outside the block the office holds.
+    owned_block(database, &other, "+15560200", "+15560200").await;
     for (organisation, actor, number) in [
         (&tenant, by, "+15550100"),
-        (&other, Actor::Operator(&operator), "+15550200"),
+        (&other, Actor::Operator(&operator), "+15560200"),
     ] {
         let seen = directory::load(database, organisation, now())
             .await
@@ -38455,5 +38551,560 @@ async fn the_recordings_migration_gives_every_group_that_held_calls_the_recordin
         .expect("the new section is accepted");
     assert_eq!(Section::ALL.len(), 13);
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The organisation's own numbers (migration 100): the list a flow's claims, an extension's caller ID and a
+// trunk's presented number are held to.
+// ---------------------------------------------------------------------------------------------------------
+
+/// The numbers of `tenant`'s list as `(from, to, trunk)`, in number order.
+async fn numbers_of(
+    test: &TestDatabase,
+    tenant: &TenantId,
+) -> Vec<(String, String, Option<TrunkId>)> {
+    let connection = test.database.get().await.expect("connection");
+    numbers::list(&*connection, tenant)
+        .await
+        .expect("numbers")
+        .into_iter()
+        .map(|entry| (entry.from, entry.to, entry.trunk))
+        .collect()
+}
+
+/// A trunk written straight to the table, as the release before the column wrote one: what a database
+/// migrated only as far as 102 can be given, since the code of this release reads the column that 103 adds.
+async fn trunk_before_103(test: &TestDatabase, tenant: &TenantId, name: &str) -> TrunkId {
+    let id: String = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "INSERT INTO trunks (tenant_id, name, direction, host, port, transport, authentication,
+                                 carrier_identifies_us_by, diversion_headers, registers,
+                                 registration_interval)
+             VALUES ($1::text::uuid, $2, 'both', 'sip.example.com', 5060, 'udp', 'ip', 'number', 'both',
+                     false, 3600)
+             RETURNING id::text",
+            &[&tenant.as_str(), &name],
+        )
+        .await
+        .expect("a trunk")
+        .get(0);
+    TrunkId::new(id)
+}
+
+/// A flow of `tenant` whose live claims are written straight to the claim tables, as the release before 103
+/// left them: a database at 102 cannot publish through this release's code, which reads the list 103 adds.
+async fn claims_before_103(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    by: Actor<'_>,
+    name: &str,
+    numbers: &[&str],
+    ranges: &[(i64, i64)],
+) {
+    let flow = flows::create(&test.database, by, tenant, name, FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    let connection = test.database.get().await.expect("connection");
+    for number in numbers {
+        connection
+            .execute(
+                "INSERT INTO flow_numbers (number, tenant_id, flow_id)
+                 VALUES ($1, $2::text::uuid, $3::text::uuid)",
+                &[number, &tenant.as_str(), &flow.as_str()],
+            )
+            .await
+            .expect("a claimed number");
+    }
+    for (first, last) in ranges {
+        connection
+            .execute(
+                "INSERT INTO flow_number_ranges (tenant_id, flow_id, span)
+                 VALUES ($1::text::uuid, $2::text::uuid, int8range($3::bigint, $4::bigint + 1, '[)'))",
+                &[&tenant.as_str(), &flow.as_str(), first, last],
+            )
+            .await
+            .expect("a claimed block");
+    }
+}
+
+#[tokio::test]
+async fn the_numbers_start_as_what_the_flows_claimed_and_go_to_the_only_trunk_there_is() {
+    let (test, tenant, _) = set_up_at(102).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let carrier = trunk_before_103(&test, &tenant, "Carrier").await;
+    // A named number, the same number under the other spelling, a block, a number named inside the block, and
+    // two numbers the list cannot hold (a short one and one with a leading zero).
+    claims_before_103(
+        &test,
+        &tenant,
+        by,
+        "Main line",
+        &[
+            "+15550101",
+            "15550101",
+            "15550143",
+            "100",
+            "0201234567",
+            "+15550102",
+        ],
+        &[(15550140, 15550149)],
+    )
+    .await;
+    let mut connection = test.database.get().await.expect("connection");
+    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    assert_eq!(report.applied, vec![103]);
+    drop(connection);
+
+    let only = Some(carrier.clone());
+    assert_eq!(
+        numbers_of(&test, &tenant).await,
+        vec![
+            ("+15550101".to_owned(), "+15550101".to_owned(), only.clone()),
+            ("+15550102".to_owned(), "+15550102".to_owned(), only.clone()),
+            ("+15550140".to_owned(), "+15550149".to_owned(), only),
+        ],
+        "each number once, the one inside the block held by the block, and none the list cannot hold"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn with_two_trunks_the_backfilled_numbers_belong_to_neither() {
+    let (test, tenant, _) = set_up_at(102).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    trunk_before_103(&test, &tenant, "Carrier").await;
+    // The positive control sits beside it: with one trunk the same claim would be assigned, as the test above
+    // shows, so what is unassigned here is the second trunk's doing and not the backfill failing to assign.
+    trunk_before_103(&test, &tenant, "Backup").await;
+    claims_before_103(&test, &tenant, by, "Main line", &["+15550101"], &[]).await;
+    let mut connection = test.database.get().await.expect("connection");
+    migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    drop(connection);
+    assert_eq!(
+        numbers_of(&test, &tenant).await,
+        vec![("+15550101".to_owned(), "+15550101".to_owned(), None)]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_number_is_held_once_on_the_whole_system_and_never_outside_what_a_number_is() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let entry = |from: &str, to: Option<&str>| NumberEntry {
+        from: from.to_owned(),
+        to: to.map(str::to_owned),
+        label: None,
+        trunk: None,
+    };
+    // The positive control: a number and a block outside the one the office starts with are added.
+    numbers::add(database, by, &tenant, &entry("+442079460101", None))
+        .await
+        .expect("a single number");
+    numbers::add(
+        database,
+        by,
+        &tenant,
+        &entry("+442079460110", Some("+442079460119")),
+    )
+    .await
+    .expect("a block");
+    // Every overlap is a conflict: the same number, a number inside a block, a block across an edge, a
+    // block around one, and the same number for another organisation.
+    for (who, wanted) in [
+        (&tenant, entry("442079460101", None)),
+        (&tenant, entry("+442079460115", None)),
+        (&tenant, entry("+442079460109", Some("+442079460111"))),
+        (&tenant, entry("+442079460100", Some("+442079460102"))),
+        (&other, entry("+442079460101", None)),
+        (&other, entry("+15550123", None)),
+    ] {
+        let refused = numbers::add(database, by, who, &wanted).await;
+        assert!(
+            matches!(&refused, Err(Error::Conflict(message)) if message.contains("already held")),
+            "{wanted:?}: {refused:?}"
+        );
+    }
+    // What is not a number or a block is invalid, and nothing was written for any of them.
+    for (wanted, why) in [
+        (entry("201", None), "an extension"),
+        (entry("+05550100", None), "a leading zero"),
+        (entry("+442079", None), "fewer than seven digits"),
+        (entry("+4420794601234567", None), "more than fifteen digits"),
+        (entry("+44207946013a", None), "not digits"),
+        (entry("+442079460130", Some("+442079460125")), "descending"),
+        (entry("+442079460130", Some("+44207946014")), "two lengths"),
+    ] {
+        let refused = numbers::add(database, by, &tenant, &wanted).await;
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "{why}: {refused:?}"
+        );
+    }
+    // A trunk of another organisation is not found, so a number cannot be given to it.
+    let strange = trunks::create(database, by, &other, None, &ip_trunk("Theirs", &[]))
+        .await
+        .expect("their trunk")
+        .id;
+    let refused = numbers::add(
+        database,
+        by,
+        &tenant,
+        &NumberEntry {
+            trunk: Some(strange),
+            ..entry("+442079460140", None)
+        },
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+    assert_eq!(
+        numbers_of(&test, &tenant).await.len(),
+        3,
+        "the office's block, the number and the block"
+    );
+    // The database holds the rule itself, whatever wrote the row.
+    let overlapping = database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO organisation_numbers (tenant_id, span)
+             VALUES ($1::text::uuid, int8range(442079460115, 442079460116, '[)'))",
+            &[&other.as_str()],
+        )
+        .await
+        .expect_err("the exclusion constraint refuses it");
+    assert_eq!(overlapping.code().map(SqlState::code), Some("23P01"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_presents_only_a_number_assigned_to_it_and_stops_when_the_number_leaves() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let carrier = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &["203.0.113.0/25"]),
+    )
+    .await
+    .expect("trunk")
+    .id;
+    let backup = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &ip_trunk("Backup", &["203.0.113.128/25"]),
+    )
+    .await
+    .expect("trunk")
+    .id;
+    assert_eq!(
+        trunks::get(database, &tenant, &carrier)
+            .await
+            .expect("trunk")
+            .presented_number,
+        None,
+        "a trunk presents nothing until it is told to"
+    );
+    let add = |from: &str, trunk: Option<&TrunkId>| NumberEntry {
+        from: from.to_owned(),
+        to: None,
+        label: None,
+        trunk: trunk.cloned(),
+    };
+    let own = numbers::add(database, by, &tenant, &add("+442079460101", Some(&carrier)))
+        .await
+        .expect("a number for the carrier");
+    let theirs = numbers::add(database, by, &tenant, &add("+442079460102", Some(&backup)))
+        .await
+        .expect("a number for the backup");
+    let loose = numbers::add(database, by, &tenant, &add("+442079460103", None))
+        .await
+        .expect("a number for nobody");
+    // The control: its own number, under either spelling, is accepted. Each refusal below is the same call
+    // with a number that is somebody else's, nobody's, or not a number.
+    for written in ["+442079460101", "442079460101"] {
+        let set = numbers::set_presented_number(database, by, &tenant, &carrier, Some(written))
+            .await
+            .expect("the trunk's own number");
+        assert_eq!(set.presented_number.as_deref(), Some(written));
+    }
+    for refused in [
+        "+442079460102",
+        "+442079460103",
+        "+442079460190",
+        "+15550123",
+        "201",
+        "not a number",
+    ] {
+        let result =
+            numbers::set_presented_number(database, by, &tenant, &carrier, Some(refused)).await;
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "{refused}: {result:?}"
+        );
+    }
+    assert_eq!(
+        trunks::get(database, &tenant, &carrier)
+            .await
+            .expect("trunk")
+            .presented_number
+            .as_deref(),
+        Some("442079460101"),
+        "a refusal leaves what was set"
+    );
+    assert!(matches!(
+        numbers::set_presented_number(
+            database,
+            by,
+            &tenant,
+            &TrunkId::new("00000000-0000-4000-8000-000000000000"),
+            Some("+442079460101")
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Giving the number to another trunk takes it from the first, and what the first presented goes with it;
+    // the other trunk's own setting is untouched, which is the control that this is the number's doing.
+    numbers::set_presented_number(database, by, &tenant, &backup, Some("+442079460102"))
+        .await
+        .expect("the backup's own number");
+    numbers::assign(database, by, &tenant, &own.id, Some(&backup))
+        .await
+        .expect("reassigned");
+    assert_eq!(
+        trunks::get(database, &tenant, &carrier)
+            .await
+            .expect("trunk")
+            .presented_number,
+        None
+    );
+    assert_eq!(
+        trunks::get(database, &tenant, &backup)
+            .await
+            .expect("trunk")
+            .presented_number
+            .as_deref(),
+        Some("+442079460102")
+    );
+    // Removing the number a trunk presents clears it too.
+    numbers::remove(database, by, &tenant, &theirs.id)
+        .await
+        .expect("removed");
+    assert_eq!(
+        trunks::get(database, &tenant, &backup)
+            .await
+            .expect("trunk")
+            .presented_number,
+        None
+    );
+    // And a trunk deleted leaves its numbers with the organisation, unassigned.
+    trunks::delete(database, by, &tenant, &backup)
+        .await
+        .expect("trunk deleted");
+    let held = numbers_of(&test, &tenant).await;
+    assert!(
+        held.iter()
+            .any(|(from, _, trunk)| from == "+442079460101" && trunk.is_none()),
+        "{held:?}"
+    );
+    assert!(
+        held.iter().any(|(from, _, _)| from == &loose.from),
+        "{held:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_number_cannot_be_removed_from_under_a_flow_that_claims_it_or_an_extension_that_shows_it()
+{
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let ours = ExtensionId::from("201");
+    owned_block(database, &tenant, "+442079460110", "+442079460119").await;
+    let block = numbers_of(&test, &tenant).await.len();
+    assert_eq!(block, 2);
+    let entries = {
+        let connection = database.get().await.expect("connection");
+        numbers::list(&*connection, &tenant).await.expect("numbers")
+    };
+    let held = entries
+        .iter()
+        .find(|entry| entry.from == "+442079460110")
+        .expect("the block")
+        .id
+        .clone();
+    // A flow claims one number of the block, and an extension shows another.
+    let flow = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Reception line",
+        Inbound {
+            numbers: vec!["+442079460112".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("a flow claiming a number it owns");
+    extensions::set_outbound_caller_id(database, by, &tenant, &ours, Some("+442079460115"))
+        .await
+        .expect("an owned number as a caller ID");
+    let refused = numbers::remove(database, by, &tenant, &held).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(message)) if message.contains("Reception line")),
+        "{refused:?}"
+    );
+    flows::delete(database, by, &tenant, &flow)
+        .await
+        .expect("flow gone");
+    let refused = numbers::remove(database, by, &tenant, &held).await;
+    assert!(
+        matches!(&refused, Err(Error::Conflict(message)) if message.contains("201")),
+        "{refused:?}"
+    );
+    extensions::set_outbound_caller_id(database, by, &tenant, &ours, None)
+        .await
+        .expect("cleared");
+    numbers::remove(database, by, &tenant, &held)
+        .await
+        .expect("nothing is left holding it");
+    assert!(matches!(
+        numbers::remove(database, by, &tenant, &held).await,
+        Err(Error::NotFound(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_flow_claims_only_numbers_the_organisation_owns_checked_at_publish_and_again_in_the_transaction()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let claim = |numbers: &[&str], ranges: Vec<NumberRange>| Inbound {
+        numbers: numbers.iter().map(|number| (*number).to_owned()).collect(),
+        ranges,
+        ..Inbound::default()
+    };
+    // Refused at publish, with the validator's issue naming the Trunks page, for a number outside the list
+    // and a block that leaves it.
+    for (claim, why) in [
+        (claim(&["+442079460101"], vec![]), "a number not owned"),
+        (
+            claim(&[], vec![block_of("+15559990", "+15560010")]),
+            "a block running out of the one owned",
+        ),
+    ] {
+        let seen = directory::load(database, &tenant, now())
+            .await
+            .expect("directory");
+        let created = flows::create(
+            database,
+            by,
+            &tenant,
+            "Reception line",
+            FlowDirection::Inbound,
+        )
+        .await
+        .expect("flow");
+        let id = created.summary.id;
+        flows::save_draft(
+            database,
+            &tenant,
+            &id,
+            1,
+            &claiming_flow("Reception line", claim),
+        )
+        .await
+        .expect("save");
+        match flows::publish(database, by, &tenant, &id, 2, &seen)
+            .await
+            .expect("publish")
+        {
+            PublishOutcome::Refused { validation } => {
+                assert!(
+                    validation.issues.iter().any(|issue| {
+                        issue.message.contains("Trunks")
+                            && format!("{:?}", issue.code) == "NumberNotOwned"
+                    }),
+                    "{why}: {:?}",
+                    validation.issues
+                );
+            }
+            PublishOutcome::Published { .. } => panic!("{why} was published"),
+        }
+        flows::delete(database, by, &tenant, &id)
+            .await
+            .expect("cleanup");
+    }
+    // The control: once the number is owned, the very same claim publishes.
+    owned_block(database, &tenant, "+442079460101", "+442079460101").await;
+    publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Reception line",
+        claim(&["+442079460101"], vec![]),
+    )
+    .await
+    .expect("an owned number is claimed");
+    // The transaction holds the rule itself: a directory read before the number went, the way a publish
+    // racing a removal would hold one, still cannot claim it.
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "DELETE FROM organisation_numbers WHERE lower(span) = 442079460101",
+            &[],
+        )
+        .await
+        .expect("the number goes under the publish's feet");
+    let created = flows::create(database, by, &tenant, "Second line", FlowDirection::Inbound)
+        .await
+        .expect("flow");
+    let id = created.summary.id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &id,
+        1,
+        &claiming_flow("Second line", claim(&["+442079460101"], vec![])),
+    )
+    .await
+    .expect("save");
+    let refused = flows::publish(database, by, &tenant, &id, 2, &seen).await;
+    assert!(
+        matches!(&refused, Err(Error::Invalid(message)) if message.contains("Trunks")),
+        "{refused:?}"
+    );
     test.finish().await.expect("cleanup");
 }

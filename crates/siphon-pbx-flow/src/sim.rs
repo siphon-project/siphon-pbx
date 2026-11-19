@@ -1515,6 +1515,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.number_plan()
     }
 
+    fn owned_numbers(&self) -> Option<&crate::directory::OwnedNumbers> {
+        self.inner.owned_numbers()
+    }
+
     fn voice_bots(&self) -> &std::collections::BTreeSet<crate::ids::VoiceBotId> {
         self.inner.voice_bots()
     }

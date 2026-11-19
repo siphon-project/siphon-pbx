@@ -18,6 +18,7 @@ export type DirectoryPart =
   | "featureCodes"
   | "queues"
   | "trunks"
+  | "numbers"
   | "voiceBots"
   | "announcementEndpoints"
   | "providedVoiceBot"
@@ -32,6 +33,7 @@ const ALL_PARTS: DirectoryPart[] = [
   "featureCodes",
   "queues",
   "trunks",
+  "numbers",
   "voiceBots",
   "announcementEndpoints",
   "providedVoiceBot",
@@ -191,7 +193,7 @@ const PARTS_OF: Record<Section, DirectoryPart[]> = {
   calls: [],
   recordings: [],
   feature_codes: ["featureCodes"],
-  trunks: ["trunks"],
+  trunks: ["trunks", "numbers"],
   settings: [],
   integrations: ["transferDestinations"],
   data_sharing: ["voiceBots", "announcementEndpoints", "providedVoiceBot"],

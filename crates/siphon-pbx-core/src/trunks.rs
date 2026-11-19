@@ -460,6 +460,9 @@ pub struct Trunk {
     /// is sent out over this trunk, for linking to another phone system. Off, such a number is a wrong
     /// extension and never reaches the trunk.
     pub carries_extensions: bool,
+    /// The number a call out over it shows when a flow's caller ID is "the trunk's own number": one of the
+    /// numbers assigned to it ([`crate::numbers`]). None leaves the number to the carrier.
+    pub presented_number: Option<String>,
 }
 
 /// A trunk as created or changed.
@@ -852,7 +855,8 @@ const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.ho
             AND trunk_source_networks.trunk_id = trunks.id
           ORDER BY trunk_source_networks.network),
     trunks.created_at, trunks.updated_at, trunks.owner_node, trunks.handoff_node,
-    trunks.preferred_node, trunks.outbound_via_owner, trunks.carries_extensions";
+    trunks.preferred_node, trunks.outbound_via_owner, trunks.carries_extensions,
+    trunks.presented_number";
 
 fn from_row(row: &Row) -> Result<Trunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -893,10 +897,15 @@ fn from_row(row: &Row) -> Result<Trunk> {
         preferred_node: row.get(21),
         outbound_via_owner: row.get(22),
         carries_extensions: row.get(23),
+        presented_number: row.get(24),
     })
 }
 
-async fn fetch(client: &impl GenericClient, tenant: &TenantId, id: &TrunkId) -> Result<Trunk> {
+pub(crate) async fn fetch(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &TrunkId,
+) -> Result<Trunk> {
     let row = client
         .query_opt(
             &format!(

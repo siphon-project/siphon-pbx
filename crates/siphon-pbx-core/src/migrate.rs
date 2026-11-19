@@ -919,6 +919,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 102,
         sql: include_str!("../migrations/0102_recordings_section.sql"),
     },
+    // Expanding: a new table and a nullable column, which a release that does not know them neither reads
+    // nor writes (its flows keep claiming numbers; the list is only enforced by the release that has it).
+    // `compatible_from` stays at 102.
+    Migration {
+        version: 103,
+        name: "organisation numbers",
+        compatible_from: 102,
+        sql: include_str!("../migrations/0103_organisation_numbers.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -7373,7 +7373,7 @@ pub(crate) fn outbound_leg(
 ) -> Result<OutboundLeg, &'static str> {
     let host = host_of(&route.next_hop).to_owned();
     let hostname = hostname_of(&route.next_hop).to_owned();
-    let presented = presented_number(caller_id, caller_number)
+    let presented = presented_number(caller_id, caller_number, route.presented_number.as_deref())
         .map(|number| format!("sip:{number}@{}", local_domain.unwrap_or(&hostname)));
     // The account lives at the carrier, which is where that account is known.
     let account = route
@@ -7399,7 +7399,7 @@ pub(crate) fn outbound_leg(
         crate::resolve::LeavesFrom::Owner(owner) => {
             let hop = owner.signer.sign(
                 number,
-                presented_number(caller_id, caller_number),
+                presented_number(caller_id, caller_number, route.presented_number.as_deref()),
                 matches!(caller_id, CallerId::Withheld),
             );
             leg.headers
@@ -7459,10 +7459,18 @@ pub(crate) fn caller_id_for_the_caller(
 
 /// The number a branch presents as the caller, for the caller-ID policy the flow chose. `None` where
 /// the flow names none, and the trunk's own account is presented instead.
-fn presented_number<'a>(caller_id: &'a CallerId, caller_number: &'a str) -> Option<&'a str> {
+///
+/// `trunk_number` is the number the trunk itself presents ([`siphon_pbx_core::trunks::Trunk::presented_number`]):
+/// the policy that means "the trunk's own number" shows it when the trunk has one, and names nothing when it
+/// has none, which leaves the number to the carrier as it was before a trunk could have one.
+fn presented_number<'a>(
+    caller_id: &'a CallerId,
+    caller_number: &'a str,
+    trunk_number: Option<&'a str>,
+) -> Option<&'a str> {
     match caller_id {
-        // The number the trunk is known by is the carrier's to choose, so nothing is named here.
-        CallerId::Trunk | CallerId::Withheld => None,
+        CallerId::Trunk => trunk_number,
+        CallerId::Withheld => None,
         CallerId::Fixed { number } => Some(number),
         CallerId::Caller if !caller_number.is_empty() => Some(caller_number),
         CallerId::Caller => None,
@@ -7708,6 +7716,7 @@ mod tests {
             carrier_identifies_us_by: Identification::PresentedNumber,
             diversion_headers: DiversionHeaders::Both,
             leaves_from: crate::resolve::LeavesFrom::Here,
+            presented_number: None,
         }
     }
 
@@ -7837,6 +7846,86 @@ mod tests {
         .expect("a leg");
         assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
         assert_eq!(leg.p_asserted_identity, None);
+    }
+
+    #[test]
+    fn the_trunks_own_number_is_presented_when_the_trunk_has_one_and_nothing_when_it_has_none() {
+        let with_a_number = || crate::resolve::TrunkRoute {
+            presented_number: Some("+15550199".to_owned()),
+            ..carrier_route()
+        };
+        let leg = outbound_leg(
+            "+15550100",
+            with_a_number(),
+            &CallerId::Trunk,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        // Exactly as a number the flow fixed is presented: asserted, and in the From user for a carrier
+        // that looks its source up by the number.
+        assert_eq!(leg.from.as_deref(), Some("sip:+15550199@office.test"));
+        assert_eq!(
+            leg.p_asserted_identity.as_deref(),
+            Some("sip:+15550199@office.test")
+        );
+        // A carrier keyed on the account still sees the account in From, with the number asserted beside it.
+        let keyed = outbound_leg(
+            "+15550100",
+            crate::resolve::TrunkRoute {
+                carrier_identifies_us_by: Identification::TrunkAccount,
+                ..with_a_number()
+            },
+            &CallerId::Trunk,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(keyed.from.as_deref(), Some("sip:account@carrier.test"));
+        assert_eq!(
+            keyed.p_asserted_identity.as_deref(),
+            Some("sip:+15550199@office.test")
+        );
+        // The positive control: with none set, the same call presents nothing of ours, as it always did.
+        let bare = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &CallerId::Trunk,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(bare.p_asserted_identity, None);
+        // And the flow's own choices beat the trunk's: a fixed number is shown, withheld shows none.
+        let fixed = outbound_leg(
+            "+15550100",
+            with_a_number(),
+            &CallerId::Fixed {
+                number: "+15550123".to_owned(),
+            },
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(
+            fixed.p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test")
+        );
+        let withheld = outbound_leg(
+            "+15550100",
+            with_a_number(),
+            &CallerId::Withheld,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(withheld.p_asserted_identity, None);
+        assert!(
+            withheld
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Privacy" && value == "id")
+        );
     }
 
     #[test]
@@ -10113,6 +10202,7 @@ mod tests {
                     carrier_identifies_us_by,
                     diversion_headers,
                     leaves_from,
+                    presented_number: None,
                 }))
             })
         }
@@ -19644,6 +19734,53 @@ mod tests {
                 withheld: false,
             })
         );
+    }
+
+    /// The trunk's own number travels in the hop like any other presented number, so the node that owns the
+    /// trunk places the leg showing exactly what the calling node's own leg would have: the hop reads back as
+    /// the same fixed number, and a trunk with none signs none, which reads back as the trunk's own.
+    #[test]
+    fn a_trunks_own_number_is_signed_into_the_hop_and_a_trunk_with_none_signs_none() {
+        let relayed = |presented_number: Option<&str>| {
+            outbound_leg(
+                "+15550100",
+                crate::resolve::TrunkRoute {
+                    leaves_from: owned_by_node_a("trunk-1"),
+                    presented_number: presented_number.map(str::to_owned),
+                    ..carrier_route()
+                },
+                &CallerId::Trunk,
+                "201",
+                Some("office.test"),
+            )
+            .expect("a leg")
+        };
+        let with = relayed(Some("+15550199"));
+        let siphon_pbx_core::cluster_hop::HopKind::Trunk(call) = hop_of(&with).expect("a hop").kind
+        else {
+            panic!("a trunk hop");
+        };
+        assert_eq!(call.presented.as_deref(), Some("+15550199"));
+        assert_eq!(
+            caller_id_of(&call),
+            CallerId::Fixed {
+                number: "+15550199".to_owned()
+            }
+        );
+        assert_eq!(
+            with.p_asserted_identity.as_deref(),
+            Some("sip:+15550199@office.test")
+        );
+        // The control: with none set, nothing is signed and nothing is asserted.
+        let without = relayed(None);
+        let siphon_pbx_core::cluster_hop::HopKind::Trunk(call) =
+            hop_of(&without).expect("a hop").kind
+        else {
+            panic!("a trunk hop");
+        };
+        assert_eq!(call.presented, None);
+        assert_eq!(caller_id_of(&call), CallerId::Trunk);
+        assert_eq!(without.p_asserted_identity, None);
     }
 
     /// A trunk no node the carrier accepts calls from can be reached through is no leg at all.

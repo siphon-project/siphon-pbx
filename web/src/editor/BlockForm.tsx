@@ -15,8 +15,9 @@ import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { OverrideState, stateName } from "../components/OverrideState";
 import { OwnNumberSelect } from "../components/OwnNumberSelect";
+import { unownedBlocks, unownedClaims, useOwnedEntries } from "../ownNumbers";
 import { toastError } from "../components/Toasts";
-import { type Directory, refresh } from "../directory";
+import { type Directory, refresh, useDirectory } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
 import type { Block, CallerId, CallHandlingChange, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
 import {
@@ -402,9 +403,21 @@ function InboundSettings({
     });
   // Only digits and a leading +, the same as the numbers field: a block's ends are numbers.
   const digits = (text: string) => text.replace(/[^0-9+]/g, "");
+  // A claim outside the organisation's numbers is refused at publish, so say so while it is typed. Held back
+  // until the list has loaded, which would otherwise flag every number.
+  const owned = useOwnedEntries();
+  const loaded = useDirectory().loaded;
+  const unowned = loaded ? [...unownedClaims(block.numbers, owned), ...unownedBlocks(block.ranges, owned)] : [];
   return (
     <>
-      <Field label="Numbers" hint="One per line, as callers dial them. A number leads to one flow.">
+      <Field
+        label="Numbers"
+        hint={
+          unowned.length > 0
+            ? `Not among the organisation's numbers: ${unowned.join(", ")}. Add them under Trunks first, or publishing is refused.`
+            : "One per line, as callers dial them. A number leads to one flow."
+        }
+      >
         <textarea
           className="textarea mono"
           rows={3}

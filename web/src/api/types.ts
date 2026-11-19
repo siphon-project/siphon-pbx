@@ -323,6 +323,8 @@ export interface Choices {
   provided_voice_bot: ProvidedVoiceBotChoice | null;
   transfer_destinations: TransferChoice[];
   flows: FlowChoice[];
+  /** The numbers the organisation owns, which an inbound block may claim and a fixed caller ID is chosen from. */
+  numbers: NumberChoice[];
 }
 
 /** A flow as a go to flow block's picker shows it. */
@@ -1120,6 +1122,35 @@ export interface Trunk {
   outbound_via_owner: boolean;
   /** Whether numbers shaped like extensions that no extension here answers go out over this trunk. */
   carries_extensions: boolean;
+  /** The number a call out shows when a flow's caller ID is "the trunk's own number": one of the numbers
+   *  assigned to it. Null leaves the number to the carrier. */
+  presented_number: string | null;
+}
+
+/** A number the organisation owns, or a block of consecutive numbers (`from` and `to` are the same for a single
+ *  number), as `GET /trunks/numbers` lists it. Written with a leading `+`. */
+export interface OrganisationNumber {
+  id: string;
+  from: string;
+  to: string;
+  label: string | null;
+  /** The trunk it is assigned to, or null while it has none. */
+  trunk: string | null;
+  created_at: string;
+}
+
+/** A number or block to add. `to` is left out for a single number. */
+export interface NumberEntry {
+  from: string;
+  to?: string | null;
+  label?: string | null;
+  trunk?: string | null;
+}
+
+/** A number as `/directory` offers it to a picker: the numbers and nothing else. */
+export interface NumberChoice {
+  from: string;
+  to: string;
 }
 
 export type TrunkRegistrationState = "registered" | "failed" | "deregistered";

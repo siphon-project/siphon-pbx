@@ -594,10 +594,10 @@ pub async fn set_holder(
 /// Say which of the organisation's own numbers a call placed from `number` shows the called party, or with
 /// `None` that it shows the trunk's own.
 ///
-/// **Refused unless the organisation owns the number** (see [`flows::claims_number`]): a call presenting a
+/// **Refused unless the organisation owns the number** (see [`crate::numbers::owns`]): a call presenting a
 /// number is a claim to the carrier that the caller may, and a number another organisation holds, or nobody
 /// does, is somebody else's to show. The number is kept as written, digits with an optional leading `+`, and
-/// any spelling the organisation's flows claim it under is accepted.
+/// either E.164 spelling of a number the organisation lists is accepted.
 ///
 /// The organisation's row is locked `FOR SHARE` for the check, as the emergency-number check does, so a flow
 /// publish racing it is waited for rather than slipped past.
@@ -622,11 +622,11 @@ pub async fn set_outbound_caller_id(
         .await?
         .ok_or(Error::NotFound("organisation"))?;
     if let Some(caller_id) = caller_id
-        && !flows::claims_number(&transaction, tenant, caller_id).await?
+        && !crate::numbers::owns(&transaction, tenant, caller_id).await?
     {
         return Err(Error::Invalid(format!(
-            "{caller_id} is not one of the organisation's own numbers: choose a number one of its flows \
-             claims"
+            "{caller_id} is not one of the organisation's own numbers: choose one from the numbers listed \
+             under Trunks"
         )));
     }
     let row = transaction

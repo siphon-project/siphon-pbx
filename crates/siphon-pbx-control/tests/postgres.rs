@@ -261,7 +261,26 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
     )
     .await
     .expect("register this node");
+    // The organisation owns the numbers its flows in these tests claim: a flow may claim only numbers in its
+    // organisation's list. The block holds every `+1555xxxx` number a test uses; one with a second organisation
+    // gives that organisation numbers of its own, outside it.
+    give_numbers(database, &tenant, 15550000, 15559999).await;
     (test, tenant, operator)
+}
+
+/// Give `tenant` the numbers from `first` to `last`, both included, as its own.
+async fn give_numbers(database: &Database, tenant: &TenantId, first: i64, last: i64) {
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO organisation_numbers (tenant_id, span)
+             VALUES ($1::text::uuid, int8range($2::bigint, $3::bigint + 1, '[)'))",
+            &[&tenant.as_str(), &first, &last],
+        )
+        .await
+        .expect("owned numbers");
 }
 
 /// The Set override block a feature code's synthesised flow runs, and which toggle and state it names.
@@ -4082,13 +4101,14 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     )
     .await
     .expect("organisation");
+    give_numbers(database, &other, 15560177, 15560177).await;
     publish_claiming(
         database,
         &operator,
         &other,
         "Their line",
         Inbound {
-            numbers: vec!["+15550177".to_owned()],
+            numbers: vec!["+15560177".to_owned()],
             ..Inbound::default()
         },
     )
@@ -4183,7 +4203,7 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     }
     let to_another = resolver
         .resolve(
-            "+15550177",
+            "+15560177",
             Some("office.test"),
             arriving_from(ours),
             None,
@@ -4215,7 +4235,7 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     }
     let to_another = resolver
         .resolve(
-            "+15550177",
+            "+15560177",
             Some("office.test"),
             arriving_from(ours),
             None,
@@ -4240,7 +4260,7 @@ async fn every_call_to_or_from_a_disabled_organisation_is_refused_and_each_works
     // The other organisation is untouched: a carrier still reaches its number.
     reaches(
         &resolver
-            .resolve("+15550177", None, CallSource::default(), None, None, now())
+            .resolve("+15560177", None, CallSource::default(), None, None, now())
             .await
             .expect("resolve"),
         &other,
@@ -4717,13 +4737,14 @@ async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_anoth
     )
     .await
     .expect("organisation");
+    give_numbers(database, &other, 15560177, 15560177).await;
     publish_claiming(
         database,
         &operator,
         &other,
         "Their line",
         Inbound {
-            numbers: vec!["+15550177".to_owned()],
+            numbers: vec!["+15560177".to_owned()],
             ..Inbound::default()
         },
     )
@@ -4751,7 +4772,7 @@ async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_anoth
         "the source before any rule",
     );
     reaches(
-        &resolve("+15550177", None, denied).await.expect("resolve"),
+        &resolve("+15560177", None, denied).await.expect("resolve"),
         &other,
         "the source to the other organisation before any rule",
     );
@@ -4793,7 +4814,7 @@ async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_anoth
     );
     // **The blackhole pair:** the very source this organisation denies reaches the other one.
     reaches(
-        &resolve("+15550177", None, denied).await.expect("resolve"),
+        &resolve("+15560177", None, denied).await.expect("resolve"),
         &other,
         "the source one organisation denies, calling another",
     );
@@ -4815,13 +4836,13 @@ async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_anoth
     .expect("rule");
     assert!(
         matches!(
-            resolve("+15550177", None, allowed).await.expect("resolve"),
+            resolve("+15560177", None, allowed).await.expect("resolve"),
             Resolution::AccessRefused { tenant: refused, .. } if refused == other
         ),
         "a source outside the other organisation's allow list reached it"
     );
     reaches(
-        &resolve("+15550177", None, "sip:192.0.2.40:5060;transport=udp")
+        &resolve("+15560177", None, "sip:192.0.2.40:5060;transport=udp")
             .await
             .expect("resolve"),
         &other,
@@ -4836,7 +4857,7 @@ async fn an_organisations_access_rules_refuse_only_its_own_calls_and_never_anoth
     // and not by rules of deny alone.
     assert!(matches!(
         resolver
-            .resolve("+15550177", None, CallSource::default(), None, None, now())
+            .resolve("+15560177", None, CallSource::default(), None, None, now())
             .await
             .expect("resolve"),
         Resolution::AccessRefused { address: None, .. }
@@ -4898,13 +4919,14 @@ async fn the_deployments_geo_rules_refuse_a_call_from_a_place_they_do_not_allow_
     )
     .await
     .expect("organisation");
+    give_numbers(database, &other, 15560177, 15560177).await;
     publish_claiming(
         database,
         &operator,
         &other,
         "Their line",
         Inbound {
-            numbers: vec!["+15550177".to_owned()],
+            numbers: vec!["+15560177".to_owned()],
             ..Inbound::default()
         },
     )
@@ -4939,7 +4961,7 @@ async fn the_deployments_geo_rules_refuse_a_call_from_a_place_they_do_not_allow_
     .await
     .expect("rules");
 
-    for (number, whose) in [("+15550100", &tenant), ("+15550177", &other)] {
+    for (number, whose) in [("+15550100", &tenant), ("+15560177", &other)] {
         let refused = resolve(number, germany).await.expect("resolve");
         assert!(
             matches!(
@@ -5056,7 +5078,7 @@ async fn claimed_behind_the_validators_back(
         tenant,
         name,
         Inbound {
-            numbers: vec!["+15550177".to_owned()],
+            numbers: vec!["+15560177".to_owned()],
             ..Inbound::default()
         },
     )
@@ -5098,6 +5120,8 @@ async fn another_organisation(database: &Database, operator: &SessionOperator) -
     )
     .await
     .expect("SIP domain");
+    // Its own numbers, outside the block the first organisation owns.
+    give_numbers(database, &other, 15560170, 15560189).await;
     other
 }
 
@@ -5147,7 +5171,7 @@ async fn a_phone_dialling_its_organisations_emergency_number_goes_out_even_when_
         &other,
         "Their sales line",
         Inbound {
-            numbers: vec!["+15550180".to_owned()],
+            numbers: vec!["+15560180".to_owned()],
             ..Inbound::default()
         },
     )
@@ -5198,7 +5222,7 @@ async fn a_phone_dialling_its_organisations_emergency_number_goes_out_even_when_
         &hijack,
     );
     // And an ordinary number another organisation claims still reaches that flow from our phone.
-    enters_flow(&resolve("+15550180", ours).await, &other, &ordinary);
+    enters_flow(&resolve("+15560180", ours).await, &other, &ordinary);
     test.finish().await.expect("cleanup");
 }
 
@@ -5525,7 +5549,7 @@ async fn an_ims_line_dialling_its_organisations_emergency_number_goes_out_even_w
         &other,
         "Their sales line",
         Inbound {
-            numbers: vec!["+15550180".to_owned()],
+            numbers: vec!["+15560180".to_owned()],
             ..Inbound::default()
         },
     )
@@ -5546,7 +5570,7 @@ async fn an_ims_line_dialling_its_organisations_emergency_number_goes_out_even_w
     enters_flow(&emergency, &tenant, &outbound);
     assert_eq!(placed_by(&emergency), Some("202"));
     read_as_emergency(&emergency, "112");
-    enters_flow(&resolve("+15550180").await, &other, &ordinary);
+    enters_flow(&resolve("+15560180").await, &other, &ordinary);
     test.finish().await.expect("cleanup");
 }
 
@@ -5569,7 +5593,7 @@ async fn a_teams_user_dialling_their_organisations_emergency_number_goes_out_eve
         &other,
         "Their sales line",
         Inbound {
-            numbers: vec!["+15550180".to_owned()],
+            numbers: vec!["+15560180".to_owned()],
             ..Inbound::default()
         },
     )
@@ -5595,7 +5619,7 @@ async fn a_teams_user_dialling_their_organisations_emergency_number_goes_out_eve
     enters_flow(&emergency, &tenant, &outbound);
     assert_eq!(placed_by(&emergency), Some("201"));
     read_as_emergency(&emergency, "112");
-    enters_flow(&resolve("+15550180").await, &other, &ordinary);
+    enters_flow(&resolve("+15560180").await, &other, &ordinary);
     test.finish().await.expect("cleanup");
 }
 

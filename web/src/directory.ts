@@ -9,6 +9,7 @@ import type {
   FeatureCode,
   FlowSummary,
   Mailbox,
+  OrganisationNumber,
   Prompt,
   AnnouncementEndpoint,
   ProvidedAnnouncementEndpoint,
@@ -32,6 +33,8 @@ export interface Directory {
   featureCodes: FeatureCode[];
   queues: QueueRecord[];
   trunks: Trunk[];
+  /** The numbers the organisation owns, which a flow may claim and a caller ID is chosen from. */
+  numbers: OrganisationNumber[];
   voiceBots: VoiceBot[];
   /** The organisation's announcement endpoints, which a remote announcement block picks one of. */
   announcementEndpoints: AnnouncementEndpoint[];
@@ -61,6 +64,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
   featureCodes: api.featureCodes.list,
   queues: api.queues.list,
   trunks: api.trunks.list,
+  numbers: api.trunks.numbers.list,
   voiceBots: api.voiceBots.list,
   announcementEndpoints: api.announcementEndpoints.list,
   providedVoiceBot: async () => {
@@ -162,6 +166,8 @@ export function fromChoices(choices: Choices): Omit<Directory, "loaded"> {
         }) as unknown as QueueRecord,
     ),
     trunks: choices.trunks as unknown as Trunk[],
+    // The numbers alone: which trunk holds each and its label are the Trunks section's.
+    numbers: choices.numbers.map((entry) => ({ ...entry, id: "", label: null, trunk: null, created_at: stamp })),
     voiceBots: choices.voice_bots as unknown as VoiceBot[],
     announcementEndpoints: choices.announcement_endpoints as unknown as AnnouncementEndpoint[],
     providedAnnouncementEndpoint: choices.provided_announcement_endpoint ? [choices.provided_announcement_endpoint] : [],

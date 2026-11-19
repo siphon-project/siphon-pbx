@@ -181,14 +181,27 @@ operator_call() { request pbx.test "$operator_cookies" "$@"; }
 # draft_issues <flow document>: what the validator says about a flow, saved as a draft and never published.
 draft_issues() {
   local document="$1" id
+  own_flow_numbers "$document"
   id="$(api_call POST /flows "$(jq -cn --arg name "$(jq -r .name <<<"$document")" '{name: $name}')" | jq -r .id)"
   api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" |
     jq -c .validation.issues
 }
 
+# own_flow_numbers <flow document>: adds the numbers and blocks the flow's inbound blocks claim to the
+# organisation's own numbers, which a flow may claim only from. One already held is left as it is.
+own_flow_numbers() {
+  local claim
+  while IFS= read -r claim; do
+    api_call POST /trunks/numbers "$claim" >/dev/null 2>&1 || true
+  done < <(jq -c '.nodes[].block | select(.type == "inbound") |
+    ((.numbers // [])[] | select(test("^\\+?[1-9][0-9]{6,14}$")) | {from: .}),
+    ((.ranges // [])[] | {from: .from, to: .to})' <<<"$1")
+}
+
 publish_flow() {
   local document="$1" name id
   name="$(jq -r .name <<<"$document")"
+  own_flow_numbers "$document"
   id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
   api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" |
     jq -e '.validation.issues == []' >/dev/null || fail "the flow \"$name\" does not validate"

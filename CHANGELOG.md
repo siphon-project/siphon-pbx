@@ -24,6 +24,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   its call (it is read at `/calls/{id}/transcript` and exists without a recording), so it stays with `calls`.
   Migration 0102 gives every group that held `calls` the new section, so nobody loses access; it is
   contracting (`compatible_from` 102). A member's own calls and recordings are unchanged.
+- **The organisation has a list of the numbers it owns, and a trunk can present one.** Trunks has a Numbers
+  card (add a number or a block, give it a trunk, remove it) and each trunk a "Number to present". A flow
+  dialling out with "the trunk's own number" now shows that number in the From and the P-Asserted-Identity
+  instead of leaving it to the carrier; a trunk with none behaves as before. A flow may claim only numbers in the
+  list, an extension's caller ID is chosen from it (a number used only for calls out no longer needs a flow
+  behind it), and the designer's fixed caller ID picks from it. Existing flow claims become the list when the
+  update runs, given to the organisation's only trunk when it has exactly one. API: `/trunks/numbers` and
+  `PUT /trunks/{id}/presented-number`.
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,
   the switch for organisations adding their own, and removal that says why it is refused). An organisation's

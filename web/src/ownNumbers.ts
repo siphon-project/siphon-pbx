@@ -1,37 +1,66 @@
-// The numbers an organisation owns, as far as the console can list them: what its live flows name outright
-// and the numbers inside the blocks they claim. What a caller ID may be set to is one of these, and the server
-// is what holds it to that, so this only has to offer the right choices.
+// The numbers an organisation owns, as the list under Trunks keeps them: what an extension's caller ID or a
+// flow's fixed caller ID is chosen from, and what an inbound block is checked against. The server is what
+// holds a choice to the list, so this only has to offer the right ones.
 
-import { useEffect, useState } from "react";
-import { api } from "./api/client";
-import type { FlowSummary } from "./api/types";
+import { useDirectory } from "./directory";
+import type { NumberChoice as NumberRange } from "./api/types";
 
 /** The most numbers of one block that are listed. A block of thousands is a number plan, not a picker. */
 export const LARGEST_BLOCK_LISTED = 100;
 
 const withoutPlus = (number: string) => number.replace(/^\+/, "");
 
-/** Every number the flows claim, once each, named ones first as written, then each listed block's numbers. */
-export function ownNumbers(flows: FlowSummary[]): string[] {
-  const listed = new Map<string, string>();
-  for (const flow of flows) {
-    for (const number of flow.numbers) {
-      if (!listed.has(withoutPlus(number))) listed.set(withoutPlus(number), number);
-    }
+/** Every number of the organisation's list that a picker offers, each with a plus: a block of up to
+ *  `LARGEST_BLOCK_LISTED` numbers is listed number by number, a larger one is left out. */
+export function ownNumbers(entries: NumberRange[]): string[] {
+  const listed = new Set<string>();
+  for (const entry of entries) {
+    const first = Number(withoutPlus(entry.from));
+    const last = Number(withoutPlus(entry.to));
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first) continue;
+    if (last - first + 1 > LARGEST_BLOCK_LISTED) continue;
+    for (let value = first; value <= last; value += 1) listed.add(`+${value}`);
   }
-  for (const flow of flows) {
-    for (const range of flow.ranges) {
-      const first = Number(withoutPlus(range.from));
-      const last = Number(withoutPlus(range.to));
-      if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first) continue;
-      if (last - first + 1 > LARGEST_BLOCK_LISTED) continue;
-      for (let value = first; value <= last; value += 1) {
-        const digits = String(value);
-        if (!listed.has(digits)) listed.set(digits, `+${digits}`);
-      }
-    }
+  return [...listed].sort();
+}
+
+/** Whether every number from `first` to `last` is inside the organisation's list, adjoining entries counting
+ *  as one: the same rule the server's validator holds a flow's claim to. */
+function covered(entries: NumberRange[], first: number, last: number): boolean {
+  const spans = entries
+    .map((entry) => [Number(withoutPlus(entry.from)), Number(withoutPlus(entry.to))] as const)
+    .filter(([from, to]) => Number.isSafeInteger(from) && Number.isSafeInteger(to))
+    .sort((a, b) => a[0] - b[0]);
+  let reached = first - 1;
+  for (const [from, to] of spans) {
+    if (from > reached + 1) break;
+    reached = Math.max(reached, to);
+    if (reached >= last) return true;
   }
-  return [...listed.values()].sort();
+  return reached >= last;
+}
+
+/** The numbers an inbound block names that are not among the organisation's, which the server would refuse at
+ *  publish. A number the list cannot hold (under 7 digits, or with a leading 0) is not held to it, as the
+ *  server leaves it. */
+export function unownedClaims(numbers: string[], entries: NumberRange[]): string[] {
+  return numbers.filter((number) => {
+    const digits = withoutPlus(number);
+    if (!/^[1-9][0-9]{6,14}$/.test(digits)) return false;
+    return !covered(entries, Number(digits), Number(digits));
+  });
+}
+
+/** The blocks of an inbound block that are not all among the organisation's numbers. */
+export function unownedBlocks(blocks: { from: string; to: string }[], entries: NumberRange[]): string[] {
+  return blocks
+    .filter((block) => {
+      const first = withoutPlus(block.from);
+      const last = withoutPlus(block.to);
+      if (!/^[1-9][0-9]{6,14}$/.test(first) || !/^[1-9][0-9]{6,14}$/.test(last)) return false;
+      return !covered(entries, Number(first), Number(last));
+    })
+    .map((block) => `${block.from}-${block.to}`);
 }
 
 /** One choice in a picker of the organisation's numbers. */
@@ -52,21 +81,14 @@ export function numberChoices(own: string[], current: string | null): NumberChoi
   return choices;
 }
 
-/** The organisation's own numbers, read once when the component shows. Empty until they arrive, and when
- *  they cannot be read, which the picker shows as no numbers to choose rather than as an error. */
+/** The organisation's own numbers as the directory holds them, listed for a picker. Empty until they arrive,
+ *  and for a member who may read neither the list nor the designer's choices, which a picker shows as no
+ *  numbers to choose rather than as an error. */
 export function useOwnNumbers(): string[] {
-  const [numbers, setNumbers] = useState<string[]>([]);
-  useEffect(() => {
-    let current = true;
-    api.flows.list().then(
-      (flows) => {
-        if (current) setNumbers(ownNumbers(flows));
-      },
-      () => {},
-    );
-    return () => {
-      current = false;
-    };
-  }, []);
-  return numbers;
+  return ownNumbers(useDirectory().numbers);
+}
+
+/** The entries of the organisation's list, for a check beside a field. */
+export function useOwnedEntries(): NumberRange[] {
+  return useDirectory().numbers;
 }

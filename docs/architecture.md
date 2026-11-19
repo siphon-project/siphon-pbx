@@ -1718,15 +1718,33 @@ and its own hostnames.
   organisation's own, and the one asking is checked to still be an administrator under the same lock,
   so two administrators demoting each other at once leave one. Removing a user ends their sessions and
   leaves the extensions they held in place, held by nobody.
+- **The organisation's numbers.** The numbers an organisation owns are a list of their own
+  (`organisation_numbers`, migration 100), one entry per number or per block of consecutive numbers, held as
+  the span model `flow_number_ranges` uses (7 to 15 digits, none starting with `0`, an exclusion constraint so
+  no number is held twice on the system), each with an optional label and an optional trunk. `GET` and `POST
+  /trunks/numbers`, `PUT` (assign to a trunk or none) and `DELETE /trunks/numbers/{id}` are the Trunks
+  section's; `GET /directory` carries the numbers alone for a member holding only `flows`. The migration
+  backfills the list from what the flows claim, assigned to the organisation's only trunk when it has exactly
+  one. A flow may claim only numbers in the list: the shared validator says `number_not_owned` (so the editor,
+  the simulator and the copilot agree) and `claim_numbers` checks again inside the publish's transaction. A
+  number the list cannot hold (under 7 digits, or a leading `0`) is not held to it. Removing an entry is
+  refused while a live flow claims a number in it or an extension shows one as its caller ID; deleting an
+  organisation is refused while it still owns numbers.
+- **A trunk's number to present.** `PUT /trunks/{id}/presented-number` names one of the numbers assigned to the
+  trunk, refused otherwise. A dial-out block whose caller ID is "the trunk's own number" then presents it, in
+  the `From` and asserted beside it exactly as a fixed number is; a trunk with none leaves the number to its
+  carrier, as before. Taking the number from the trunk (reassigning or removing its entry) clears the setting
+  in the same transaction and records that in the audit log.
 - **An extension's outbound caller ID.** An extension may be given one of the organisation's own numbers
-  (`PUT /extensions/{number}/outbound-caller-id`), refused unless one of its live flows names the number or
-  holds it in a claimed block (the catch-all names nothing, so it does not count). A dial-out block that
+  (`PUT /extensions/{number}/outbound-caller-id`), refused unless the number is in the organisation's list
+  (whether or not a flow claims it). A dial-out block that
   shows "whoever is calling" presents that number, in the `From` and asserted beside it, for a call placed
-  by one of the organisation's extensions; an extension with none presents the trunk's own number, never
+  by one of the organisation's extensions; an extension with none presents the trunk's own number (the one the
+  trunk is set to present, when it has one), never
   the bare extension. A call a carrier delivered and a flow sends back out, and a diverted call, keep
   presenting the original caller. The number reaches the call through the directory snapshot the call runs
-  against, which holds it only while a flow still claims it, so a number given up, or handed to another
-  organisation, is not presented from then on.
+  against, which holds it only while the organisation still owns it, so a number given up, or handed to
+  another organisation, is not presented from then on.
 - **An extension's own outbound flow.** An extension may name an outbound flow of its organisation
   (`PUT /extensions/{number}/outbound-flow`, a composite key so never another organisation's, an inbound flow
   refused) that runs for its calls out in place of `tenants.outbound_flow_id`; a restricted flow (a

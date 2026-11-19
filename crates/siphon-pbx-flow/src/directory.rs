@@ -112,6 +112,49 @@ impl Forwarding {
     }
 }
 
+/// The numbers an organisation owns, as the blocks of consecutive numbers they are held in.
+///
+/// Held as the numbers' own values, the form [`crate::model::NumericNumber`] reads a number as and the
+/// database stores a block in, with adjoining blocks merged: a block of a flow's claim spanning two of the
+/// organisation's blocks that touch is covered, as the numbers in it are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnedNumbers {
+    /// Sorted, inclusive at both ends, and neither overlapping nor touching.
+    spans: Vec<(i64, i64)>,
+}
+
+impl OwnedNumbers {
+    /// The numbers held in these blocks, each given as its first and last value, both included.
+    pub fn new(blocks: impl IntoIterator<Item = (i64, i64)>) -> Self {
+        let mut blocks: Vec<(i64, i64)> = blocks.into_iter().collect();
+        blocks.sort_unstable();
+        let mut spans: Vec<(i64, i64)> = Vec::with_capacity(blocks.len());
+        for (first, last) in blocks {
+            match spans.last_mut() {
+                Some((_, held_last)) if first <= held_last.saturating_add(1) => {
+                    *held_last = (*held_last).max(last);
+                }
+                _ => spans.push((first, last)),
+            }
+        }
+        Self { spans }
+    }
+
+    /// Whether every number from `first` to `last`, both included, is owned.
+    pub fn covers(&self, first: i64, last: i64) -> bool {
+        self.spans
+            .iter()
+            .any(|(held_first, held_last)| *held_first <= first && last <= *held_last)
+    }
+
+    /// Whether `number`, as a dialled number is written, is owned. `None` for a number the list cannot hold
+    /// (see [`crate::model::NumericNumber::parse`]): a short number, or one with a leading `0`.
+    pub fn owns(&self, number: &str) -> Option<bool> {
+        let number = crate::model::NumericNumber::parse(number)?;
+        Some(self.covers(number.value, number.value))
+    }
+}
+
 /// Read-only access to the configuration and live state a flow depends on.
 pub trait Directory {
     /// Whether the extension exists.
@@ -170,6 +213,14 @@ pub trait Directory {
     /// Required rather than defaulted: a wrapper that forwards the other methods and forgets this one
     /// would quietly answer `None`, and every call would leave by the same port.
     fn number_plan(&self) -> Option<&NumberPlan>;
+    /// The numbers the organisation owns, or `None` until a directory has been told: a flow may claim only
+    /// numbers in this list, and `None` is a directory that was never given one (a bare unit-test
+    /// directory), for which the claim is not checked.
+    ///
+    /// Required rather than defaulted, for the reason [`Directory::number_plan`] is: a wrapper that forwarded
+    /// the rest and forgot this would answer `None`, and the editor, the simulator and the copilot would
+    /// accept a claim the server refuses at publish.
+    fn owned_numbers(&self) -> Option<&OwnedNumbers>;
     /// Every voice bot the organisation has.
     ///
     /// Enumerated rather than only checked for existence, which is how the other references work, because
@@ -377,6 +428,7 @@ pub struct StaticDirectory {
     trunks: BTreeSet<TrunkId>,
     trunks_carrying_extensions: BTreeSet<TrunkId>,
     number_plan: Option<NumberPlan>,
+    owned_numbers: Option<OwnedNumbers>,
     voice_bots: BTreeSet<VoiceBotId>,
     deployment_voice_bot: Option<VoiceBotId>,
     /// Inverted so the derived default is the setting's own default: organisations may add bots.
@@ -500,6 +552,13 @@ impl StaticDirectory {
     /// Say how this organisation's people dial.
     pub fn with_number_plan(mut self, plan: NumberPlan) -> Self {
         self.number_plan = Some(plan);
+        self
+    }
+
+    /// Say which numbers the organisation owns. Without it nobody has said, and a flow's claims are not held
+    /// to a list ([`Directory::owned_numbers`]).
+    pub fn with_owned_numbers(mut self, numbers: OwnedNumbers) -> Self {
+        self.owned_numbers = Some(numbers);
         self
     }
 
@@ -665,6 +724,10 @@ impl Directory for StaticDirectory {
 
     fn number_plan(&self) -> Option<&NumberPlan> {
         self.number_plan.as_ref()
+    }
+
+    fn owned_numbers(&self) -> Option<&OwnedNumbers> {
+        self.owned_numbers.as_ref()
     }
 
     fn voice_bots(&self) -> &BTreeSet<VoiceBotId> {

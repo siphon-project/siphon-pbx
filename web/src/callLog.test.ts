@@ -21,6 +21,7 @@ const directory: Directory = {
   featureCodes: [],
   queues: [],
   trunks: [],
+  numbers: [],
   voiceBots: [],
   announcementEndpoints: [],
   providedVoiceBot: [],

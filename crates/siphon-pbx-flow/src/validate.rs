@@ -94,6 +94,10 @@ pub enum IssueCode {
     EmergencyNumberClaimed,
     InvalidRange,
     OverlappingRanges,
+    /// A number, or a block of numbers, an inbound block claims that is not among the numbers the
+    /// organisation owns. The numbers are added under Trunks first, so a trunk can be given them and a
+    /// caller ID can be chosen from them.
+    NumberNotOwned,
     UnknownSchedule,
     UnknownToggle,
     UnknownExtension,
@@ -1240,6 +1244,37 @@ fn check_inbound(
                 .to_owned(),
         );
     }
+    if let Some(owned) = directory.owned_numbers() {
+        for number in &inbound.numbers {
+            if owned.owns(number) == Some(false) {
+                validation.error(
+                    IssueCode::NumberNotOwned,
+                    here,
+                    None,
+                    format!(
+                        "{number} is not one of the organisation's numbers: add it under Trunks first, \
+                         then claim it here"
+                    ),
+                );
+            }
+        }
+        for range in &inbound.ranges {
+            if let Ok((first, last)) = range.bounds()
+                && !owned.covers(first.value, last.value)
+            {
+                validation.error(
+                    IssueCode::NumberNotOwned,
+                    here,
+                    None,
+                    format!(
+                        "the block {}-{} is not all among the organisation's numbers: add it under \
+                         Trunks first, then claim it here",
+                        range.from, range.to
+                    ),
+                );
+            }
+        }
+    }
     for number in &inbound.numbers {
         if !is_dialable(number) {
             validation.error(
@@ -2237,6 +2272,76 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    #[test]
+    fn a_flow_may_claim_only_numbers_the_organisation_owns() {
+        use crate::directory::OwnedNumbers;
+        // 15550100 and the block 15550140-15550149 are the organisation's, and 15550150 is the next block
+        // that touches it, so a flow block across both is still all owned.
+        let owned = OwnedNumbers::new([
+            (15550100, 15550100),
+            (15550140, 15550149),
+            (15550150, 15550159),
+        ]);
+        let owning = directory().with_owned_numbers(owned);
+        // The positive control: what is owned validates clean, so the refusals below are the list at work
+        // and not a claim that nothing could pass.
+        let inside = claiming(Inbound {
+            numbers: vec!["+15550100".to_owned(), "15550100".to_owned()],
+            ranges: vec![block_of("+15550145", "+15550155")],
+            ..Inbound::default()
+        });
+        assert_eq!(codes(&validate(&inside, &owning)), Vec::<IssueCode>::new());
+        for (claim, reason) in [
+            (
+                Inbound {
+                    numbers: vec!["+15550101".to_owned()],
+                    ..Inbound::default()
+                },
+                "a number beside an owned one",
+            ),
+            (
+                Inbound {
+                    ranges: vec![block_of("+15550135", "+15550145")],
+                    ..Inbound::default()
+                },
+                "a block starting outside the owned one",
+            ),
+            (
+                Inbound {
+                    ranges: vec![block_of("+15550150", "+15550160")],
+                    ..Inbound::default()
+                },
+                "a block running past the owned one",
+            ),
+        ] {
+            assert_eq!(
+                codes(&validate(&claiming(claim), &owning)),
+                vec![IssueCode::NumberNotOwned],
+                "{reason}"
+            );
+        }
+        // An organisation that owns nothing may claim nothing, which is also what the message points at.
+        let nothing = directory().with_owned_numbers(OwnedNumbers::default());
+        let validation = validate(&inside, &nothing);
+        assert!(validation.issues.iter().any(|issue| {
+            issue.code == IssueCode::NumberNotOwned && issue.message.contains("Trunks")
+        }));
+        // A number the list cannot hold (an extension-length or leading-zero one) and a directory never
+        // given a list are not held to it.
+        let unholdable = claiming(Inbound {
+            numbers: vec!["100".to_owned(), "0201234567".to_owned()],
+            ..Inbound::default()
+        });
+        assert_eq!(
+            codes(&validate(&unholdable, &owning)),
+            Vec::<IssueCode>::new()
+        );
+        assert_eq!(
+            codes(&validate(&inside, &directory())),
+            Vec::<IssueCode>::new()
+        );
     }
 
     /// A Dutch organisation's plan: 112 is its emergency number, and 911 is not.

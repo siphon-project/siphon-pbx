@@ -78,6 +78,11 @@
 #                                      extension; with one of the organisation's own numbers set it carries
 #                                      that number in the From and the P-Asserted-Identity, and a number the
 #                                      organisation does not own is refused when it is set
+#   a trunk's own number              the carrier's own INVITE for a call out whose flow shows the trunk's
+#                                      own number: with none set on the trunk it asserts no number of
+#                                      the organisation's; with one of the trunk's own numbers set it
+#                                      carries it in the From and the P-Asserted-Identity; a number the
+#                                      trunk does not hold is refused, and taking the number away clears it
 #   an extension's own outbound      the same international call out from one extension: it reaches the
 #     flow                             carrier with no flow of its own, is refused 403 and never reaches the
 #                                      carrier once the extension names a flow that rejects international
@@ -679,10 +684,22 @@ operator_call() { request pbx.test "$operator_cookies" "$@"; }
 
 uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
 
+# own_flow_numbers <flow document>: adds the numbers and blocks the flow's inbound blocks claim to the
+# organisation's own numbers, which a flow may claim only from. One already held is left as it is.
+own_flow_numbers() {
+  local claim
+  while IFS= read -r claim; do
+    api_call POST /trunks/numbers "$claim" >/dev/null 2>&1 || true
+  done < <(jq -c '.nodes[].block | select(.type == "inbound") |
+    ((.numbers // [])[] | select(test("^\\+?[1-9][0-9]{6,14}$")) | {from: .}),
+    ((.ranges // [])[] | {from: .from, to: .to})' <<<"$1")
+}
+
 # publish_flow <flow document>: creates, saves and publishes a flow; prints its id.
 publish_flow() {
   local document="$1" expect_warning="${2:-}" name id validation
   name="$(jq -r .name <<<"$document")"
+  own_flow_numbers "$document"
   id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
   validation="$(api_call PUT "/flows/$id/draft" \
     "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" | jq -c .validation)"
@@ -6400,7 +6417,7 @@ api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$showing_caller_flow" '{flow_id: $flow}')" >/dev/null
 # The organisation's own number is the one this extension may choose, and no other: a number another
 # organisation could hold, or nobody does, is refused with the setting left as it was.
-[ "$(api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":"+15550142"}' 2>/dev/null |
+[ "$(api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":"+15550197"}' 2>/dev/null |
   jq -r '.outbound_caller_id // "refused"')" = refused ] ||
   fail "a number the organisation does not own was accepted as an outbound caller ID"
 api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":"+15550166"}' |
@@ -6417,6 +6434,76 @@ fi
 printf '   (the carrier was shown +15550166, and nothing of the extension)\n'
 api_call PUT /extensions/201/outbound-caller-id '{"outbound_caller_id":null}' |
   jq -e '.outbound_caller_id == null' >/dev/null || fail "201's outbound caller ID would not clear"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+
+fi
+if step 2 "a trunk's own number is what a call out through it presents when the flow shows the trunk's own number, and nothing when the trunk has none"; then
+# The same call out from 201 three times, through a trunk that authenticates by address and so has no account of
+# its own to be shown as: with no number set on the trunk, which must carry no number of ours in the
+# P-Asserted-Identity (what every trunk did before it could have one), then with one of the trunk's own numbers
+# set, which must carry it in the From and asserted beside it, then cleared again. The carrier's own INVITE is
+# what is read, so a header the PBX built and the stack lost would not pass.
+#
+# A number is refused as a trunk's number unless the organisation owns it and has given it to this trunk: the
+# refusals sit beside the acceptance of the same number, so a refusal is the rule and not a request that could
+# not have been accepted anyway.
+trunk_number_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Calls going out showing the trunk number",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$trunk_number_flow" '{flow_id: $flow}')" >/dev/null
+# No number set: nothing of the organisation's is asserted, which is today's behaviour and the control for
+# the call after it.
+call_out_from 201 "$password_201" 5079 trunk-number-none +15550188
+if grep -qE '^P-Asserted-Identity: .*sip:\+15550195@' <<<"$invite"; then
+  fail "a trunk with no number of its own presented one: $invite"
+fi
+trunk_number="$(api_call POST /trunks/numbers "$(jq -cn --arg trunk "$carrier_trunk" \
+  '{from: "+15550195", label: "Reception", trunk: $trunk}')" | jq -r .id)"
+[ -n "$trunk_number" ] && [ "$trunk_number" != null ] || fail "the trunk's number was not added to the organisation's numbers"
+loose_number="$(api_call POST /trunks/numbers '{"from": "+15550196"}' | jq -r .id)"
+[ -n "$loose_number" ] && [ "$loose_number" != null ] || fail "a number with no trunk was not added to the organisation's numbers"
+# Held once on the whole system: the same number added again is a conflict, not a second entry.
+[ "$(api_call POST /trunks/numbers '{"from": "+15550195"}' 2>/dev/null | jq -r '.id // "refused"')" = refused ] ||
+  fail "a number the organisation already owns was added a second time"
+# Owned and not given to the trunk, a number nobody owns, and a number that is not one: all refused.
+for refused in +15550196 +15550194 201; do
+  [ "$(api_call PUT "/trunks/$carrier_trunk/presented-number" \
+    "$(jq -cn --arg number "$refused" '{presented_number: $number}')" 2>/dev/null |
+    jq -r '.presented_number // "refused"')" = refused ] ||
+    fail "$refused was accepted as the number to present on a trunk it is not one of the numbers of"
+done
+api_call PUT "/trunks/$carrier_trunk/presented-number" '{"presented_number": "+15550195"}' |
+  jq -e '.presented_number == "+15550195"' >/dev/null ||
+  fail "the trunk's own number was refused as its number to present"
+call_out_from 201 "$password_201" 5079 trunk-number-set +15550188
+grep -qE '^From: .*<sip:\+15550195@' <<<"$invite" ||
+  fail "the call out did not carry the trunk's number in the From: $invite"
+grep -qE '^P-Asserted-Identity: <sip:\+15550195@' <<<"$invite" ||
+  fail "the call out did not assert the trunk's number: $invite"
+if grep -qE '^(From|P-Asserted-Identity): .*sip:201@' <<<"$invite"; then
+  fail "the call out still presents the bare extension: $invite"
+fi
+printf '   (the carrier was shown +15550195, the number given to the trunk)\n'
+# Taking the number away from the trunk clears what it presents rather than leaving it presenting a number it
+# no longer holds, and the same call is then back to presenting nothing.
+api_call PUT "/trunks/numbers/$trunk_number" '{"trunk": null}' | jq -e '.trunk == null' >/dev/null ||
+  fail "the number was not taken away from the trunk"
+api_call GET "/trunks/$carrier_trunk" | jq -e '.presented_number == null' >/dev/null ||
+  fail "the trunk still presents a number it no longer holds"
+call_out_from 201 "$password_201" 5079 trunk-number-cleared +15550188
+if grep -qE '^P-Asserted-Identity: .*sip:\+15550195@' <<<"$invite"; then
+  fail "the trunk presented the number it had been taken from: $invite"
+fi
+api_call DELETE "/trunks/numbers/$trunk_number" >/dev/null || fail "the trunk's number was not removed"
+api_call DELETE "/trunks/numbers/$loose_number" >/dev/null || fail "the loose number was not removed"
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 
@@ -10458,6 +10545,7 @@ refused_before="$(metric 'siphon_pbx_calls_ended_total{outcome="access_refused"}
 [ -n "$refused_before" ] || fail "siphon-pbx serves no counter for calls its organisations' access rules refuse"
 # The other organisation's number: the provisioned branch from the step above claims one of its own.
 access_branch() { request provisioned.test "$provisioned_cookies" "$@"; }
+access_branch POST /trunks/numbers '{"from": "+15550189"}' >/dev/null || fail "+15550189 was not added to the branch's numbers"
 access_flow="$(access_branch POST /flows '{"name": "Branch access line"}' | jq -r .id)"
 access_branch PUT "/flows/$access_flow/draft" '{"revision": 1, "flow": {"name": "Branch access line",
   "nodes": [{"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550189"]}},
@@ -10706,6 +10794,7 @@ fi
 if step 3 "an organisation is deleted only once disabled and free of numbers, and its reference then creates a new one"; then
 # The provisioned branch from the step above: its administrator publishes a flow claiming a number.
 branch_call() { request provisioned.test "$provisioned_cookies" "$@"; }
+branch_call POST /trunks/numbers '{"from": "+15550188"}' >/dev/null || fail "+15550188 was not added to the branch's numbers"
 branch_flow="$(branch_call POST /flows '{"name": "Branch line"}' | jq -r .id)"
 branch_call PUT "/flows/$branch_flow/draft" '{"revision": 1, "flow": {"name": "Branch line",
   "nodes": [{"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550188"]}},
@@ -10726,6 +10815,12 @@ head -n -1 <<<"$numbered_delete" | jq -e '.error.message | test("1 number")' >/d
 token_call POST "$branch_path/enable" >/dev/null
 [ "$(request provisioned.test "$provisioned_cookies" DELETE "/flows/$branch_flow" >/dev/null 2>&1; echo $?)" = 0 ] ||
   fail "the branch's administrator could not delete its flow"
+# And the numbers it owns, which a carrier routes here by whether or not a flow claims them: the delete is
+# refused until the list is empty too.
+for branch_number in $(branch_call GET /trunks/numbers | jq -r '.[].id'); do
+  branch_call DELETE "/trunks/numbers/$branch_number" >/dev/null ||
+    fail "the branch's administrator could not remove an owned number"
+done
 # A call held open across the delete. It reaches an extension by the branch's SIP domain, which no number
 # claims, so nothing but the call itself stands in the way. The caller leaves a long message, and the branch
 # is disabled while it does: the call is not torn down (the caller's own BYE is answered, which the scenario

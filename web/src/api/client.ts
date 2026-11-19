@@ -132,6 +132,8 @@ import type {
   TrunkHealth,
   TrunkRegistration,
   TrunkSettings,
+  OrganisationNumber,
+  NumberEntry,
   UserInvitation,
   UserInviteDetails,
   Validation,
@@ -709,6 +711,16 @@ export const api = {
     registrations: () => get<TrunkRegistration[]>("/trunks/registrations"),
     /** Each trunk's health from siphon-sip's OPTIONS probes, as this node sees it. */
     health: () => get<Reading<TrunkHealth[]>>("/trunks/health"),
+    /** The numbers the organisation owns, and which trunk each is assigned to. */
+    numbers: {
+      list: () => get<OrganisationNumber[]>("/trunks/numbers"),
+      add: (entry: NumberEntry) => post<OrganisationNumber>("/trunks/numbers", entry),
+      assign: (id: string, trunk: string | null) => put<OrganisationNumber>(`/trunks/numbers/${segment(id)}`, { trunk }),
+      remove: (id: string) => remove(`/trunks/numbers/${segment(id)}`),
+    },
+    /** Say which of the trunk's own numbers a call out shows, or null for the carrier's choice. */
+    setPresentedNumber: (id: string, presentedNumber: string | null) =>
+      put<Trunk>(`/trunks/${segment(id)}/presented-number`, { presented_number: presentedNumber }),
   },
 
   prompts: {

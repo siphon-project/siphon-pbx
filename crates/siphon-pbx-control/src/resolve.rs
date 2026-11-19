@@ -609,6 +609,9 @@ pub struct TrunkRoute {
     /// Which node the call leaves from: this one, the node that owns the trunk, or none that the carrier
     /// would accept it from.
     pub leaves_from: LeavesFrom,
+    /// The number a call out through this trunk shows when the flow's caller-ID policy is "the trunk's own
+    /// number", one of the trunk's own numbers; none leaves the number to the carrier.
+    pub presented_number: Option<String>,
 }
 
 /// Which node a call out through a trunk leaves from.
@@ -907,6 +910,7 @@ impl DatabaseResolver {
                 carrier_media: trunk.media.toward_the_carrier(trunk.transport),
                 diversion_headers: trunk.diversion_headers,
                 leaves_from: LeavesFrom::Here,
+                presented_number: trunk.presented_number,
             })),
             // A trunk deleted while a flow still names it is a route that no longer exists, not
             // an error to end the call on: the flow takes its no-route port and says so.

@@ -50,7 +50,7 @@ const BODIES: Record<string, unknown> = {
   "/directory": {
     extensions: [], prompts: [], mailboxes: [], schedules: [], toggles: [], feature_codes: [], queues: [], trunks: [],
     voice_bots: [], announcement_endpoints: [], provided_voice_bot: null, transfer_destinations: [],
-    provided_announcement_endpoint: null, flows: [],
+    provided_announcement_endpoint: null, flows: [], numbers: [],
   },
   "/provided-voice-bot": null,
   "/settings/transfer-destinations": { destinations: [] },

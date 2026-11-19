@@ -70,6 +70,7 @@ describe("the directory for somebody who may not load it", () => {
       provided_voice_bot: null,
       transfer_destinations: [{ name: "sales", description: "The sales desk" }],
       flows: [{ id: "f1", name: "Dutch line", direction: "inbound" as const, live_version: 2, default_outbound: false }],
+      numbers: [{ from: "+15550100", to: "+15550100" }],
     };
     const fetch = vi.fn(async () => new Response(JSON.stringify(choices), { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetch);
@@ -86,6 +87,8 @@ describe("the directory for somebody who may not load it", () => {
     expect(built.trunks).toEqual([{ id: "k1", name: "Carrier" }]);
     expect(built.flows.map((flow) => [flow.name, flow.direction, flow.live_version])).toEqual([["Dutch line", "inbound", 2]]);
     expect(built.providedAnnouncementEndpoint.map((endpoint) => endpoint.id)).toEqual(["e2"]);
+    // The numbers a picker needs, and nothing of which trunk holds them.
+    expect(built.numbers.map((entry) => [entry.from, entry.to, entry.trunk])).toEqual([["+15550100", "+15550100", null]]);
   });
 });
 

@@ -19,6 +19,7 @@ const directory: Directory = {
   mailboxes: [],
   queues: [],
   trunks: [],
+  numbers: [],
   voiceBots: [],
   announcementEndpoints: [],
   providedVoiceBot: [],

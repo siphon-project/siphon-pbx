@@ -250,6 +250,7 @@ impl FlowResolver for FakeResolver {
                 diversion_headers: siphon_pbx_core::trunks::DiversionHeaders::Both,
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                 leaves_from: crate::resolve::LeavesFrom::Here,
+                presented_number: None,
             }))
         })
     }

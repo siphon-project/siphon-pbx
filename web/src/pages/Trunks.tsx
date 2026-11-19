@@ -4,7 +4,7 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { ExchangeSummary, Reading, Trunk, TrunkHealth, TrunkRegistration } from "../api/types";
+import type { ExchangeSummary, OrganisationNumber, Reading, Trunk, TrunkHealth, TrunkRegistration } from "../api/types";
 import { SipTrace } from "../components/Capture";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
@@ -34,6 +34,17 @@ import {
   trunkProblems,
   trunkSettings,
 } from "../trunks";
+import {
+  type NumberForm,
+  addNumber,
+  assignNumber,
+  blankNumberForm,
+  describeNumber,
+  numberProblem,
+  presentNumber,
+  presentable,
+  removeNumber,
+} from "../numbers";
 import { useAccess } from "../sections";
 import { useViewing, whyReadOnly } from "../view";
 
@@ -45,11 +56,50 @@ export function Trunks() {
   const [editing, setEditing] = useState<Trunk | null>(null);
   const [removing, setRemoving] = useState<Trunk | null>(null);
   const [detail, setDetail] = useState<Trunk | null>(null);
+  const [numbers, setNumbers] = useState<OrganisationNumber[] | null>(null);
+  const [addingNumber, setAddingNumber] = useState(false);
+  const [removingNumber, setRemovingNumber] = useState<OrganisationNumber | null>(null);
 
   const load = useCallback(() => {
     api.trunks.list().then(setTrunks, toastError);
   }, []);
   useEffect(load, [load]);
+  const loadNumbers = useCallback(() => {
+    api.trunks.numbers.list().then(setNumbers, toastError);
+  }, []);
+  useEffect(loadNumbers, [loadNumbers]);
+
+  // Assigning a number can take away the one a trunk presented, so both lists are read again.
+  const assign = async (entry: OrganisationNumber, trunk: string | null) => {
+    try {
+      await assignNumber(entry.id, trunk);
+    } catch (error) {
+      toastError(error);
+    } finally {
+      load();
+      loadNumbers();
+    }
+  };
+  const present = async (trunk: Trunk, number: string | null) => {
+    try {
+      await presentNumber(trunk.id, number);
+    } catch (error) {
+      toastError(error);
+    } finally {
+      load();
+    }
+  };
+  const dropNumber = async (entry: OrganisationNumber) => {
+    try {
+      await removeNumber(entry.id);
+      toast(`${describeNumber(entry)} removed`);
+    } catch (error) {
+      toastError(error);
+    } finally {
+      load();
+      loadNumbers();
+    }
+  };
 
   // Outbound-registration state is live and changes on its own, so poll it (a failed poll is ignored
   // rather than toasted every time).
@@ -116,6 +166,7 @@ export function Trunks() {
                   <th>Registers</th>
                   <th>Status</th>
                   <th>Source networks</th>
+                  <th>Number to present</th>
                   <th />
                 </tr>
               </thead>
@@ -158,6 +209,24 @@ export function Trunks() {
                       {trunk.source_networks[0] ?? <span className="faint">none</span>}
                       {trunk.source_networks.length > 1 ? <span className="faint"> +{trunk.source_networks.length - 1}</span> : null}
                     </td>
+                    <td>
+                      <select
+                        className="select mono"
+                        aria-label={`Number to present for ${trunk.name}`}
+                        value={trunk.presented_number ?? ""}
+                        onChange={(event) => void present(trunk, event.target.value || null)}
+                      >
+                        <option value="">The carrier&apos;s choice</option>
+                        {presentable(numbers ?? [], trunk).map((number) => (
+                          <option key={number} value={number}>
+                            {number}
+                          </option>
+                        ))}
+                        {trunk.presented_number && !presentable(numbers ?? [], trunk).includes(trunk.presented_number) ? (
+                          <option value={trunk.presented_number}>{trunk.presented_number}</option>
+                        ) : null}
+                      </select>
+                    </td>
                     <td className="actions">
                       <button className="link" type="button" onClick={() => setEditing(trunk)}>
                         Edit
@@ -172,7 +241,30 @@ export function Trunks() {
             </table>
           )}
         </div>
+        <NumbersCard
+          trunks={trunks ?? []}
+          numbers={numbers}
+          onAdd={() => setAddingNumber(true)}
+          onAssign={assign}
+          onRemove={setRemovingNumber}
+        />
       </div>
+      {addingNumber ? (
+        <NumberEditor
+          trunks={trunks ?? []}
+          onSaved={loadNumbers}
+          onClose={() => setAddingNumber(false)}
+        />
+      ) : null}
+      {removingNumber ? (
+        <Confirm
+          title={`Remove ${describeNumber(removingNumber)}?`}
+          message="The organisation stops owning it. It is refused while a flow claims it or an extension shows it as its caller ID."
+          confirm="Remove"
+          onConfirm={() => void dropNumber(removingNumber)}
+          onClose={() => setRemovingNumber(null)}
+        />
+      ) : null}
       {detail ? (
         <TrunkDetail trunk={detail} registration={registrations.get(detail.id)} onClose={() => setDetail(null)} />
       ) : null}
@@ -188,6 +280,165 @@ export function Trunks() {
         />
       ) : null}
     </>
+  );
+}
+
+/** The numbers the organisation owns, which trunk each is assigned to, and the ones with no trunk. A flow may
+ *  claim only these, and an extension's caller ID is chosen from them. */
+function NumbersCard({
+  trunks,
+  numbers,
+  onAdd,
+  onAssign,
+  onRemove,
+}: {
+  trunks: Trunk[];
+  numbers: OrganisationNumber[] | null;
+  onAdd: () => void;
+  onAssign: (entry: OrganisationNumber, trunk: string | null) => void;
+  onRemove: (entry: OrganisationNumber) => void;
+}) {
+  return (
+    <div className="card table-card">
+      <div className="panel-foot" style={{ justifyContent: "space-between", alignItems: "center" }}>
+        <span className="section-title">Numbers</span>
+        <button className="btn" type="button" onClick={onAdd}>
+          <Icon name="plus" size={14} strokeWidth={1.8} />
+          Add a number
+        </button>
+      </div>
+      {!numbers ? (
+        <div className="loading">Loading…</div>
+      ) : numbers.length === 0 ? (
+        <Empty title="No numbers yet">
+          <span>
+            The numbers the organisation owns. A flow can claim only these, an extension&apos;s caller ID is chosen
+            from them, and a trunk presents one of its own.
+          </span>
+        </Empty>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>Number or block</th>
+              <th>Label</th>
+              <th>Trunk</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {numbers.map((entry) => (
+              <tr key={entry.id}>
+                <td className="mono">{describeNumber(entry)}</td>
+                <td className="muted">{entry.label ?? <span className="faint">none</span>}</td>
+                <td>
+                  <select
+                    className="select"
+                    aria-label={`Trunk for ${describeNumber(entry)}`}
+                    value={entry.trunk ?? ""}
+                    onChange={(event) => onAssign(entry, event.target.value || null)}
+                  >
+                    <option value="">Not assigned</option>
+                    {trunks.map((trunk) => (
+                      <option key={trunk.id} value={trunk.id}>
+                        {trunk.name}
+                      </option>
+                    ))}
+                  </select>
+                </td>
+                <td className="actions">
+                  <button className="link danger" type="button" onClick={() => onRemove(entry)}>
+                    Remove
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+/** Add a number, or a block of consecutive numbers. */
+function NumberEditor({ trunks, onSaved, onClose }: { trunks: Trunk[]; onSaved: () => void; onClose: () => void }) {
+  const [form, setForm] = useState<NumberForm>(() => blankNumberForm(trunks.length === 1 ? (trunks[0]?.id ?? "") : ""));
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const problem = form.from.trim() === "" ? null : numberProblem(form);
+  const update = (patch: Partial<NumberForm>) => setForm({ ...form, ...patch });
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const added = await addNumber(form);
+      toast(`${describeNumber(added)} added`);
+      onSaved();
+      onClose();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="Add a number" onClose={onClose} width={480}>
+      <form className="stack" onSubmit={submit}>
+        <div className="grid-2">
+          <Field label="Number or first number">
+            <input
+              className="input mono"
+              value={form.from}
+              onChange={(event) => update({ from: event.target.value })}
+              placeholder="+15550100"
+              spellCheck={false}
+              autoFocus
+            />
+          </Field>
+          <Field label="Last number" hint="Only for a block. Both ends are included.">
+            <input
+              className="input mono"
+              value={form.to}
+              onChange={(event) => update({ to: event.target.value })}
+              placeholder="+15550149"
+              spellCheck={false}
+            />
+          </Field>
+        </div>
+        <div className="grid-2">
+          <Field label="Label">
+            <input className="input" value={form.label} onChange={(event) => update({ label: event.target.value })} />
+          </Field>
+          <Field label="Trunk">
+            <select className="select" value={form.trunk} onChange={(event) => update({ trunk: event.target.value })}>
+              <option value="">Not assigned</option>
+              {trunks.map((trunk) => (
+                <option key={trunk.id} value={trunk.id}>
+                  {trunk.name}
+                </option>
+              ))}
+            </select>
+          </Field>
+        </div>
+        {error ? (
+          <div className="notice crit">
+            <Icon name="warning" />
+            <span>{error}</span>
+          </div>
+        ) : null}
+        <div className="panel-foot" style={{ marginTop: 4, alignItems: "center" }}>
+          <span className="faint" style={{ marginRight: "auto", fontSize: 12.5 }}>
+            {problem ?? ""}
+          </span>
+          <button className="btn" type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={busy || form.from.trim() === "" || problem !== null}>
+            {busy ? "Adding…" : "Add"}
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

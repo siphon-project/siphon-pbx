@@ -130,7 +130,7 @@ const TOOLS: [Tool; 7] = [
         kind: Kind::ListDirectory,
         name: "list_directory",
         title: "List what a flow can name",
-        description: "The organisation's extensions, prompts, voicemail boxes, schedules, toggles, queues, voice bots, announcement endpoints and flows: what a flow's blocks refer to by number or id.",
+        description: "The organisation's extensions, prompts, voicemail boxes, schedules, toggles, queues, voice bots, announcement endpoints, flows and the numbers the organisation owns: what a flow's blocks refer to by number or id.",
         scope: Scope::FlowsRead,
         input: Input::Arguments(&[]),
     },
@@ -179,6 +179,7 @@ enum Content {
         voice_bots: Vec<NamedVoiceBot>,
         announcement_endpoints: Vec<NamedAnnouncementEndpoint>,
         flows: Vec<NamedFlow>,
+        numbers: Vec<siphon_pbx_core::numbers::NumberChoice>,
     },
     Validation(Validation),
     Simulation(SimulateResponse),
@@ -545,6 +546,13 @@ async fn run(
                     live: flow.live_version.is_some(),
                 })
                 .collect(),
+            numbers: {
+                let connection = database
+                    .get()
+                    .await
+                    .map_err(|error| Stop::Failed(internal(&error)))?;
+                siphon_pbx_core::numbers::choices(&*connection, tenant).await?
+            },
         }),
         Kind::ValidateFlow => {
             let document = arguments.get("flow").cloned().unwrap_or(Value::Null);

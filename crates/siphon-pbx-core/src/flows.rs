@@ -468,6 +468,32 @@ async fn claim_numbers(
     flow: &Flow,
 ) -> Result<()> {
     let claims = inbound_claims(flow)?;
+    // Held to the organisation's own numbers here as well as by the validator, because this is inside the
+    // publish's transaction: the tenant row is held shared (a number's removal holds it exclusive), so a
+    // number cannot be removed between the validator's read and this write.
+    client
+        .query_opt(
+            "SELECT 1 FROM tenants WHERE id = $1::text::uuid FOR SHARE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    let owned = crate::numbers::owned(client, tenant).await?;
+    for number in &claims.numbers {
+        if owned.owns(number) == Some(false) {
+            return Err(Error::Invalid(format!(
+                "{number} is not one of the organisation's numbers: add it under Trunks first"
+            )));
+        }
+    }
+    for range in &claims.ranges {
+        if !owned.covers(range.first, range.last) {
+            return Err(Error::Invalid(format!(
+                "the block {}-{} is not all among the organisation's numbers: add it under Trunks first",
+                range.first, range.last
+            )));
+        }
+    }
     let taken = client
         .query_opt(
             "SELECT flows.name, flow_numbers.tenant_id = $1::text::uuid, flow_numbers.number
@@ -954,32 +980,6 @@ pub async fn live_for_number(database: &Database, number: &str) -> Result<Option
         )
         .await?;
     live_flow(row)
-}
-
-/// Whether `number` is one of `tenant`'s own numbers: a number one of its live flows names, or one inside a
-/// block of consecutive numbers one of them claims, under either E.164 spelling (see
-/// [`dialled_number_forms`]).
-///
-/// **The organisation's catch-all does not count.** It says what happens to every other number a carrier
-/// offers, so it names nothing a caller could be shown as: an organisation whose only claim is the
-/// catch-all has no number of its own to present, and answering yes would let it present anybody's.
-pub async fn claims_number(
-    client: &impl GenericClient,
-    tenant: &TenantId,
-    number: &str,
-) -> Result<bool> {
-    let forms = dialled_number_forms(number);
-    let value = NumericNumber::parse(number).map(|number| number.value);
-    Ok(client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM flow_numbers
-                            WHERE tenant_id = $1::text::uuid AND number = ANY($2))
-                 OR EXISTS (SELECT 1 FROM flow_number_ranges
-                            WHERE tenant_id = $1::text::uuid AND span @> $3::bigint)",
-            &[&tenant.as_str(), &forms, &value],
-        )
-        .await?
-        .get(0))
 }
 
 /// The flow every other number of `tenant` enters, if one of its flows claims them: the least specific

@@ -1938,7 +1938,7 @@ async fn onboard(test: &TestDatabase) -> (App, App) {
         .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    let (_, link) = create_organisation(
+    let (office_id, link) = create_organisation(
         &mut operator,
         "Example Office",
         "office.test",
@@ -1954,6 +1954,21 @@ async fn onboard(test: &TestDatabase) -> (App, App) {
         )
         .await;
     assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    // The organisation owns the numbers its flows in these tests claim: a flow may claim only numbers in its
+    // organisation's list. The block holds every `+1555xxxx` number a test uses; a test about the list itself
+    // uses numbers outside it, and one with a second organisation gives that organisation numbers of its own.
+    // Written straight to the table, so the audit log a test reads is only what the test did.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO organisation_numbers (tenant_id, span)
+             VALUES ($1::text::uuid, int8range(15550000, 15560000, '[)'))",
+            &[&office_id],
+        )
+        .await
+        .expect("owned numbers");
     (operator, office)
 }
 
@@ -15639,6 +15654,12 @@ async fn flows_lets_a_member_read_the_designers_names_and_nothing_behind_them() 
     assert_eq!(directory.body["trunks"][0]["name"], "Carrier");
     assert_eq!(directory.body["toggles"][0]["name"], "Closed");
     assert_eq!(directory.body["extensions"][0]["number"], "201");
+    // The numbers the organisation owns, which the designer's fixed caller ID is chosen from: the numbers
+    // and nothing else, so no trunk and no label.
+    assert_eq!(
+        directory.body["numbers"],
+        json!([{ "from": "+15550000", "to": "+15559999" }])
+    );
     // What a go-to-flow block picks from, and the operator's announcement endpoint (none is set here).
     assert_eq!(directory.body["flows"][0]["name"], "Dutch line");
     assert_eq!(directory.body["flows"][0]["direction"], "inbound");
@@ -15661,6 +15682,7 @@ async fn flows_lets_a_member_read_the_designers_names_and_nothing_behind_them() 
     // And none of the lists behind it is opened.
     for list in [
         "/api/v1/trunks",
+        "/api/v1/trunks/numbers",
         "/api/v1/toggles",
         "/api/v1/prompts",
         "/api/v1/queues",
@@ -15751,14 +15773,23 @@ async fn an_extension_is_given_an_outbound_caller_id_from_the_organisations_own_
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
     let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
-    // +15550100 is the office's own, claimed by its live flow; +15550166 is the other organisation's.
+    // +15550100 is the office's own, claimed by its live flow; +15560166 is the other organisation's, which
+    // owns it and claims it with a live flow of its own.
     publish_closed_line(&mut office).await;
+    let owned = other
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+15560166" }),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.body);
     let theirs = other
         .json("POST", "/api/v1/flows", json!({ "name": "Their line" }))
         .await;
     let their_id = theirs.body["id"].as_str().expect("id").to_owned();
     let mut their_line = closed_line();
-    their_line["nodes"][0]["block"]["numbers"] = json!(["+15550166"]);
+    their_line["nodes"][0]["block"]["numbers"] = json!(["+15560166"]);
     other
         .json(
             "PUT",
@@ -15790,8 +15821,18 @@ async fn an_extension_is_given_an_outbound_caller_id_from_the_organisations_own_
         .find(|extension| extension["number"] == "201")
         .expect("201");
     assert_eq!(extension["outbound_caller_id"], "+15550100");
+    // A number the organisation owns that no flow claims is a real number to show, so it is accepted: a
+    // number used only for calls out needs no inbound flow behind it.
+    let unclaimed = office
+        .json("PUT", path, json!({ "outbound_caller_id": "+15550177" }))
+        .await;
+    assert_eq!(unclaimed.status, StatusCode::OK, "{}", unclaimed.body);
+    let restored = office
+        .json("PUT", path, json!({ "outbound_caller_id": "+15550100" }))
+        .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.body);
     // The other organisation's number, which is claimed and real, is refused, and the setting stays.
-    for refused in ["+15550166", "+15550177", "201"] {
+    for refused in ["+15560166", "+15560177", "201"] {
         let reply = office
             .json("PUT", path, json!({ "outbound_caller_id": refused }))
             .await;
@@ -15843,6 +15884,349 @@ async fn an_extension_is_given_an_outbound_caller_id_from_the_organisations_own_
     assert_eq!(cleared.body["outbound_caller_id"], Value::Null);
     let log = office.get("/api/v1/audit").await.body.to_string();
     assert!(log.contains("extension.outbound_caller_id_set"), "{log}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_organisations_numbers_are_added_given_to_a_trunk_presented_and_removed_through_the_trunks_section()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let group = permission_group(&mut office, "Designers", &["flows"], &[&sam_id]).await;
+    let carrier = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Carrier", &["203.0.113.0/24"]),
+        )
+        .await;
+    assert_eq!(carrier.status, StatusCode::CREATED, "{}", carrier.body);
+    let carrier = carrier.body["id"].as_str().expect("id").to_owned();
+    let spare = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Spare", &["198.51.100.0/24"]),
+        )
+        .await;
+    let spare = spare.body["id"].as_str().expect("id").to_owned();
+
+    // A single number given to a trunk, and a block with a label and no trunk. Outside the block the
+    // organisation starts with, so these are the entries under test.
+    let single = office
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "442079460101", "label": " Reception ", "trunk": carrier }),
+        )
+        .await;
+    assert_eq!(single.status, StatusCode::CREATED, "{}", single.body);
+    assert_eq!(single.body["from"], "+442079460101");
+    assert_eq!(single.body["to"], "+442079460101");
+    assert_eq!(single.body["label"], "Reception");
+    assert_eq!(single.body["trunk"], json!(carrier));
+    let single = single.body["id"].as_str().expect("id").to_owned();
+    let block = office
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+442079460110", "to": "+442079460119" }),
+        )
+        .await;
+    assert_eq!(block.status, StatusCode::CREATED, "{}", block.body);
+    assert_eq!(block.body["trunk"], Value::Null);
+    let block = block.body["id"].as_str().expect("id").to_owned();
+    let listed = office.get("/api/v1/trunks/numbers").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        listed.body.as_array().expect("numbers").len(),
+        3,
+        "the starting block and the two: {}",
+        listed.body
+    );
+
+    // Held once on the system. Inside the block, across it, the same number from another organisation: all
+    // refused; a number beside the block is the control that a refusal is about the overlap.
+    for (who, entry, why) in [
+        (
+            0,
+            json!({ "from": "+442079460101" }),
+            "the same number again",
+        ),
+        (0, json!({ "from": "+442079460115" }), "inside a block"),
+        (
+            0,
+            json!({ "from": "+442079460109", "to": "+442079460111" }),
+            "across the edge of a block",
+        ),
+        (
+            1,
+            json!({ "from": "+442079460101" }),
+            "another organisation",
+        ),
+    ] {
+        let app = if who == 0 { &mut office } else { &mut other };
+        let reply = app.json("POST", "/api/v1/trunks/numbers", entry).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{why}: {}", reply.body);
+    }
+    let beside = office
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+442079460120" }),
+        )
+        .await;
+    assert_eq!(beside.status, StatusCode::CREATED, "{}", beside.body);
+    // Not numbers, a block that runs backwards, one of two lengths, a trunk that is not the organisation's.
+    for (entry, why) in [
+        (json!({ "from": "201" }), "an extension"),
+        (json!({ "from": "+05550100" }), "a leading zero"),
+        (
+            json!({ "from": "+442079460130", "to": "+442079460125" }),
+            "descending",
+        ),
+        (
+            json!({ "from": "+442079460130", "to": "+44207946014" }),
+            "two lengths",
+        ),
+        (
+            json!({ "from": "+442079460131", "extra": 1 }),
+            "an unknown field",
+        ),
+    ] {
+        let reply = office.json("POST", "/api/v1/trunks/numbers", entry).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            reply.body
+        );
+    }
+    let strange = office
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+442079460132", "trunk": "00000000-0000-4000-8000-000000000000" }),
+        )
+        .await;
+    assert_eq!(strange.status, StatusCode::NOT_FOUND, "{}", strange.body);
+
+    // A trunk presents one of its own numbers. The same number is refused while it is another trunk's or
+    // nobody's, and accepted once it is the trunk's own: the refusals stand beside the acceptance.
+    let presented = format!("/api/v1/trunks/{carrier}/presented-number");
+    for (number, why) in [
+        ("+442079460115", "in a block with no trunk"),
+        ("+442079460190", "not owned"),
+        ("201", "not a number"),
+    ] {
+        let reply = office
+            .json("PUT", &presented, json!({ "presented_number": number }))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            reply.body
+        );
+    }
+    let assigned = office
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/numbers/{block}"),
+            json!({ "trunk": spare }),
+        )
+        .await;
+    assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.body);
+    let on_the_wrong_trunk = office
+        .json(
+            "PUT",
+            &presented,
+            json!({ "presented_number": "+442079460115" }),
+        )
+        .await;
+    assert_eq!(
+        on_the_wrong_trunk.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "assigned to the spare trunk, not this one: {}",
+        on_the_wrong_trunk.body
+    );
+    let set = office
+        .json(
+            "PUT",
+            &presented,
+            json!({ "presented_number": "442079460101" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["presented_number"], "442079460101");
+    assert_eq!(
+        office.get(&format!("/api/v1/trunks/{carrier}")).await.body["presented_number"],
+        "442079460101"
+    );
+
+    // Taking the number from the trunk clears what the trunk presents; the spare trunk's is its own.
+    let spare_presents = office
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/{spare}/presented-number"),
+            json!({ "presented_number": "+442079460115" }),
+        )
+        .await;
+    assert_eq!(
+        spare_presents.status,
+        StatusCode::OK,
+        "{}",
+        spare_presents.body
+    );
+    let taken = office
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/numbers/{single}"),
+            json!({ "trunk": null }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    assert_eq!(
+        office.get(&format!("/api/v1/trunks/{carrier}")).await.body["presented_number"],
+        Value::Null
+    );
+    assert_eq!(
+        office.get(&format!("/api/v1/trunks/{spare}")).await.body["presented_number"],
+        "+442079460115",
+        "the control: the trunk that kept its number still presents it"
+    );
+
+    // A flow may claim only what the organisation owns, which is refused at publish with a message that
+    // points at the Trunks page, and accepted for the same flow once the number is owned.
+    let flow = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Reception line" }))
+        .await;
+    let flow = flow.body["id"].as_str().expect("id").to_owned();
+    let mut line = closed_line();
+    line["nodes"][0]["block"]["numbers"] = json!(["+442079460199"]);
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": 1, "flow": line }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let issue = &saved.body["validation"]["issues"][0];
+    assert_eq!(issue["code"], "number_not_owned", "{}", saved.body);
+    assert!(
+        issue["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("Trunks")),
+        "{issue}"
+    );
+    let refused = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(refused.body["result"], "refused", "{}", refused.body);
+    let owned = office
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+442079460199" }),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.body);
+    let owned = owned.body["id"].as_str().expect("id").to_owned();
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    // Now a live flow claims it, so the number cannot be removed from under the flow, and can once the flow
+    // is gone.
+    let held = office
+        .delete(&format!("/api/v1/trunks/numbers/{owned}"))
+        .await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    assert!(held.body.to_string().contains("Main line"), "{}", held.body);
+    assert_eq!(
+        office.delete(&format!("/api/v1/flows/{flow}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/trunks/numbers/{owned}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/trunks/numbers/{owned}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A member holding only `flows` reads the numbers through the designer's choices and nowhere else.
+    let refused = sam.get("/api/v1/trunks/numbers").await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "section_required")
+    );
+    grant_sections(&mut office, &group, "Designers", &["flows"]).await;
+    let choices = sam.get("/api/v1/directory").await;
+    assert_eq!(choices.status, StatusCode::OK, "{}", choices.body);
+    assert!(
+        choices.body["numbers"]
+            .as_array()
+            .is_some_and(|numbers| numbers.iter().any(|entry| entry["from"] == "+442079460101")),
+        "{}",
+        choices.body
+    );
+    for entry in choices.body["numbers"].as_array().expect("numbers") {
+        assert_eq!(
+            entry.as_object().expect("entry").len(),
+            2,
+            "only the numbers, no label or trunk: {entry}"
+        );
+    }
+
+    // Another organisation's number cannot be changed or removed from here.
+    assert_eq!(
+        other
+            .delete(&format!("/api/v1/trunks/numbers/{single}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        other
+            .json(
+                "PUT",
+                &format!("/api/v1/trunks/numbers/{single}"),
+                json!({ "trunk": null })
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let log = office.get("/api/v1/audit?limit=60").await.body.to_string();
+    for action in [
+        "number.added",
+        "number.assigned",
+        "number.removed",
+        "trunk.presented_number_set",
+        "trunk.presented_number_cleared",
+    ] {
+        assert!(log.contains(action), "{action} in {log}");
+    }
     test.finish().await.expect("cleanup");
 }
 
@@ -24350,6 +24734,18 @@ async fn an_organisation_is_deleted_only_once_disabled_and_free_of_numbers_and_i
         office.delete(&format!("/api/v1/flows/{flow}")).await.status,
         StatusCode::NO_CONTENT
     );
+    // And the numbers it owns, which the carrier routes here by whether or not a flow claims them.
+    let owned = office.get("/api/v1/trunks/numbers").await;
+    for entry in owned.body.as_array().expect("numbers") {
+        let id = entry["id"].as_str().expect("id");
+        assert_eq!(
+            office
+                .delete(&format!("/api/v1/trunks/numbers/{id}"))
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+    }
     operator.post(&format!("{path}/disable")).await;
     // A token that may only read may not delete it.
     let read_only = operator.as_a_program("DELETE", &path, &reader, None).await;

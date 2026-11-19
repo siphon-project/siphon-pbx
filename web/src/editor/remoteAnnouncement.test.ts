@@ -28,6 +28,7 @@ function directoryWith(list: AnnouncementEndpoint[], operators: ProvidedAnnounce
     featureCodes: [],
     queues: [],
     trunks: [],
+    numbers: [],
     voiceBots: [],
     announcementEndpoints: list,
     providedVoiceBot: [],

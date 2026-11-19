@@ -68,6 +68,7 @@ const storedRegistrar: Trunk = {
   preferred_node: "pbx-node-a",
   outbound_via_owner: true,
   carries_extensions: true,
+  presented_number: null,
 };
 
 describe("a trunk form as settings", () => {
@@ -486,6 +487,7 @@ describe("the directory with nothing loaded", () => {
         "flows",
         "loaded",
         "mailboxes",
+        "numbers",
         "prompts",
         "providedAnnouncementEndpoint",
         "providedVoiceBot",

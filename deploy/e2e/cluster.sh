@@ -540,6 +540,7 @@ printf '   (first engine: caller in %s, to the second node %s; second engine: fr
 [ "${phone_out:-0}" -gt 0 ] || fail "the second node's engine carried nothing to 202: $second_legs"
 
 step "B2: a number of the first node rings a group of 201 and 202; 202 answers through the second node, 201 is CANCELled"
+api_call POST /trunks/numbers '{"from": "+15550111"}' >/dev/null || fail "+15550111 was not added to the organisation's numbers"
 flow="$(api_call POST /flows '{"name": "Both nodes"}' | jq -r .id)"
 api_call PUT "/flows/$flow/draft" "$(jq -cn '{revision: 1, flow: {
   name: "Both nodes",
@@ -731,6 +732,7 @@ bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$bot_address:$bot_port/stream" \
   --arg secret "$bot_secret" '{name: "Assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
 [ -n "$bot_id" ] && [ "$bot_id" != null ] || fail "the voice bot was not configured"
+api_call POST /trunks/numbers '{"from": "+15550112"}' >/dev/null || fail "+15550112 was not added to the organisation's numbers"
 voice_flow="$(api_call POST /flows '{"name": "Spoken menu"}' | jq -r .id)"
 api_call PUT "/flows/$voice_flow/draft" "$(jq -cn --arg bot "$bot_id" '{revision: 1, flow: {
   name: "Spoken menu",

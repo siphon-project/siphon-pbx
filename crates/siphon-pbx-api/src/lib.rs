@@ -840,6 +840,20 @@ pub fn router(state: AppState) -> Router {
             get(routes::trunks::list).post(routes::trunks::create),
         )
         .route("/trunks/registrations", get(routes::trunks::registrations))
+        // The numbers the organisation owns, and which trunk each is assigned to. Under `/trunks` because
+        // the Trunks section is where they are managed.
+        .route(
+            "/trunks/numbers",
+            get(routes::numbers::list).post(routes::numbers::create),
+        )
+        .route(
+            "/trunks/numbers/{id}",
+            put(routes::numbers::assign).delete(routes::numbers::delete),
+        )
+        .route(
+            "/trunks/{id}/presented-number",
+            put(routes::numbers::set_presented_number),
+        )
         .route("/trunks/health", get(routes::trunks::health))
         .route(
             "/trunks/{id}",
