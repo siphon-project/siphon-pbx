@@ -833,11 +833,23 @@ register_phone() {
   # [branch] is not enough): without it, two runs from the same port are one SIP transaction and the
   # registrar replays the first run's answer to the second, so a wrong password rides a prior success.
   printf 'SEQUENTIAL\n%s;%s;r%s\n' "$domain" "$extension" "$(date +%s%N)" >"$work/scenarios/register.csv"
+  # The messages go to a directory SIPp can write (it cannot write beside its read-only scenario), and are
+  # printed when the register fails: the statistics screen only says that something unexpected arrived, not
+  # what, and which response a registrar gave is the whole of the diagnosis.
+  local trace="$work/register-trace-$extension-$port_local" status=0
+  rm -rf "$trace"
+  mkdir -p "$trace"
+  chmod 777 "$trace"
   docker run --rm $(sipp_network) \
-    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$trace:/trace" --workdir /trace "$sipp_image" \
     -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$extension" -ap "$password" \
     -m 1 -timeout "$timeout" -i "$from" -p "$port_local" "$stack_address:5060" \
-    >"$work/sipp-register-$extension-$port_local.log" 2>&1
+    -trace_msg -message_file /trace/messages.log \
+    >"$work/sipp-register-$extension-$port_local.log" 2>&1 || status=$?
+  if [ "$status" != 0 ]; then
+    cat "$trace"/messages.log >>"$work/sipp-register-$extension-$port_local.log" 2>/dev/null || true
+  fi
+  return "$status"
 }
 
 # subscribe_refused <expected status> <name> <sip domain> <resource extension> <digest username or "">
