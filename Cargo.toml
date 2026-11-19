@@ -95,3 +95,9 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# PBKDF2 at 600 000 iterations dominates the Postgres-backed tests, and ring unoptimised in a debug
+# build makes every password hash in them cost seconds. Optimise ring alone; the code under test
+# stays a debug build.
+[profile.dev.package.ring]
+opt-level = 3
