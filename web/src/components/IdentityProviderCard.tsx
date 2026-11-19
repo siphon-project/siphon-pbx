@@ -30,7 +30,9 @@ export function IdentityProviderCard() {
   const [refusal, setRefusal] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
   const viewing = useViewing();
-  const canCopy = window.isSecureContext && typeof navigator.clipboard?.writeText === "function";
+  // Read during render, so it must not assume a browser: a server-side render has no window.
+  const canCopy =
+    typeof window !== "undefined" && window.isSecureContext && typeof navigator.clipboard?.writeText === "function";
 
   const load = useCallback(async () => {
     try {
