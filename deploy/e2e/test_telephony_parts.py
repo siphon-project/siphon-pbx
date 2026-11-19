@@ -28,6 +28,45 @@ FUNCTION = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) *\{")
 NOT_SHELL_FUNCTIONS = {"seconds"}
 
 
+# A port that a scenario mentions without relying on a phone registered from it: the earlier scenario that
+# registered it is not needed. Each is a SIPp source port a call or a subscription is sent from, not a
+# phone the stack has to ring. Keyed by (scenario name prefix, port).
+NOT_A_REGISTRATION = {
+    ("a busy lamp: one phone watches another", "5079"),  # the watcher authenticates, and a SUBSCRIBE binds nothing
+    ("an organisation is deleted only once disabled", "5107"),  # a voicemail caller's source port
+}
+# The registrar's contact limit in this stack, which a registration beyond it answers 503 with Retry-After.
+MAX_CONTACTS = 3
+OPERATOR_DROP = "DELETE /operator/system/registrations"
+
+REGISTER_PHONE = re.compile(
+    r'(?:if\s+!?\s*)?register_phone\s+office\.test\s+("?\$?\w+"?)\s+("[^"]*"|\S+)(?:\s+(\S+))?(?:\s+(\d{4}))?'
+)
+CALL_OUT_FROM = re.compile(r"call_out_from\s+(\S+)\s+\S+\s+(\d{4})")
+HANDLING_REGISTER = re.compile(r'handling_register\s+("?\$\w+"?)\s+\S+\s+(\d{4})')
+PORT = re.compile(r"\b(5[01]\d\d)\b")
+
+
+def registrations(scenario):
+    """The (extension, port) a scenario registers, in order. The extension is as the script writes it."""
+    found = []
+    for line in code(scenario.text.split("\n")):
+        line = line.strip()
+        match = REGISTER_PHONE.match(line)
+        if match and not line.startswith('register_phone office.test "$extension"'):
+            port = match.group(4) or (match.group(3) if (match.group(3) or "").isdigit() else None) or "5071"
+            found.append((match.group(1).strip('"'), port))
+        match = CALL_OUT_FROM.match(line)
+        if match:
+            found.append((match.group(1).strip('"'), match.group(2)))
+        if re.match(r"(refused_)?call_out_from_201\b", line):
+            found.append(("201", "5079"))
+        match = HANDLING_REGISTER.match(line)
+        if match:
+            found.append((match.group(1).strip('"'), match.group(2)))
+    return found
+
+
 def code(lines):
     return [line for line in lines if not line.lstrip().startswith("#")]
 
@@ -138,6 +177,44 @@ class TelephonyParts(unittest.TestCase):
                         f" which gives it {sorted(set(names))}"
                     )
         self.assertEqual([], problems)
+
+    def test_a_part_runs_the_scenario_that_registered_a_phone_it_rings_or_calls_from(self):
+        latest = {}
+        problems = []
+        for scenario in self.scenarios:
+            own = {port for _, port in registrations(scenario)}
+            for port in sorted(set(PORT.findall(scenario.text)) - own):
+                registrar = latest.get(port)
+                if registrar is None or any(
+                    scenario.name.startswith(name) and port == excluded for name, excluded in NOT_A_REGISTRATION
+                ):
+                    continue
+                missing = scenario.parts - self.scenarios[registrar].parts
+                if missing:
+                    problems.append(
+                        f"parts {sorted(missing)} run '{scenario.name}', which uses port {port}, but not "
+                        f"'{self.scenarios[registrar].name}', which registered a phone there"
+                    )
+            for _, port in registrations(scenario):
+                latest[port] = scenario.index
+        self.assertEqual([], problems)
+
+    def test_no_part_holds_more_bindings_for_extension_201_than_the_registrar_allows(self):
+        for part in range(1, self.parts + 1):
+            bindings = set()
+            for scenario in self.scenarios:
+                if part not in scenario.parts:
+                    continue
+                if OPERATOR_DROP in scenario.text:
+                    bindings = set()
+                for extension, port in registrations(scenario):
+                    if extension == "201":
+                        bindings.add(port)
+                        self.assertLessEqual(
+                            len(bindings),
+                            MAX_CONTACTS,
+                            f"part {part}: {sorted(bindings)} are 201's bindings by '{scenario.name}'",
+                        )
 
 
 if __name__ == "__main__":
