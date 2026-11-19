@@ -6581,7 +6581,7 @@ phone_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" --volume "$work/registration-phone:/phone" --workdir /phone \
   "$sipp_image" -sf /scenarios/phone_answers_uas.xml \
   -i "$stack_address" -p 5190 -mi "$stack_address" -mp 6290 \
-  -m 1 -timeout 120s -trace_msg)"
+  -m 1 -timeout 120s -trace_msg -message_file /phone/phone_messages.log)"
 call_id="e2e-registration-off-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
@@ -6656,7 +6656,7 @@ handling_phone() {
     --volume "$work/scenarios:/scenarios:ro" --volume "$work/handling-$4:/phone" --workdir /phone \
     "$sipp_image" -sf "/scenarios/$1" \
     -i "$stack_address" -p "$2" -mi "$stack_address" -mp "$3" \
-    -m 1 -timeout 120s -trace_msg)"
+    -m 1 -timeout 120s -trace_msg -message_file /phone/phone_messages.log)"
 }
 # handling_rung <name>: whether the phone logging under that name has been sent an INVITE. Waits first, so an
 # INVITE that was wrongly sent has had the time it would have taken to arrive.
