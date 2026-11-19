@@ -5174,10 +5174,10 @@ else
     fail "the trunk made with port 5060 was stored without it"
   srv_unresolved_before="$(logged siphon-sip "cannot resolve a destination for")"
   call_id="e2e-srv-with-port-$run@example.invalid"
-  sed "s/EXPECTED_STATUS/500/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_500_uac.xml"
+  sed "s/EXPECTED_STATUS/503/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_503_uac.xml"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf /scenarios/invite_out_500_uac.xml \
+    -sf /scenarios/invite_out_503_uac.xml \
     -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6086 \
     -s +15550193 -cid_str "$call_id" -key caller_extension "$media_extension" \
     -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
