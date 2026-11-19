@@ -711,6 +711,10 @@ The compose project name, and image tag, an end-to-end script uses, so runs can 
 - Default: per script (`siphon-pbx-e2e`, `siphon-pbx-tls-e2e`, `siphon-pbx-teams-e2e`,
   `siphon-pbx-ims-e2e`). Read by: `deploy/e2e/*.sh`, set per run by CI.
 
+### `SIPHON_PBX_E2E_PART`
+`<part>/<parts>`, for example `2/3`: `telephony.sh` runs only that part of its scenarios, each part on a stack of its own.
+- Default: unset (every scenario, in order). Read by: `deploy/e2e/telephony.sh`, set per job by CI.
+
 ### `SIPHON_PBX_E2E_ADDRESS`
 Forces the /24 of `127.0.0.0/8` a host-namespace `telephony.sh` run takes, instead of picking a free one.
 - Default: unset (picked). Read by: `deploy/e2e/telephony.sh`.
