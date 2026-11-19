@@ -6980,7 +6980,7 @@ handling_code dnd-off '*79' invite_code_hung_up.xml
 handling_extension_is "$handling_a" '.do_not_disturb == false' ||
   fail "dialling *79 did not take extension $handling_a off do not disturb"
 handling_phone phone_answers_uas.xml 5192 6300 a-code-dnd-off
-handling_call code-dnd-off "$handling_a" invite_ring_answered_office_uac.xml
+handling_call code-dnd-lifted "$handling_a" invite_ring_answered_office_uac.xml
 phone_passed "$phone_container" "extension $handling_a rung once *79 took it off do not disturb"
 handling_stop "$phone_container"
 printf '   (*79: off again, and the phone is rung)\n'
