@@ -2612,9 +2612,9 @@ esac
 
 # A flow naming the deployment endpoint by its id, on a call that plays: left by `next`, packets sent, and the
 # request carried a signature that verifies and the calling organisation.
-deployment_flow="$(remote_flow "Remote deployment line" +15550125 "$deployment_id")"
+deployment_flow="$(remote_flow "Remote deployment line" +15550126 "$deployment_id")"
 deployment_call_id="e2e-remote-announcement-deployment-$run@example.invalid"
-remote_call +15550125 "$deployment_call_id" 5110 6204
+remote_call +15550126 "$deployment_call_id" 5110 6204
 deployment_packets="$remote_packets_out"
 record="$(call_record "$deployment_call_id")"
 jq -e --arg flow "$deployment_flow" '.final_code == 200 and .flow_id == $flow
