@@ -15029,6 +15029,7 @@ fn route_section(path: &str) -> &'static str {
                 "/voice-bot-media",
                 "/voice-bot-audio",
                 "/provided-voice-bot",
+                "/provided-announcement-endpoint",
                 "/announcement-endpoints",
                 "/transcriber",
                 "/recording-delivery",
@@ -15658,7 +15659,6 @@ async fn flows_lets_a_member_read_the_designers_names_and_nothing_behind_them() 
         "/api/v1/prompts",
         "/api/v1/queues",
         "/api/v1/schedules",
-        "/api/v1/extensions",
         "/api/v1/voice-bots",
         "/api/v1/announcement-endpoints",
         "/api/v1/feature-codes",
@@ -15671,6 +15671,24 @@ async fn flows_lets_a_member_read_the_designers_names_and_nothing_behind_them() 
             "{list}"
         );
     }
+    // The extensions list is every member's own route (the You page reads a member's do-not-disturb and
+    // forwards from it), so it answers, but with only the extensions the member holds: Sam holds none, and
+    // the 201 the administrator sees beside it is not shown to them.
+    let own = sam.get("/api/v1/extensions").await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(
+        own.body,
+        json!([]),
+        "a member saw extensions they do not hold"
+    );
+    let all = office.get("/api/v1/extensions").await;
+    assert!(
+        all.body
+            .as_array()
+            .is_some_and(|list| list.iter().any(|entry| entry["number"] == "201")),
+        "the control: the administrator sees 201: {}",
+        all.body
+    );
     test.finish().await.expect("cleanup");
 }
 

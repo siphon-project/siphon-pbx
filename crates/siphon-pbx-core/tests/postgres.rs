@@ -36261,13 +36261,13 @@ mod identity_provider_sign_in {
     #[tokio::test]
     async fn the_identity_provider_migration_is_contracting_and_makes_a_password_optional() {
         let last = MIGRATIONS.last().unwrap();
-        assert_eq!((last.version, last.name), (90, "identity providers"));
+        assert_eq!((last.version, last.name), (99, "identity providers"));
         assert_eq!(
-            last.compatible_from, 90,
+            last.compatible_from, 99,
             "an older release reads the password as a String"
         );
         let before = &MIGRATIONS[MIGRATIONS.len() - 2];
-        assert_eq!((before.version, before.compatible_from), (89, 85));
+        assert_eq!((before.version, before.compatible_from), (98, 97));
 
         let (test, tenant, _) = set_up().await;
         let connection = test.database.get().await.unwrap();
