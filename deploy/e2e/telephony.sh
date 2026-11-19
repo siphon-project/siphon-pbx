@@ -6738,7 +6738,7 @@ handling_stop "$phone_container"
 printf '   (off again: the phone is rung and answers)\n'
 
 fi
-if step 2 "an extension that forwards every call: another extension of the organisation is rung instead, and the phone that was dialled is not"; then
+if step 2+1 "an extension that forwards every call: another extension of the organisation is rung instead, and the phone that was dialled is not"; then
 handling_register "$handling_b" "$handling_b_password" 5193
 # The control was the call above, before anything was set: A rang its own phone. Now every call goes to B, so
 # the absence of an INVITE at A's phone is the setting's doing and B's phone answering is where the call went.
