@@ -23,8 +23,13 @@ use crate::voice_bot_media::BotMedia;
 
 /// The SQL the database credential backend runs: the `sip_credentials` view, by username and realm.
 /// `$1` is the digest username (the extension number), `$2` the realm (the organisation's SIP domain).
+///
+/// The view is named with its schema, not found through a search path: siphon-sip connects as its own
+/// login role, whose search path is whatever the server gives it, and a role setting on it is something
+/// a managed Postgres may not allow. The role has `USAGE` on the schema and `SELECT` on the view, which
+/// migration 0100 grants.
 pub const CREDENTIAL_QUERY: &str =
-    "SELECT ha1_md5, ha1_sha256 FROM sip_credentials WHERE username = $1 AND realm = $2";
+    "SELECT ha1_md5, ha1_sha256 FROM siphon_pbx.sip_credentials WHERE username = $1 AND realm = $2";
 
 /// The digest algorithms a 401 offers, one `WWW-Authenticate` each, in this order: exactly the ones
 /// [`CREDENTIAL_QUERY`] returns a hash for.

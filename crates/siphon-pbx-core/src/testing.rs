@@ -261,6 +261,37 @@ impl TestDatabase {
         Ok(test)
     }
 
+    /// Create a database as the releases before the `siphon_pbx` schema left it at schema `version`: every
+    /// table in `public`, the bookkeeping there too. It is made by [`earlier_release_migrate`], not by this
+    /// release's runner, which would make it in the schema.
+    pub async fn legacy_at(version: i32) -> Result<Self, String> {
+        let test = Self::empty().await?;
+        let mut client = test.plain_connection("public").await?;
+        let migrations: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .take_while(|migration| migration.version <= version)
+            .collect();
+        earlier_release_migrate(&mut client, &migrations).await?;
+        Ok(test)
+    }
+
+    /// A connection to this database that is not the pool's: no search path of ours, `search_path` set to
+    /// whatever the caller says, as a release that knows nothing of the schema would have it.
+    pub async fn plain_connection(
+        &self,
+        search_path: &str,
+    ) -> Result<tokio_postgres::Client, String> {
+        let mut config = self.server.clone();
+        config.dbname(&self.name);
+        let client = connect(&config).await?;
+        client
+            .batch_execute(&format!("SET search_path = {search_path}"))
+            .await
+            .map_err(|error| format!("cannot set the search path: {error}"))?;
+        Ok(client)
+    }
+
     /// Drop the database. Connections still open are terminated first.
     pub async fn finish(self) -> Result<(), String> {
         let Self {
@@ -274,6 +305,84 @@ impl TestDatabase {
             .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
             .await
             .map_err(|error| format!("cannot drop {name}: {error}"))
+    }
+}
+
+/// The migration runner of the releases before the `siphon_pbx` schema, kept as they had it: the bookkeeping
+/// is `schema_migrations` by its bare name, wherever the connection's search path finds it or makes it, and
+/// so are the tables. `client` carries whatever search path the caller gave it. It is what a test uses to
+/// make a database as an earlier release left it, and to start an earlier release against a database this
+/// one has migrated. Returns the versions applied, or why it stopped, in the words that release used.
+pub async fn earlier_release_migrate(
+    client: &mut tokio_postgres::Client,
+    migrations: &[Migration],
+) -> Result<Vec<i32>, String> {
+    let known = migrations.last().map_or(0, |migration| migration.version);
+    let mut applied = Vec::new();
+    loop {
+        let transaction = client
+            .transaction()
+            .await
+            .map_err(|error| error.to_string())?;
+        transaction
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version integer PRIMARY KEY,
+                     name text NOT NULL,
+                     compatible_from integer NOT NULL,
+                     applied_at timestamptz NOT NULL DEFAULT now()
+                 )",
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = transaction
+            .query(
+                "SELECT version, name, compatible_from FROM schema_migrations ORDER BY version",
+                &[],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut schema_version = 0;
+        for row in &rows {
+            let version: i32 = row.get(0);
+            let compatible_from: i32 = row.get(2);
+            schema_version = schema_version.max(version);
+            if !migrations
+                .iter()
+                .any(|migration| migration.version == version)
+                && compatible_from > known
+            {
+                return Err(format!(
+                    "the database is at schema {version}, migrated by a newer release that needs at least schema {compatible_from}; this release only knows schema {known}, so it cannot run against it"
+                ));
+            }
+        }
+        let Some(next) = migrations
+            .iter()
+            .find(|migration| migration.version > schema_version)
+        else {
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(applied);
+        };
+        transaction
+            .batch_execute(next.sql)
+            .await
+            .map_err(|error| format!("migration {}: {error}", next.version))?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, name, compatible_from) VALUES ($1, $2, $3)",
+                &[&next.version, &next.name, &next.compatible_from],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        applied.push(next.version);
     }
 }
 
@@ -536,7 +645,7 @@ mod tests {
     use super::*;
     use crate::migrate::schema_version;
 
-    /// A digest of the public schema (every column with its type, nullability and default) and of the
+    /// A digest of the `siphon_pbx` schema (every column with its type, nullability and default) and of the
     /// applied-migration rows, so two databases can be compared for being the same schema.
     async fn catalog_digest(test: &TestDatabase) -> (String, String) {
         let connection = test.database.get().await.expect("connection");
@@ -544,7 +653,7 @@ mod tests {
             .query_one(
                 "SELECT coalesce(md5(string_agg(concat_ws('|', table_name, column_name, data_type, \
                  is_nullable, column_default), E'\\n' ORDER BY table_name, column_name)), '') \
-                 FROM information_schema.columns WHERE table_schema = 'public'",
+                 FROM information_schema.columns WHERE table_schema = 'siphon_pbx'",
                 &[],
             )
             .await
@@ -553,7 +662,7 @@ mod tests {
         let migrations: String = connection
             .query_one(
                 "SELECT coalesce(string_agg(concat_ws('|', version, name, compatible_from), E'\\n' \
-                 ORDER BY version), '') FROM schema_migrations",
+                 ORDER BY version), '') FROM siphon_pbx.schema_migrations",
                 &[],
             )
             .await

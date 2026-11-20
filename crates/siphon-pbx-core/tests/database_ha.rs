@@ -220,12 +220,32 @@ async fn init_database_creates_exactly_the_roles_and_grants() {
         "the login role's password was not set"
     );
 
-    // The runtime: connect, create and use temporary tables in the database, use and create in public.
+    // The runtime: connect, and create (the schema siphon-pbx lives in) and use temporary tables in the
+    // database. Nothing is granted in public: siphon-pbx creates nothing there.
     assert!(may(&runtime, "CONNECT, CREATE, TEMPORARY", true).await);
-    assert!(may(&runtime, "USAGE, CREATE", false).await);
-    // The auth role: connect and use public, and create nothing.
+    assert!(
+        !may(&runtime, "CREATE", false).await,
+        "init-database granted the runtime the right to create in public"
+    );
+    // Its search path is the schema, with public behind it for a release that knows nothing of the schema.
+    assert!(
+        flag(
+            &test.database,
+            "SELECT 'search_path=siphon_pbx, public' = ANY (rolconfig) FROM pg_roles WHERE rolname = $1",
+            &[&runtime]
+        )
+        .await,
+        "the runtime role's search_path was not set"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == &format!("role {runtime}: search_path is siphon_pbx, public")),
+        "{lines:?}"
+    );
+    // The auth role: connect, and create nothing. Its use of the schema is the migration's grant, since
+    // the schema is the runtime's.
     assert!(may(&auth, "CONNECT", true).await);
-    assert!(may(&auth, "USAGE", false).await);
     assert!(
         !may(&auth, "CREATE", false).await,
         "the auth role may create in public"
@@ -261,6 +281,70 @@ async fn init_database_creates_exactly_the_roles_and_grants() {
     );
 
     finish(test, &[&login, &auth, &runtime]).await;
+}
+
+#[tokio::test]
+async fn init_database_reports_a_role_setting_the_server_refuses_and_still_does_the_rest() {
+    // An administrator that may create roles and owns the database, but did not make the runtime role, so
+    // it may not give that role a setting: what a managed server's administrator can look like.
+    let test = TestDatabase::empty().await.expect("database");
+    let name = database_name(&test.database).await;
+    let suffix = random_hex(5).expect("random");
+    let (admin, runtime, auth) = (
+        format!("admin_{suffix}"),
+        format!("runtime_{suffix}"),
+        format!("auth_{suffix}"),
+    );
+    ordinary_role(&test.database, &runtime, "runtime-password").await;
+    superuser(&test.database)
+        .await
+        .batch_execute(&format!(
+            "CREATE ROLE {admin} LOGIN CREATEROLE PASSWORD 'admin-password';
+             ALTER DATABASE {name} OWNER TO {admin};"
+        ))
+        .await
+        .expect("administrator");
+    let as_admin = pool_as(&admin, "admin-password", &name);
+    let lines = database_roles::init(
+        &as_admin,
+        &Setup {
+            roles: Roles {
+                auth: &auth,
+                login: "unused",
+            },
+            runtime: &runtime,
+            database: &name,
+            login_password: None,
+        },
+    )
+    .await
+    .expect("init");
+    assert!(
+        lines.iter().any(|line| line
+            == &format!(
+                "role {runtime}: search_path left alone, the server does not let this role set it; siphon-pbx sets it on every connection"
+            )),
+        "{lines:?}"
+    );
+    // The rest was done, and the refused statement left no setting behind.
+    assert!(
+        flag(
+            &test.database,
+            "SELECT has_database_privilege($1, $2, 'CREATE')",
+            &[&runtime, &name]
+        )
+        .await
+    );
+    assert!(
+        flag(
+            &test.database,
+            "SELECT rolconfig IS NULL FROM pg_roles WHERE rolname = $1",
+            &[&runtime]
+        )
+        .await
+    );
+    drop(as_admin);
+    finish(test, &[&auth, &runtime, &admin]).await;
 }
 
 #[tokio::test]
@@ -347,12 +431,13 @@ async fn the_runtime_starts_without_createrole_once_init_database_has_run() {
     // The login role reads the credentials view, and nothing else.
     let as_login = pool_as(&login, "0a1b2c", &name);
     let connection = as_login.get().await.expect("log in");
+    // By the name siphon-sip's query uses: this role has no search path of ours.
     connection
-        .query_one("SELECT count(*) FROM sip_credentials", &[])
+        .query_one("SELECT count(*) FROM siphon_pbx.sip_credentials", &[])
         .await
         .expect("the view");
     let refused = connection
-        .query_one("SELECT count(*) FROM tenants", &[])
+        .query_one("SELECT count(*) FROM siphon_pbx.tenants", &[])
         .await
         .expect_err("a table");
     assert_eq!(
@@ -361,6 +446,19 @@ async fn the_runtime_starts_without_createrole_once_init_database_has_run() {
     );
     drop(connection);
     drop(as_login);
+    // The auth role may use the schema (the migration granted it, as the schema's owner) and make
+    // nothing in it.
+    assert!(
+        flag(
+            &as_runtime,
+            "SELECT has_schema_privilege('siphon_sip_auth', 'siphon_pbx', 'USAGE')
+                 AND NOT has_schema_privilege('siphon_sip_auth', 'siphon_pbx', 'CREATE')
+                 AND pg_get_userbyid((SELECT nspowner FROM pg_namespace WHERE nspname = 'siphon_pbx')) = current_user::text",
+            &[]
+        )
+        .await,
+        "the schema is not the runtime's, or the auth role cannot use it"
+    );
     drop(as_runtime);
     // The runtime owns everything it migrated; that goes with the database, and then the role can.
     finish(test, &[&login, &runtime]).await;
@@ -378,8 +476,7 @@ async fn the_runtime_refuses_clearly_when_init_database_has_not_run() {
     superuser(&test.database)
         .await
         .batch_execute(&format!(
-            "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE {name} TO {runtime};
-             GRANT USAGE, CREATE ON SCHEMA public TO {runtime};"
+            "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE {name} TO {runtime};"
         ))
         .await
         .expect("grants");
@@ -477,8 +574,9 @@ async fn rows(database: &Database) -> i64 {
         .get(0)
 }
 
-/// A pool of one connection over a fresh database holding one table, so every checkout is the same
-/// connection until something replaces it.
+/// A pool of one connection over a fresh database holding one table (in the schema every pool connection
+/// has as its search path, which a migration would have made), so every checkout is the same connection
+/// until something replaces it.
 async fn one_connection() -> (TestDatabase, Database) {
     let test = TestDatabase::empty().await.expect("database");
     let name = database_name(&test.database).await;
@@ -487,7 +585,7 @@ async fn one_connection() -> (TestDatabase, Database) {
     let pool = Database::with_postgres_config(config, 1, None).expect("pool");
     superuser(&pool)
         .await
-        .batch_execute("CREATE TABLE written (id int)")
+        .batch_execute("CREATE SCHEMA siphon_pbx; CREATE TABLE written (id int)")
         .await
         .expect("table");
     (test, pool)

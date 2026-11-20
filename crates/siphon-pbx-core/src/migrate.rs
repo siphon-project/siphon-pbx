@@ -17,6 +17,26 @@
 //!
 //! Migrations are numbered SQL files embedded in the binary. They run one at a time, each in its own
 //! transaction, under an advisory lock so two instances starting together do not race.
+//!
+//! # Where everything lives
+//!
+//! Every table, view and sequence of siphon-pbx is in the schema [`SCHEMA`], the bookkeeping table
+//! `schema_migrations` included, and the runner always names it with its schema: another application
+//! sharing the server may well keep a `schema_migrations` of its own in `public`. A database an earlier
+//! release migrated has all of it in `public`, with the bookkeeping there too. That is how the runner
+//! tells the two apart ([`Location`]):
+//!
+//! - bookkeeping in [`SCHEMA`]: the database is current in this respect; migrations run with that schema
+//!   as the search path, so what they create lands there;
+//! - bookkeeping in `public` and shaped like ours: an upgrade. The migrations before the move (0106) run
+//!   with `public` as the search path, exactly as they did when they were written, and 0106 moves the
+//!   lot;
+//! - no bookkeeping anywhere (a `schema_migrations` in `public` that is not ours counts as none): a new
+//!   database. The schema and the bookkeeping are made, and every migration runs in [`SCHEMA`] from the
+//!   first, so nothing of ours is ever created in `public` and 0106 has nothing to move.
+//!
+//! The old release's way of finding its bookkeeping is the reason migration 0106 leaves a view
+//! `public.schema_migrations` behind in an upgraded database; its own comment says what for.
 
 use std::time::Duration;
 
@@ -948,7 +968,79 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 104,
         sql: include_str!("../migrations/0105_flow_number_canonical.sql"),
     },
+    // Contracting: a release before this one looks for its tables in `public`, and for its bookkeeping
+    // there, which this moves into `siphon_pbx`. What it leaves in `public` (a view over the bookkeeping)
+    // makes such a release refuse to start rather than build an empty database beside the real one, and
+    // the runner holds this migration back while one is running, so `compatible_from` is 106.
+    Migration {
+        version: 106,
+        name: "siphon_pbx schema",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0106_siphon_pbx_schema.sql"),
+    },
 ];
+
+/// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their
+/// search path ([`crate::db`]), and the SQL elsewhere names nothing in it by schema, except where a role
+/// that is not siphon-pbx reads from it (siphon-sip's credential query).
+pub const SCHEMA: &str = "siphon_pbx";
+
+/// Where a database keeps its migration bookkeeping, which is also which schema its migrations run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    /// `siphon_pbx.schema_migrations`.
+    Schema,
+    /// `public.schema_migrations`, the table an earlier release made, before migration 0106 moves it.
+    Legacy,
+    /// Neither: a database nothing has migrated.
+    Absent,
+}
+
+/// Find where `client`'s database keeps its bookkeeping. The schema's wins when both exist, which is the
+/// case in an upgraded database (migration 0106 leaves a view in `public`, and that is no table).
+pub async fn locate(
+    client: &impl GenericClient,
+) -> std::result::Result<Location, tokio_postgres::Error> {
+    let moved: bool = client
+        .query_one(
+            "SELECT to_regclass('siphon_pbx.schema_migrations') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    if moved {
+        return Ok(Location::Schema);
+    }
+    // A table, with our columns, and the first migration recorded in it: a `schema_migrations` that
+    // another application keeps in `public` is neither, however it is shaped.
+    let shaped: bool = client
+        .query_one(
+            "SELECT count(*) = 3
+             FROM pg_attribute
+             WHERE attrelid = to_regclass('public.schema_migrations')
+               AND attrelid IN (SELECT oid FROM pg_class WHERE relkind = 'r')
+               AND attname IN ('version', 'name', 'compatible_from')
+               AND NOT attisdropped",
+            &[],
+        )
+        .await?
+        .get(0);
+    if !shaped {
+        return Ok(Location::Absent);
+    }
+    let ours: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version::text = '1' AND name::text = 'initial')",
+            &[],
+        )
+        .await?
+        .get(0);
+    Ok(if ours {
+        Location::Legacy
+    } else {
+        Location::Absent
+    })
+}
 
 /// The schema version this release is written against.
 pub fn latest_version() -> i32 {
@@ -958,16 +1050,14 @@ pub fn latest_version() -> i32 {
 /// The newest schema version applied to the database behind `client`, or 0 when no release has migrated
 /// it. It only reads, for a command that has to find the schema it was written for rather than migrate.
 pub async fn schema_version(client: &impl GenericClient) -> std::result::Result<i32, Error> {
-    let migrated: bool = client
-        .query_one("SELECT to_regclass('schema_migrations') IS NOT NULL", &[])
-        .await?
-        .get(0);
-    if !migrated {
-        return Ok(0);
-    }
+    let table = match locate(client).await? {
+        Location::Schema => "siphon_pbx.schema_migrations",
+        Location::Legacy => "public.schema_migrations",
+        Location::Absent => return Ok(0),
+    };
     Ok(client
         .query_one(
-            "SELECT coalesce(max(version), 0) FROM schema_migrations",
+            &format!("SELECT coalesce(max(version), 0) FROM {table}"),
             &[],
         )
         .await?
@@ -1076,19 +1166,10 @@ pub async fn migrate(
         transaction
             .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
             .await?;
-        transaction
-            .batch_execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations (
-                     version integer PRIMARY KEY,
-                     name text NOT NULL,
-                     compatible_from integer NOT NULL,
-                     applied_at timestamptz NOT NULL DEFAULT now()
-                 )",
-            )
-            .await?;
+        let table = enter(&transaction).await?;
         let rows = transaction
             .query(
-                "SELECT version, name, compatible_from FROM schema_migrations ORDER BY version",
+                &format!("SELECT version, name, compatible_from FROM {table} ORDER BY version"),
                 &[],
             )
             .await?;
@@ -1132,9 +1213,16 @@ pub async fn migrate(
         };
         refuse_if_older_instances_would_break(&transaction, next).await?;
         transaction.batch_execute(next.sql).await?;
+        // The migration may have moved the bookkeeping (0106 does), so look again for where it is.
+        let table = match locate(&transaction).await? {
+            Location::Legacy => "public.schema_migrations",
+            Location::Schema | Location::Absent => "siphon_pbx.schema_migrations",
+        };
         transaction
             .execute(
-                "INSERT INTO schema_migrations (version, name, compatible_from) VALUES ($1, $2, $3)",
+                &format!(
+                    "INSERT INTO {table} (version, name, compatible_from) VALUES ($1, $2, $3)"
+                ),
                 &[&next.version, &next.name, &next.compatible_from],
             )
             .await?;
@@ -1145,6 +1233,37 @@ pub async fn migrate(
             "applied database migration"
         );
         applied_now.push(next.version);
+    }
+}
+
+/// Put `transaction` where this database's migrations run, making the schema and the bookkeeping first
+/// in a database nothing has migrated, and return the bookkeeping table, schema-qualified. The search
+/// path is set for the transaction only, so it cannot leak into what the connection does next.
+async fn enter(
+    transaction: &tokio_postgres::Transaction<'_>,
+) -> std::result::Result<&'static str, MigrationError> {
+    match locate(transaction).await? {
+        Location::Legacy => {
+            transaction
+                .batch_execute("SET LOCAL search_path = public")
+                .await?;
+            Ok("public.schema_migrations")
+        }
+        Location::Schema | Location::Absent => {
+            transaction
+                .batch_execute(
+                    "CREATE SCHEMA IF NOT EXISTS siphon_pbx;
+                     CREATE TABLE IF NOT EXISTS siphon_pbx.schema_migrations (
+                         version integer PRIMARY KEY,
+                         name text NOT NULL,
+                         compatible_from integer NOT NULL,
+                         applied_at timestamptz NOT NULL DEFAULT now()
+                     );
+                     SET LOCAL search_path = siphon_pbx",
+                )
+                .await?;
+            Ok("siphon_pbx.schema_migrations")
+        }
     }
 }
 

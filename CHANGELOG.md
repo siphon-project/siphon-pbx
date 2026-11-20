@@ -1007,6 +1007,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **Every table now lives in its own Postgres schema, `siphon_pbx`, so the database can be shared.** Migration
+  106 moves every table, the `sip_credentials` view, the capture partitions and the migration bookkeeping out of
+  `public` (metadata only, no row is rewritten); a database made from scratch is created in the schema from the
+  first migration and nothing is ever created in `public`. Each connection sets `search_path = siphon_pbx`,
+  `init-database` sets it on the runtime role too where the server allows it, and no longer grants the runtime
+  role anything in `public`. siphon-sip's credential query now reads `siphon_pbx.sip_credentials`, and
+  `siphon_sip_auth` is given `USAGE` on the schema. Contracting: **stop the older nodes before upgrading**, as the
+  runner insists. Where a release from before the move is started against an upgraded database anyway it refuses
+  (a view `public.schema_migrations` over the moved bookkeeping makes it see the newer schema) instead of building
+  an empty database beside the real one. Anything that queried the tables by hand as the database owner needs
+  `siphon_pbx.` in front of the name, or the role's search path.
+
+
 - **The telephony stack runs siphon-sip 1.16.0 and siphon-rtp 0.23.0** (were 1.15.5 and 0.19.1), both pinned by
   digest. Nothing in the rendered configuration changes. The new releases carry the SIPREC recording-server
   primitives siphon-pbx builds on next, and siphon-rtp 0.21.0 or later is what writes a two-stream recording

@@ -15,12 +15,18 @@
 //!
 //! What [`init`] grants, and why each:
 //!
-//! - the runtime role: `CONNECT`, `CREATE` and `TEMPORARY` on the database, and `USAGE` and `CREATE` on the
-//!   `public` schema, so it can migrate (create tables, views, indexes) and own what it creates. Since
-//!   Postgres 15 `public` no longer lets every role create in it, so this is not given.
-//! - `siphon_sip_auth`: `CONNECT` on the database and `USAGE` on `public`, which a deployment that revoked
-//!   them from `PUBLIC` would otherwise lack. `SELECT` on the view is granted by migration 0008, which the
-//!   runtime role runs and which makes the runtime role the view's owner.
+//! - the runtime role: `CONNECT`, `CREATE` and `TEMPORARY` on the database. `CREATE` is what lets it make
+//!   the schema `siphon_pbx` ([`crate::migrate::SCHEMA`]) and so own it and everything in it; siphon-pbx
+//!   creates nothing in `public`, which since Postgres 15 no longer lets every role create in it, so
+//!   nothing is granted there. Its `search_path` is set to the schema (then `public`, so a release that
+//!   knows nothing of the schema still finds its tables until the migration that moves them has run).
+//!   That setting is made when the server lets this role make it and is reported either way, since
+//!   siphon-pbx sets the path on every connection itself and this only covers what connects as the role
+//!   otherwise.
+//! - `siphon_sip_auth`: `CONNECT` on the database. It is given `USAGE` on the schema, and `SELECT` on the
+//!   view, by migrations 0008 and 0106, which the runtime role runs and which makes it their owner: an
+//!   administrator cannot grant on a schema the runtime role owns unless it is a superuser, so nothing is
+//!   granted on it here.
 //! - `siphon_sip`: membership of `siphon_sip_auth`, and its password, from the stack's
 //!   `sip_auth_password` secret.
 
@@ -66,7 +72,7 @@ pub struct Setup<'a> {
 }
 
 /// Set up the roles and grants, connected as a role that may: `CREATEROLE` and the right to grant on the
-/// database and its `public` schema. Idempotent, so a deployment runs it before every start; the login
+/// database. Idempotent, so a deployment runs it before every start; the login
 /// role's password is set each time, so a rotated secret takes effect. Every statement runs in one
 /// transaction, so a refusal part-way leaves nothing half done. Returns what it did, a line each.
 pub async fn init(admin: &Database, setup: &Setup<'_>) -> Result<Vec<String>> {
@@ -74,7 +80,7 @@ pub async fn init(admin: &Database, setup: &Setup<'_>) -> Result<Vec<String>> {
         check_password(password)?;
     }
     let mut connection = admin.get().await?;
-    let transaction = connection.transaction().await?;
+    let mut transaction = connection.transaction().await?;
     let runtime_exists = role_exists(&transaction, setup.runtime).await?;
     if !runtime_exists {
         return Err(Error::Invalid(format!(
@@ -115,25 +121,36 @@ pub async fn init(admin: &Database, setup: &Setup<'_>) -> Result<Vec<String>> {
         &[database, runtime],
     )
     .await?;
-    run(
-        &transaction,
-        "GRANT USAGE, CREATE ON SCHEMA public TO %I",
+    done.push(format!(
+        "role {runtime}: may connect to {database} and create in it"
+    ));
+    let setting = transaction.transaction().await?;
+    match run(
+        &setting,
+        "ALTER ROLE %I SET search_path = siphon_pbx, public",
         &[runtime],
     )
-    .await?;
-    done.push(format!(
-        "role {runtime}: may connect to {database}, and create in it and in its public schema"
-    ));
+    .await
+    {
+        Ok(()) => {
+            setting.commit().await?;
+            done.push(format!("role {runtime}: search_path is siphon_pbx, public"));
+        }
+        Err(Error::Database(error)) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
+            setting.rollback().await?;
+            done.push(format!(
+                "role {runtime}: search_path left alone, the server does not let this role set it; siphon-pbx sets it on every connection"
+            ));
+        }
+        Err(error) => return Err(error),
+    }
     run(
         &transaction,
         "GRANT CONNECT ON DATABASE %I TO %I",
         &[database, auth],
     )
     .await?;
-    run(&transaction, "GRANT USAGE ON SCHEMA public TO %I", &[auth]).await?;
-    done.push(format!(
-        "role {auth}: may connect to {database} and use its public schema"
-    ));
+    done.push(format!("role {auth}: may connect to {database}"));
     transaction.commit().await?;
     Ok(done)
 }

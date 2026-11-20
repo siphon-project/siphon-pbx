@@ -1606,15 +1606,34 @@ migration 8.
 
 | Role | Needs | Granted by |
 |---|---|---|
-| The admin role (`SIPHON_PBX_DATABASE_ADMIN_URL`) | `CREATEROLE`; `GRANT` on siphon-pbx's database and its `public` schema (its owner, or the managed service's administrator) | the deployment |
-| siphon-pbx's role (`SIPHON_PBX_DATABASE_URL`) | `LOGIN`; `CONNECT`, `CREATE`, `TEMPORARY` on the database; `USAGE`, `CREATE` on `public` (Postgres 15 stopped giving every role `CREATE` there). Not `CREATEROLE`, not superuser: it owns what it migrates, which is how it grants `SELECT` on the view | init-database (the role itself is the deployment's to create) |
-| `siphon_sip_auth` | `NOLOGIN`; `CONNECT` on the database, `USAGE` on `public`; `SELECT` on `sip_credentials` | init-database; the `SELECT` by migration 8 |
+| The admin role (`SIPHON_PBX_DATABASE_ADMIN_URL`) | `CREATEROLE`; `GRANT` on siphon-pbx's database (its owner, or the managed service's administrator). Setting the runtime role's `search_path` needs `ADMIN` on that role; without it init-database says so and carries on | the deployment |
+| siphon-pbx's role (`SIPHON_PBX_DATABASE_URL`) | `LOGIN`; `CONNECT`, `CREATE`, `TEMPORARY` on the database, and nothing in `public`. Not `CREATEROLE`, not superuser: it makes and owns the schema `siphon_pbx` and everything in it, which is how it grants `USAGE` on the schema and `SELECT` on the view | init-database (the role itself is the deployment's to create) |
+| `siphon_sip_auth` | `NOLOGIN`; `CONNECT` on the database; `USAGE` on `siphon_pbx` and `SELECT` on `siphon_pbx.sip_credentials` | init-database; the rest by migrations 8 and 106 |
 | `siphon_sip` | `LOGIN` with the `sip_auth_password` secret; member of `siphon_sip_auth` | init-database |
 
 Where init-database sets the roles up, it also sets `siphon_sip`'s password, so a rotated
 `sip_auth_password` takes effect when it next runs (compose runs it on every `up`), not when siphon-pbx
 restarts. Migration 8 creates `siphon_sip_auth` only when it is missing, so it runs as the ordinary role
 once init-database has made it.
+
+**Where the tables are.** Every table, view and sequence of siphon-pbx, the migration bookkeeping
+included, is in the Postgres schema `siphon_pbx`, so the database can be shared with other applications
+(Caddy's certificate storage keeps its own `caddy` schema beside it, and is never touched). Nothing is
+created in `public`. Each connection the pool makes sets `search_path = siphon_pbx` itself, so the SQL
+stays unqualified; init-database also sets the runtime role's to `siphon_pbx, public` where the server
+lets it, which only matters to tools that connect as that role. siphon-sip's credential query names
+`siphon_pbx.sip_credentials` outright, since its login role has no search path of ours.
+
+The migration runner always names its bookkeeping table by schema. A database made by this release gets
+the schema first and every migration runs in it. A database an earlier release migrated has everything in
+`public`; its migrations run there as before until migration 106 moves the lot (metadata only, no row is
+rewritten) and leaves one view, `public.schema_migrations`, over the moved bookkeeping. That view is what
+makes a release from before the move, started by mistake against the upgraded database, find migration 106
+with a `compatible_from` above what it knows and refuse, where it would otherwise find no bookkeeping,
+conclude the database is empty and build every table again in `public`. A `schema_migrations` or any
+other table that another application keeps in `public` is never mistaken for ours (the runner takes the
+bookkeeping for ours only when it is a table with our columns holding migration 1, `initial`) and never
+moved. Migration 106 is contracting: stop the older nodes first, as for any contracting migration.
 
 **Failover.** `SIPHON_PBX_DATABASE_URL` names every server and asks for the primary,
 `postgresql://siphon_pbx@db-1:5432,db-2:5432/siphon_pbx?target_session_attrs=read-write`, so every new

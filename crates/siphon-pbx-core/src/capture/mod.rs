@@ -427,7 +427,7 @@ async fn sweep(connection: &tokio_postgres::Transaction<'_>, cutoff: Date) -> Re
              FROM pg_inherits
              JOIN pg_class parent ON parent.oid = pg_inherits.inhparent
              JOIN pg_class child ON child.oid = pg_inherits.inhrelid
-             WHERE parent.relname = 'capture_packets'",
+             WHERE parent.oid = 'capture_packets'::regclass",
             &[],
         )
         .await?;

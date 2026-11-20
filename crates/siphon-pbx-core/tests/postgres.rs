@@ -52,7 +52,7 @@ use siphon_pbx_core::sessions::NewSession;
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::smtp_sink::{self, SinkBehaviour, SmtpSink};
 use siphon_pbx_core::tenants;
-use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
+use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase, earlier_release_migrate};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::transcripts;
 use siphon_pbx_core::trunk_hosts;
@@ -1771,7 +1771,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
         ]
     );
     drop(connection);
@@ -3841,7 +3841,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
             ]
         );
     }
@@ -14556,8 +14556,9 @@ async fn a_prompts_entity_tag_is_read_without_reading_its_audio() {
     connection
         .batch_execute(&format!(
             "CREATE ROLE {role} LOGIN PASSWORD '{PASSWORD}';
+             GRANT USAGE ON SCHEMA siphon_pbx TO {role};
              GRANT SELECT (id, tenant_id, name, duration_ms, sample_rate, channels, audio_sha256,
-                           created_at) ON prompts TO {role};"
+                           created_at) ON siphon_pbx.prompts TO {role};"
         ))
         .await
         .expect("reader role");
@@ -29729,7 +29730,7 @@ async fn rows_by_table(
                     EXISTS (SELECT 1 FROM pg_attribute a
                             WHERE a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped)
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+             WHERE n.nspname = 'siphon_pbx' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
              ORDER BY c.relname",
             &[],
         )
@@ -40842,7 +40843,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
 
     let mut connection = database.get().await.expect("connection");
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![105]);
+    assert_eq!(report.applied, vec![105, 106]);
     drop(connection);
 
     for (flow, canonical) in [
@@ -41006,4 +41007,548 @@ async fn the_flow_list_the_flow_and_the_claim_list_show_a_number_as_the_administ
         ]
     );
     test.finish().await.expect("cleanup");
+}
+
+// The schema every table lives in (migration 0106), and the bookkeeping that finds it.
+
+/// Everything in `public` that a migration of ours could have left there: relations of every kind,
+/// functions and the types a `CREATE TYPE` makes, as `kind name`. Empty for a database of ours.
+async fn objects_in_public(connection: &impl tokio_postgres::GenericClient) -> Vec<String> {
+    connection
+        .query(
+            "SELECT 'relation ' || relname::text || ' (' || relkind::text || ')'
+             FROM pg_class WHERE relnamespace = 'public'::regnamespace
+             UNION ALL
+             SELECT 'function ' || proname::text FROM pg_proc
+             WHERE pronamespace = 'public'::regnamespace
+             UNION ALL
+             SELECT 'type ' || typname::text FROM pg_type
+             WHERE typnamespace = 'public'::regnamespace AND typrelid = 0 AND typelem = 0
+             ORDER BY 1",
+            &[],
+        )
+        .await
+        .expect("objects in public")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// Every table of the database's schema `schema` (partitions included) with its row count.
+async fn row_counts(
+    connection: &impl tokio_postgres::GenericClient,
+    schema: &str,
+) -> std::collections::BTreeMap<String, i64> {
+    let names: Vec<String> = connection
+        .query(
+            "SELECT relname::text FROM pg_class
+             WHERE relnamespace = $1::text::regnamespace AND relkind IN ('r', 'p') AND NOT relispartition",
+            &[&schema],
+        )
+        .await
+        .expect("tables")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for name in names {
+        let count: i64 = connection
+            .query_one(&format!("SELECT count(*) FROM {schema}.\"{name}\""), &[])
+            .await
+            .expect("count")
+            .get(0);
+        counts.insert(name, count);
+    }
+    counts
+}
+
+/// What a database holds in the schema, as one comparable list: every relation with its kind, every
+/// column, every constraint and every index, by name, and the migrations recorded.
+async fn inventory(connection: &impl tokio_postgres::GenericClient) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for row in connection
+        .query(
+            "SELECT 'relation ' || relname::text || ' ' || relkind::text FROM pg_class
+             WHERE relnamespace = 'siphon_pbx'::regnamespace
+             UNION ALL
+             SELECT 'column ' || table_name || '.' || column_name || ' ' || data_type || ' '
+                    || is_nullable || ' ' || coalesce(column_default, '')
+             FROM information_schema.columns WHERE table_schema = 'siphon_pbx'
+             UNION ALL
+             SELECT 'constraint ' || conrelid::regclass::text || ' ' || conname::text
+             FROM pg_constraint WHERE connamespace = 'siphon_pbx'::regnamespace
+             UNION ALL
+             SELECT 'migration ' || version || ' ' || name || ' ' || compatible_from
+             FROM siphon_pbx.schema_migrations",
+            &[],
+        )
+        .await
+        .expect("inventory")
+    {
+        lines.push(row.get(0));
+    }
+    lines.sort();
+    lines
+}
+
+#[tokio::test]
+async fn a_new_database_keeps_everything_of_ours_in_its_schema_and_nothing_in_public() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let connection = test.database.get().await.expect("connection");
+    let in_public = objects_in_public(&*connection).await;
+    assert!(in_public.is_empty(), "left in public: {in_public:?}");
+
+    // Positive control: the same list does catch an object that is left there, a table and a view.
+    connection
+        .batch_execute("CREATE TABLE public.stray (id integer); CREATE VIEW public.stray_view AS SELECT 1 AS one")
+        .await
+        .expect("stray");
+    let in_public = objects_in_public(&*connection).await;
+    assert_eq!(
+        in_public,
+        ["relation stray (r)", "relation stray_view (v)"],
+        "the guard does not see what is left in public"
+    );
+    connection
+        .batch_execute("DROP VIEW public.stray_view; DROP TABLE public.stray")
+        .await
+        .expect("clean up");
+
+    // Everything is where it should be: the tables, the view, the bookkeeping, the capture partitions
+    // and the identity sequences the tables own.
+    let kinds: Vec<(String, String)> = connection
+        .query(
+            "SELECT relname::text, relkind::text FROM pg_class
+             WHERE relnamespace = 'siphon_pbx'::regnamespace AND relkind IN ('r', 'p', 'v', 'S')
+               AND relname IN ('tenants', 'sip_credentials', 'schema_migrations', 'capture_packets',
+                               'audit_log_id_seq', 'capture_packets_id_seq')
+             ORDER BY 1",
+            &[],
+        )
+        .await
+        .expect("kinds")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let expected: Vec<(String, String)> = [
+        ("audit_log_id_seq", "S"),
+        ("capture_packets", "p"),
+        ("capture_packets_id_seq", "S"),
+        ("schema_migrations", "r"),
+        ("sip_credentials", "v"),
+        ("tenants", "r"),
+    ]
+    .iter()
+    .map(|(name, kind)| ((*name).to_owned(), (*kind).to_owned()))
+    .collect();
+    assert_eq!(kinds, expected);
+    let partitions: i64 = connection
+        .query_one(
+            "SELECT count(*) FROM pg_inherits
+             WHERE inhparent = 'siphon_pbx.capture_packets'::regclass
+               AND (SELECT relnamespace FROM pg_class WHERE oid = inhrelid) = 'siphon_pbx'::regnamespace",
+            &[],
+        )
+        .await
+        .expect("partitions")
+        .get(0);
+    assert!(partitions > 0, "the capture days are made in the schema");
+    assert_eq!(
+        connection
+            .query_one("SHOW search_path", &[])
+            .await
+            .expect("search_path")
+            .get::<_, String>(0),
+        "siphon_pbx",
+        "the pool puts every connection in the schema"
+    );
+    // The auth role reads the view through the schema, and the grant came with it.
+    assert!(
+        connection
+            .query_one(
+                "SELECT has_schema_privilege('siphon_sip_auth', 'siphon_pbx', 'USAGE')
+                     AND has_table_privilege('siphon_sip_auth', 'siphon_pbx.sip_credentials', 'SELECT')
+                     AND NOT has_table_privilege('siphon_sip_auth', 'siphon_pbx.tenants', 'SELECT')",
+                &[],
+            )
+            .await
+            .expect("grants")
+            .get::<_, bool>(0)
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_new_one() {
+    let test = TestDatabase::legacy_at(105)
+        .await
+        .expect("a database as it was");
+    {
+        // A database as the release before this one left it: everything in public.
+        let before = test.plain_connection("public").await.expect("plain");
+        let in_public = objects_in_public(&before).await;
+        assert!(
+            in_public.contains(&"relation tenants (r)".to_owned())
+                && in_public.contains(&"relation schema_migrations (r)".to_owned()),
+            "the starting point is not what the old releases left: {in_public:?}"
+        );
+        before
+            .batch_execute(
+                "INSERT INTO tenants (id, name, time_zone, sip_domain)
+                     VALUES ('00000000-0000-4000-8000-000000000001', 'Example Office', 'Europe/Amsterdam', 'office.example.com'),
+                            ('00000000-0000-4000-8000-000000000002', 'Other Office', 'Europe/Amsterdam', 'other.example.com');
+                 INSERT INTO extensions (tenant_id, number, name)
+                     VALUES ('00000000-0000-4000-8000-000000000001', '201', 'Alex Morgan'),
+                            ('00000000-0000-4000-8000-000000000001', '202', 'Sam Rivera'),
+                            ('00000000-0000-4000-8000-000000000002', '201', 'Robin Lee');
+                 INSERT INTO extension_credentials (tenant_id, number, realm, ha1_md5, ha1_sha256)
+                     VALUES ('00000000-0000-4000-8000-000000000001', '201', 'office.example.com',
+                             'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
+                             'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2');
+                 INSERT INTO audit_log (actor_kind, actor_id, actor_name, action, subject)
+                     VALUES ('operator', '00000000-0000-4000-8000-0000000000aa', 'Alex Morgan', 'test', 'one'),
+                            ('operator', '00000000-0000-4000-8000-0000000000aa', 'Alex Morgan', 'test', 'two');
+                 INSERT INTO capture_packets (captured_at, call_id, protocol, transport, source_address,
+                                              source_port, destination_address, destination_port, payload)
+                     VALUES (now(), 'call-one', 1, 1, '192.0.2.1', 5060, '192.0.2.2', 5060, '\x0102');",
+            )
+            .await
+            .expect("rows");
+    }
+    let (public_counts, partitions_before) = {
+        let before = test.plain_connection("public").await.expect("plain");
+        let partitions: i64 = before
+            .query_one(
+                "SELECT count(*) FROM pg_inherits WHERE inhparent = 'public.capture_packets'::regclass",
+                &[],
+            )
+            .await
+            .expect("partitions")
+            .get(0);
+        (row_counts(&before, "public").await, partitions)
+    };
+    assert!(
+        partitions_before > 1,
+        "the day partitions are there to move"
+    );
+    assert_eq!(public_counts["tenants"], 2);
+    assert_eq!(public_counts["schema_migrations"], 105);
+
+    let report = {
+        let mut connection = test.database.get().await.expect("connection");
+        migrate(&mut connection, MIGRATIONS).await.expect("upgrade")
+    };
+    assert_eq!(report.applied, vec![106]);
+    assert_eq!(report.schema_version, latest_version());
+
+    let connection = test.database.get().await.expect("connection");
+    // Everything moved and every row came with it, bookkeeping included (it now holds 106 as well).
+    let mut expected = public_counts.clone();
+    expected.insert("schema_migrations".to_owned(), 106);
+    assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
+    let partitions: i64 = connection
+        .query_one(
+            "SELECT count(*) FROM pg_inherits WHERE inhparent = 'siphon_pbx.capture_packets'::regclass
+               AND (SELECT relnamespace FROM pg_class WHERE oid = inhrelid) = 'siphon_pbx'::regnamespace",
+            &[],
+        )
+        .await
+        .expect("partitions")
+        .get(0);
+    assert_eq!(partitions, partitions_before, "every partition moved");
+    // What is left in public is the one view, which an earlier release finds its bookkeeping through.
+    assert_eq!(
+        objects_in_public(&*connection).await,
+        ["relation schema_migrations (v)"]
+    );
+    // Sample rows, read by the unqualified names the code uses.
+    let name: String = connection
+        .query_one(
+            "SELECT name FROM extensions WHERE tenant_id = '00000000-0000-4000-8000-000000000002' AND number = '201'",
+            &[],
+        )
+        .await
+        .expect("extension")
+        .get(0);
+    assert_eq!(name, "Robin Lee");
+    let credentials = connection
+        .query(
+            "SELECT username, realm, ha1_md5, ha1_sha256 FROM sip_credentials ORDER BY username",
+            &[],
+        )
+        .await
+        .expect("view");
+    assert_eq!(credentials.len(), 1);
+    assert_eq!(credentials[0].get::<_, String>(0), "201");
+    assert_eq!(credentials[0].get::<_, String>(1), "office.example.com");
+    assert_eq!(
+        credentials[0].get::<_, String>(2),
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    );
+    // The query siphon-sip runs, by the name it uses, as the role it reads as: the grant moved with the view.
+    let login = connection
+        .query(
+            "SELECT ha1_md5 FROM siphon_pbx.sip_credentials WHERE username = $1 AND realm = $2",
+            &[&"201", &"office.example.com"],
+        )
+        .await
+        .expect("qualified view");
+    assert_eq!(login.len(), 1);
+    assert!(
+        connection
+            .query_one(
+                "SELECT has_schema_privilege('siphon_sip_auth', 'siphon_pbx', 'USAGE')
+                     AND has_table_privilege('siphon_sip_auth', 'siphon_pbx.sip_credentials', 'SELECT')",
+                &[],
+            )
+            .await
+            .expect("grants")
+            .get::<_, bool>(0)
+    );
+    // The identity sequences moved with their tables and carry on from where they were.
+    connection
+        .batch_execute(
+            "INSERT INTO audit_log (actor_kind, actor_id, actor_name, action, subject)
+                 VALUES ('operator', '00000000-0000-4000-8000-0000000000aa', 'Alex Morgan', 'test', 'three')",
+        )
+        .await
+        .expect("a third row");
+    let newest: i64 = connection
+        .query_one("SELECT max(id) FROM audit_log", &[])
+        .await
+        .expect("max")
+        .get(0);
+    assert_eq!(newest, 3);
+    // The expression index that claims a number once, whichever way its plus is spelled, moved with its
+    // table, is in the schema, and still refuses the second spelling.
+    let indexed: i64 = connection
+        .query_one(
+            "SELECT count(*) FROM pg_indexes
+             WHERE schemaname = 'siphon_pbx' AND tablename = 'flow_numbers' AND indexname = 'flow_numbers_canonical'",
+            &[],
+        )
+        .await
+        .expect("indexes")
+        .get(0);
+    assert_eq!(indexed, 1, "flow_numbers_canonical is not in the schema");
+    connection
+        .batch_execute(
+            "INSERT INTO flows (id, tenant_id, draft)
+                 VALUES ('00000000-0000-4000-8000-0000000000f1', '00000000-0000-4000-8000-000000000001', '{\"name\": \"Main\"}')",
+        )
+        .await
+        .expect("a flow");
+    let claim = |number: &'static str| {
+        let connection = &connection;
+        async move {
+            connection
+                .execute(
+                    "INSERT INTO flow_numbers (number, tenant_id, flow_id)
+                     VALUES ($1, '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-0000000000f1')",
+                    &[&number],
+                )
+                .await
+        }
+    };
+    claim("15550199").await.expect("a first claim");
+    claim("15550198")
+        .await
+        .expect("a different number is claimed beside it");
+    let duplicate = claim("+15550199")
+        .await
+        .expect_err("the same number with a plus is the same claim");
+    assert_eq!(duplicate.code(), Some(&SqlState::UNIQUE_VIOLATION));
+    assert_eq!(
+        schema_version(&*connection).await.expect("version"),
+        latest_version()
+    );
+    // Run again: nothing to do, and the view in public is not mistaken for bookkeeping to move.
+    drop(connection);
+    let again = {
+        let mut connection = test.database.get().await.expect("connection");
+        migrate(&mut connection, MIGRATIONS).await.expect("again")
+    };
+    assert!(again.applied.is_empty());
+
+    // The same as a database made by this release: the same objects, columns, constraints, indexes and
+    // bookkeeping, by name. The one difference is the view an upgraded database keeps in public.
+    let fresh = TestDatabase::migrated().await.expect("a new database");
+    let upgraded = test.database.get().await.expect("connection");
+    let created = fresh.database.get().await.expect("connection");
+    assert_eq!(inventory(&*upgraded).await, inventory(&*created).await);
+    assert!(objects_in_public(&*created).await.is_empty());
+    drop(upgraded);
+    drop(created);
+    fresh.finish().await.expect("cleanup");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_release_before_the_schema_refuses_a_migrated_database_instead_of_making_an_empty_one() {
+    // The old releases look for `schema_migrations` by its bare name, so what they see is decided by their
+    // search path: `public` alone (a role not named for the schema, the server's default), the schema
+    // first, or `"$user"` (the server's default, which names the schema when the role is called that).
+    for search_path in ["public", "siphon_pbx, public", "\"$user\", public"] {
+        let test = TestDatabase::legacy_at(105)
+            .await
+            .expect("a database as it was");
+        let known = &MIGRATIONS[..105];
+
+        // Positive control: before this release migrated it, the same release starts against the same
+        // database, so a refusal below is the migration's doing and not something else's.
+        {
+            let mut old = test.plain_connection(search_path).await.expect("plain");
+            let applied = earlier_release_migrate(&mut old, known)
+                .await
+                .expect("the old release runs against its own schema");
+            assert!(applied.is_empty(), "{applied:?}");
+        }
+        {
+            let mut connection = test.database.get().await.expect("connection");
+            migrate(&mut connection, MIGRATIONS).await.expect("upgrade");
+        }
+        let mut old = test.plain_connection(search_path).await.expect("plain");
+        let refused = earlier_release_migrate(&mut old, known)
+            .await
+            .expect_err(&format!("started with search_path {search_path}"));
+        assert!(
+            refused.contains("needs at least schema 106")
+                && refused.contains("only knows schema 105"),
+            "{search_path}: {refused}"
+        );
+        // And it did not build the world again beside the real one.
+        let in_public = objects_in_public(&old).await;
+        assert_eq!(
+            in_public,
+            ["relation schema_migrations (v)"],
+            "{search_path}"
+        );
+        drop(old);
+        test.finish().await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
+async fn what_the_view_in_public_prevents_is_an_old_release_building_a_second_database() {
+    // The control for the test above, and the limit of it: a database this release made has no view in
+    // public (a view there would sit in the way of whatever else the server hosts), and no earlier
+    // release has ever run against one. Started against it anyway, an old release finds nothing where it
+    // looks and starts migrating, in public, beside the real tables. (It stops part-way here, since
+    // the capture days of the two collide; that is this test's doing, not a protection.) This is what the
+    // view stops in an upgraded database.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut old = test.plain_connection("public").await.expect("plain");
+    let outcome = earlier_release_migrate(&mut old, &MIGRATIONS[..105]).await;
+    if let Err(stopped) = outcome {
+        assert!(
+            !stopped.contains("needs at least schema"),
+            "it refused, so there is nothing for the view to prevent: {stopped}"
+        );
+    }
+    assert!(
+        objects_in_public(&old)
+            .await
+            .contains(&"relation tenants (r)".to_owned())
+    );
+    drop(old);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_server_shared_with_another_application_keeps_its_own_tables_in_public() {
+    // Another application's `tenants` and `schema_migrations` sit in public, and neither is ours. The
+    // second shape, a `schema_migrations` with our columns but not our first migration, is what a
+    // different tool using the same name would plausibly have.
+    for ours_by_shape in [false, true] {
+        let test = TestDatabase::empty().await.expect("test database");
+        let neighbour = test.plain_connection("public").await.expect("plain");
+        neighbour
+            .batch_execute(if ours_by_shape {
+                "CREATE TABLE schema_migrations (version integer PRIMARY KEY, name text NOT NULL, compatible_from integer NOT NULL, applied_at timestamptz DEFAULT now());
+                 INSERT INTO schema_migrations (version, name, compatible_from) VALUES (1, 'create users', 1);
+                 CREATE TABLE tenants (neighbour_column integer);
+                 INSERT INTO tenants VALUES (7)"
+            } else {
+                "CREATE TABLE schema_migrations (id integer PRIMARY KEY, note text);
+                 INSERT INTO schema_migrations VALUES (1, 'theirs');
+                 CREATE TABLE tenants (neighbour_column integer);
+                 INSERT INTO tenants VALUES (7)"
+            })
+            .await
+            .expect("the neighbour's tables");
+
+        let report = {
+            let mut connection = test.database.get().await.expect("connection");
+            migrate(&mut connection, MIGRATIONS).await.expect("migrate")
+        };
+        assert_eq!(report.schema_version, latest_version());
+        assert_eq!(
+            report.applied.len(),
+            MIGRATIONS.len(),
+            "every migration, from the first"
+        );
+
+        // Theirs are as they were: same columns, same single row.
+        let columns: Vec<String> = neighbour
+            .query(
+                "SELECT table_name || '.' || column_name FROM information_schema.columns
+                 WHERE table_schema = 'public' ORDER BY 1",
+                &[],
+            )
+            .await
+            .expect("columns")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let expected: &[&str] = if ours_by_shape {
+            &[
+                "schema_migrations.applied_at",
+                "schema_migrations.compatible_from",
+                "schema_migrations.name",
+                "schema_migrations.version",
+                "tenants.neighbour_column",
+            ]
+        } else {
+            &[
+                "schema_migrations.id",
+                "schema_migrations.note",
+                "tenants.neighbour_column",
+            ]
+        };
+        assert_eq!(columns, expected);
+        assert_eq!(
+            neighbour
+                .query_one("SELECT count(*) FROM tenants", &[])
+                .await
+                .expect("count")
+                .get::<_, i64>(0),
+            1
+        );
+        assert_eq!(
+            neighbour
+                .query_one("SELECT count(*) FROM schema_migrations", &[])
+                .await
+                .expect("count")
+                .get::<_, i64>(0),
+            1
+        );
+        // Ours are in the schema, and the pool never reached theirs.
+        let connection = test.database.get().await.expect("connection");
+        assert_eq!(
+            connection
+                .query_one("SELECT count(*) FROM tenants", &[])
+                .await
+                .expect("count")
+                .get::<_, i64>(0),
+            0
+        );
+        assert_eq!(
+            schema_version(&*connection).await.expect("version"),
+            latest_version()
+        );
+        drop(connection);
+        drop(neighbour);
+        test.finish().await.expect("cleanup");
+    }
 }

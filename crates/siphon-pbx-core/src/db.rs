@@ -268,7 +268,7 @@ struct Inner {
 
 impl Inner {
     async fn connect(&self) -> std::result::Result<Client, tokio_postgres::Error> {
-        match &self.connector {
+        let client = match &self.connector {
             Connector::Plain => {
                 let (client, connection) = self.config.connect(NoTls).await?;
                 tokio::spawn(async move {
@@ -276,7 +276,7 @@ impl Inner {
                         tracing::error!(%error, "postgres connection failed");
                     }
                 });
-                Ok(client)
+                client
             }
             Connector::Tls(make) => {
                 let (client, connection) = self.config.connect(make.clone()).await?;
@@ -285,9 +285,17 @@ impl Inner {
                         tracing::error!(%error, "postgres connection failed");
                     }
                 });
-                Ok(client)
+                client
             }
-        }
+        };
+        // Every connection looks in siphon-pbx's own schema and nowhere else, so the SQL stays
+        // unqualified and a table another application keeps in `public` is never reached by a name of
+        // ours. Set here, on the connection, rather than as a startup option or a role setting: a managed
+        // server's administrator may allow neither, and a pooler in front of it may reject the option.
+        client
+            .batch_execute(&format!("SET search_path = {}", crate::migrate::SCHEMA))
+            .await?;
+        Ok(client)
     }
 
     fn generation(&self) -> u64 {
