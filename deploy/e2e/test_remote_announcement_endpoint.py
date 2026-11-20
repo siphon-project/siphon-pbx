@@ -27,12 +27,8 @@ SECRET = "e2e-endpoint-signing-secret"
 # Each endpoint the PBX holds has a signing secret of its own, so the Ogg Opus path may be keyed apart.
 OPUS_SECRET = "e2e-opus-endpoint-signing-secret"
 WAV = b"RIFF\x24\x00\x00\x00WAVEfmt "
-# The Ogg Opus file the end-to-end run serves, as ffmpeg (libopus) wrote it: the one fixture the PBX's own
-# decoder tests use, so the bytes this endpoint serves are the bytes those tests decode.
-OPUS_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "siphon-pbx-core", "tests", "fixtures",
-    "ogg_opus", "mono_48k.opus",
-)
+# The Ogg Opus file the end-to-end run serves, as ffmpeg (libopus) wrote it: about 4 s, see fixtures/ogg_opus/README.md.
+OPUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "ogg_opus", "announcement_4s.opus")
 with open(OPUS_FILE, "rb") as handle:
     OPUS = handle.read()
 JSON_HEADERS = {"Content-Type": "application/json"}
@@ -45,6 +41,33 @@ def signed(body=BODY, secret=SECRET, timestamp=None):
     stamp = str(int(NOW if timestamp is None else timestamp))
     digest = hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
     return {**JSON_HEADERS, "X-Siphon-Timestamp": stamp, "X-Siphon-Signature": digest}
+
+
+class OpusFixture(unittest.TestCase):
+    """The step's packet arithmetic assumes about 4 s of audio (200 packets at 20 ms, floor 150 above the baseline),
+    so the file is held to that by ffprobe, an independent reader, beside a control that the check can fail."""
+
+    @staticmethod
+    def seconds(path):
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        return float(out)
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe measures the fixture")
+    def test_the_served_file_plays_for_about_four_seconds(self):
+        self.assertEqual(OPUS[:4], b"OggS")
+        self.assertAlmostEqual(self.seconds(OPUS_FILE), 4.0, delta=0.1)
+        # The control: a shorter file measures shorter, so the delta above is able to fail.
+        shorter = os.path.join(tempfile.mkdtemp(), "short.opus")
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5:sample_rate=48000",
+             "-c:a", "libopus", "-b:a", "24k", "-ac", "1", shorter],
+            check=True, capture_output=True,
+        )
+        self.assertGreater(abs(self.seconds(shorter) - 4.0), 1.0)
+        shutil.rmtree(os.path.dirname(shorter), ignore_errors=True)
 
 
 class KnownAnswer(unittest.TestCase):

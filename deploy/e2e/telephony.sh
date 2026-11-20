@@ -2516,9 +2516,10 @@ chmod 0644 "$announcement_dir/"* "$announcement_config/"*
 # Two seconds of 8 kHz mono audio, which is 100 packets of 20 ms: far more than anything the engine sends a
 # caller who is played nothing.
 wav_file "$announcement_dir/announcement.wav" 2000 8000 1
-# The Ogg Opus answer: the file the PBX's own decoder tests use, written by an independent encoder (ffmpeg with
-# libopus, mono, 48 kHz, 1.5 s of a 440 Hz tone), served on its own path by an endpoint of its own.
-cp "$here/../../crates/siphon-pbx-core/tests/fixtures/ogg_opus/mono_48k.opus" "$announcement_dir/announcement.opus" ||
+# The Ogg Opus answer: written by an independent encoder (fixtures/ogg_opus/README.md: ffmpeg with libopus, mono,
+# 48 kHz, 4 s of a 440 Hz tone), served on its own path by an endpoint of its own. It is 4 s so that what the engine
+# sends for the audio stands well clear of what it sends for nothing (see the packet arithmetic below).
+cp "$here/fixtures/ogg_opus/announcement_4s.opus" "$announcement_dir/announcement.opus" ||
   fail "could not copy the Ogg Opus announcement fixture"
 printf 'remote_announcements:\n  allow_private_networks: true\n  trust_anchors_file: /remote-announcements/ca.pem\n' \
   >"$announcement_config/config.yaml"
@@ -2606,10 +2607,10 @@ jq -e '.ok == true and .status_code == 200 and .sample_rate == 8000 and .channel
 [ "$(announcement_requests '.path == "/audio" and .signature_ok == true and .timestamp_ok == true and .status == 200')" -ge 1 ] ||
   fail "the endpoint was not sent a signature that verifies by the console's test"
 # The same test of the endpoint that answers Ogg Opus: decoded to the 48 kHz mono WAV a call would play, which is
-# the 1.5 s the stream holds.
+# the 4 s the stream holds.
 tried="$(api_call POST "/announcement-endpoints/$opus_id/test")"
 jq -e '.ok == true and .status_code == 200 and .sample_rate == 48000 and .channels == 1
-  and .duration_ms >= 1400 and .duration_ms <= 1600' <<<"$tried" >/dev/null ||
+  and .duration_ms >= 3900 and .duration_ms <= 4100' <<<"$tried" >/dev/null ||
   fail "the test of the endpoint that serves Ogg Opus did not say it plays: $tried"
 tried="$(api_call POST "/announcement-endpoints/$broken_id/test")"
 jq -e '.ok == false and .status_code == 500 and (.error | type == "string")' <<<"$tried" >/dev/null ||
@@ -2693,8 +2694,6 @@ jq -e --arg flow "$weather_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "played"
   and (.trace | any(.node == "remote" and .step == "left" and .port == "next"))' \
   <<<"$record" >/dev/null || fail "the call to the endpoint that serves audio was kept as $record"
-[ "$played_packets" -ge 50 ] ||
-  fail "the engine sent the caller $played_packets packets, which is not two seconds of the endpoint's audio"
 # What the PBX really sent: the call's own id, a signature that verifies, and the context at the endpoint's level, which
 # is `full`, so the organisation and the number called are in it.
 [ "$(announcement_requests '.body.call_id == "'"$call_id"'" and .path == "/audio"')" = 1 ] ||
@@ -2707,9 +2706,9 @@ jq -e --arg organisation "$organisation" '.path == "/audio" and .signature_ok ==
   <<<"$asked" >/dev/null || fail "the PBX's request to the endpoint was not as promised: $asked"
 
 # The endpoint that answers Ogg Opus: the engine plays WAV only, so what the caller hears is the PBX's decode of
-# the file. Left by `next` (the playback finished), the engine sent the caller the audio's packets (1.5 s is about
-# 75 at 20 ms, against the none the failing endpoint below gets), and the endpoint was asked exactly once, over
-# the path that serves Ogg Opus and with a signature that verifies.
+# the file. Left by `next` (the playback finished) and the endpoint asked exactly once, over the path that serves
+# Ogg Opus and with a signature that verifies. How many packets that sent is judged below, against the failed
+# call's baseline.
 opus_call_id="e2e-remote-announcement-opus-$run@example.invalid"
 remote_call +15550128 "$opus_call_id" 5111 6208
 opus_packets="$remote_packets_out"
@@ -2719,8 +2718,6 @@ jq -e --arg flow "$opus_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | any(.node == "remote" and .step == "left" and .port == "next"))
   and (.trace | any(.node == "remote" and .step == "left" and .port == "unavailable") | not)' \
   <<<"$record" >/dev/null || fail "the call to the endpoint that serves Ogg Opus was kept as $record"
-[ "$opus_packets" -ge 50 ] ||
-  fail "the engine sent the caller $opus_packets packets, which is not a second and a half of the endpoint's Ogg Opus audio"
 [ "$(announcement_requests '.body.call_id == "'"$opus_call_id"'" and .path == "/opus" and .signature_ok == true and .timestamp_ok == true and .status == 200')" = 1 ] ||
   fail "the endpoint was not asked for Ogg Opus audio exactly once, signed, for the call $opus_call_id"
 
@@ -2734,18 +2731,25 @@ jq -e --arg flow "$broken_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | any(.node == "remote" and .step == "left" and .port == "unavailable"))
   and (.trace | any(.node == "remote" and .step == "left" and .port == "next") | not)' \
   <<<"$record" >/dev/null || fail "the call to the endpoint that answers 500 was kept as $record"
-[ "$unplayed_packets" -lt "$((played_packets / 2))" ] ||
-  fail "the engine sent the caller $unplayed_packets packets although the endpoint failed, against $played_packets \
-when it played: the two calls cannot be told apart by what the caller was sent"
+# What the packet counts can prove. The engine keeps sending while a call is up, so even the call that plays
+# nothing has a baseline (about 76 packets in CI), and a count compared with a constant, or with half of itself,
+# proves nothing. The audio shows as what a call sent ABOVE the failed call's baseline: a packet is 20 ms, so 2 s
+# of WAV is 100 packets and 4 s of Ogg Opus is 200. The floors are 75 and 150, three quarters of that, which leaves
+# room for the call being a little shorter or the engine a little late and still fails a call that played nothing
+# (0 above the baseline). The WAV one was `unplayed < played / 2`, which held by 12 packets and no more.
+packets_above_baseline() { # <packets> <floor> <what played>
+  local above=$(($1 - unplayed_packets))
+  [ "$above" -ge "$2" ] ||
+    fail "the engine sent the caller $1 packets for $3, only $above above the $unplayed_packets it sent when the endpoint failed; at least $2 are the audio"
+}
+packets_above_baseline "$played_packets" 75 "two seconds of the WAV endpoint's audio"
+packets_above_baseline "$opus_packets" 150 "four seconds of the Ogg Opus endpoint's audio"
 [ "$(announcement_requests '.body.call_id == "'"$broken_call_id"'" and .path == "/broken" and .status == 500')" = 1 ] ||
   fail "the endpoint that fails was not asked exactly once for the call $broken_call_id"
 # A `none` endpoint is told nothing about the call: the context is left out of the body altogether, beside the
 # `full` request above that carries it.
 [ "$(announcement_requests '.body.call_id == "'"$broken_call_id"'" and (.body | has("context") | not)')" = 1 ] ||
   fail "the request to the endpoint whose context is none carried a context"
-[ "$unplayed_packets" -lt "$((opus_packets / 2))" ] ||
-  fail "the engine sent the caller $unplayed_packets packets although the endpoint failed, against $opus_packets \
-when the Ogg Opus endpoint played"
 printf '   (the caller was sent %s packets when the endpoint played, %s when it played Ogg Opus and %s when it failed)\n' \
   "$played_packets" "$opus_packets" "$unplayed_packets"
 
@@ -2845,8 +2849,7 @@ jq -e --arg flow "$deployment_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "played"
   and (.trace | any(.node == "remote" and .step == "left" and .port == "next"))' \
   <<<"$record" >/dev/null || fail "the call to the deployment endpoint was kept as $record"
-[ "$deployment_packets" -ge 50 ] ||
-  fail "the engine sent the caller $deployment_packets packets, which is not two seconds of the deployment endpoint's audio"
+packets_above_baseline "$deployment_packets" 75 "two seconds of the deployment endpoint's audio"
 [ "$(announcement_requests '.body.call_id == "'"$deployment_call_id"'" and .path == "/audio"')" = 1 ] ||
   fail "the endpoint was not asked for audio exactly once for the call $deployment_call_id"
 asked="$(jq -c --arg call "$deployment_call_id" 'select(.body.call_id == $call)' "$announcement_dir/requests.jsonl")"
