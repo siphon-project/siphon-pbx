@@ -69,6 +69,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   unless the token carries a secret scope" (SECURITY.md, the architecture notes, the token page). Migration
   104 widens the scopes a token may hold, to those the later extension and number routes will take too; it is
   contracting, since the release before reads a token's scopes into a closed set.
+- **siphon-sip's registrar can live in a Redis or Valkey outside the node.** Set `SIPHON_PBX_REDIS_URL`
+  (`redis://`, `rediss://`, `redis+sentinel://` or `rediss+sentinel://`). The password, the Sentinels' password and
+  a private CA come from files (`SIPHON_PBX_REDIS_PASSWORD_FILE`, `SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE`,
+  `SIPHON_PBX_REDIS_CA_FILE`; compose layer `docker-compose.redis.yml`), and a URL carrying a secret is refused.
+  - Each node keeps its own keys, so a restarted node, or a replacement with the same `SIPHON_PBX_NODE_ID`, comes
+    back with the phones it held.
+  - Several nodes on one server never see each other's phones; a call for a phone on another node still goes
+    through that node.
+  - Unset renders exactly what it did before.
+  - A phone registered over TCP or TLS still has to register again after a restart.
 
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,

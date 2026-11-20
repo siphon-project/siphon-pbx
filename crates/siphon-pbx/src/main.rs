@@ -444,37 +444,39 @@ fn main() -> ExitCode {
             // media engine is the node siphon-pbx registers as. And the same configuration says whether
             // this deployment is a Microsoft Teams SBC, whose listener, certificate and trusted networks are
             // rendered from it.
-            let (isc_application_server, node_id, teams, cluster_address) = match Config::load(
-                std::env::var_os("SIPHON_PBX_CONFIG")
-                    .map(PathBuf::from)
-                    .as_deref(),
-                |name| std::env::var(name).ok(),
-            ) {
-                Ok(loaded) => {
-                    let s_cscfs = loaded.isc.trusted_networks();
-                    exempt_networks.extend(s_cscfs.iter().map(ToString::to_string));
-                    // The other siphon-pbx nodes, for the same reason again: a node's hop carries a
-                    // signature, never a digest, so its source could never clear a score.
-                    for network in loaded.cluster_networks() {
-                        let network = network.to_string();
-                        if !exempt_networks.contains(&network) {
-                            exempt_networks.push(network);
+            let (isc_application_server, node_id, teams, cluster_address, redis) =
+                match Config::load(
+                    std::env::var_os("SIPHON_PBX_CONFIG")
+                        .map(PathBuf::from)
+                        .as_deref(),
+                    |name| std::env::var(name).ok(),
+                ) {
+                    Ok(loaded) => {
+                        let s_cscfs = loaded.isc.trusted_networks();
+                        exempt_networks.extend(s_cscfs.iter().map(ToString::to_string));
+                        // The other siphon-pbx nodes, for the same reason again: a node's hop carries a
+                        // signature, never a digest, so its source could never clear a score.
+                        for network in loaded.cluster_networks() {
+                            let network = network.to_string();
+                            if !exempt_networks.contains(&network) {
+                                exempt_networks.push(network);
+                            }
                         }
+                        (
+                            !s_cscfs.is_empty(),
+                            loaded.node_id,
+                            loaded.teams,
+                            loaded.cluster_address,
+                            loaded.redis,
+                        )
                     }
-                    (
-                        !s_cscfs.is_empty(),
-                        loaded.node_id,
-                        loaded.teams,
-                        loaded.cluster_address,
-                    )
-                }
-                Err(error) => {
-                    eprintln!(
-                        "cannot load the configuration to read the S-CSCF sources, the node id and the Teams SBC: {error}"
-                    );
-                    return ExitCode::FAILURE;
-                }
-            };
+                    Err(error) => {
+                        eprintln!(
+                            "cannot load the configuration to read the S-CSCF sources, the node id, the Teams SBC and the registrar's Redis: {error}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                };
             match telephony::init(
                 &secrets,
                 &config,
@@ -488,6 +490,7 @@ fn main() -> ExitCode {
                 &node_id,
                 &teams,
                 cluster_address,
+                &redis,
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);

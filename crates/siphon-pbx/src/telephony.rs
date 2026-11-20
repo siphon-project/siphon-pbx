@@ -36,10 +36,11 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
-use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, TeamsConfig};
+use siphon_pbx_core::config::{DEFAULT_CONTROL_APP, RedisConfig, TeamsConfig};
 use siphon_pbx_core::instances::NodeId;
 use siphon_pbx_core::siphon_sip::{
-    TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc, Telephony, render,
+    REDIS_CA_FILE_PREFIX, RegistrarStore, TEAMS_CERTIFICATE_FILE, TEAMS_PRIVATE_KEY_FILE, TeamsSbc,
+    Telephony, redis_ca_file_name, render,
 };
 
 /// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
@@ -145,6 +146,127 @@ const APIBAN_KEY_VARIABLE: &str = "SIPHON_PBX_APIBAN_KEY";
 
 /// The file siphon-sip is started with, inside the configuration directory.
 pub const CONFIG_FILE: &str = "siphon.yaml";
+/// Where the compose file mounts the configuration directory in the siphon-sip container: the path a
+/// file written beside [`CONFIG_FILE`] has for siphon-sip.
+const SIPHON_SIP_CONFIG_DIRECTORY: &str = "/etc/siphon/pbx";
+/// What every PEM certificate starts with.
+const PEM_CERTIFICATE: &[u8] = b"-----BEGIN CERTIFICATE-----";
+
+/// The registrar store `redis` names, its passwords read from their files and its CA copied into
+/// `config_directory` under a name of its content (`siphon_sip::redis_ca_file_name`); `None` when no URL is
+/// set, which keeps the registrar in siphon-sip's memory.
+///
+/// Not best-effort, unlike the trunk networks: a store that is named and cannot be rendered is a
+/// deployment that asked for durable registrations, and quietly rendering the in-memory store instead
+/// would lose every binding at the next restart while the configuration said otherwise.
+fn registrar_store(
+    redis: &RedisConfig,
+    config_directory: &Path,
+) -> Result<Option<RegistrarStore>, String> {
+    let Some(url) = &redis.url else {
+        return Ok(None);
+    };
+    // Both read before anything is written, so a missing one leaves the directory as it was.
+    let password = redis.password().map_err(|error| error.to_string())?;
+    let sentinel_password = redis
+        .sentinel_password()
+        .map_err(|error| error.to_string())?;
+    let ca_file = match &redis.ca_file {
+        None => None,
+        Some(path) => {
+            let pem = std::fs::read(path).map_err(|error| {
+                format!("cannot read the Redis CA file {}: {error}", path.display())
+            })?;
+            if !pem
+                .windows(PEM_CERTIFICATE.len())
+                .any(|window| window == PEM_CERTIFICATE)
+            {
+                return Err(format!(
+                    "{} holds no PEM certificate, so siphon-sip could not verify the Redis server",
+                    path.display()
+                ));
+            }
+            let name = redis_ca_file_name(&pem);
+            // Readable by all: a CA certificate is public, and siphon-sip may not run as this user.
+            write_if_changed(&config_directory.join(&name), &pem, 0o644)?;
+            Some(format!("{SIPHON_SIP_CONFIG_DIRECTORY}/{name}"))
+        }
+    };
+    Ok(Some(RegistrarStore {
+        url: url.clone(),
+        password,
+        sentinel_password,
+        ca_file,
+    }))
+}
+
+/// Remove every CA copy in `config_directory` but the one `store` names: one a rotated CA replaced, or one
+/// a store no longer configured left behind. Run after the file naming the new one is in place, so a
+/// siphon-sip that starts in between never finds its CA gone.
+fn remove_stale_ca_files(
+    config_directory: &Path,
+    store: Option<&RegistrarStore>,
+) -> Result<(), String> {
+    let keep = store
+        .and_then(|store| store.ca_file.as_deref())
+        .and_then(|path| path.rsplit('/').next());
+    let entries = std::fs::read_dir(config_directory)
+        .map_err(|error| format!("cannot list {}: {error}", config_directory.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("cannot list {}: {error}", config_directory.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(REDIS_CA_FILE_PREFIX) && Some(name) != keep {
+            std::fs::remove_file(entry.path())
+                .map_err(|error| format!("cannot remove {}: {error}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` with `mode`, unless it already holds exactly that: beside it first and renamed
+/// over it, so a reader (siphon-sip starting) never sees half a file.
+fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> Result<Written, String> {
+    let written = match std::fs::read(path) {
+        Ok(existing) if existing == contents => return Ok(Written::Unchanged),
+        Ok(_) => Written::Replaced,
+        Err(error) if error.kind() == ErrorKind::NotFound => Written::Created,
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = std::path::PathBuf::from(partial);
+    match std::fs::remove_file(&partial) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot remove {}: {error}", partial.display())),
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options
+        .open(&partial)
+        .map_err(|error| format!("cannot create {}: {error}", partial.display()))?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", partial.display()))?;
+    std::fs::rename(&partial, path)
+        .map_err(|error| format!("cannot move {} into place: {error}", path.display()))?;
+    Ok(written)
+}
 
 /// What became of siphon-sip's configuration file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +291,8 @@ pub enum Written {
 /// the deployment as a Microsoft Teams Direct Routing SBC, which renders nothing unless it names an SBC
 /// FQDN (see [`teams_sbc`]). `cluster_address` is where the other siphon-pbx nodes reach this one, when more
 /// than one runs; it adds a SIP listener there unless SIP already binds it (see [`cluster_listen`]).
+/// `redis` names the Redis or Valkey siphon-sip keeps its registrar in, when not in memory (see
+/// [`registrar_store`]).
 #[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
@@ -183,6 +307,7 @@ pub fn init(
     node_id: &NodeId,
     teams: &TeamsConfig,
     cluster_address: Option<IpAddr>,
+    redis: &RedisConfig,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
@@ -250,42 +375,17 @@ pub fn init(
         node_id: node_id.clone(),
         teams: teams_sbc(namespace, teams),
         cluster_listen: cluster_listen(&namespace.sip_bind, cluster_address),
+        registrar_store: registrar_store(redis, config_directory)?,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
-
-    std::fs::create_dir_all(config_directory)
-        .map_err(|error| format!("cannot create {}: {error}", config_directory.display()))?;
-    let path = config_directory.join(CONFIG_FILE);
-    let written = match std::fs::read_to_string(&path) {
-        Ok(existing) if existing == document => return Ok(Written::Unchanged),
-        Ok(_) => Written::Replaced,
-        Err(error) if error.kind() == ErrorKind::NotFound => Written::Created,
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-    };
-
-    // Written beside it and renamed over it, so siphon-sip never starts on half a file.
-    let partial = config_directory.join(format!("{CONFIG_FILE}.partial"));
-    match std::fs::remove_file(&partial) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot remove {}: {error}", partial.display())),
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // It holds the control token and the engine secret in the clear.
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&partial)
-        .map_err(|error| format!("cannot create {}: {error}", partial.display()))?;
-    file.write_all(document.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|error| format!("cannot write {}: {error}", partial.display()))?;
-    std::fs::rename(&partial, &path)
-        .map_err(|error| format!("cannot move {} into place: {error}", path.display()))?;
+    // Readable by its owner alone: it holds the control token, the engine secret and any Redis password
+    // in the clear.
+    let written = write_if_changed(
+        &config_directory.join(CONFIG_FILE),
+        document.as_bytes(),
+        0o600,
+    )?;
+    remove_stale_ca_files(config_directory, telephony.registrar_store.as_ref())?;
     Ok(written)
 }
 
@@ -696,11 +796,173 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 None,
+                &RedisConfig::default(),
             ),
             Ok(Written::Created)
         );
         let expected = render(&rendered_telephony()).expect("render");
         assert_eq!(scratch.written(), expected);
+    }
+
+    /// A PEM bundle as `init` sees one: it checks only that a certificate is there, and siphon-sip parses it.
+    fn pem(body: &str) -> String {
+        format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")
+    }
+
+    /// `init` for node `node-a`, with the registrar store `redis`.
+    fn init_with_store(scratch: &Scratch, redis: &RedisConfig) -> Result<Written, String> {
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            None,
+            false,
+            &NodeId::parse("node-a").expect("valid"),
+            &TeamsConfig::default(),
+            None,
+            redis,
+        )
+    }
+
+    /// The names of the CA copies in the configuration directory.
+    fn ca_copies(scratch: &Scratch) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(scratch.config())
+            .expect("config directory")
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(REDIS_CA_FILE_PREFIX))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The managed-Valkey shape, the whole way through `init`: TLS, a password from a file and a private CA.
+    #[test]
+    fn a_valkey_over_tls_reaches_siphon_sip_with_its_password_and_a_copy_of_its_ca() {
+        let scratch = Scratch::new("valkey-tls").with_secrets();
+        std::fs::write(scratch.0.join("redis-password"), "p@ss word\n").expect("password");
+        let ca = pem("Zmlyc3Q=");
+        std::fs::write(scratch.0.join("redis-ca.pem"), &ca).expect("ca");
+        let redis = RedisConfig {
+            url: Some("rediss://198.51.100.20:6380/0".to_owned()),
+            password_file: Some(scratch.0.join("redis-password")),
+            sentinel_password_file: None,
+            ca_file: Some(scratch.0.join("redis-ca.pem")),
+        };
+        assert_eq!(init_with_store(&scratch, &redis), Ok(Written::Created));
+
+        let name = redis_ca_file_name(ca.as_bytes());
+        assert_eq!(ca_copies(&scratch), vec![name.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(scratch.config().join(&name)).expect("copy"),
+            ca
+        );
+        let expected = render(&Telephony {
+            node_id: NodeId::parse("node-a").expect("valid"),
+            registrar_store: Some(RegistrarStore {
+                url: "rediss://198.51.100.20:6380/0".to_owned(),
+                password: Some("p@ss word".to_owned()),
+                sentinel_password: None,
+                ca_file: Some(format!("/etc/siphon/pbx/{name}")),
+            }),
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(scratch.written(), expected);
+        assert!(
+            scratch
+                .written()
+                .contains("url: rediss://:p%40ss%20word@198.51.100.20:6380/0"),
+            "{}",
+            scratch.written()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: PathBuf| {
+                std::fs::metadata(path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            // The file now holds a password too, so it stays its owner's alone; the CA is public.
+            assert_eq!(mode(scratch.config().join(CONFIG_FILE)), 0o600);
+            assert_eq!(mode(scratch.config().join(&name)), 0o644);
+        }
+        // Rendered again with nothing changed, nothing is rewritten.
+        assert_eq!(init_with_store(&scratch, &redis), Ok(Written::Unchanged));
+    }
+
+    /// A rotated CA is a new path in the file, so the file changes and siphon-sip is restarted onto it, and
+    /// the old copy goes once nothing names it. Unsetting the store removes the last one.
+    #[test]
+    fn a_rotated_ca_changes_the_rendered_file_and_replaces_the_old_copy() {
+        let scratch = Scratch::new("valkey-rotate").with_secrets();
+        let source = scratch.0.join("redis-ca.pem");
+        let redis = RedisConfig {
+            url: Some("rediss://198.51.100.20:6380".to_owned()),
+            password_file: None,
+            sentinel_password_file: None,
+            ca_file: Some(source.clone()),
+        };
+        std::fs::write(&source, pem("Zmlyc3Q=")).expect("ca");
+        init_with_store(&scratch, &redis).expect("first");
+        let first = ca_copies(&scratch);
+        assert_eq!(first.len(), 1);
+
+        std::fs::write(&source, pem("c2Vjb25k")).expect("ca");
+        assert_eq!(init_with_store(&scratch, &redis), Ok(Written::Replaced));
+        let second = ca_copies(&scratch);
+        assert_eq!(second.len(), 1);
+        assert_ne!(first, second);
+        assert!(scratch.written().contains(&second[0]));
+
+        assert_eq!(
+            init_with_store(&scratch, &RedisConfig::default()),
+            Ok(Written::Replaced)
+        );
+        assert_eq!(ca_copies(&scratch), Vec::<String>::new());
+        assert!(scratch.written().contains("backend: memory"));
+    }
+
+    /// A store that is named but cannot be rendered stops the render: no file is written that keeps the
+    /// registrar in memory while the configuration says it is durable. The valid CA beside each refusal
+    /// renders, so what is refused is the file and not the store.
+    #[test]
+    fn a_store_whose_files_cannot_be_used_stops_the_render() {
+        let scratch = Scratch::new("valkey-refused").with_secrets();
+        std::fs::write(scratch.0.join("not-a-ca.pem"), "hello\n").expect("file");
+        std::fs::write(scratch.0.join("redis-ca.pem"), pem("Zmlyc3Q=")).expect("ca");
+        let with_ca = |name: &str| RedisConfig {
+            url: Some("rediss://198.51.100.20:6380".to_owned()),
+            password_file: None,
+            sentinel_password_file: None,
+            ca_file: Some(scratch.0.join(name)),
+        };
+        let error = init_with_store(&scratch, &with_ca("not-a-ca.pem")).expect_err("refused");
+        assert!(error.contains("holds no PEM certificate"), "{error}");
+        let error = init_with_store(&scratch, &with_ca("missing.pem")).expect_err("refused");
+        assert!(error.contains("missing.pem"), "{error}");
+        let error = init_with_store(
+            &scratch,
+            &RedisConfig {
+                password_file: Some(scratch.0.join("missing-password")),
+                ..with_ca("redis-ca.pem")
+            },
+        )
+        .expect_err("refused");
+        assert!(error.contains("missing-password"), "{error}");
+        assert!(!scratch.config().join(CONFIG_FILE).exists());
+        assert!(!scratch.config().exists() || ca_copies(&scratch).is_empty());
+
+        assert_eq!(
+            init_with_store(&scratch, &with_ca("redis-ca.pem")),
+            Ok(Written::Created)
+        );
     }
 
     #[test]
@@ -735,6 +997,7 @@ mod tests {
             &node,
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         assert!(
@@ -793,6 +1056,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 cluster,
+                &RedisConfig::default(),
             )
             .expect("init");
             scratch.written()
@@ -858,6 +1122,7 @@ mod tests {
             node_id: NodeId::default(),
             teams: None,
             cluster_listen: None,
+            registrar_store: None,
         }
     }
 
@@ -888,6 +1153,7 @@ mod tests {
             &NodeId::default(),
             &teams_config(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -956,6 +1222,7 @@ mod tests {
                 ..teams_config()
             },
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -982,6 +1249,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -1012,6 +1280,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         assert!(
@@ -1050,6 +1319,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1087,6 +1357,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 None,
+                &RedisConfig::default(),
             )
             .expect("init");
             let written = scratch.written();
@@ -1113,6 +1384,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1144,6 +1416,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1170,6 +1443,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         scratch.written()
@@ -1295,6 +1569,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         let written = scratch.written();
@@ -1374,6 +1649,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect("init");
         assert!(
@@ -1499,6 +1775,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 None,
+                &RedisConfig::default(),
             ),
             Ok(Written::Created)
         );
@@ -1516,6 +1793,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 None,
+                &RedisConfig::default(),
             ),
             Ok(Written::Unchanged)
         );
@@ -1535,6 +1813,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 None,
+                &RedisConfig::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1553,6 +1832,7 @@ mod tests {
                 &NodeId::default(),
                 &TeamsConfig::default(),
                 None,
+                &RedisConfig::default(),
             ),
             Ok(Written::Replaced)
         );
@@ -1582,6 +1862,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -1606,6 +1887,7 @@ mod tests {
                     &NodeId::default(),
                     &TeamsConfig::default(),
                     None,
+                    &RedisConfig::default(),
                 )
                 .is_err(),
                 "{address:?}"
@@ -1630,6 +1912,7 @@ mod tests {
             &NodeId::default(),
             &TeamsConfig::default(),
             None,
+            &RedisConfig::default(),
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

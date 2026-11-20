@@ -163,6 +163,9 @@ pub struct Config {
     pub recording_delivery_first_retry_seconds: u64,
     #[serde(default)]
     pub database: DatabaseConfig,
+    /// A Redis or Valkey for siphon-sip's registrar; see [`RedisConfig`]. Unset keeps it in memory.
+    #[serde(default)]
+    pub redis: RedisConfig,
     /// siphon-sip's control plane, when this process takes live calls. Without it the API, the UI
     /// and capture work and no call is handed to this process.
     #[serde(default)]
@@ -827,6 +830,98 @@ pub struct DatabaseConfig {
     pub ca_file: Option<PathBuf>,
 }
 
+/// A Redis or Valkey for siphon-sip's registrar, which `init-telephony` renders into siphon-sip's
+/// configuration (`crate::siphon_sip::RegistrarStore`). siphon-pbx itself never connects to it.
+///
+/// Unset, the registrar stays in siphon-sip's memory, as it always was. Every secret is a file, so none is
+/// ever written into this configuration: the URL is refused if it carries one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedisConfig {
+    /// `redis://host:port/db`, `rediss://` for TLS, or `redis+sentinel://h1,h2/master/db` (and
+    /// `rediss+sentinel://`) for the primary a set of Sentinels names. Checked by
+    /// `crate::siphon_sip::check_redis_url`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// A file holding the password the server takes (`AUTH`).
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    /// A file holding the password the Sentinels take, for a Sentinel URL.
+    #[serde(default)]
+    pub sentinel_password_file: Option<PathBuf>,
+    /// A PEM file of the CA the server's certificate is verified against, for a TLS URL. Without one, the
+    /// public roots.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl RedisConfig {
+    /// Refuse a URL siphon-sip could not be given, and a setting the URL's form has no use for: a
+    /// password file with no URL is the shape a mistyped variable takes, and a CA beside a plain URL
+    /// would be silently ignored, which is the one failure that must not be silent for TLS.
+    fn check(&self) -> Result<(), ConfigError> {
+        let Some(url) = &self.url else {
+            if self.password_file.is_some()
+                || self.sentinel_password_file.is_some()
+                || self.ca_file.is_some()
+            {
+                return Err(ConfigError::Invalid(
+                    "redis: a password or CA file is set without redis.url, so nothing would read it"
+                        .to_owned(),
+                ));
+            }
+            return Ok(());
+        };
+        let scheme = crate::siphon_sip::check_redis_url(url)
+            .map_err(|reason| ConfigError::Invalid(format!("redis.url: {reason}")))?;
+        if self.sentinel_password_file.is_some() && !scheme.is_sentinel() {
+            return Err(ConfigError::Invalid(
+                "redis.sentinel_password_file needs a redis+sentinel:// or rediss+sentinel:// URL"
+                    .to_owned(),
+            ));
+        }
+        if self.ca_file.is_some() && !scheme.is_tls() {
+            return Err(ConfigError::Invalid(
+                "redis.ca_file needs a rediss:// or rediss+sentinel:// URL".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The server's password, read from `password_file` without surrounding whitespace; `None` when no
+    /// file is configured. An empty file is refused rather than read as no password.
+    pub fn password(&self) -> Result<Option<String>, ConfigError> {
+        read_secret(self.password_file.as_deref(), "Redis password")
+    }
+
+    /// The Sentinels' password, read the same way from `sentinel_password_file`.
+    pub fn sentinel_password(&self) -> Result<Option<String>, ConfigError> {
+        read_secret(
+            self.sentinel_password_file.as_deref(),
+            "Redis Sentinel password",
+        )
+    }
+}
+
+/// A secret read from `path` without surrounding whitespace, `None` without a path. Refused when empty.
+fn read_secret(path: Option<&Path>, what: &str) -> Result<Option<String>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let secret = text.trim();
+    if secret.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "{} does not hold a {what}: it is empty",
+            path.display()
+        )));
+    }
+    Ok(Some(secret.to_owned()))
+}
+
 /// Where siphon-sip's control plane is, and how this process authenticates to it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -868,6 +963,7 @@ impl Default for Config {
             recording_delivery_first_retry_seconds: default_recording_delivery_first_retry_seconds(
             ),
             database: DatabaseConfig::default(),
+            redis: RedisConfig::default(),
             control: None,
             master_key_file: None,
             sip_auth_password_file: None,
@@ -958,6 +1054,11 @@ pub mod environment {
     pub const DATABASE_ADMIN_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_ADMIN_PASSWORD_FILE";
     /// See `DatabaseConfig::ca_file`. Blank is unset.
     pub const DATABASE_CA_FILE: &str = "SIPHON_PBX_DATABASE_CA_FILE";
+    /// See `RedisConfig::url`. Blank is unset, for this and the three files after it.
+    pub const REDIS_URL: &str = "SIPHON_PBX_REDIS_URL";
+    pub const REDIS_PASSWORD_FILE: &str = "SIPHON_PBX_REDIS_PASSWORD_FILE";
+    pub const REDIS_SENTINEL_PASSWORD_FILE: &str = "SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE";
+    pub const REDIS_CA_FILE: &str = "SIPHON_PBX_REDIS_CA_FILE";
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
     pub const SIP_AUTH_PASSWORD_FILE: &str = "SIPHON_PBX_SIP_AUTH_PASSWORD_FILE";
     pub const REGISTRATION_TOKEN_FILE: &str = "SIPHON_PBX_REGISTRATION_TOKEN_FILE";
@@ -1137,6 +1238,20 @@ impl Config {
             lookup(environment::DATABASE_CA_FILE).filter(|path| !path.trim().is_empty())
         {
             config.database.ca_file = Some(PathBuf::from(path));
+        }
+        // Blank is unset: the compose layer passes all four through, empty when a deployment sets none.
+        let set = |variable: &str| lookup(variable).filter(|value| !value.trim().is_empty());
+        if let Some(url) = set(environment::REDIS_URL) {
+            config.redis.url = Some(url.trim().to_owned());
+        }
+        if let Some(path) = set(environment::REDIS_PASSWORD_FILE) {
+            config.redis.password_file = Some(PathBuf::from(path));
+        }
+        if let Some(path) = set(environment::REDIS_SENTINEL_PASSWORD_FILE) {
+            config.redis.sentinel_password_file = Some(PathBuf::from(path));
+        }
+        if let Some(path) = set(environment::REDIS_CA_FILE) {
+            config.redis.ca_file = Some(PathBuf::from(path));
         }
         if let Some(path) = lookup(environment::MASTER_KEY_FILE) {
             config.master_key_file = Some(PathBuf::from(path));
@@ -1386,6 +1501,7 @@ impl Config {
             }
         }
         self.teams.check()?;
+        self.redis.check()?;
         // Refused rather than dropped, like a trusted source: a public range named by mistake must stop
         // the process, not quietly let a caller's voice cross the internet in clear text, and a typo must
         // not quietly leave the bot unreachable either.
@@ -1882,6 +1998,178 @@ mod tests {
         .expect("config");
         assert_eq!(blank.database.admin_url, None);
         assert_eq!(blank.database.admin_password_file, None);
+    }
+
+    #[test]
+    fn the_registrar_store_is_unset_unless_a_url_is_given_and_blank_is_unset() {
+        assert_eq!(
+            Config::load(None, environment(&[])).expect("config").redis,
+            RedisConfig::default()
+        );
+        let blank = Config::load(
+            None,
+            environment(&[
+                (environment::REDIS_URL, " "),
+                (environment::REDIS_PASSWORD_FILE, ""),
+                (environment::REDIS_SENTINEL_PASSWORD_FILE, ""),
+                (environment::REDIS_CA_FILE, ""),
+            ]),
+        )
+        .expect("config");
+        assert_eq!(blank.redis, RedisConfig::default());
+        let set = Config::load(
+            None,
+            environment(&[
+                (environment::REDIS_URL, "rediss://198.51.100.20:6380/0"),
+                (environment::REDIS_PASSWORD_FILE, "/run/redis/password"),
+                (environment::REDIS_CA_FILE, "/run/redis/ca.pem"),
+            ]),
+        )
+        .expect("config");
+        assert_eq!(
+            set.redis,
+            RedisConfig {
+                url: Some("rediss://198.51.100.20:6380/0".to_owned()),
+                password_file: Some(PathBuf::from("/run/redis/password")),
+                sentinel_password_file: None,
+                ca_file: Some(PathBuf::from("/run/redis/ca.pem")),
+            }
+        );
+    }
+
+    #[test]
+    fn the_registrar_store_is_read_from_the_file_and_the_environment_overrides_it() {
+        let file: Config = from_yaml(
+            "redis:\n  url: redis+sentinel://198.51.100.21,198.51.100.22/primary/1\n  password_file: /run/redis/password\n  sentinel_password_file: /run/redis/sentinel\n",
+        )
+        .expect("yaml");
+        assert_eq!(
+            file.redis.url.as_deref(),
+            Some("redis+sentinel://198.51.100.21,198.51.100.22/primary/1")
+        );
+        assert_eq!(
+            file.redis.sentinel_password_file,
+            Some(PathBuf::from("/run/redis/sentinel"))
+        );
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-redis-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        std::fs::write(&path, "redis:\n  url: redis://198.51.100.20:6379\n").expect("write");
+        let overridden = Config::load(
+            Some(&path),
+            environment(&[(environment::REDIS_URL, "redis://198.51.100.30:6379")]),
+        )
+        .expect("load");
+        assert_eq!(
+            overridden.redis.url.as_deref(),
+            Some("redis://198.51.100.30:6379")
+        );
+        let kept = Config::load(Some(&path), environment(&[])).expect("load");
+        assert_eq!(
+            kept.redis.url.as_deref(),
+            Some("redis://198.51.100.20:6379")
+        );
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    /// Each refusal beside the configuration that differs from it only in what is refused, and loads.
+    #[test]
+    fn a_registrar_store_siphon_sip_could_not_be_given_is_refused_beside_one_it_can() {
+        let load = |pairs: &[(&str, &str)]| Config::load(None, environment(pairs));
+        for (refused, accepted) in [
+            (
+                vec![(environment::REDIS_URL, "redis://:secret@198.51.100.20")],
+                vec![(environment::REDIS_URL, "redis://198.51.100.20")],
+            ),
+            (
+                vec![(environment::REDIS_PASSWORD_FILE, "/run/redis/password")],
+                vec![
+                    (environment::REDIS_URL, "redis://198.51.100.20"),
+                    (environment::REDIS_PASSWORD_FILE, "/run/redis/password"),
+                ],
+            ),
+            (
+                vec![
+                    (environment::REDIS_URL, "redis://198.51.100.20"),
+                    (environment::REDIS_CA_FILE, "/run/redis/ca.pem"),
+                ],
+                vec![
+                    (environment::REDIS_URL, "rediss://198.51.100.20"),
+                    (environment::REDIS_CA_FILE, "/run/redis/ca.pem"),
+                ],
+            ),
+            (
+                vec![
+                    (environment::REDIS_URL, "redis://198.51.100.20"),
+                    (environment::REDIS_SENTINEL_PASSWORD_FILE, "/run/redis/s"),
+                ],
+                vec![
+                    (
+                        environment::REDIS_URL,
+                        "redis+sentinel://198.51.100.20/primary",
+                    ),
+                    (environment::REDIS_SENTINEL_PASSWORD_FILE, "/run/redis/s"),
+                ],
+            ),
+        ] {
+            assert!(
+                matches!(load(&refused), Err(ConfigError::Invalid(_))),
+                "{refused:?} loaded"
+            );
+            assert!(load(&accepted).is_ok(), "{accepted:?} was refused");
+        }
+    }
+
+    #[test]
+    fn a_refused_registrar_url_is_not_repeated_in_the_error() {
+        let error = Config::load(
+            None,
+            environment(&[(environment::REDIS_URL, "redis://:hunter2@198.51.100.20")]),
+        )
+        .expect_err("refused");
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn the_registrar_store_passwords_are_read_from_their_files_trimmed_and_never_empty() {
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-config-redis-secret-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let password = directory.join("password");
+        let empty = directory.join("empty");
+        std::fs::write(&password, "s3cret p@ss\n").expect("write");
+        std::fs::write(&empty, "\n").expect("write");
+        let with = |path: &Path| RedisConfig {
+            url: Some("redis+sentinel://198.51.100.20/primary".to_owned()),
+            password_file: Some(path.to_owned()),
+            sentinel_password_file: Some(path.to_owned()),
+            ca_file: None,
+        };
+        assert_eq!(
+            with(&password).password().expect("read").as_deref(),
+            Some("s3cret p@ss")
+        );
+        assert_eq!(
+            with(&password)
+                .sentinel_password()
+                .expect("read")
+                .as_deref(),
+            Some("s3cret p@ss")
+        );
+        assert!(matches!(
+            with(&empty).password(),
+            Err(ConfigError::Invalid(_))
+        ));
+        let missing = directory.join("missing");
+        assert!(matches!(
+            with(&missing).password(),
+            Err(ConfigError::Read { path, .. }) if path == missing
+        ));
+        assert_eq!(RedisConfig::default().password().expect("none"), None);
+        std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 
     #[test]

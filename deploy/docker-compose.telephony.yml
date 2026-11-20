@@ -144,6 +144,18 @@ services:
       # Both unset for a single node, which renders the file it always did.
       SIPHON_PBX_CLUSTER_ADDRESS: ${SIPHON_PBX_CLUSTER_ADDRESS:-}
       SIPHON_PBX_CLUSTER_NETWORK: ${SIPHON_PBX_CLUSTER_NETWORK:-}
+      # A Redis or Valkey outside the node that siphon-sip keeps its registrar in, so a restarted node, or a
+      # replacement with the same SIPHON_PBX_NODE_ID, comes back with the phones it held. Unset, the
+      # registrar stays in siphon-sip's memory, which is the file every release rendered before. Each node
+      # keeps its own keys (siphon:reg:<node id>:), so several on one server never see each other's
+      # phones. redis://, rediss:// (TLS), redis+sentinel://h1,h2/master/db or rediss+sentinel://; the
+      # URL may not carry a password. The password, the Sentinels' password and the CA are files, which
+      # docker-compose.redis.yml mounts into this one-shot; siphon-sip gets a copy of the CA in its own
+      # configuration volume. See docs/architecture.md, "siphon-sip's registrar on Redis or Valkey".
+      SIPHON_PBX_REDIS_URL: ${SIPHON_PBX_REDIS_URL:-}
+      SIPHON_PBX_REDIS_PASSWORD_FILE: ${SIPHON_PBX_REDIS_PASSWORD_FILE:-}
+      SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE: ${SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE:-}
+      SIPHON_PBX_REDIS_CA_FILE: ${SIPHON_PBX_REDIS_CA_FILE:-}
     volumes:
       - secrets:/secrets:ro
       - siphon-sip-config:/siphon-sip

@@ -1,0 +1,35 @@
+# Redis or Valkey: an opt-in layer that keeps siphon-sip's registrar outside the node, so a node that
+# restarts, or a replacement with the same SIPHON_PBX_NODE_ID, comes back with the phones it held.
+#
+# Add it to the telephony shape, in any position:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.redis.yml
+#
+#   SIPHON_PBX_REDIS_URL          redis://host:6379/0, rediss://host:6380/0 for TLS, or
+#                                 redis+sentinel://h1,h2,h3/master/db (rediss+sentinel:// for TLS) for the
+#                                 primary a set of Sentinels names. Required here. Never with a password in
+#                                 it: that is refused.
+#   SIPHON_PBX_REDIS_SECRETS_DIR  an absolute path to a directory holding the files below. Required here.
+#                                 Mounted read-only into init-telephony at the same path, so a path given
+#                                 below is the path read.
+#   SIPHON_PBX_REDIS_PASSWORD_FILE           the server's password (AUTH), if it takes one.
+#   SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE  the Sentinels' password, for a Sentinel URL whose Sentinels
+#                                            take one.
+#   SIPHON_PBX_REDIS_CA_FILE                 a PEM bundle of the CA the server's certificate is signed by,
+#                                            for a TLS URL to a server with a private CA. Without it, the
+#                                            public roots.
+#
+# Only init-telephony reads any of it. It renders the URL, with the passwords spliced in, into siphon-sip's
+# configuration (written readable by its owner alone, on a volume only siphon-sip mounts), and copies the
+# CA beside it under a name of its content, so a rotated CA changes the file and siphon-sip is restarted
+# onto it. siphon-pbx itself never connects to Redis.
+#
+# **Without this layer** the registrar is in siphon-sip's memory, exactly as before, and a restart of
+# siphon-sip drops every phone's binding until the phone registers again.
+
+services:
+  init-telephony:
+    environment:
+      SIPHON_PBX_REDIS_URL: ${SIPHON_PBX_REDIS_URL:?set SIPHON_PBX_REDIS_URL to the Redis or Valkey siphon-sip keeps its registrar in}
+    volumes:
+      - ${SIPHON_PBX_REDIS_SECRETS_DIR:?set SIPHON_PBX_REDIS_SECRETS_DIR to the directory holding the Redis password and CA files}:${SIPHON_PBX_REDIS_SECRETS_DIR}:ro

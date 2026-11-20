@@ -2,7 +2,7 @@
 //!
 //! The validator asks whether a flow's references exist; the executor asks for schedules, toggle
 //! states and extension availability while a call runs. In production the core crate answers from
-//! Postgres and Redis; the simulator and the tests use [`StaticDirectory`].
+//! Postgres; the simulator and the tests use [`StaticDirectory`].
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,8 +1,7 @@
 # Architecture
 
 siphon-pbx is a controller: a Rust service that drives siphon-sip entirely over siphon-sip's remote
-control plane, with siphon-rtp behind siphon-sip for media, Postgres for persistence and Redis for live
-state. This document is the reference for how the pieces fit and, more importantly, why they fit that
+control plane, with siphon-rtp behind siphon-sip for media and Postgres for persistence. This document is the reference for how the pieces fit and, more importantly, why they fit that
 way. When the code and this document disagree, one of them is wrong; fix whichever it is in the same
 change.
 
@@ -16,7 +15,7 @@ browser ──HTTPS / WSS──▶ siphon-pbx  (its own container)
                           ├─ services: schedules and overrides, voicemail, CDR + path trace,
                           │           AI gateway (hosted providers or an OpenAI-compatible local endpoint)
                           └─ HTTP API + event stream + embedded UI
-siphon-sip (stock release image, no script) ──▶ siphon-rtp (media)      postgres      redis
+siphon-sip (stock release image, no script) ──▶ siphon-rtp (media)      postgres
 optional:  pipecat bot (pipecat-siphon)   |   local GPU voice agent (siphon-voice-agent)
 ```
 
@@ -391,6 +390,47 @@ name, which runs into the authority's rate limits.
 - **What is not shared.** The address rules are per node as before (each node's write loads its own
   proxy). An issuer of Caddy's own (`SIPHON_PBX_CERTIFICATE_ISSUER=internal`) keeps its root in the shared
   store too, so every node issues from one authority.
+
+### siphon-sip's registrar on Redis or Valkey
+
+By default siphon-sip keeps its registrar in memory, so a restart of siphon-sip drops every binding until
+each phone registers again. A deployment whose nodes are meant to be replaceable can give siphon-sip a Redis
+or Valkey outside the node instead (`docker-compose.redis.yml`). siphon-pbx renders it into siphon-sip's
+configuration and never connects to it.
+
+- **Settings.**
+  - `SIPHON_PBX_REDIS_URL` (`redis.url`) is one of the four forms siphon-sip reads: `redis://`,
+    `rediss://` (TLS), `redis+sentinel://h1,h2/master/db` or `rediss+sentinel://`.
+  - Secrets are files: `SIPHON_PBX_REDIS_PASSWORD_FILE`, `SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE`, and
+    `SIPHON_PBX_REDIS_CA_FILE` for a private CA.
+  - The URL is refused if it carries credentials, a `ca_file` or a `sentinel_password`, so no secret is ever
+    written into a configuration.
+  - `init-telephony` percent-encodes the passwords into the URL in siphon-sip's own file, which is written
+    `0600` on a volume only siphon-sip mounts. It renders a literal and not a `${VAR}`, because an unset
+    variable would expand to nothing and siphon-sip would connect unauthenticated.
+  - The CA is copied beside that file under a name of its content, so a rotated CA changes the file and
+    siphon-sip is restarted onto it.
+  - Unset renders exactly the file of an in-memory registrar.
+- **Each node keeps its own keys** (`siphon:reg:<node id>:`, `siphon:presence:<node id>:`), and
+  `read_through_ttl_ms` is 0, so lookups read the node's own memory.
+  - With one shared keyspace, siphon-sip 1.16 would have every node restore, look up and report every
+    other node's phones. Each phone would be counted once per node in `registrations`, and a node would ring
+    a phone over a connection it does not hold.
+  - With the per-node keyspace, a phone stays held by the node it registered with. The previous section
+    (ringing a phone registered on another node) works unchanged.
+  - The store buys restart durability, and only for the node id that wrote it: **a replacement node keeps
+    the bindings only if it takes over the same `SIPHON_PBX_NODE_ID`**.
+- **What a restart restores, and what it cannot.**
+  - A phone that registered over UDP is reachable again as soon as siphon-sip has restored its binding.
+  - A phone that registered over TCP or TLS, which is every phone behind the TLS proxy, is restored with the
+    id of a connection that died with the old process. It reads as registered and cannot be rung until it
+    registers again.
+  - siphon-sip drops restored bindings without their security association for IPsec, and nothing yet does
+    the same for a dead connection. That is siphon-sip's to fix.
+- **A server that is down when siphon-sip starts.** siphon-sip logs `failed to connect to Redis registrar
+  backend` once and runs with an in-memory registrar and no write-through for the life of the process. It
+  does not retry, and its readiness does not change, so that node has no durability until its siphon-sip
+  is restarted with the server reachable.
 
 ### The telephony stack
 
@@ -1541,8 +1581,10 @@ only while the call is at the voice block the session was opened for.
   metadata and the audit log. Every table carries the organisation a row belongs to, and references
   between rows are composite keys that include it, so the database itself refuses a row that names
   another organisation's data.
-- **Redis** holds live, reconstructible state: registrations as last seen, queue positions, agent
-  states, and the fan-out of events to connected UI sessions.
+- **No Redis.** Live state (calls, queue positions, agent states, the event fan-out to connected UI
+  sessions) is in the process, and the registrations each node holds are in Postgres, keyed by the node.
+  siphon-sip can keep its own registrar in a Redis or Valkey outside the node; siphon-pbx renders that
+  and never connects to it (see "siphon-sip's registrar on Redis or Valkey").
 - Migrations are numbered SQL files embedded in the binary and applied in a transaction at start.
 
 ### The database
@@ -2729,7 +2771,7 @@ beside the organisation's own endpoints.
 
 ## First start
 
-1. A one-shot `init` container generates the Postgres and Redis passwords and the master key into a
+1. A one-shot `init` container generates the Postgres password and the master key into a
    named volume. Secrets are never passed on a command line.
 2. While no operator exists, siphon-pbx logs a one-time link to the operator address with a code, so a
    freshly started box on a public address cannot be claimed by whoever reaches it first. The link
@@ -2912,7 +2954,7 @@ organisation from shutting out another.
 | Crate | Responsibility |
 |---|---|
 | `siphon-pbx-flow` | flow model, validator, executor, queue engine, simulator; no I/O |
-| `siphon-pbx-core` | domain (extensions, queues, schedules, voicemail, CDR), Postgres, Redis |
+| `siphon-pbx-core` | domain (extensions, queues, schedules, voicemail, CDR), Postgres |
 | `siphon-pbx-api` | HTTP API, authentication, event stream, embedded UI |
 | `siphon-pbx-control` | the live adapter: engine commands to control-plane verbs, events back |
 | `siphon-pbx` (bin) | wiring, siphon-sip configuration rendering, setup mode |

@@ -404,11 +404,144 @@ pub struct Telephony {
     /// `cluster_hop`). An address and a port. `None` renders exactly the file a single node always had,
     /// which is also what a node whose SIP binds every interface renders, since 5060 already covers it.
     pub cluster_listen: Option<String>,
+    /// Where siphon-sip keeps its registrar when not in its own memory: a Redis or Valkey the deployment
+    /// runs outside the node, so a restarted or replaced node comes back with the bindings it held. `None`
+    /// renders exactly the file a node with an in-memory registrar always had. See [`RegistrarStore`].
+    pub registrar_store: Option<RegistrarStore>,
+}
+
+/// A Redis or Valkey siphon-sip keeps its registrar (and its presence subscriptions, which follow the
+/// registrar's target) in.
+///
+/// **Each node keeps its own keys** (`siphon:reg:<node id>:`), and reads only its own memory at runtime
+/// (`read_through_ttl_ms: 0`). That is what keeps several nodes on one server from being several views of
+/// one registrar: a phone is held by the node whose siphon-sip it registered with, over that node's
+/// connection, and only that node can ring it. siphon-pbx records each node's bindings under the node
+/// (`registrations`) and sends a call for a phone held elsewhere to the node holding it (`cluster_hop`).
+/// A shared keyspace would have every node restore, report and try to ring every other node's phones,
+/// counting each one once per node and ringing it over a connection the node does not have. So what the
+/// store buys is durability: a node that restarts, or a replacement that keeps its node id, loads the
+/// bindings it held instead of waiting for every phone to register again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrarStore {
+    /// The server, as [`check_redis_url`] accepts it: one of the four schemes, with no credentials, no
+    /// `ca_file` and no `sentinel_password` in it. Those come from the fields below, so a secret is never
+    /// part of a value an operator writes into a configuration file.
+    pub url: String,
+    /// The password the data node takes (`AUTH`), when it takes one.
+    pub password: Option<String>,
+    /// The password the Sentinels take, for a `+sentinel` URL whose Sentinels take one.
+    pub sentinel_password: Option<String>,
+    /// The CA bundle the server's certificate is verified against, as a path siphon-sip can read, for a
+    /// `rediss` URL. Without one, a `rediss` server is verified against the public roots.
+    pub ca_file: Option<String>,
+}
+
+/// Which of the URL forms siphon-sip takes a [`RegistrarStore`] in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedisScheme {
+    /// `redis://`: one server, in the clear.
+    Plain,
+    /// `rediss://`: one server, over TLS. A managed Valkey without Sentinel is this.
+    Tls,
+    /// `redis+sentinel://hosts/master[/db]`: the primary a set of Sentinels names.
+    Sentinel,
+    /// `rediss+sentinel://`: the same, over TLS to the Sentinels and to the data nodes.
+    SentinelTls,
+}
+
+impl RedisScheme {
+    const ALL: [(&'static str, Self); 4] = [
+        ("redis://", Self::Plain),
+        ("rediss://", Self::Tls),
+        ("redis+sentinel://", Self::Sentinel),
+        ("rediss+sentinel://", Self::SentinelTls),
+    ];
+
+    /// Whether the connection is TLS, which is what a CA file is for.
+    pub fn is_tls(self) -> bool {
+        matches!(self, Self::Tls | Self::SentinelTls)
+    }
+
+    /// Whether the URL names Sentinels, which is what a Sentinel password is for.
+    pub fn is_sentinel(self) -> bool {
+        matches!(self, Self::Sentinel | Self::SentinelTls)
+    }
+}
+
+/// Check a Redis or Valkey URL for a [`RegistrarStore`], and say which form it is.
+///
+/// Refused: anything but the four schemes siphon-sip reads; credentials (`user:password@`), a `ca_file` or
+/// a `sentinel_password` in the URL itself, which the settings beside it carry instead, so a secret is
+/// never written into a configuration file; `${`, which siphon-sip would replace from its environment; a
+/// fragment; whitespace; no host; and a Sentinel URL without the master it is to resolve.
+pub fn check_redis_url(url: &str) -> Result<RedisScheme, &'static str> {
+    if url.is_empty() {
+        return Err("it is empty");
+    }
+    if url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err("it holds whitespace or a control character");
+    }
+    if url.contains("${") {
+        return Err("it contains \"${\", which siphon-sip would replace from its environment");
+    }
+    let Some((rest, scheme)) = RedisScheme::ALL
+        .iter()
+        .find_map(|(prefix, scheme)| url.strip_prefix(prefix).map(|rest| (rest, *scheme)))
+    else {
+        return Err("it is not a redis://, rediss://, redis+sentinel:// or rediss+sentinel:// URL");
+    };
+    if rest.contains('#') {
+        return Err("it has a fragment, which siphon-sip does not read");
+    }
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.contains('@') {
+        return Err(
+            "it carries credentials; give the password in a file (password_file) instead, so it is never written into a configuration",
+        );
+    }
+    if authority.is_empty() || authority.split(',').any(str::is_empty) {
+        return Err("it names no host");
+    }
+    for parameter in query.split('&').filter(|pair| !pair.is_empty()) {
+        match parameter
+            .split_once('=')
+            .map_or(parameter, |(name, _)| name)
+        {
+            "ca_file" => return Err("it names a ca_file; give the CA in ca_file instead"),
+            "sentinel_password" => {
+                return Err(
+                    "it carries a sentinel_password; give it in a file (sentinel_password_file) instead",
+                );
+            }
+            // siphon-sip refuses any other parameter on a Sentinel URL, at load; refused here so the
+            // render fails, rather than a siphon-sip that does not start.
+            _ if scheme.is_sentinel() => {
+                return Err(
+                    "it carries a parameter a Sentinel URL does not take; the passwords and the CA have settings of their own",
+                );
+            }
+            _ => {}
+        }
+    }
+    if scheme.is_sentinel() && path.split('/').next().unwrap_or_default().is_empty() {
+        return Err("a Sentinel URL names its master after the hosts, as /master or /master/db");
+    }
+    Ok(scheme)
 }
 
 /// Why siphon-sip's configuration could not be rendered.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RenderError {
+    /// The URL itself is not repeated: one refused for carrying a password would print it.
+    #[error("the registrar's Redis URL is not one siphon-sip can be given: {reason}")]
+    RedisUrl { reason: &'static str },
+    #[error("the registrar's Redis: {reason}")]
+    RedisSetting { reason: &'static str },
     #[error(
         "the {field} contains \"${{\", which siphon-sip would replace from its environment; choose a value without it"
     )]
@@ -1255,14 +1388,19 @@ struct Database<'a> {
     cache_ttl_secs: u64,
 }
 
-/// The registrar. The store is in memory because siphon-pbx keeps the registration state it cares about
-/// itself, read over the control plane; everything else here is the hardening siphon-sip's own
-/// defaults leave off for the benefit of IMS and single-device deployments, neither of which this is.
+/// The registrar. The store is in memory unless the deployment names a Redis or Valkey for it
+/// ([`RegistrarStore`]): siphon-pbx keeps the registration state it cares about itself, read over the
+/// control plane, so the store is only ever what lets a node come back with its bindings. Everything else
+/// here is the hardening siphon-sip's own defaults leave off for the benefit of IMS and single-device
+/// deployments, neither of which this is.
 ///
 /// See [`MAX_CONTACTS_PER_EXTENSION`], [`MIN_EXPIRES_SECS`] and [`RegistrarLiveness`].
 #[derive(Serialize)]
 struct Registrar {
     backend: &'static str,
+    /// Absent for the in-memory store, so a node without one renders the file it always did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redis: Option<RegistrarRedis>,
     max_contacts: u32,
     min_expires: u32,
     /// Refuse (403) a REGISTER whose AoR is not the extension that authenticated.
@@ -1276,6 +1414,108 @@ struct Registrar {
     enforce_auth_aor_match: bool,
     liveness: RegistrarLiveness,
 }
+
+/// `registrar.redis`: where the bindings are written through to and restored from. See [`RegistrarStore`]
+/// for why every key is under the node's own prefix and why the runtime never reads the server.
+#[derive(Serialize)]
+struct RegistrarRedis {
+    /// The URL with the password and the Sentinel password spliced in, percent-encoded. A literal and not
+    /// a `${VAR}`, for the reason [`AdminAuth`] gives: an unset variable expands to nothing, and siphon-sip
+    /// would then connect without authenticating and fail every write in a log nobody reads.
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls: Option<RegistrarRedisTls>,
+    key_prefix: String,
+    presence_key_prefix: String,
+    /// Zero: lookups read this node's memory only. See [`RegistrarStore`].
+    read_through_ttl_ms: u64,
+}
+
+#[derive(Serialize)]
+struct RegistrarRedisTls {
+    ca_file: String,
+}
+
+/// The `registrar.redis` block `store` renders as, for the node `node`: checked, with its secrets spliced
+/// into the URL.
+fn registrar_redis(
+    store: &RegistrarStore,
+    node: &crate::instances::NodeId,
+) -> Result<RegistrarRedis, RenderError> {
+    let scheme = check_redis_url(&store.url).map_err(|reason| RenderError::RedisUrl { reason })?;
+    if store.sentinel_password.is_some() && !scheme.is_sentinel() {
+        return Err(RenderError::RedisSetting {
+            reason: "a Sentinel password needs a redis+sentinel:// or rediss+sentinel:// URL",
+        });
+    }
+    if store.ca_file.is_some() && !scheme.is_tls() {
+        return Err(RenderError::RedisSetting {
+            reason: "a CA file needs a rediss:// or rediss+sentinel:// URL",
+        });
+    }
+    let empty = |secret: &Option<String>| secret.as_deref().is_some_and(str::is_empty);
+    if empty(&store.password) || empty(&store.sentinel_password) {
+        return Err(RenderError::RedisSetting {
+            reason: "a password file is empty",
+        });
+    }
+    if store
+        .ca_file
+        .as_deref()
+        .is_some_and(|path| path.is_empty() || path.contains("${"))
+    {
+        return Err(RenderError::RedisSetting {
+            reason: "the CA file's path is empty or contains \"${\"",
+        });
+    }
+    // The scheme is checked above, so the separator is there. The password goes in as userinfo with no
+    // user, which is how both a single server and a Sentinel set take it.
+    let mut url = store.url.clone();
+    if let (Some(password), Some(at)) = (&store.password, url.find("://")) {
+        url.insert_str(
+            at + "://".len(),
+            &format!(":{}@", crate::totp::percent_encoded(password)),
+        );
+    }
+    if let Some(password) = &store.sentinel_password {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push_str(&format!(
+            "{separator}sentinel_password={}",
+            crate::totp::percent_encoded(password)
+        ));
+    }
+    Ok(RegistrarRedis {
+        url,
+        tls: store
+            .ca_file
+            .clone()
+            .map(|ca_file| RegistrarRedisTls { ca_file }),
+        key_prefix: format!("{REGISTRAR_KEY_PREFIX}{node}:"),
+        presence_key_prefix: format!("{PRESENCE_KEY_PREFIX}{node}:"),
+        read_through_ttl_ms: 0,
+    })
+}
+
+/// The name the registrar store's CA bundle is copied into siphon-sip's configuration directory under:
+/// [`REDIS_CA_FILE_PREFIX`] and the first 16 hex digits of the bundle's SHA-256.
+///
+/// Named after its content because siphon-sip reads the CA when it loads its configuration and never
+/// again, and siphon-pbx restarts siphon-sip only when the rendered file changes. A fixed name would let
+/// a rotated CA sit on disk while siphon-sip kept verifying against the old one, until the server's
+/// certificate changed and every write failed. A new bundle is a new path in the file, so it is applied.
+pub fn redis_ca_file_name(pem: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, pem);
+    let hex = crate::password::to_hex(digest.as_ref());
+    format!("{REDIS_CA_FILE_PREFIX}{}.pem", &hex[..16])
+}
+
+/// What every copy of the registrar store's CA bundle is named from; see [`redis_ca_file_name`].
+pub const REDIS_CA_FILE_PREFIX: &str = "redis-ca-";
+
+/// siphon-sip's own default prefixes, with the node id appended to each, so a key of one node is never one
+/// another node restores.
+const REGISTRAR_KEY_PREFIX: &str = "siphon:reg:";
+const PRESENCE_KEY_PREFIX: &str = "siphon:presence:";
 
 /// Deregister a binding when the connection it arrived on closes (RFC 5626 §4.2.2 flow failure).
 ///
@@ -1967,6 +2207,11 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if telephony.admin_token.trim().is_empty() {
         return Err(RenderError::NoAdminToken);
     }
+    let redis = telephony
+        .registrar_store
+        .as_ref()
+        .map(|store| registrar_redis(store, &telephony.node_id))
+        .transpose()?;
     // Trimmed by the check, so what reaches the header is exactly what was checked.
     let sip_product =
         crate::branding::check_sip_product(&telephony.sip_product).map_err(|error| {
@@ -2183,7 +2428,8 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
         },
         registrar: Registrar {
-            backend: "memory",
+            backend: if redis.is_some() { "redis" } else { "memory" },
+            redis,
             max_contacts: MAX_CONTACTS_PER_EXTENSION,
             min_expires: MIN_EXPIRES_SECS,
             enforce_auth_aor_match: true,
@@ -2363,6 +2609,7 @@ mod tests {
             node_id: crate::instances::NodeId::default(),
             teams: None,
             cluster_listen: None,
+            registrar_store: None,
         }
     }
 
@@ -4832,6 +5079,307 @@ mod tests {
             Err(RenderError::Expansion {
                 field: "Teams certificate"
             })
+        );
+    }
+
+    fn store(url: &str) -> RegistrarStore {
+        RegistrarStore {
+            url: url.to_owned(),
+            password: None,
+            sentinel_password: None,
+            ca_file: None,
+        }
+    }
+
+    /// The node the store tests render as: not the default id, so a prefix that ignored it would show.
+    fn on_node(node: &str, store: RegistrarStore) -> Telephony {
+        Telephony {
+            node_id: crate::instances::NodeId::parse(node).expect("node id"),
+            registrar_store: Some(store),
+            ..telephony()
+        }
+    }
+
+    fn registrar_of(telephony: &Telephony) -> Value {
+        let text = render(telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        yaml_value(&text)["registrar"].clone()
+    }
+
+    #[test]
+    fn a_node_without_a_registrar_store_keeps_its_registrar_in_memory() {
+        let registrar = rendered()["registrar"].clone();
+        assert_eq!(text(&registrar["backend"]), "memory");
+        assert_eq!(registrar.get("redis"), None);
+        let text = render(&telephony()).expect("renders");
+        assert!(!text.contains("redis"), "{text}");
+    }
+
+    #[test]
+    fn a_redis_url_moves_the_registrar_to_redis_under_the_nodes_own_prefixes_with_read_through_off()
+    {
+        let registrar = registrar_of(&on_node("node-a", store("redis://198.51.100.20:6379/0")));
+        assert_eq!(text(&registrar["backend"]), "redis");
+        assert_eq!(
+            registrar["redis"],
+            serde_json::json!({
+                "url": "redis://198.51.100.20:6379/0",
+                "key_prefix": "siphon:reg:node-a:",
+                "presence_key_prefix": "siphon:presence:node-a:",
+                "read_through_ttl_ms": 0,
+            })
+        );
+        // Everything else in the block is what an in-memory registrar renders: only the store moved.
+        let memory = rendered()["registrar"].clone();
+        for key in [
+            "max_contacts",
+            "min_expires",
+            "enforce_auth_aor_match",
+            "liveness",
+        ] {
+            assert_eq!(registrar[key], memory[key], "{key}");
+            assert!(!registrar[key].is_null(), "{key}");
+        }
+    }
+
+    /// Two nodes on one server keep apart: neither node's prefix starts with the other's, even where one
+    /// id starts with the other, because each ends in a `:` no node id can hold. siphon-sip's restore and
+    /// its index rebuild both walk one prefix, so this is what keeps a node from loading another's phones.
+    #[test]
+    fn two_nodes_on_one_server_never_share_a_key_prefix() {
+        let first = registrar_of(&on_node("node-a", store("redis://198.51.100.20:6379")));
+        let second = registrar_of(&on_node("node-a2", store("redis://198.51.100.20:6379")));
+        for key in ["key_prefix", "presence_key_prefix"] {
+            let (first, second) = (text(&first["redis"][key]), text(&second["redis"][key]));
+            assert_ne!(first, second, "{key}");
+            assert!(
+                !first.starts_with(second) && !second.starts_with(first),
+                "{key}: {first} {second}"
+            );
+        }
+        // And the two stores siphon-sip keeps never walk each other's keys.
+        assert!(
+            !text(&first["redis"]["presence_key_prefix"])
+                .starts_with(text(&first["redis"]["key_prefix"]))
+        );
+    }
+
+    #[test]
+    fn a_tls_server_takes_its_password_percent_encoded_in_the_url_and_its_ca_beside_it() {
+        let registrar = registrar_of(&on_node(
+            "node-a",
+            RegistrarStore {
+                password: Some("p@ss:w/rd%${x} ".to_owned()),
+                ca_file: Some("/etc/siphon/pbx/redis-ca.pem".to_owned()),
+                ..store("rediss://198.51.100.20:6380/0")
+            },
+        ));
+        assert_eq!(
+            text(&registrar["redis"]["url"]),
+            "rediss://:p%40ss%3Aw%2Frd%25%24%7Bx%7D%20@198.51.100.20:6380/0"
+        );
+        assert_eq!(
+            registrar["redis"]["tls"],
+            serde_json::json!({ "ca_file": "/etc/siphon/pbx/redis-ca.pem" })
+        );
+        // A password holding "${" cannot reach siphon-sip's expansion: it is encoded first.
+        let text = render(&on_node(
+            "node-a",
+            RegistrarStore {
+                password: Some("${HOME}".to_owned()),
+                ..store("rediss://198.51.100.20:6380/0")
+            },
+        ))
+        .expect("renders");
+        assert!(!text.contains("${"), "{text}");
+        assert!(text.contains("%24%7BHOME%7D"), "{text}");
+    }
+
+    #[test]
+    fn a_tls_server_without_a_ca_renders_no_tls_block_and_is_verified_against_the_public_roots() {
+        let registrar = registrar_of(&on_node("node-a", store("rediss://198.51.100.20:6380")));
+        assert_eq!(
+            text(&registrar["redis"]["url"]),
+            "rediss://198.51.100.20:6380"
+        );
+        assert_eq!(registrar["redis"].get("tls"), None);
+    }
+
+    #[test]
+    fn a_sentinel_set_takes_both_passwords_in_its_url() {
+        let registrar = registrar_of(&on_node(
+            "node-a",
+            RegistrarStore {
+                password: Some("a b".to_owned()),
+                sentinel_password: Some("s&t=".to_owned()),
+                ..store("redis+sentinel://198.51.100.21,198.51.100.22:26380/primary/1")
+            },
+        ));
+        assert_eq!(
+            text(&registrar["redis"]["url"]),
+            "redis+sentinel://:a%20b@198.51.100.21,198.51.100.22:26380/primary/1?sentinel_password=s%26t%3D"
+        );
+        assert_eq!(registrar["redis"].get("tls"), None);
+    }
+
+    #[test]
+    fn a_sentinel_set_over_tls_takes_its_ca_beside_the_url() {
+        let registrar = registrar_of(&on_node(
+            "node-a",
+            RegistrarStore {
+                ca_file: Some("/etc/siphon/pbx/redis-ca.pem".to_owned()),
+                ..store("rediss+sentinel://198.51.100.21/primary")
+            },
+        ));
+        assert_eq!(
+            text(&registrar["redis"]["url"]),
+            "rediss+sentinel://198.51.100.21/primary"
+        );
+        assert_eq!(
+            text(&registrar["redis"]["tls"]["ca_file"]),
+            "/etc/siphon/pbx/redis-ca.pem"
+        );
+    }
+
+    /// Each refused URL beside the one that differs from it only in what is refused, which renders: so the
+    /// refusal is the URL's fault and not a store the renderer cannot take at all.
+    #[test]
+    fn a_redis_url_siphon_sip_could_not_be_given_is_refused_beside_one_it_can() {
+        for (refused, accepted) in [
+            ("http://198.51.100.20:6379", "redis://198.51.100.20:6379"),
+            (
+                "valkeys://198.51.100.20:6379",
+                "rediss://198.51.100.20:6379",
+            ),
+            (
+                "redis://:secret@198.51.100.20:6379",
+                "redis://198.51.100.20:6379",
+            ),
+            (
+                "redis://user@198.51.100.20:6379",
+                "redis://198.51.100.20:6379",
+            ),
+            (
+                "rediss://198.51.100.20:6379?ca_file=/ca.pem",
+                "rediss://198.51.100.20:6379",
+            ),
+            (
+                "redis+sentinel://198.51.100.21/primary?sentinel_password=x",
+                "redis+sentinel://198.51.100.21/primary",
+            ),
+            (
+                "redis+sentinel://198.51.100.21/primary?protocol=resp3",
+                "redis+sentinel://198.51.100.21/primary",
+            ),
+            (
+                "redis+sentinel://198.51.100.21",
+                "redis+sentinel://198.51.100.21/primary",
+            ),
+            (
+                "redis+sentinel://198.51.100.21,/primary",
+                "redis+sentinel://198.51.100.21/primary",
+            ),
+            ("redis://${REDIS_HOST}:6379", "redis://198.51.100.20:6379"),
+            ("redis:// 198.51.100.20:6379", "redis://198.51.100.20:6379"),
+            ("redis://198.51.100.20:6379#0", "redis://198.51.100.20:6379"),
+            ("redis://", "redis://198.51.100.20"),
+            ("redis:///0", "redis://198.51.100.20/0"),
+        ] {
+            assert!(
+                matches!(
+                    render(&on_node("node-a", store(refused))),
+                    Err(RenderError::RedisUrl { .. })
+                ),
+                "{refused} was rendered"
+            );
+            assert!(check_redis_url(refused).is_err(), "{refused}");
+            assert!(
+                render(&on_node("node-a", store(accepted))).is_ok(),
+                "{accepted} was refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_url_is_not_repeated_in_the_error() {
+        let error = render(&on_node(
+            "node-a",
+            store("redis://:hunter2@198.51.100.20:6379"),
+        ))
+        .expect_err("refused");
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn a_secret_for_a_form_the_url_is_not_is_refused_beside_the_form_that_takes_it() {
+        let sentinel_password = |url: &str| RegistrarStore {
+            sentinel_password: Some("s".to_owned()),
+            ..store(url)
+        };
+        let ca = |url: &str| RegistrarStore {
+            ca_file: Some("/etc/siphon/pbx/redis-ca.pem".to_owned()),
+            ..store(url)
+        };
+        for (refused, accepted) in [
+            (
+                sentinel_password("redis://198.51.100.20"),
+                sentinel_password("redis+sentinel://198.51.100.20/primary"),
+            ),
+            (ca("redis://198.51.100.20"), ca("rediss://198.51.100.20")),
+            (
+                ca("redis+sentinel://198.51.100.20/primary"),
+                ca("rediss+sentinel://198.51.100.20/primary"),
+            ),
+            (
+                RegistrarStore {
+                    password: Some(String::new()),
+                    ..store("redis://198.51.100.20")
+                },
+                RegistrarStore {
+                    password: Some("p".to_owned()),
+                    ..store("redis://198.51.100.20")
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    render(&on_node("node-a", refused.clone())),
+                    Err(RenderError::RedisSetting { .. })
+                ),
+                "{refused:?} was rendered"
+            );
+            assert!(
+                render(&on_node("node-a", accepted.clone())).is_ok(),
+                "{accepted:?} was refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ca_copy_is_named_after_its_content() {
+        let first = redis_ca_file_name(b"first");
+        assert_eq!(first, redis_ca_file_name(b"first"));
+        assert_ne!(first, redis_ca_file_name(b"second"));
+        // SHA-256("first"), its first 16 hex digits.
+        assert_eq!(first, "redis-ca-a7937b64b8caa58f.pem");
+    }
+
+    #[test]
+    fn each_url_form_names_its_scheme() {
+        assert_eq!(
+            check_redis_url("redis://198.51.100.20"),
+            Ok(RedisScheme::Plain)
+        );
+        assert_eq!(
+            check_redis_url("rediss://198.51.100.20"),
+            Ok(RedisScheme::Tls)
+        );
+        assert_eq!(
+            check_redis_url("redis+sentinel://198.51.100.20/primary"),
+            Ok(RedisScheme::Sentinel)
+        );
+        assert_eq!(
+            check_redis_url("rediss+sentinel://198.51.100.20/primary/2"),
+            Ok(RedisScheme::SentinelTls)
         );
     }
 }

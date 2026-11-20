@@ -37,6 +37,18 @@
 #                                        address: the second node hands both to the first, which holds the
 #                                        session, and the call leaves the bot's block by the option the bot
 #                                        chose. Asserted on the call record and its path.
+#   R1  (valkey only) the bindings      each phone's binding is in the Valkey under the prefix of the node it
+#       in the Valkey                    registered on, and no key is under any other prefix
+#   R2  the second node's siphon-sip    restarted after B: with the Valkey it reads its binding of 202 back
+#       restarted                        (registered=1) and rings 202 for 201 again with no new REGISTER;
+#                                        without it, the same restart leaves it holding nothing
+#                                        (registered=0), which is the control showing the store is what kept
+#                                        the binding. 202 then registers again for A4.
+#
+# SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
+# password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `memory`
+# keeps it in memory. Everything above runs either way, and the "held by the node it registered on" check of
+# B is what shows two nodes on one server do not count each other's phones.
 #
 # **What A3 cannot assert: that the carrier then holds one contact.** siphon-sip (v1.15.1) sends the
 # de-REGISTER for a registration it was told to drop fire-and-forget and without credentials
@@ -108,6 +120,39 @@ layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml
   -f "$deploy/docker-compose.host.yml")
 image="siphon-pbx:$project"
 
+registrar_mode="${SIPHON_PBX_E2E_REGISTRAR:-memory}"
+case "$registrar_mode" in
+  memory | valkey) ;;
+  *)
+    printf 'FAIL: SIPHON_PBX_E2E_REGISTRAR is %s; it is memory or valkey\n' "$registrar_mode" >&2
+    exit 1
+    ;;
+esac
+# The Valkey both nodes keep their registrar in, at an address of its own in the first /24 (the carriers are
+# .3 and the stub bot .4), on a port clear of every port a stack binds.
+valkey_image="valkey/valkey:8.0.12-alpine@sha256:19f0b3d350f5e6de618086d79ecdc9c474ab159bebb16ed95a92e4211562fee5"
+valkey_address="$first_prefix.5"
+valkey_port=6390
+# A password with every character that has to be percent-encoded in the URL siphon-sip is given.
+valkey_password='e2e p@ss:w/rd%'
+valkey_container=""
+redis_secrets="$work/redis"
+if [ "$registrar_mode" = valkey ]; then
+  layers+=(-f "$deploy/docker-compose.redis.yml")
+  mkdir "$redis_secrets"
+  printf '%s\n' "$valkey_password" >"$redis_secrets/password"
+  # A private authority and the server's certificate for the address it is reached at, which is what
+  # siphon-sip verifies an IP-literal URL against.
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$redis_secrets/ca.key" -out "$redis_secrets/ca.pem" \
+    -days 2 -subj "/CN=Registrar e2e authority" 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -keyout "$redis_secrets/server.key" -out "$redis_secrets/server.csr" \
+    -subj "/CN=valkey" 2>/dev/null
+  printf 'subjectAltName=IP:%s\nextendedKeyUsage=serverAuth\n' "$valkey_address" >"$redis_secrets/server.ext"
+  openssl x509 -req -in "$redis_secrets/server.csr" -CA "$redis_secrets/ca.pem" -CAkey "$redis_secrets/ca.key" \
+    -CAcreateserial -out "$redis_secrets/server.pem" -days 2 -extfile "$redis_secrets/server.ext" 2>/dev/null
+  chmod 644 "$redis_secrets/"*
+fi
+
 # The environment one stack is rendered with: every bind from its own address, and its own node id.
 # stack_environment <address> <node id> <media window start>
 stack_environment() {
@@ -120,6 +165,13 @@ stack_environment() {
     "SIPHON_PBX_NODE_ID=$2" \
     "SIPHON_PBX_MEDIA_PORT_MIN=$3" \
     "SIPHON_PBX_MEDIA_PORT_MAX=$(($3 + 15))"
+  if [ "$registrar_mode" = valkey ]; then
+    printf '%s\n' \
+      "SIPHON_PBX_REDIS_URL=rediss://$valkey_address:$valkey_port/0" \
+      "SIPHON_PBX_REDIS_SECRETS_DIR=$redis_secrets" \
+      "SIPHON_PBX_REDIS_PASSWORD_FILE=$redis_secrets/password" \
+      "SIPHON_PBX_REDIS_CA_FILE=$redis_secrets/ca.pem"
+  fi
 }
 media_base=$((30000 + $(cksum <<<"$project" | cut -d' ' -f1) % 160 * 16))
 mapfile -t first_environment < <(stack_environment "$first_address" "$first_node" "$media_base")
@@ -180,6 +232,10 @@ finish() {
     docker logs "$container" >"$work/registrar-$container.log" 2>&1 || true
     docker rm --force "$container" >/dev/null 2>&1 || true
   done
+  if [ -n "$valkey_container" ]; then
+    docker logs "$valkey_container" >"$work/valkey.log" 2>&1 || true
+    docker rm --force "$valkey_container" >/dev/null 2>&1 || true
+  fi
   if [ "$status" -ne 0 ]; then
     first logs --no-color >"$work/first-stack.log" 2>&1 || true
     second logs --no-color >"$work/second-stack.log" 2>&1 || true
@@ -269,6 +325,28 @@ settled() {
 # The lines a registrar has logged so far, for an assertion about what it saw after a moment.
 registrar_lines() { docker logs "${registrar_containers[$(($1 - 1))]}" 2>&1 | grep -c . || true; }
 
+# valkey_cli <args...>: the Valkey's own client, over TLS against the private authority, with the password.
+valkey_cli() {
+  docker exec "$valkey_container" valkey-cli -h "$valkey_address" -p "$valkey_port" --tls \
+    --cacert /tls/ca.pem --pass "$valkey_password" --no-auth-warning "$@"
+}
+
+if [ "$registrar_mode" = valkey ]; then
+  # Before either node: siphon-sip connects to its registrar store once, when it starts.
+  step "a Valkey over TLS with a password at $valkey_address:$valkey_port, for both nodes' registrars"
+  valkey_container="$(docker run --detach --network host --user "$(id -u):$(id -g)" \
+    --volume "$redis_secrets:/tls:ro" "$valkey_image" valkey-server --bind "$valkey_address" --port 0 \
+    --tls-port "$valkey_port" --tls-cert-file /tls/server.pem --tls-key-file /tls/server.key \
+    --tls-ca-cert-file /tls/ca.pem --tls-auth-clients no --requirepass "$valkey_password" \
+    --save '' --appendonly no)"
+  answered=""
+  for _ in $(seq 40); do
+    [ "$(valkey_cli ping 2>/dev/null || true)" = PONG ] && answered=1 && break
+    sleep 0.25
+  done
+  [ -n "$answered" ] || fail "the Valkey did not answer over TLS with its password"
+fi
+
 step "the first node: its own stack on $first_address, as $first_node"
 first down --volumes --remove-orphans >/dev/null 2>&1 || true
 second down --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -313,6 +391,21 @@ operator_call GET /operator/system | jq -e --arg first "$first_node" --arg secon
   operator_call GET /operator/system | jq '.instances' >&2
   fail "the System view does not list both nodes, each taking trunks, at its own address"
 }
+
+# sip_log <stack function>: that node's siphon-sip log without colour escapes.
+sip_log() { "$1" logs --no-color siphon-sip | sed "s/$(printf '\033')\[[0-9;]*m//g"; }
+if [ "$registrar_mode" = valkey ]; then
+  # siphon-sip that cannot reach its store at start logs one error and runs in memory for the rest of its life
+  # (observed on siphon-sip 1.16.0), so every step below would pass on memory alone. Each node's own
+  # word that it connected and restored is what makes them about the store.
+  # Counts rather than `grep -q`, which under pipefail fails the pipeline exactly when it matches.
+  for node in first second; do
+    [ "$(sip_log "$node" | grep -c 'redis registrar backend connected' || true)" -ge 1 ] ||
+      fail "the $node node's siphon-sip did not connect to the Valkey: $(sip_log "$node" | grep -i redis | tail -n 5)"
+    [ "$(sip_log "$node" | grep -c 'restored contacts from Redis backend' || true)" -ge 1 ] ||
+      fail "the $node node's siphon-sip did not restore from the Valkey"
+  done
+fi
 
 step "three carriers, each verifying its own trunk's digest and keeping the contacts it holds"
 for index in 1 2 3; do
@@ -501,6 +594,31 @@ for _ in $(seq 40); do
 done
 [ "$held" = "201@$first_node,202@$second_node" ] ||
   fail "the phones are not held by the nodes they registered on (got: $held)"
+
+if [ "$registrar_mode" = valkey ]; then
+  step "R1: each phone's binding is in the Valkey under the prefix of the node it registered on, and only there"
+  keys=""
+  for _ in $(seq 40); do
+    keys="$(valkey_cli --scan --pattern '*' | sort)"
+    [ "$(grep -c "^siphon:reg:$first_node:sip:201@" <<<"$keys" || true)" -ge 1 ] &&
+      [ "$(grep -c "^siphon:reg:$second_node:sip:202@" <<<"$keys" || true)" -ge 1 ] && break
+    sleep 0.25
+  done
+  printf '   (keys: %s)\n' "$(tr '\n' ' ' <<<"$keys")"
+  [ "$(grep -c "^siphon:reg:$first_node:sip:201@" <<<"$keys" || true)" -ge 1 ] ||
+    fail "201's binding is not under the first node's prefix: $keys"
+  [ "$(grep -c "^siphon:reg:$second_node:sip:202@" <<<"$keys" || true)" -ge 1 ] ||
+    fail "202's binding is not under the second node's prefix: $keys"
+  # Neither node wrote the other's phone, and nothing was written under a prefix no node owns (siphon-sip's
+  # default `siphon:reg:` among them): the per-node keyspace is what keeps two nodes from one registrar.
+  [ "$(grep -c "^siphon:reg:$first_node:.*202@" <<<"$keys" || true)" = 0 ] ||
+    fail "the first node wrote 202's binding: $keys"
+  [ "$(grep -c "^siphon:reg:$second_node:.*201@" <<<"$keys" || true)" = 0 ] ||
+    fail "the second node wrote 201's binding: $keys"
+  stray="$(grep -v -e "^siphon:reg:$first_node:" -e "^siphon:reg:$second_node:" \
+    -e "^siphon:presence:$first_node:" -e "^siphon:presence:$second_node:" <<<"$keys" || true)"
+  [ -z "$stray" ] || fail "keys outside both nodes' prefixes: $stray"
+fi
 hops_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
 [ -n "$hops_before" ] || fail "the second node serves no hop counter"
 
@@ -689,6 +807,60 @@ second_pbx_log() { second logs --no-color siphon-pbx | sed "s/$(printf '\033')\[
   fail "the hop with a bad MAC was not refused for its signature"
 
 step "both nodes ring each other's phones, and refuse forged hops: passed"
+
+# ── R2: the second node's siphon-sip restarted ────────────────────────────────────────────────────────────
+
+if [ "$registrar_mode" = valkey ]; then
+  step "R2: the second node's siphon-sip restarts and reads 202's binding back from the Valkey"
+else
+  step "R2: the second node's siphon-sip restarts with its registrar in memory and holds nothing (the control)"
+fi
+connected_line="connected to siphon-sip's control plane"
+connects_before="$(second_pbx_log | grep -c "$connected_line" || true)"
+second restart siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not restart"
+# What the second node's siphon-pbx read from its siphon-sip once it had connected again: the restarted
+# process's whole registrar, and so the only evidence of what that process restored.
+read_line=""
+for _ in $(seq 90); do
+  read_line="$(second_pbx_log | awk -v skip="$connects_before" -v line="$connected_line" '
+    index($0, line) { seen++ } seen > skip && /read every registration siphon-sip holds/' | tail -n 1)"
+  [ -n "$read_line" ] && break
+  sleep 1
+done
+[ -n "$read_line" ] ||
+  fail "the second node's siphon-pbx did not reconnect and read its siphon-sip's registrations after the restart"
+registered="$(grep -o 'registered=[0-9]\+' <<<"$read_line" | cut -d= -f2)"
+printf '   (after the restart the second node read %s registration(s) from its siphon-sip)\n' "${registered:-?}"
+if [ "$registrar_mode" = valkey ]; then
+  [ "$(sip_log second | grep 'restored contacts from Redis backend' | tail -n 1 | grep -c 'aors=1 contacts=1$' || true)" = 1 ] ||
+    fail "the restarted siphon-sip did not restore exactly 202's binding: $(sip_log second | grep 'restored contacts' | tail -n 1)"
+  [ "$registered" = 1 ] || fail "the restarted siphon-sip holds $registered registrations, not 202's alone"
+  held="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "201" or .number == "202") | .number + "@" + (.contacts[0].node)]
+      | sort | join(",")')"
+  [ "$held" = "201@$first_node,202@$second_node" ] ||
+    fail "after the restart the phones are not held where they registered (got: $held)"
+  # The proof the restored binding is one siphon-sip rings, not only a record: B1 again, with no REGISTER
+  # from 202 since the restart.
+  phone="$(sipp_detached -sf /scenarios/phone_answers_uas.xml \
+    -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+  call_id="cluster-r2-$(date +%s%N)@example.invalid"
+  sipp -sf /scenarios/invite_out_nat_uac.xml -i "$first_address" -p 5071 -mi "$first_address" -mp 6075 \
+    -s 202 -cid_str "$call_id" -key caller_extension 201 \
+    -m 1 -timeout 60s -timeout_error "$first_address:5060" >"$work/sipp-r2.log" 2>&1 || {
+    tail -n 40 "$work/sipp-r2.log" >&2
+    docker logs "$phone" 2>&1 | tail -n 40 >&2
+    fail "201 could not reach 202 through the restarted siphon-sip's restored binding"
+  }
+  phone_passed "$phone" "202 is rung by the restarted second node from the binding it restored"
+else
+  [ "$registered" = 0 ] ||
+    fail "a siphon-sip with its registrar in memory held $registered registrations after a restart"
+  # 202 registers again for A4, which calls out from it.
+  register "$second_address" 202 "$password_202" 5081
+fi
+
+step "a restarted siphon-sip comes back with its phones only when its registrar is in the store: passed"
 
 # ── A4: a call out through a trunk another node registers ─────────────────────────────────────────────────
 

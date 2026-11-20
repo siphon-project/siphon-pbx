@@ -314,6 +314,27 @@ jobs:
           siphon-pbx-cluster-e2e-${{ github.run_id }}-${{ github.run_attempt }}-b
           siphon-pbx-cluster-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The same two nodes with siphon-sip's registrar in one Valkey over TLS, with a password and a private CA
+  # (docker-compose.redis.yml): each node's bindings under its own prefix, the cross-node ring unchanged, and
+  # a restarted siphon-sip ringing a phone from the binding it restored. The job above runs the same restart
+  # with the registrar in memory, as the control.
+  cluster-valkey:
+    name: two nodes on one Valkey (registrar store)
+    runs-on: [self-hosted, pbx-lab]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: deploy/e2e/cluster.sh
+        env:
+          SIPHON_PBX_E2E_REGISTRAR: valkey
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-cluster-valkey-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear both stacks down
+        if: always()
+        run: >-
+          deploy/e2e/teardown.sh
+          siphon-pbx-cluster-valkey-e2e-${{ github.run_id }}-${{ github.run_attempt }}-b
+          siphon-pbx-cluster-valkey-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # NOTE: the TLS suite still has no host-namespace job, so the host shape is proven for telephony only —
   # the proxy's own re-encrypted hop, which is the part that has to move ports there, is not covered.
   #
@@ -377,6 +398,7 @@ jobs:
         telephony,
         telephony-host,
         cluster,
+        cluster-valkey,
         teams,
         tls,
         mcp-client,

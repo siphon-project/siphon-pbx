@@ -9,7 +9,7 @@ browser ──HTTPS/WSS──▶ siphon-pbx ──control plane──▶ siphon-
                         ├─ flow engine        versioned call flows, live or on a simulated clock
                         ├─ queue engine       callers in line, agents offered the caller at the front
                         └─ API + embedded UI  the UI uses the same public API an integration does
-                                                              postgres        redis
+                                                              postgres
 ```
 
 siphon-pbx drives siphon-sip over its remote control plane only; siphon-sip runs from its stock release
