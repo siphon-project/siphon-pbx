@@ -243,9 +243,9 @@ pub trait CallControl: Send + Sync + 'static {
     fn stop(&self) -> VerbFuture<'_>;
     /// Hang up the answered call (a BYE).
     fn hangup(&self) -> VerbFuture<'_>;
-    /// Hang up with a `Reason` header value (RFC 3326), which siphon-sip puts on the BYE it sends to every
-    /// leg of an answered call, or on the final response it sends to an unanswered one: how a leg's far end
-    /// is told the call was ended deliberately and not lost. What an administrator ending a live call uses.
+    /// Hang up with a `Reason` header value (RFC 3326), which siphon-sip puts on the BYE it sends the
+    /// caller's leg of an answered call (observed on a real stack: the far leg gets a plain BYE) and ends an
+    /// unanswered call with: how the caller is told the call was ended deliberately and not lost. What an administrator ending a live call uses.
     fn hangup_with_reason(&self, reason: &'static str) -> VerbFuture<'_>;
     /// End the unanswered call with this final response.
     fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_>;

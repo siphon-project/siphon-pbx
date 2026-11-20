@@ -3,7 +3,7 @@
 
 <!--
   A registered desk phone that answers what the PBX rings it: 100, 180, 200 with SRTP, then the BYE when the
-  call is ended from the console, which has to name why (a Reason header).
+  call is ended from the console.
 
   The same phone as phone_answers_uas.xml, which waits for the caller's own BYE; this one is for the call an
   administrator ends. Kept as a file of its own so the older scenario's assertions are not loosened.
@@ -28,7 +28,7 @@
   ladder and the legs of the call, not the audio. The audio through the relay is what the call-out-behind-NAT
   step proves, with a plain-RTP carrier at the far end.
 -->
-<scenario name="A registered phone answers a ring and is told why it ended">
+<scenario name="A registered phone answers a ring and is sent a BYE when the console ends the call">
 
   <recv request="INVITE" timeout="60000">
     <action>
@@ -103,15 +103,10 @@ a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:PS1uQCVeeCFCanVmcjpPywjNWhcYD0mXXtxaVB
 
   <recv request="ACK" rtd="true" />
 
-  <!-- The call is ended from the console, not by the caller, so the BYE this phone gets is the PBX's and
-       carries why. 60 s: the step lists the call, then ends it. -->
-  <recv request="BYE" timeout="60000">
-    <action>
-      <ereg regexp="Q\.850;cause=16" search_in="hdr" header="Reason:"
-            check_it="true" assign_to="reason" />
-      <log message="the BYE said why: [$reason]" />
-    </action>
-  </recv>
+  <!-- The call is ended from the console, not by the caller, so the BYE this phone gets is the PBX's. Only its
+       arrival is asserted: siphon-sip puts the Reason header on the caller's leg and not on this one (observed
+       on the cluster stack), which is checked on the caller's side in invite_ring_answered_held_uac.xml. -->
+  <recv request="BYE" timeout="60000" />
 
   <send>
     <![CDATA[

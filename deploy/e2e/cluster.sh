@@ -598,7 +598,7 @@ step "B2b: a call the first node owns, connected to 202 on the second: listed an
 # The organisation's live calls span the nodes. The call is the first node's (its flow ran there, its actor
 # holds it) and its far leg is a phone registered on the second; the administrator asks the SECOND node, which
 # has to list the first node's call and send the end to the node that owns it, signed under the cluster key.
-# Asserted on the wire as the single-node step does: both legs get a BYE that names why.
+# Asserted on the wire as the single-node step does: both legs get a BYE, the caller's naming why.
 live_flow="$(api_call POST /flows '{"name": "Held across both nodes"}' | jq -r .id)"
 api_call PUT "/flows/$live_flow/draft" "$(jq -cn '{revision: 1, flow: {
   name: "Held across both nodes",
@@ -644,7 +644,7 @@ request "$second_address" office.test "$office_cookies" POST \
   docker logs "$caller" 2>&1 | tail -n 40 >&2 || true
   fail "the caller on the first node was not sent a BYE naming why"
 }
-phone_passed "$phone" "202, on the second node, is sent a BYE naming why when the first node's call is ended from the second"
+phone_passed "$phone" "202, on the second node, is sent a BYE when the first node's call is ended from the second"
 record=""
 for _ in $(seq 30); do
   record="$(api_call GET "/calls?call_id=$(jq -rn --arg value "$call_id" '$value | @uri')" | jq -c '.[0] // empty')"

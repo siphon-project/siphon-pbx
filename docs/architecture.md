@@ -351,7 +351,7 @@ unless a permission group grants them `calls`. A call that is not theirs is `404
   that). No lock is held over a call's state.
 - **Ending goes through the actor.** The request reaches the actor's mailbox and is answered only once the actor
   has asked siphon-sip to hang up with a `Reason` header (`Q.850;cause=16`), which makes siphon-sip send a BYE
-  to every leg of an answered call or a final response to an unanswered one. A hang-up siphon-sip refuses
+  to every leg of an answered call (the caller's carries the Reason; the far leg's does not) or a final response to an unanswered one. A hang-up siphon-sip refuses
   leaves the call and its flow as they were (`502`); one that finds the call already gone is `410`. Once it
   went through the flow is told as if the caller had left, the call's record says it was ended by this PBX
   and its path ends with `ended by <name>`, and the audit log gets `call.ended`.

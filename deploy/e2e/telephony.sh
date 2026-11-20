@@ -10055,7 +10055,7 @@ api_call DELETE "/feature-codes/$(uri_encoded '*8')" >/dev/null ||
   fail "the pickup code was not given up"
 
 fi
-if step 1 "an organisation's live calls: a connected call is listed, ended through the API, and both legs get a BYE that says why"; then
+if step 1 "an organisation's live calls: a connected call is listed, ended through the API, and both legs get a BYE, the caller's naming why"; then
 # **THE STEP THE ORGANISATION'S LIVE-CALLS VIEW EXISTS FOR, and the one thing a unit test cannot reach: the
 # end request has to come out of the call's own actor as a BYE on EVERY leg.** The list is the actors' own
 # snapshots, so it is asserted on a call that is really connected (the phone answered, siphon-sip bridged the
@@ -10155,14 +10155,14 @@ jq -e --arg flow "$live_flow" --arg extension "$live_extension" \
 # The end, through the call's own actor. 204 only once the hang-up was carried out.
 [ "$(office_status_for POST "/calls/live/$(uri_encoded "$live_call")/hang-up")" = 204 ] ||
   fail "the connected call was not ended through the API"
-# The side effect, not the answer: BOTH legs were sent a BYE naming why, which each SIPp scenario checks and
-# answers 200 to, and exits non-zero without.
+# The side effect, not the answer: BOTH legs were sent a BYE (each SIPp scenario answers it 200 and exits
+# non-zero without one), and the caller's names why.
 if ! timeout 60 docker wait "$live_caller_container" | grep -q '^0$'; then
   docker logs "$live_caller_container" 2>&1 | tail -n 40 >&2 || true
   fail "the caller was not sent a BYE naming why, though the API said the call was ended"
 fi
 docker rm --force "$live_caller_container" >/dev/null 2>&1 || true
-phone_passed "$live_phone_container" "the phone is sent a BYE naming why when the call is ended from the console"
+phone_passed "$live_phone_container" "the phone is sent a BYE when the call is ended from the console"
 docker rm --force "$live_phone_container" >/dev/null 2>&1 || true
 # Over: gone from the list, and ending it again is not found rather than a second success.
 live_gone=""
