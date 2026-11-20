@@ -599,6 +599,7 @@ step "B2b: a call the first node owns, connected to 202 on the second: listed an
 # holds it) and its far leg is a phone registered on the second; the administrator asks the SECOND node, which
 # has to list the first node's call and send the end to the node that owns it, signed under the cluster key.
 # Asserted on the wire as the single-node step does: both legs get a BYE, the caller's naming why.
+api_call POST /trunks/numbers '{"from": "+15550114"}' >/dev/null || fail "+15550114 was not added to the organisation's numbers"
 live_flow="$(api_call POST /flows '{"name": "Held across both nodes"}' | jq -r .id)"
 api_call PUT "/flows/$live_flow/draft" "$(jq -cn '{revision: 1, flow: {
   name: "Held across both nodes",
