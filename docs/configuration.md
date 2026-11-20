@@ -276,6 +276,47 @@ own, and the connection is plaintext.
 - Default: `postgres:5432/siphon_pbx`. Layers: telephony. Read by: init-telephony. On change: siphon-sip
   re-render.
 
+## siphon-sip's registrar store
+
+siphon-pbx itself keeps no state in Redis. These settings move siphon-sip's registrar from its own memory
+into a Redis or Valkey, so a restarted siphon-sip comes back with the phones that were registered on it.
+Each node keeps its bindings under a prefix of its own (`siphon:reg:<node id>:`), so two nodes on one
+server neither count nor ring each other's phones, and a replacement node finds its bindings only under the
+same `SIPHON_PBX_NODE_ID` (docs/architecture.md, siphon-sip's registrar on Redis or Valkey). All of them are
+read by init-telephony, which renders them into siphon-sip's configuration; with none set, siphon-sip's
+registrar stays in memory, exactly as before.
+
+### `SIPHON_PBX_REDIS_URL`
+Where the registrar is kept: `redis://host:port/db`, `rediss://host:port/db` (TLS),
+`redis+sentinel://sentinel-1:26379,sentinel-2:26379/master/db` or `rediss+sentinel://..` (a Sentinel set,
+which siphon-sip asks for the current master). It must not carry a password (use
+`SIPHON_PBX_REDIS_PASSWORD_FILE`), a query parameter on a Sentinel URL, or `${`. Blank is unset.
+- Default: unset (siphon-sip's registrar in memory). Layers: telephony, redis. Read by: init-telephony. On
+  change: siphon-sip restarts.
+
+### `SIPHON_PBX_REDIS_PASSWORD_FILE`
+A file holding the password siphon-sip authenticates to the Redis or Valkey with. init-telephony writes it
+into siphon-sip's configuration, a file only siphon-sip reads. Blank is unset; an empty file stops startup.
+- Default: unset (no password). Layers: telephony, redis. Read by: init-telephony. On change: siphon-sip
+  restarts.
+
+### `SIPHON_PBX_REDIS_SENTINEL_PASSWORD_FILE`
+A file holding the password of the Sentinels themselves, when it differs from the data nodes'. Only with a
+`+sentinel` URL. Blank is unset.
+- Default: unset. Layers: telephony, redis. Read by: init-telephony. On change: siphon-sip restarts.
+
+### `SIPHON_PBX_REDIS_CA_FILE`
+A PEM file of the CA a `rediss` server's certificate is verified against, for a private CA. Only with a
+`rediss` URL; without it the public roots are used. init-telephony copies it into siphon-sip's
+configuration volume under a name taken from its contents, so a rotated CA restarts siphon-sip onto it.
+Blank is unset.
+- Default: unset. Layers: telephony, redis. Read by: init-telephony. On change: siphon-sip restarts.
+
+### `SIPHON_PBX_REDIS_SECRETS_DIR`
+The directory on the host that holds the files the three settings above name. The redis layer mounts it
+read-only into init-telephony at the same path, so name the files by their path in it.
+- Default: none; the redis layer requires it. Layers: redis. Read by: docker compose.
+
 ## Secrets
 
 `init` creates each of these files on the `secrets` volume. The variables name where to find them; there is
@@ -727,6 +768,11 @@ so the stack resolves through it. Set by the script, never by hand.
 ### `SIPHON_PBX_E2E_SIPHON_SIP_IMAGE`
 A siphon-sip image for `ims.sh` to run instead of the pinned one.
 - Default: unset (the pinned image). Read by: `deploy/e2e/ims.sh`.
+
+### `SIPHON_PBX_E2E_REGISTRAR`
+`valkey` runs `cluster.sh`'s two nodes with siphon-sip's registrar in one Valkey over TLS, with a password
+and a private CA; `memory` keeps it in memory, and the restart step then shows nothing is kept.
+- Default: `memory`. Read by: `deploy/e2e/cluster.sh`, set per job by CI.
 
 ### `SIPHON_PBX_E2E_STALE_AFTER`
 How old an end-to-end project must be before `teardown.sh` removes it as abandoned.

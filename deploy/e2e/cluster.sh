@@ -39,11 +39,11 @@
 #                                        chose. Asserted on the call record and its path.
 #   R1  (valkey only) the bindings      each phone's binding is in the Valkey under the prefix of the node it
 #       in the Valkey                    registered on, and no key is under any other prefix
-#   R2  the second node's siphon-sip    restarted after B: with the Valkey it reads its binding of 202 back
-#       restarted                        (registered=1) and rings 202 for 201 again with no new REGISTER;
-#                                        without it, the same restart leaves it holding nothing
-#                                        (registered=0), which is the control showing the store is what kept
-#                                        the binding. 202 then registers again for A4.
+#   R2  the second node's siphon-sip    restarted after B, then 203 registers there: with the Valkey the
+#       restarted                        second node holds 202 and 203, and rings 202 for 201 again with no
+#                                        new REGISTER from it; without the Valkey it holds 203 alone, which
+#                                        is the control showing the store is what kept 202's binding. 202
+#                                        then registers again for A4.
 #
 # SIPHON_PBX_E2E_REGISTRAR=valkey runs both nodes with siphon-sip's registrar in one Valkey over TLS, with a
 # password and a private CA (the managed-Valkey shape, through docker-compose.redis.yml); unset or `memory`
@@ -375,7 +375,7 @@ link="$(operator_call POST "/operator/organisations/$organisation/invite" \
 api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
   organisation: {name: "Example Office", time_zone: "Europe/Amsterdam"},
   administrator: {name: "Alex Morgan", password: "correct horse battery staple"},
-  extensions: {first: "201", count: 2, names: ["Alex Morgan", "Sam Carter"]}}}')" >/dev/null
+  extensions: {first: "201", count: 3, names: ["Alex Morgan", "Sam Carter", "Jordan Lee"]}}}')" >/dev/null
 wait_until_connected "$first_address"
 
 step "the second node: its own stack on $second_address, as $second_node, on the first node's database"
@@ -813,28 +813,31 @@ step "both nodes ring each other's phones, and refuse forged hops: passed"
 if [ "$registrar_mode" = valkey ]; then
   step "R2: the second node's siphon-sip restarts and reads 202's binding back from the Valkey"
 else
-  step "R2: the second node's siphon-sip restarts with its registrar in memory and holds nothing (the control)"
+  step "R2: the second node's siphon-sip restarts with its registrar in memory and holds only what registers after it (the control)"
 fi
-connected_line="connected to siphon-sip's control plane"
-connects_before="$(second_pbx_log | grep -c "$connected_line" || true)"
 second restart siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not restart"
-# What the second node's siphon-pbx read from its siphon-sip once it had connected again: the restarted
-# process's whole registrar, and so the only evidence of what that process restored.
-read_line=""
-for _ in $(seq 90); do
-  read_line="$(second_pbx_log | awk -v skip="$connects_before" -v line="$connected_line" '
-    index($0, line) { seen++ } seen > skip && /read every registration siphon-sip holds/' | tail -n 1)"
-  [ -n "$read_line" ] && break
-  sleep 1
+# The control client reconnects on its own and says nothing when it does, so siphon-pbx reads the restarted
+# process's registrar at the first event that carries its new epoch. 203 registering is that event: once
+# 203 is held, the second node's rows are the whole of what the restarted siphon-sip holds.
+password_203="$(api_call POST /extensions/203/credential | jq -r .password)"
+[ -n "$password_203" ] && [ "$password_203" != null ] || fail "extension 203 has no SIP password"
+register "$second_address" 203 "$password_203" 5083
+second_held() {
+  api_call GET /extensions/registrations |
+    jq -r --arg node "$second_node" '[.[] | select(any(.contacts[]; .node == $node)) | .number] | sort | join(",")'
+}
+held=""
+for _ in $(seq 60); do
+  held="$(second_held)"
+  case ",$held," in *,203,*) break ;; esac
+  sleep 0.5
 done
-[ -n "$read_line" ] ||
-  fail "the second node's siphon-pbx did not reconnect and read its siphon-sip's registrations after the restart"
-registered="$(grep -o 'registered=[0-9]\+' <<<"$read_line" | cut -d= -f2)"
-printf '   (after the restart the second node read %s registration(s) from its siphon-sip)\n' "${registered:-?}"
+printf '   (after the restart the second node holds: %s)\n' "${held:-nothing}"
+case ",$held," in *,203,*) ;; *) fail "203's registration after the restart never reached the second node's rows (got: $held)" ;; esac
 if [ "$registrar_mode" = valkey ]; then
   [ "$(sip_log second | grep 'restored contacts from Redis backend' | tail -n 1 | grep -c 'aors=1 contacts=1$' || true)" = 1 ] ||
     fail "the restarted siphon-sip did not restore exactly 202's binding: $(sip_log second | grep 'restored contacts' | tail -n 1)"
-  [ "$registered" = 1 ] || fail "the restarted siphon-sip holds $registered registrations, not 202's alone"
+  [ "$held" = "202,203" ] || fail "the restarted siphon-sip does not hold 202's restored binding beside 203 (got: $held)"
   held="$(api_call GET /extensions/registrations |
     jq -r '[.[] | select(.number == "201" or .number == "202") | .number + "@" + (.contacts[0].node)]
       | sort | join(",")')"
@@ -854,8 +857,8 @@ if [ "$registrar_mode" = valkey ]; then
   }
   phone_passed "$phone" "202 is rung by the restarted second node from the binding it restored"
 else
-  [ "$registered" = 0 ] ||
-    fail "a siphon-sip with its registrar in memory held $registered registrations after a restart"
+  [ "$held" = 203 ] ||
+    fail "a siphon-sip with its registrar in memory held more than 203 after a restart (got: $held)"
   # 202 registers again for A4, which calls out from it.
   register "$second_address" 202 "$password_202" 5081
 fi
