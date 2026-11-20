@@ -7,6 +7,9 @@
 //! told from a finished one, so [`inspect`] answers [`OggOpusError::Unfinished`] for the former and the
 //! caller reads it again.
 //!
+//! [`read_stream`] is the same walk that also hands back the audio packets, for a caller that decodes them
+//! (a remote announcement's answer). There is one parser: [`inspect`] is that walk without collecting.
+//!
 //! The reader is hand-written over `std` rather than a crate: it only has to walk page headers, check each
 //! page's CRC and read two fields, and a dependency would be a larger decision than that.
 
@@ -192,10 +195,52 @@ fn read_opus_head(page: &Page<'_>) -> Result<OggOpusInfo, OggOpusError> {
     })
 }
 
+/// A finished Ogg Opus stream read whole: what [`inspect`] reports, plus the audio packets to decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OggOpusStream {
+    pub info: OggOpusInfo,
+    /// The audio packets in order, after the `OpusHead` and `OpusTags` packets.
+    pub packets: Vec<Vec<u8>>,
+    /// The granule position of the last page that has one: the number of 48 kHz samples per channel the
+    /// stream plays *including* the pre-skip (RFC 7845 section 4). A page that carries none is skipped.
+    pub end_granule: i64,
+}
+
 /// Inspect every complete page, verifying checksums before interpreting its contents.
 /// A partial first capture pattern is `NotOgg`; a recognized but truncated page is
 /// `Unfinished`. Later tails shorter than a page header are also `Unfinished`.
 pub fn inspect(bytes: &[u8]) -> Result<OggOpusInfo, OggOpusError> {
+    walk(bytes, None).map(|(information, _)| information)
+}
+
+/// Read a finished stream like [`inspect`] does, with every check it makes, and keep the audio packets.
+///
+/// The second packet must be `OpusTags` (RFC 7845 section 5.2), which [`inspect`] does not insist on, so a
+/// stream that has an `OpusHead` and then something else is refused here.
+pub fn read_stream(bytes: &[u8]) -> Result<OggOpusStream, OggOpusError> {
+    let mut packets = Vec::new();
+    let (info, end_granule) = walk(bytes, Some(&mut packets))?;
+    let mut packets = packets.into_iter();
+    // The first is the OpusHead, which `walk` has already read from its page.
+    packets.next();
+    match packets.next() {
+        Some(tags) if tags.starts_with(b"OpusTags") => {}
+        Some(_) => return Err(OggOpusError::Corrupt("second packet is not OpusTags")),
+        None => return Err(OggOpusError::Corrupt("missing OpusTags packet")),
+    }
+    Ok(OggOpusStream {
+        info,
+        packets: packets.collect(),
+        end_granule,
+    })
+}
+
+/// Walk every page. With `packets`, each complete packet is appended to it, in order, the two header
+/// packets included; the lacing values of RFC 3533 section 6 end one at the first value under 255.
+fn walk(
+    bytes: &[u8],
+    mut packets: Option<&mut Vec<Vec<u8>>>,
+) -> Result<(OggOpusInfo, i64), OggOpusError> {
     let first_page = read_page(bytes, true)?;
     if first_page.sequence_number != 0 {
         return Err(OggOpusError::Corrupt("first page sequence must be zero"));
@@ -205,6 +250,7 @@ pub fn inspect(bytes: &[u8]) -> Result<OggOpusInfo, OggOpusError> {
     let mut remaining = bytes;
     let mut page_number = 0_u64;
     let mut packet_pending = false;
+    let mut current_packet = Vec::new();
     let mut end_granule = 0_i64;
     let mut ended = false;
     while !remaining.is_empty() {
@@ -233,6 +279,21 @@ pub fn inspect(bytes: &[u8]) -> Result<OggOpusInfo, OggOpusError> {
         if let Some(&last_segment) = page.segments.last() {
             packet_pending = last_segment == 255;
         }
+        if let Some(packets) = packets.as_deref_mut() {
+            let mut body = page.body;
+            for &segment in page.segments {
+                let (part, rest) =
+                    body.split_at_checked(usize::from(segment))
+                        .ok_or(OggOpusError::Corrupt(
+                            "segment table is longer than the page body",
+                        ))?;
+                current_packet.extend_from_slice(part);
+                body = rest;
+                if segment < 255 {
+                    packets.push(std::mem::take(&mut current_packet));
+                }
+            }
+        }
         ended = page.flags & 0x04 != 0;
         if ended && packet_pending {
             return Err(OggOpusError::Corrupt("EOS leaves an incomplete packet"));
@@ -259,7 +320,64 @@ pub fn inspect(bytes: &[u8]) -> Result<OggOpusInfo, OggOpusError> {
     // Divide first to avoid overflow even for the largest signed granule position.
     information.duration_ms =
         (played_samples / 48_000) * 1_000 + ((played_samples % 48_000) * 1_000) / 48_000;
-    Ok(information)
+    Ok((information, end_granule))
+}
+
+/// Streams built by hand for tests of whatever reads this module's output.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::page_checksum;
+
+    fn page(sequence_number: u32, flags: u8, granule: i64, packet: &[u8]) -> Vec<u8> {
+        // RFC 3533 lacing: 255 for every full segment, then the remainder, which ends the packet.
+        let mut segments = vec![255_u8; packet.len() / 255];
+        segments.push((packet.len() % 255) as u8);
+        assert!(
+            segments.len() <= 255,
+            "a packet this test builds fits one page"
+        );
+        let mut bytes = b"OggS".to_vec();
+        bytes.extend_from_slice(&[0, flags]);
+        bytes.extend_from_slice(&granule.to_le_bytes());
+        bytes.extend_from_slice(&7_u32.to_le_bytes());
+        bytes.extend_from_slice(&sequence_number.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.push(segments.len() as u8);
+        bytes.extend_from_slice(&segments);
+        bytes.extend_from_slice(packet);
+        let checksum = page_checksum(&bytes);
+        bytes[22..26].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// A finished stream of `packets` (one to a page) behind an `OpusHead` and an `OpusTags`, ending at
+    /// `final_granule`. The packets are the caller's, so a test can take them from a file an independent
+    /// encoder wrote and say something different about how long they play.
+    pub(crate) fn stream(
+        channels: u8,
+        pre_skip: u16,
+        packets: &[Vec<u8>],
+        final_granule: i64,
+    ) -> Vec<u8> {
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, channels]);
+        head.extend_from_slice(&pre_skip.to_le_bytes());
+        head.extend_from_slice(&48_000_u32.to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0]);
+        let mut bytes = page(0, 2, 0, &head);
+        bytes.extend(page(1, 0, 0, b"OpusTags\0\0\0\0\0\0\0\0"));
+        for (index, packet) in packets.iter().enumerate() {
+            let last = index + 1 == packets.len();
+            let sequence_number = u32::try_from(index + 2).unwrap_or(u32::MAX);
+            bytes.extend(page(
+                sequence_number,
+                if last { 4 } else { 0 },
+                if last { final_granule } else { -1 },
+                packet,
+            ));
+        }
+        bytes
+    }
 }
 
 #[cfg(test)]
@@ -502,5 +620,93 @@ mod tests {
         let mut extended = build_page(0, 2, 0, &head);
         extended.extend_from_slice(&bytes[first.end..]);
         assert_eq!(inspect(&extended).unwrap().duration_ms, 20);
+    }
+
+    #[test]
+    fn read_stream_yields_the_packets_an_independent_encoder_wrote() {
+        // `ffprobe -count_packets -show_entries stream=nb_read_packets` on each file says 76, and it counts
+        // audio packets only: the OpusHead and OpusTags are not among the packets read here either.
+        for (name, audio_packets) in [("stereo_48k.opus", 76), ("mono_16k.opus", 76)] {
+            let stream = read_stream(&fixture(name)).unwrap();
+            assert_eq!(stream.packets.len(), audio_packets, "{name}");
+            assert!(
+                stream.packets.iter().all(|packet| !packet.is_empty()),
+                "{name}"
+            );
+            assert_eq!(stream.end_granule, 72_312, "{name}");
+            assert_eq!(stream.info, inspect(&fixture(name)).unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn read_stream_joins_a_packet_that_spans_pages() {
+        // 600 bytes laced as 255 + 255 + 90 across two pages: the first page ends in a full segment, so the
+        // packet continues on the next page, whose continuation flag says so.
+        let head = {
+            let mut head = b"OpusHead".to_vec();
+            head.extend_from_slice(&[1, 1]);
+            head.extend_from_slice(&312_u16.to_le_bytes());
+            head.extend_from_slice(&48_000_u32.to_le_bytes());
+            head.extend_from_slice(&[0, 0, 0]);
+            head
+        };
+        let long_packet: Vec<u8> = (0..600_u32).map(|index| (index % 251) as u8).collect();
+        let mut bytes = build_page(0, 2, 0, &head);
+        bytes.extend(build_page(1, 0, 0, b"OpusTags\0\0\0\0\0\0\0\0"));
+        let mut first = Vec::new();
+        first.extend_from_slice(b"OggS");
+        first.extend_from_slice(&[0, 0]);
+        first.extend_from_slice(&(-1_i64).to_le_bytes());
+        first.extend_from_slice(&123_u32.to_le_bytes());
+        first.extend_from_slice(&2_u32.to_le_bytes());
+        first.extend_from_slice(&[0; 4]);
+        first.extend_from_slice(&[2, 255, 255]);
+        first.extend_from_slice(&long_packet[..510]);
+        recompute_page_checksum(&mut first);
+        bytes.extend(first);
+        let mut second = Vec::new();
+        second.extend_from_slice(b"OggS");
+        second.extend_from_slice(&[0, 1 | 4]);
+        second.extend_from_slice(&1272_i64.to_le_bytes());
+        second.extend_from_slice(&123_u32.to_le_bytes());
+        second.extend_from_slice(&3_u32.to_le_bytes());
+        second.extend_from_slice(&[0; 4]);
+        second.extend_from_slice(&[1, 90]);
+        second.extend_from_slice(&long_packet[510..]);
+        recompute_page_checksum(&mut second);
+        bytes.extend(second);
+        let stream = read_stream(&bytes).unwrap();
+        assert_eq!(stream.packets, vec![long_packet]);
+        assert_eq!(stream.end_granule, 1272);
+    }
+
+    #[test]
+    fn read_stream_insists_on_opus_tags_where_inspect_does_not() {
+        let mut bytes = minimal_stream(1272);
+        assert!(read_stream(&bytes).is_ok(), "control: the stream is valid");
+        let second = page_ranges(&bytes)[1].clone();
+        bytes[second.start + 28] = b'X';
+        recompute_page_checksum(&mut bytes[second]);
+        assert!(inspect(&bytes).is_ok());
+        assert_eq!(
+            read_stream(&bytes),
+            Err(OggOpusError::Corrupt("second packet is not OpusTags"))
+        );
+    }
+
+    #[test]
+    fn read_stream_refuses_a_stream_with_no_opus_tags_packet() {
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 1]);
+        head.extend_from_slice(&312_u16.to_le_bytes());
+        head.extend_from_slice(&48_000_u32.to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0]);
+        let mut bytes = build_page(0, 2, 0, &head);
+        bytes.extend(build_page(1, 4, 1272, &[]));
+        assert!(inspect(&bytes).is_ok());
+        assert_eq!(
+            read_stream(&bytes),
+            Err(OggOpusError::Corrupt("missing OpusTags packet"))
+        );
     }
 }

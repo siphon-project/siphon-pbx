@@ -39,6 +39,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   `ended by <name>`, and the audit log records it. A member sees and ends only calls on their own extensions.
   `GET /api/v1/calls/live` and `POST /api/v1/calls/live/{id}/hang-up`; the nodes ask each other over the cluster
   network under a signed request (`X-Siphon-Cluster-Request`).
+- **A remote announcement endpoint may answer Ogg Opus as well as a WAV.** The format is read from the bytes,
+  not the `Content-Type`; an Ogg Opus stream (mono or stereo, any source rate) is decoded in the controller to the
+  48 kHz mono WAV the media engine plays, with pre-skip and end trimming honoured, under the same size limit as a
+  prompt. Ogg Vorbis, a corrupt or truncated file and an over-long stream take the block's unavailable port with
+  the reason logged. The endpoint's Test decodes the same way. Adds siphon-rtp's codec crate (git tag, no default
+  features) as the decoder; the control plane is still siphon-sip's only interface.
 
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,

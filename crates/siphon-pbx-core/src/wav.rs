@@ -411,6 +411,34 @@ pub fn chunk_map(bytes: &[u8]) -> String {
     description
 }
 
+/// The canonical 44-byte header of a 16-bit PCM WAV file holding `data_size` bytes of samples, which is
+/// what every prompt is stored behind. `None` when the sizes do not fit the format's 32 bits. Shared by
+/// [`normalise`] and by anything else that produces a prompt's WAV, so there is one header.
+pub(crate) fn pcm16_header(
+    channels: u16,
+    sample_rate: u32,
+    data_size: u32,
+) -> Option<[u8; PCM_HEADER_LEN]> {
+    // The RIFF size counts everything after its own field: the form type, fmt and data.
+    let riff_size = data_size.checked_add(36)?;
+    let block_align = channels.checked_mul(2)?;
+    let byte_rate = sample_rate.checked_mul(u32::from(block_align))?;
+    let mut header = Vec::with_capacity(PCM_HEADER_LEN);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&riff_size.to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16_u32.to_le_bytes());
+    header.extend_from_slice(&FORMAT_PCM.to_le_bytes());
+    header.extend_from_slice(&channels.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&block_align.to_le_bytes());
+    header.extend_from_slice(&16_u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_size.to_le_bytes());
+    header.try_into().ok()
+}
+
 /// Convert a WAV file to 16-bit PCM at its own sample rate and channel count, and work out how long
 /// it plays. The result is a whole WAV file: the canonical 44-byte header, then the samples.
 pub fn normalise(bytes: &[u8]) -> Result<(Vec<u8>, WavInfo), WavError> {
@@ -442,21 +470,10 @@ pub fn normalise(bytes: &[u8]) -> Result<(Vec<u8>, WavInfo), WavError> {
         .checked_mul(usize::from(pcm_block_align))
         .ok_or(WavError::TooLarge)?;
     let data_size = u32::try_from(data_len).map_err(|_| WavError::TooLarge)?;
-    // The RIFF size counts everything after its own field: the form type, fmt and data.
-    let riff_size = data_size.checked_add(36).ok_or(WavError::TooLarge)?;
+    let header =
+        pcm16_header(format.channels, format.sample_rate, data_size).ok_or(WavError::TooLarge)?;
     let mut audio = Vec::with_capacity(data_len.saturating_add(PCM_HEADER_LEN));
-    audio.extend_from_slice(b"RIFF");
-    audio.extend_from_slice(&riff_size.to_le_bytes());
-    audio.extend_from_slice(b"WAVEfmt ");
-    audio.extend_from_slice(&16u32.to_le_bytes());
-    audio.extend_from_slice(&FORMAT_PCM.to_le_bytes());
-    audio.extend_from_slice(&format.channels.to_le_bytes());
-    audio.extend_from_slice(&format.sample_rate.to_le_bytes());
-    audio.extend_from_slice(&(format.sample_rate * u32::from(pcm_block_align)).to_le_bytes());
-    audio.extend_from_slice(&pcm_block_align.to_le_bytes());
-    audio.extend_from_slice(&16u16.to_le_bytes());
-    audio.extend_from_slice(b"data");
-    audio.extend_from_slice(&data_size.to_le_bytes());
+    audio.extend_from_slice(&header);
     encoding.convert(samples, &mut audio);
 
     let frames = u64::try_from(frames).map_err(|_| WavError::TooLarge)?;

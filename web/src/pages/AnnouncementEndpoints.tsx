@@ -146,7 +146,7 @@ export function AnnouncementEndpoints() {
           <span>
             Nothing here is required. A flow&rsquo;s remote announcement block asks one of these endpoints for
             the audio to play, once per call, with a POST that says which call it is for. The endpoint
-            answers with a WAV file; anything else, or no answer within five seconds, and the block takes
+            answers with a WAV file or an Ogg Opus file; anything else, or no answer within five seconds, and the block takes
             its unavailable output.
             <br />
             <br />

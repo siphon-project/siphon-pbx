@@ -1636,6 +1636,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "siphon-pbx-flow",
+ "siphon-rtp-codec",
  "thiserror",
  "tokio",
  "tokio-postgres",
@@ -1653,6 +1654,20 @@ dependencies = [
  "serde_json",
  "thiserror",
 ]
+
+[[package]]
+name = "siphon-rtp-codec"
+version = "0.19.1"
+source = "git+https://github.com/siphon-project/siphon-rtp?tag=v0.19.1#90d2de4947ffbb463c5b8b9db480bcbb7a1b2423"
+dependencies = [
+ "siphon-rtp-simd",
+ "thiserror",
+]
+
+[[package]]
+name = "siphon-rtp-simd"
+version = "0.19.1"
+source = "git+https://github.com/siphon-project/siphon-rtp?tag=v0.19.1#90d2de4947ffbb463c5b8b9db480bcbb7a1b2423"
 
 [[package]]
 name = "slab"

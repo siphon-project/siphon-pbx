@@ -32,6 +32,10 @@ serde-saphyr.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 siphon-pbx-flow = { path = "../siphon-pbx-flow" }
+# The pure-Rust RFC 6716 Opus decoder, used only to turn a remote announcement's Ogg Opus answer into the
+# WAV the media engine plays. No default features, so none of its patent-encumbered codecs (AMR, G.729,
+# EVS) are built. Its only dependencies are thiserror and siphon-rtp-simd, which has none.
+siphon-rtp-codec = { git = "https://github.com/siphon-project/siphon-rtp", tag = "v0.19.1", default-features = false }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tokio-postgres.workspace = true

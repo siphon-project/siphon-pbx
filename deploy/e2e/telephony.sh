@@ -2475,7 +2475,7 @@ with_private_networks ""
 unset SIPHON_PBX_VOICE_BOT_PRIVATE_NETWORKS
 
 fi
-if step 2 "a remote announcement: the PBX POSTs the call's context over HTTPS, plays the WAV that comes back, and takes unavailable when the endpoint fails"; then
+if step 2 "a remote announcement: the PBX POSTs the call's context over HTTPS, plays the WAV or Ogg Opus that comes back, and takes unavailable when the endpoint fails"; then
 # **What this proves that no unit test can:** the whole path of a remote announcement block on the real
 # stack. The operator's YAML (`remote_announcements`, read from the file SIPHON_PBX_CONFIG names) lets the PBX
 # reach an endpoint on this run's own address and trust the throwaway authority that signed its certificate;
@@ -2516,6 +2516,10 @@ chmod 0644 "$announcement_dir/"* "$announcement_config/"*
 # Two seconds of 8 kHz mono audio, which is 100 packets of 20 ms: far more than anything the engine sends a
 # caller who is played nothing.
 wav_file "$announcement_dir/announcement.wav" 2000 8000 1
+# The Ogg Opus answer: the file the PBX's own decoder tests use, written by an independent encoder (ffmpeg with
+# libopus, mono, 48 kHz, 1.5 s of a 440 Hz tone), served on its own path by an endpoint of its own.
+cp "$here/../../crates/siphon-pbx-core/tests/fixtures/ogg_opus/mono_48k.opus" "$announcement_dir/announcement.opus" ||
+  fail "could not copy the Ogg Opus announcement fixture"
 printf 'remote_announcements:\n  allow_private_networks: true\n  trust_anchors_file: /remote-announcements/ca.pem\n' \
   >"$announcement_config/config.yaml"
 chmod 0644 "$announcement_config/config.yaml"
@@ -2559,14 +2563,22 @@ broken_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "ht
   '{name: "E2E broken", url: $url, context: "none"}')")"
 broken_id="$(jq -r .id <<<"$broken_endpoint")"
 [ -n "$broken_id" ] && [ "$broken_id" != null ] || fail "the second announcement endpoint was not created: $broken_endpoint"
-api_call GET /announcement-endpoints | jq -e --arg weather "$weather_id" --arg broken "$broken_id" \
-  'map(.id) | (index($weather) != null) and (index($broken) != null)' >/dev/null ||
+# The endpoint that answers Ogg Opus, which has a signing secret of its own like every endpoint.
+opus_endpoint="$(api_call POST /announcement-endpoints "$(jq -cn --arg url "https://$stack_address:$announcement_port/opus" \
+  '{name: "E2E opus", url: $url, context: "full"}')")"
+opus_id="$(jq -r .id <<<"$opus_endpoint")"
+[ -n "$opus_id" ] && [ "$opus_id" != null ] || fail "the Ogg Opus announcement endpoint was not created: $opus_endpoint"
+opus_secret="$(jq -r .signing_secret <<<"$opus_endpoint")"
+[ -n "$opus_secret" ] && [ "$opus_secret" != null ] || fail "the Ogg Opus announcement endpoint has no signing secret: $opus_endpoint"
+api_call GET /announcement-endpoints | jq -e --arg weather "$weather_id" --arg broken "$broken_id" --arg opus "$opus_id" \
+  'map(.id) | (index($weather) != null) and (index($broken) != null) and (index($opus) != null)' >/dev/null ||
   fail "the announcement endpoints are not listed"
 
 announcement_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" --volume "$announcement_dir:/out" "$python_image" \
   python /scenarios/remote_announcement_endpoint.py --host "$stack_address" --port "$announcement_port" \
   --cert /out/endpoint.pem --key /out/endpoint.key --wav /out/announcement.wav \
+  --opus /out/announcement.opus --opus-secret "$opus_secret" \
   --secret "$announcement_secret" --out /out)"
 announcement_listening=""
 for _ in $(seq 40); do
@@ -2593,6 +2605,12 @@ jq -e '.ok == true and .status_code == 200 and .sample_rate == 8000 and .channel
   fail "the test of the endpoint that serves a WAV did not say it plays: $tried"
 [ "$(announcement_requests '.path == "/audio" and .signature_ok == true and .timestamp_ok == true and .status == 200')" -ge 1 ] ||
   fail "the endpoint was not sent a signature that verifies by the console's test"
+# The same test of the endpoint that answers Ogg Opus: decoded to the 48 kHz mono WAV a call would play, which is
+# the 1.5 s the stream holds.
+tried="$(api_call POST "/announcement-endpoints/$opus_id/test")"
+jq -e '.ok == true and .status_code == 200 and .sample_rate == 48000 and .channels == 1
+  and .duration_ms >= 1400 and .duration_ms <= 1600' <<<"$tried" >/dev/null ||
+  fail "the test of the endpoint that serves Ogg Opus did not say it plays: $tried"
 tried="$(api_call POST "/announcement-endpoints/$broken_id/test")"
 jq -e '.ok == false and .status_code == 500 and (.error | type == "string")' <<<"$tried" >/dev/null ||
   fail "the test of the endpoint that answers 500 did not say so: $tried"
@@ -2617,6 +2635,9 @@ remote_flow() { # <name> <number> <endpoint id>
 }
 weather_flow="$(remote_flow "Remote weather line" +15550123 "$weather_id")"
 broken_flow="$(remote_flow "Remote broken line" +15550124 "$broken_id")"
+# +15550128 is claimed by no other flow in this script (grep the whole file before choosing another: a number
+# two flows share is refused 409 on publish).
+opus_flow="$(remote_flow "Remote Ogg Opus line" +15550128 "$opus_id")"
 
 # remote_call <number> <call id> <SIPp port> <media port>: a call that sends RTP and is hung up by the PBX,
 # and the engine's count of the packets it sent the caller, which is left in `remote_packets_out`.
@@ -2685,6 +2706,24 @@ jq -e --arg organisation "$organisation" '.path == "/audio" and .signature_ok ==
   and (.body.context.called.number == "+15550123" or .body.context.called.number == "15550123")' \
   <<<"$asked" >/dev/null || fail "the PBX's request to the endpoint was not as promised: $asked"
 
+# The endpoint that answers Ogg Opus: the engine plays WAV only, so what the caller hears is the PBX's decode of
+# the file. Left by `next` (the playback finished), the engine sent the caller the audio's packets (1.5 s is about
+# 75 at 20 ms, against the none the failing endpoint below gets), and the endpoint was asked exactly once, over
+# the path that serves Ogg Opus and with a signature that verifies.
+opus_call_id="e2e-remote-announcement-opus-$run@example.invalid"
+remote_call +15550128 "$opus_call_id" 5111 6208
+opus_packets="$remote_packets_out"
+record="$(call_record "$opus_call_id")"
+jq -e --arg flow "$opus_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "played"
+  and (.trace | any(.node == "remote" and .step == "left" and .port == "next"))
+  and (.trace | any(.node == "remote" and .step == "left" and .port == "unavailable") | not)' \
+  <<<"$record" >/dev/null || fail "the call to the endpoint that serves Ogg Opus was kept as $record"
+[ "$opus_packets" -ge 50 ] ||
+  fail "the engine sent the caller $opus_packets packets, which is not a second and a half of the endpoint's Ogg Opus audio"
+[ "$(announcement_requests '.body.call_id == "'"$opus_call_id"'" and .path == "/opus" and .signature_ok == true and .timestamp_ok == true and .status == 200')" = 1 ] ||
+  fail "the endpoint was not asked for Ogg Opus audio exactly once, signed, for the call $opus_call_id"
+
 # The endpoint that fails: answered, the block leaves by unavailable, and the caller is played nothing.
 broken_call_id="e2e-remote-announcement-broken-$run@example.invalid"
 remote_call +15550124 "$broken_call_id" 5109 6200
@@ -2704,8 +2743,11 @@ when it played: the two calls cannot be told apart by what the caller was sent"
 # `full` request above that carries it.
 [ "$(announcement_requests '.body.call_id == "'"$broken_call_id"'" and (.body | has("context") | not)')" = 1 ] ||
   fail "the request to the endpoint whose context is none carried a context"
-printf '   (the caller was sent %s packets when the endpoint played and %s when it failed)\n' \
-  "$played_packets" "$unplayed_packets"
+[ "$unplayed_packets" -lt "$((opus_packets / 2))" ] ||
+  fail "the engine sent the caller $unplayed_packets packets although the endpoint failed, against $opus_packets \
+when the Ogg Opus endpoint played"
+printf '   (the caller was sent %s packets when the endpoint played, %s when it played Ogg Opus and %s when it failed)\n' \
+  "$played_packets" "$opus_packets" "$unplayed_packets"
 
 # Deleting an endpoint a flow still names is refused and says so; once the flow is gone it goes.
 response="$(office_response DELETE "/announcement-endpoints/$weather_id" "")"
@@ -2713,8 +2755,10 @@ response="$(office_response DELETE "/announcement-endpoints/$weather_id" "")"
   fail "an endpoint a published flow names was removed: $response"
 api_call DELETE "/flows/$weather_flow" >/dev/null
 api_call DELETE "/flows/$broken_flow" >/dev/null
+api_call DELETE "/flows/$opus_flow" >/dev/null
 api_call DELETE "/announcement-endpoints/$weather_id" >/dev/null
 api_call DELETE "/announcement-endpoints/$broken_id" >/dev/null
+api_call DELETE "/announcement-endpoints/$opus_id" >/dev/null
 api_call GET /announcement-endpoints | jq -e 'length == 0' >/dev/null ||
   fail "the announcement endpoints were not removed once no flow named them"
 

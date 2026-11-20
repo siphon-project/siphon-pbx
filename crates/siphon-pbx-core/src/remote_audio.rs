@@ -1,9 +1,10 @@
 //! Asking an organisation's endpoint for the audio to play on one call.
 //!
 //! A remote announcement is audio another system chooses per call: the PBX POSTs what it may say about
-//! the call ([`AnnouncementRequest`], the same versioned context a voice bot is given) and plays the WAV
-//! that comes back. This module is that one request. Whether the bytes are a WAV the media engine can
-//! play is decided where every prompt's audio is, by [`crate::wav::normalise`].
+//! the call ([`AnnouncementRequest`], the same versioned context a voice bot is given) and plays the audio
+//! that comes back, a WAV or an Ogg Opus file. This module is that one request. Whether the bytes are audio
+//! the media engine can play, and the conversion to the WAV it plays, is decided by
+//! [`crate::announcement_audio::normalise`], which is [`crate::wav::normalise`] for a WAV.
 //!
 //! The rules, each enforced here rather than left to the caller:
 //!
@@ -158,7 +159,7 @@ async fn request_audio_within(
     let timestamp = jiff::Timestamp::now().as_second().to_string();
     let signature = recording_delivery::sign(signing_secret.expose(), &timestamp, &body);
     let outgoing = Request::post(&uri.to_string(), "application/json", body)?
-        .header("accept", "audio/wav")?
+        .header("accept", "audio/wav, audio/ogg")?
         .header("x-siphon-timestamp", &timestamp)?
         .secret_header("x-siphon-signature", &signature)?
         .screened(destinations);

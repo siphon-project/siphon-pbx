@@ -1353,8 +1353,8 @@ saying what the setting sends).
   may point is the operator's: every request is screened against `remote_announcements` in the YAML
   configuration (`allow_private_networks`, default false, and `trust_anchors_file`), built once at start.
 - **`POST /announcement-endpoints/{id}/test`** sends one real request under that policy, with a `test-` call
-  id and the organisation as context at the endpoint's level, checks the bytes with the prompt WAV
-  normaliser, and answers `200 {ok, status_code?, duration_ms?, sample_rate?, channels?, error?}`. `error`
+  id and the organisation as context at the endpoint's level, checks the bytes the way a call does (a WAV
+  through the prompt normaliser, an Ogg Opus file decoded to a WAV), and answers `200 {ok, status_code?, duration_ms?, sample_rate?, channels?, error?}`. `error`
   names the host at most, never the signing secret or the whole address.
 
 #### The remote announcement block
@@ -1370,13 +1370,22 @@ organisation when the call reaches the block, so one deleted since the call bega
   organisation alone; `full` adds the number called, the caller and the direction, and a withheld caller stays
   withheld), but without the organisation's transfer destinations, since an endpoint transfers nobody. No call
   audio is sent.
-- **What comes back** is checked and converted by the same normaliser an uploaded prompt goes through, then
+- **What comes back** is a WAV or an Ogg Opus file, told apart by its bytes and never by its `Content-Type`
+  (the request says `Accept: audio/wav, audio/ogg`). A WAV goes through the normaliser an uploaded prompt goes
+  through. An Ogg Opus file must be one Opus stream (Vorbis, FLAC, a chained or multiplexed file and channel
+  mapping other than family 0 are refused); it is decoded in the controller by siphon-rtp's pure-Rust RFC 6716
+  decoder (the codec crate only, linked for this: the control plane is still the only interface to siphon-sip),
+  with the pre-skip and the end trimmed by the final granule position (RFC 7845 section 4), stereo folded to
+  mono, at 48 kHz and no resampling, and written as the same kind of WAV a prompt is, because the media engine
+  plays WAV only. The limit is a prompt's: a stream whose own length says its WAV would pass 20 MiB (about 3.6
+  minutes) is refused before it is decoded, and decoding stops if it would pass it anyway. Either way it is
   played from a file of its own under `remote/` in the prompt store. The file belongs to the call: it is
   removed when the next remote announcement is asked for and when the call ends, and files a crashed controller
   left are swept at start once they are an hour old.
 - **Every failure takes `unavailable`** and logs an error with the SIP Call-ID, the endpoint id and the error,
   which names the host at most: the endpoint deleted, its signing secret not opening or never made, an address the operator's policy
-  refuses, TLS, the 5 second deadline, a status other than 200, an empty body, something that is not a WAV, audio
+  refuses, TLS, the 5 second deadline, a status other than 200, an empty body, something that is neither a WAV nor Ogg Opus (an
+  Ogg Vorbis file, a corrupt or cut short Ogg file), audio
   over the prompt ceiling, the file not writable, the media engine refusing it. A call is never left waiting.
 - **Deleting an endpoint** is refused while a draft or live flow names it, as for a prompt or a voice bot.
   The simulator takes a scenario's `remote_announcement` (`{answer: "plays", duration_ms}` or

@@ -10,6 +10,9 @@ harness exercises a receiver that checks the request rather than one that accept
   * `POST /audio` answers 200 with the WAV file given with `--wav`, but only for a request whose signature
     verifies over the exact bytes received with the secret given with `--secret`, and whose timestamp is
     within five minutes (401 otherwise), and a JSON body naming a `call_id` (400 otherwise);
+  * `POST /opus` is the same, but answers the Ogg Opus file given with `--opus` as `audio/ogg`, which is what the
+    block must decode before the media engine, which plays WAV only, can play it. It is verified with
+    `--opus-secret` when that is given, because each endpoint the PBX holds has a signing secret of its own;
   * `POST /broken` answers 500, which is how a failing endpoint looks to the block (its `unavailable` port);
   * anything else is a 404.
 
@@ -20,7 +23,7 @@ really put on the wire (the call id, the organisation, the number called) rather
 Standard library only, on purpose: nothing in this repo pip-installs anything.
 
     python3 remote_announcement_endpoint.py --host 127.0.0.1 --port 9400 --cert c.pem --key k.pem \
-        --wav a.wav --secret S --out /out
+        --wav a.wav --opus a.opus --secret S --out /out
 """
 
 from __future__ import annotations
@@ -61,7 +64,7 @@ def verify(headers, body: bytes, secret: str, now: float) -> tuple[bool, bool]:
 
 
 def answer(
-    path: str, headers, body: bytes, secret: str, wav: bytes, now: float | None = None
+    path: str, headers, body: bytes, secret: str, wav: bytes, now: float | None = None, opus: bytes = b""
 ) -> tuple[int, str, bytes, dict]:
     """What to answer a POST with, and the record of it: (status, content type, body, log record)."""
     try:
@@ -71,13 +74,13 @@ def answer(
     timestamp_ok, signature_ok = verify(headers, body, secret, time.time() if now is None else now)
     json_ok = headers.get("Content-Type", "").split(";")[0].strip().lower() == "application/json"
     named_a_call = isinstance(parsed, dict) and isinstance(parsed.get("call_id"), str) and bool(parsed["call_id"])
-    if path == "/audio":
+    if path in ("/audio", "/opus"):
         if not (timestamp_ok and signature_ok):
             status, kind, payload = 401, "text/plain", b"a valid X-Siphon-Signature is required"
         elif not (json_ok and named_a_call):
             status, kind, payload = 400, "text/plain", b"a JSON body naming a call_id is required"
         else:
-            status, kind, payload = 200, "audio/wav", wav
+            status, kind, payload = (200, "audio/wav", wav) if path == "/audio" else (200, "audio/ogg", opus)
     elif path == "/broken":
         status, kind, payload = 500, "text/plain", b"this endpoint is broken on purpose"
     else:
@@ -93,14 +96,15 @@ def answer(
     return status, kind, payload, record
 
 
-def make_handler(secret: str, wav: bytes, log_path: str):
+def make_handler(secret: str, wav: bytes, opus: bytes, log_path: str, opus_secret: str | None = None):
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802 - the name http.server calls
             length = min(int(self.headers.get("Content-Length", "0") or 0), MAX_BODY)
             body = self.rfile.read(length) if length else b""
-            status, kind, payload, record = answer(self.path, self.headers, body, secret, wav)
+            key = opus_secret if self.path == "/opus" and opus_secret else secret
+            status, kind, payload, record = answer(self.path, self.headers, body, key, wav, opus=opus)
             with lock, open(log_path, "a", encoding="utf-8") as log:
                 log.write(json.dumps(record, sort_keys=True) + "\n")
             self.send_response(status)
@@ -115,8 +119,20 @@ def make_handler(secret: str, wav: bytes, log_path: str):
     return Handler
 
 
-def serve(host: str, port: int, cert: str, key: str, wav: bytes, secret: str, out: str) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), make_handler(secret, wav, f"{out}/requests.jsonl"))
+def serve(
+    host: str,
+    port: int,
+    cert: str,
+    key: str,
+    wav: bytes,
+    secret: str,
+    out: str,
+    opus: bytes = b"",
+    opus_secret: str | None = None,
+) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(
+        (host, port), make_handler(secret, wav, opus, f"{out}/requests.jsonl", opus_secret)
+    )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -130,12 +146,21 @@ def main() -> int:
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--wav", required=True)
+    parser.add_argument("--opus", default=None, help="an Ogg Opus file for POST /opus")
     parser.add_argument("--secret", required=True)
+    parser.add_argument("--opus-secret", default=None, help="the signing secret for POST /opus, when it differs")
     parser.add_argument("--out", required=True)
     arguments = parser.parse_args()
     with open(arguments.wav, "rb") as handle:
         wav = handle.read()
-    server = serve(arguments.host, arguments.port, arguments.cert, arguments.key, wav, arguments.secret, arguments.out)
+    opus = b""
+    if arguments.opus:
+        with open(arguments.opus, "rb") as handle:
+            opus = handle.read()
+    server = serve(
+        arguments.host, arguments.port, arguments.cert, arguments.key, wav, arguments.secret, arguments.out, opus,
+        arguments.opus_secret,
+    )
     print(f"announcement endpoint is listening on {arguments.host}:{arguments.port}", flush=True)
     try:
         server.serve_forever()

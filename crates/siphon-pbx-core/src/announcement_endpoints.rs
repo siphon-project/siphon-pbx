@@ -556,7 +556,7 @@ fn test_context(level: BotContext, organisation: OrganisationContext) -> Option<
 /// What a test of an endpoint found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestOutcome {
-    /// Whether the endpoint answered 200 with a WAV the PBX can play.
+    /// Whether the endpoint answered 200 with a WAV or an Ogg Opus file the PBX can play.
     pub ok: bool,
     /// The status the endpoint answered, when it answered.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -591,7 +591,8 @@ impl TestOutcome {
 ///
 /// The request is a real one, [`remote_audio::request_audio`] under the operator's `destinations`, with a
 /// call id that says it is a test and a context at the endpoint's own level built from the organisation
-/// alone. The bytes are checked by [`crate::wav::normalise`], which is what proves they play.
+/// alone. The bytes are checked by [`crate::announcement_audio::normalise`], the conversion a call makes, which is
+/// what proves they play.
 pub async fn probe(
     reached: &Reached,
     organisation: OrganisationContext,
@@ -624,7 +625,7 @@ pub async fn probe(
                 return TestOutcome::failed(status, error.to_string());
             }
         };
-    match crate::wav::normalise(&bytes) {
+    match crate::announcement_audio::normalise(&bytes) {
         Ok((_, info)) => TestOutcome {
             ok: true,
             status_code: Some(200),
@@ -854,6 +855,50 @@ mod tests {
             "00000000-0000-4000-8000-000000000001"
         );
         assert!(body["context"].get("called").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_test_of_an_endpoint_answering_ogg_opus_is_ok_and_one_answering_ogg_vorbis_is_not() {
+        let server = FileServer::start().await;
+        server.set(
+            "/opus",
+            Route::Audio(include_bytes!("../tests/fixtures/ogg_opus/stereo_48k.opus").to_vec()),
+        );
+        server.set(
+            "/vorbis",
+            Route::Audio(include_bytes!("../tests/fixtures/ogg_opus/mono_48k.vorbis.ogg").to_vec()),
+        );
+        let opus = probe(
+            &reached(server.url("/opus"), Some(SECRET), BotContext::Full),
+            organisation(),
+            "test-opus".to_owned(),
+            &FileServer::destinations(),
+        )
+        .await;
+        assert!(opus.ok, "{opus:?}");
+        assert_eq!(
+            (opus.sample_rate, opus.channels, opus.duration_ms),
+            (Some(48_000), Some(1), Some(1500))
+        );
+        let vorbis = probe(
+            &reached(server.url("/vorbis"), Some(SECRET), BotContext::Full),
+            organisation(),
+            "test-vorbis".to_owned(),
+            &FileServer::destinations(),
+        )
+        .await;
+        assert!(!vorbis.ok);
+        assert_eq!(vorbis.status_code, Some(200));
+        assert!(
+            vorbis
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Opus")),
+            "{vorbis:?}"
+        );
+        // Both asked for either container.
+        let seen = server.requests();
+        assert_eq!(seen[0].header("accept"), Some("audio/wav, audio/ogg"));
     }
 
     #[tokio::test]

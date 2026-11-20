@@ -5840,7 +5840,8 @@ impl Calling<'_> {
                 );
             }
         };
-        let wav = match siphon_pbx_core::wav::normalise(&received) {
+        // A WAV or an Ogg Opus answer, told apart by its bytes and either way made the WAV the media engine plays.
+        let wav = match siphon_pbx_core::announcement_audio::normalise(&received) {
             Ok((wav, _)) if wav.len() <= siphon_pbx_core::prompts::MAX_PROMPT_BYTES => wav,
             Ok(_) => {
                 tracing::error!(
@@ -15789,6 +15790,13 @@ mod tests {
         wav
     }
 
+    /// Mono Ogg Opus, 1.5 s at 48 kHz, and an Ogg Vorbis file of the same tone, both written by `ffmpeg`
+    /// (libopus and libvorbis), so neither was made by the code that reads it.
+    const MONO_OGG_OPUS: &[u8] =
+        include_bytes!("../../siphon-pbx-core/tests/fixtures/ogg_opus/mono_48k.opus");
+    const OGG_VORBIS: &[u8] =
+        include_bytes!("../../siphon-pbx-core/tests/fixtures/ogg_opus/mono_48k.vorbis.ogg");
+
     async fn a_call_to_the_remote_announcement(plan: Plan) -> Finished {
         run_call(
             Lookup::Live(remote_announcement_flow()),
@@ -15835,6 +15843,59 @@ mod tests {
             finished.remote_discarded,
             vec!["/prompts/remote/0.wav".to_owned()]
         );
+    }
+
+    /// An Ogg Opus answer is decoded to the WAV the media engine plays, and the call takes `next`. The file
+    /// written is a prompt's WAV of the decoded audio (48 kHz mono, the 1.5 s the stream holds), not the Ogg
+    /// bytes the endpoint sent, so what is played is the same kind of file as for a WAV answer. Its control
+    /// is the Vorbis answer in the table below, which takes the other port.
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_announcement_plays_an_ogg_opus_answer_decoded_to_a_wav_and_takes_next() {
+        for (name, ogg) in [
+            ("mono", MONO_OGG_OPUS),
+            (
+                "stereo",
+                include_bytes!("../../siphon-pbx-core/tests/fixtures/ogg_opus/stereo_48k.opus")
+                    .as_slice(),
+            ),
+        ] {
+            let finished = a_call_to_the_remote_announcement(Plan {
+                remote: RemoteOutcome::Answers(ogg.to_vec()),
+                ..Plan::default()
+            })
+            .await;
+            assert_eq!(
+                finished.verbs,
+                vec![
+                    Verb::Answer(CallerOrigin::RegisteredPhone),
+                    Verb::Play("/prompts/remote/0.wav".to_owned()),
+                    Verb::Hangup
+                ],
+                "{name}"
+            );
+            let [stored] = finished.remote_stored.as_slice() else {
+                panic!(
+                    "{name}: expected one file, got {}",
+                    finished.remote_stored.len()
+                );
+            };
+            assert_eq!(&stored[..4], b"RIFF", "{name}: a WAV, not the Ogg bytes");
+            let (again, info) = siphon_pbx_core::wav::normalise(stored).unwrap();
+            assert_eq!(&again, stored, "{name}: already a prompt's WAV");
+            assert_eq!(
+                (info.sample_rate, info.channels, info.duration_ms),
+                (48_000, 1, 1500),
+                "{name}"
+            );
+            let [record] = finished.records.as_slice() else {
+                panic!("{name}: expected one record, got {:?}", finished.records);
+            };
+            assert_eq!(
+                visited(record),
+                vec!["inbound", "weather", "played"],
+                "{name}"
+            );
+        }
     }
 
     /// An endpoint with no signing secret is never asked: no request leaves, nothing is played, and the block
@@ -16007,6 +16068,22 @@ mod tests {
                 "not a WAV",
                 Plan {
                     remote: RemoteOutcome::Answers(b"this is not audio".to_vec()),
+                    ..Plan::default()
+                },
+            ),
+            (
+                "an Ogg Vorbis file",
+                Plan {
+                    remote: RemoteOutcome::Answers(OGG_VORBIS.to_vec()),
+                    ..Plan::default()
+                },
+            ),
+            (
+                "an Ogg Opus file cut short",
+                Plan {
+                    remote: RemoteOutcome::Answers(
+                        MONO_OGG_OPUS[..MONO_OGG_OPUS.len() - 1].to_vec(),
+                    ),
                     ..Plan::default()
                 },
             ),
