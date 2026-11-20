@@ -2101,10 +2101,18 @@ the table does not name, and a route missing from it is closed to tokens.
 | `extensions:read` | `GET …/{id}/extensions`, `GET …/{id}/extensions/{number}` |
 | `extensions:write` | `PUT`/`DELETE …/{id}/extensions/{number}`, `PUT …/{number}/registration`, `…/outbound-caller-id`, `…/outbound-flow`, `POST …/{number}/mailbox` |
 | `extensions:credentials` | `POST`/`DELETE …/{id}/extensions/{number}/credential`: a row's scope, and checked again in the write as a secret scope |
+| `numbers:read` | `GET …/{id}/owned-numbers` (`numbers::list`, the organisation's own list), and `GET …/{id}/numbers`: every number, block and catch-all of the live flows, read from `flow_numbers`, `flow_number_ranges` and `flow_catch_all` |
+| `numbers:write` | `POST …/{id}/owned-numbers` and `DELETE …/{id}/owned-numbers/{entry}` (`numbers::add` / `numbers::remove`, the functions behind `/trunks/numbers`), and `PUT`/`DELETE …/{id}/numbers/{number}` and `…/{id}/number-ranges/{from}-{to}`: `flows::amend_inbound`, one transaction that edits the flow's live version and publishes it through `publish_in` |
+| `flows:write` | `POST …/{id}/default-flow`: `new_organisation_flow::apply_to_existing`, the new-organisation flow made for one that exists |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the transfer policy, the System view, the audit log, the captures |
 
 IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP
-domain. There is no scope for numbers yet, because there is no model of an operator's numbers to scope. On an
+domain. A number leads to a flow because the flow's inbound block claims it, so the numbers scopes change a flow:
+`flows::amend_inbound` reads the flow's row under a lock, edits the inbound block of its **live version**, writes
+that as the draft and publishes it with `publish_in`, which validates it and claims its numbers, all in one
+transaction. It refuses with 409 `draft_pending` when the draft differs from the live version, so an
+administrator's unpublished edit is never published or overwritten, and answers a number the live version already
+names without writing. No scope reads a flow's blocks: there is no operator `flows:read`. On an
 organisation's own hostname a token is nobody: those routes resolve who is asking from the organisation's
 sessions only, so a token reads none of its calls, recordings, transcripts or voicemail there. **A token
 reaches an organisation's secrets never, unless it carries a secret scope** (`trunks:secrets` and

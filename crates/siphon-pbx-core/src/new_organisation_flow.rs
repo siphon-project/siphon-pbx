@@ -32,17 +32,18 @@
 //! a bot that is not there. Two hang-ups rather than one, so the call log says which way it left and an
 //! administrator can rewire one without the other.
 
-use siphon_pbx_flow::directory::StaticDirectory;
+use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::NodeId;
 use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, VoiceBot, port};
 use siphon_pbx_flow::validate::MAX_VOICE_SECS;
 use tokio_postgres::GenericClient;
 
 use crate::audit::Actor;
+use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::flows::{self, PublishOutcome};
 use crate::operators::SessionOperator;
-use crate::{FlowId, TenantId, deployment_voice_bot};
+use crate::{FlowId, TenantId, deployment_voice_bot, directory, tenants};
 
 /// What the flow is called. The administrator can rename it like any flow.
 pub const FLOW_NAME: &str = "Every call to the voice bot";
@@ -165,6 +166,84 @@ pub(crate) async fn provision(
                 "the flow a new organisation starts with did not validate, so the organisation was not created"
                     .to_owned(),
             ))
+        }
+    }
+}
+
+/// Give an organisation that exists the same flow a new one starts with, at the operator's explicit request.
+///
+/// **It needs only that the deployment has a voice bot.** The switch `default_flow_for_new_organisations`
+/// says what an organisation created from now on starts with; this is the operator asking for the flow for
+/// one organisation, so the switch neither allows nor forbids it.
+///
+/// Made through the same [`document`], `flows::insert` and `flows::publish_in` as a new organisation's own, in one
+/// transaction, so the flow is either there and live or not there at all. It is validated against the
+/// organisation's own directory (`directory::load`), the one snapshot its bot, its own bots and everything
+/// else it has are read from; so an organisation with two bots of its own, which makes the unnamed voice
+/// block ambiguous, is refused (`Error::Invalid`) rather than given a flow that picks one by chance.
+///
+/// Refused, with nothing written:
+/// - [`Error::FlowExists`] when the organisation has a flow of this name, carrying its id so a retry of the
+///   same request is recognisable. Checked and written under a lock of the organisation's own, so two
+///   requests at once leave one flow and answer the other the same way;
+/// - [`Error::NoDeploymentVoiceBot`] when there is no bot;
+/// - [`Error::Conflict`] when another of its flows already holds every other number of the organisation,
+///   in the publish's own words.
+pub async fn apply_to_existing(
+    database: &Database,
+    by: &SessionOperator,
+    tenant: &TenantId,
+) -> Result<FlowId> {
+    let organisation = tenants::get(database, tenant).await?;
+    let directory = directory::load(database, tenant, jiff::Timestamp::now()).await?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // One request at a time per organisation: the name check and the insert below are then one step, so a
+    // second request finds the first one's flow instead of failing on the name.
+    transaction
+        .execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            &[&format!("default-flow:{tenant}")],
+        )
+        .await?;
+    if let Some(id) = flows::id_by_name(&transaction, tenant, FLOW_NAME).await? {
+        return Err(Error::FlowExists {
+            id,
+            name: FLOW_NAME.to_owned(),
+        });
+    }
+    if directory.deployment_voice_bot().is_none() {
+        return Err(Error::NoDeploymentVoiceBot);
+    }
+    let record = flows::insert(
+        &transaction,
+        Actor::Operator(by),
+        tenant,
+        &document(&organisation.organisation.name),
+    )
+    .await?;
+    let id = record.summary.id;
+    match flows::publish_in(
+        &transaction,
+        Actor::Operator(by),
+        tenant,
+        &id,
+        record.summary.revision,
+        &directory,
+    )
+    .await?
+    {
+        PublishOutcome::Published { .. } => {
+            transaction.commit().await?;
+            Ok(id)
+        }
+        PublishOutcome::Refused { validation } => {
+            tracing::warn!(
+                organisation = %tenant,
+                issues = ?validation.issues,
+                "the default flow was refused by the validator against the organisation's directory, so it was not applied"
+            );
+            Err(Error::Invalid(flows::refusal_message(&validation)))
         }
     }
 }

@@ -239,6 +239,13 @@
 #                                      with it (200) and not with a wrong password. Rotated, the old password
 #                                      is refused and the new one registers; revoked, none does. The audit
 #                                      log names the token and holds no password
+#   numbers and the default flow    an organisation a token created is refused the default flow with no
+#     set with operator tokens        voice bot (409) and given it with one (201, then 409 `flow_exists` with
+#                                      its id); a number attached by the flow's name is a new version (201,
+#                                      then 200 and none), a SIPp call to it reaches the flow and the
+#                                      deployment's bot, and detached (204, then 404) the same call is
+#                                      answered 404. Each write is refused without its scope, and the audit
+#                                      log names the token
 #   a greeting and then a bot        one 200 — the announcement's — and the bot is then given that
 #                                      answered leg rather than answering again, with the caller's audio
 #                                      crossing both ways on it. Refused outright before siphon-rtp
@@ -9920,6 +9927,211 @@ for action in extension.created credential.issued credential.revoked; do
 done
 [[ "$audit_log" != *"$first_password"* && "$audit_log" != *"$second_password"* ]] ||
   fail "a password is in the audit log"
+
+fi
+if step 3 "numbers and the default flow set with operator tokens: an organisation made by a token is given the default flow, a number is attached and a call to it reaches the flow, and detached the same call reaches nothing"; then
+# What a provisioning system does after it has made an organisation and its trunk: give it the flow that hands
+# every call to the voice bot, and lead a number to it, all with operator tokens and no browser. Three tokens,
+# one scope family each, so every refusal stands beside the same request made with the scope it needs. The
+# call proves what a 201 cannot: the number is claimed by the flow in the database the call is routed from,
+# so it is answered by the voice bot, and once the number is detached the same call is a 404 where it was
+# answered a moment before. The number is this step's own (+15550388), and the SIPp port 5198.
+number_org_token="$(provisioning_token number-org organisations:read,organisations:write)"
+sleep 1
+number_flow_token="$(provisioning_token number-flow flows:write)"
+sleep 1
+number_number_token="$(provisioning_token number-number numbers:read,numbers:write)"
+[[ "$number_org_token" == spbx_op_* && "$number_flow_token" == spbx_op_* && "$number_number_token" == spbx_op_* ]] ||
+  fail "the number tokens were not issued"
+number_dialled="+15550388"
+number_status() { tail -n 1 <<<"$1"; }
+number_body() { head -n -1 <<<"$1"; }
+
+# The organisation, its hostname and its administrator, all from the first token: an organisation of its own, so
+# its call records are its administrator's to read and nothing of the office's is touched.
+number_created="$(token_call "$number_org_token" POST /operator/organisations \
+  '{"name": "Number Branch", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}')"
+[ "$(number_status "$number_created")" = 201 ] || fail "the token could not create the organisation: $number_created"
+number_org="$(number_body "$number_created" | jq -r .id)"
+[ "$(number_status "$(token_call "$number_org_token" POST "/operator/organisations/$number_org/hostnames" \
+  '{"hostname": "number-branch.test"}')")" = 201 ] || fail "the token could not give the organisation a hostname"
+number_invite="$(token_call "$number_org_token" POST "/operator/organisations/$number_org/invite" \
+  '{"email": "number-branch@example.com"}')"
+[ "$(number_status "$number_invite")" = 201 ] || fail "the token could not invite the administrator: $number_invite"
+number_link="$(number_body "$number_invite" | jq -r .link)"
+number_cookies="$work/number-branch-cookies"
+number_admin() { request number-branch.test "$number_cookies" "$@"; }
+number_admin POST /setup "$(jq -cn --arg invite "${number_link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Number Branch", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Jo Branch", password: "correct horse battery staple"}, extensions: null}}')" \
+  >/dev/null || fail "the new organisation's administrator could not be set up"
+number_admin GET /flows | jq -e 'length == 0' >/dev/null ||
+  fail "the organisation was made with a flow it was not given: $(number_admin GET /flows)"
+number_flow_path="/operator/organisations/$number_org/default-flow"
+number_path="/operator/organisations/$number_org/numbers"
+
+# The deployment's voice bot: the default flow needs one. When the stack already has the operator's (an earlier
+# step set it, and its secret is known here), it is used as it is. Otherwise one is set here and taken away at
+# the end, and the flow is refused with its own code until it is.
+number_bot_set_here=""
+if operator_call GET /operator/voice-bot | jq -e '. != null' >/dev/null; then
+  [ -n "${operator_bot_secret:-}" ] || fail "the deployment has a voice bot this step does not know the secret of"
+  number_bot_secret="$operator_bot_secret"
+else
+  refused="$(token_call "$number_flow_token" POST "$number_flow_path")"
+  [ "$(number_status "$refused")" = 409 ] || fail "the default flow was applied with no voice bot to hand calls to: $refused"
+  number_body "$refused" | jq -e '.error.code == "no_deployment_voice_bot"' >/dev/null ||
+    fail "the default flow was refused for the wrong reason: $refused"
+  number_admin GET /flows | jq -e 'length == 0' >/dev/null || fail "a refused default flow left a flow behind"
+  number_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  operator_call PUT /operator/voice-bot "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" \
+    --arg secret "$number_bot_secret" '{name: "Operator receptionist", endpoint: $endpoint, secret: $secret}')" >/dev/null ||
+    fail "the deployment's voice bot could not be set"
+  number_bot_set_here=1
+fi
+
+# Neither of the other tokens may apply the flow; the token that may does, once.
+[ "$(number_status "$(token_call "$number_number_token" POST "$number_flow_path")")" = 403 ] ||
+  fail "a token with numbers:write applied the default flow"
+[ "$(number_status "$(token_call "$number_org_token" POST "$number_flow_path")")" = 403 ] ||
+  fail "a token with organisations:write applied the default flow"
+number_admin GET /flows | jq -e 'length == 0' >/dev/null || fail "a refused default flow left a flow behind"
+number_applied="$(token_call "$number_flow_token" POST "$number_flow_path")"
+[ "$(number_status "$number_applied")" = 201 ] || fail "the token with flows:write could not apply the default flow: $number_applied"
+number_flow="$(number_body "$number_applied" | jq -r .flow_id)"
+[ -n "$number_flow" ] && [ "$number_flow" != null ] || fail "the default flow's id was not answered"
+number_admin GET /flows | jq -e --arg id "$number_flow" 'length == 1 and .[0].id == $id
+  and .[0].name == "Every call to the voice bot" and .[0].live_version == 1 and .[0].catch_all == true' >/dev/null ||
+  fail "the organisation's own list does not show the default flow, live: $(number_admin GET /flows)"
+# Again: a flow of that name is there, said with its id so a retry is recognised, and it is still one flow.
+number_again="$(token_call "$number_flow_token" POST "$number_flow_path")"
+[ "$(number_status "$number_again")" = 409 ] || fail "the default flow was applied twice: $number_again"
+number_body "$number_again" | jq -e --arg id "$number_flow" '.error.code == "flow_exists" and .error.flow_id == $id' >/dev/null ||
+  fail "the second apply did not say which flow exists: $number_again"
+number_admin GET /flows | jq -e 'length == 1' >/dev/null || fail "a second apply made a second flow"
+
+# A flow may claim only numbers its organisation owns, and nothing but the token has been at this organisation,
+# so the number is not its own yet: the attach is refused with the words the administrator's own publish gives,
+# and writes no version. Owning it is the numbers:write token's too, and no other token's.
+number_owned_path="/operator/organisations/$number_org/owned-numbers"
+number_refused="$(token_call "$number_number_token" PUT "$number_path/$number_dialled" '{"flow": "default"}')"
+[ "$(number_status "$number_refused")" = 422 ] || fail "a number the organisation does not own was attached: $number_refused"
+number_body "$number_refused" | jq -e '.error.message | contains("is not one of the organisation")' >/dev/null ||
+  fail "the attach of an unowned number was refused for the wrong reason: $number_refused"
+number_admin GET "/flows/$number_flow/versions" | jq -e 'length == 1' >/dev/null ||
+  fail "the refused attach made a version"
+[ "$(number_status "$(token_call "$number_flow_token" POST "$number_owned_path" "$(jq -cn --arg number "$number_dialled" '{from: $number}')")")" = 403 ] ||
+  fail "a token with flows:write made the organisation own a number"
+number_owned="$(token_call "$number_number_token" POST "$number_owned_path" "$(jq -cn --arg number "$number_dialled" '{from: $number}')")"
+[ "$(number_status "$number_owned")" = 201 ] || fail "the number was not made the organisation's own: $number_owned"
+number_entry="$(number_body "$number_owned" | jq -r .id)"
+number_admin GET /trunks/numbers | jq -e --arg number "$number_dialled" 'any(.[]; .from == $number)' >/dev/null ||
+  fail "the organisation's own list under Trunks does not show the number: $(number_admin GET /trunks/numbers)"
+
+# Attached by the default flow's name: 201 and a version of its own; again it is 200 and writes nothing.
+number_put="$(token_call "$number_number_token" PUT "$number_path/$number_dialled" '{"flow": "default"}')"
+[ "$(number_status "$number_put")" = 201 ] || fail "the number was not attached: $number_put"
+number_body "$number_put" | jq -e --arg id "$number_flow" --arg number "$number_dialled" \
+  '.number == $number and .flow_id == $id and .live_version == 2' >/dev/null ||
+  fail "the attach did not say which flow and version: $number_put"
+number_put="$(token_call "$number_number_token" PUT "$number_path/$number_dialled" "$(jq -cn --arg id "$number_flow" '{flow_id: $id}')")"
+[ "$(number_status "$number_put")" = 200 ] || fail "attaching the same number again was not answered 200: $number_put"
+number_admin GET /flows | jq -e --arg number "$number_dialled" '.[0].live_version == 2 and .[0].numbers == [$number]
+  and .[0].draft_changed == false' >/dev/null ||
+  fail "the organisation's own list does not show the number on version 2 alone: $(number_admin GET /flows)"
+number_admin GET "/flows/$number_flow/versions" | jq -e 'length == 2' >/dev/null ||
+  fail "attaching the same number twice made a version more than once"
+# The scopes: the flow token reads and writes no number, and the number token lists what it attached.
+[ "$(number_status "$(token_call "$number_flow_token" PUT "$number_path/+15550389" '{"flow": "default"}')")" = 403 ] ||
+  fail "a token with flows:write attached a number"
+number_listed="$(token_call "$number_number_token" GET "$number_path")"
+[ "$(number_status "$number_listed")" = 200 ] || fail "the numbers could not be listed: $number_listed"
+number_body "$number_listed" | jq -e --arg id "$number_flow" --arg number "$number_dialled" \
+  '.numbers == [{number: $number, flow_id: $id, flow_name: "Every call to the voice bot"}]
+   and .ranges == [] and .catch_all == {flow_id: $id, flow_name: "Every call to the voice bot"}' >/dev/null ||
+  fail "the listing is not what was attached: $number_listed"
+
+# A call to the number reaches the flow and, through it, the deployment's voice bot.
+number_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$number_bot_secret" --other-secret "not-the-bots-secret-$run" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-number.json)"
+number_listening=""
+for _ in $(seq 40); do
+  if docker logs "$number_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
+    number_listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$number_listening" ] || {
+  docker logs "$number_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub standing in for the deployment's bot did not start listening for the attached number"
+}
+number_call_id="e2e-number-attached-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5198 -mi "$stack_address" -mp 6198 \
+  -s "$number_dialled" -cid_str "$number_call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$number_call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$number_call_id.log" >&2
+  docker logs "$number_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the call to the attached number did not complete through the voice bot"
+}
+timeout 30 docker wait "$number_bot_container" >/dev/null 2>&1 || true
+docker logs "$number_bot_container" >"$work/bot-number.log" 2>&1 || true
+docker rm --force "$number_bot_container" >/dev/null 2>&1 || true
+number_record=""
+for _ in $(seq 20); do
+  number_record="$(number_admin GET "/calls?call_id=$(uri_encoded "$number_call_id")" | jq -c '.[0] // empty')"
+  [ -n "$number_record" ] && break
+  sleep 0.5
+done
+[ -n "$number_record" ] || fail "the organisation kept no record of the call $number_call_id"
+jq -e --arg flow "$number_flow" '.final_code == 200 and .flow_id == $flow and .flow_version == 2
+  and .outcome.outcome == "hung_up" and .outcome.node == "bot-finished"
+  and (.trace | any(.node == "voice-bot" and .step == "left" and .port == "completed"))' \
+  <<<"$number_record" >/dev/null ||
+  fail "the call to the attached number did not reach the default flow and its bot: $number_record"
+[ -s "$work/bot-number.json" ] || fail "the stub standing in for the deployment's bot wrote no summary"
+jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204 and .[0].audio_frames_in > 25' \
+  <"$work/bot-number.json" >/dev/null ||
+  fail "the deployment's bot did not serve the call to the attached number: $(cat "$work/bot-number.json")"
+# The office, whose carrier placed the call, kept no record of it: it is the new organisation's alone.
+api_call GET "/calls?call_id=$(uri_encoded "$number_call_id")" | jq -e 'length == 0' >/dev/null ||
+  fail "the call was recorded against the office as well"
+
+# Detached: 204, and 404 for a second; the number is nobody's again, and the same call is answered 404 where it
+# reached the bot a moment ago. The call that reached the flow is the control for the one that does not.
+[ "$(number_status "$(token_call "$number_flow_token" DELETE "$number_path/$number_dialled")")" = 403 ] ||
+  fail "a token with flows:write detached a number"
+[ "$(number_status "$(token_call "$number_number_token" DELETE "$number_path/$number_dialled")")" = 204 ] ||
+  fail "the number was not detached"
+[ "$(number_status "$(token_call "$number_number_token" DELETE "$number_path/$number_dialled")")" = 404 ] ||
+  fail "detaching the same number twice was not answered 404"
+number_admin GET /flows | jq -e '.[0].live_version == 3 and .[0].numbers == []' >/dev/null ||
+  fail "the organisation's own list still shows the number: $(number_admin GET /flows)"
+place_call "$number_dialled" 404 "e2e-number-detached-$run@example.invalid"
+# Free of any flow, the entry goes: 204, and 404 for a second.
+[ "$(number_status "$(token_call "$number_number_token" DELETE "$number_owned_path/$number_entry")")" = 204 ] ||
+  fail "the owned number was not removed"
+[ "$(number_status "$(token_call "$number_number_token" DELETE "$number_owned_path/$number_entry")")" = 404 ] ||
+  fail "removing the same owned number twice was not answered 404"
+number_admin GET "/calls?call_id=$(uri_encoded "e2e-number-detached-$run@example.invalid")" |
+  jq -e 'all(.[]; .flow_id != "'"$number_flow"'")' >/dev/null ||
+  fail "the call to the detached number still reached the default flow"
+
+# In the organisation's own log, as the operator, with the token's name, for each of the writes above.
+number_audit="$(number_admin GET '/audit?limit=100')"
+for number_action in number.added number.removed flow.created flow.published flow.number_attached flow.number_detached; do
+  jq -e --arg number_wanted "$number_action" 'any(.[]; .action == $number_wanted and .actor_kind == "operator"
+    and (.token | startswith("issued by siphon-pbx operator-token")))' <<<"$number_audit" >/dev/null ||
+    fail "the audit log does not name the token beside the operator for $number_action"
+done
+if [ -n "$number_bot_set_here" ]; then
+  operator_call DELETE /operator/voice-bot >/dev/null || fail "the voice bot this step set could not be removed"
+fi
 
 fi
 if step 1 "a feature code dialled from one of the organisation's own phones flips an override, and the same code from a stranger does nothing"; then

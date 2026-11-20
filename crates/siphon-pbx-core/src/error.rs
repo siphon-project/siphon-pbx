@@ -44,6 +44,20 @@ pub enum Error {
         "this change sets, replaces or clears a stored secret, or moves a record that holds one, and the operator token does not have the {0} scope"
     )]
     NeedsSecretScope(&'static str),
+    /// A change to a flow's published version was refused because the flow's draft is not that version: an
+    /// administrator has unpublished edits, or the flow has never been published, and publishing the change
+    /// would publish those with it or replace them. Carries what to tell the caller.
+    #[error("{0}")]
+    DraftPending(String),
+    /// The flow the request would create exists already, so nothing was written. Carries its id, so a retry
+    /// of the same request recognises the flow it made.
+    #[error("a flow named \u{201c}{name}\u{201d} already exists in this organisation")]
+    FlowExists { id: crate::FlowId, name: String },
+    /// The deployment has no voice bot, so a flow handing calls to it would have nothing to hand them to.
+    #[error(
+        "this deployment has no voice bot, so a flow that hands every call to it cannot be applied; the operator sets one first"
+    )]
+    NoDeploymentVoiceBot,
     /// An operator acting as an organisation tried to change what one of its voice bots is told about the
     /// organisation's callers. Who called and on which number is the organisation's to disclose, so only its
     /// own administrator may widen or narrow it.

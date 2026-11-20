@@ -585,6 +585,37 @@ pub fn router(state: AppState) -> Router {
             post(routes::extensions::operator_issue_credential)
                 .delete(routes::extensions::operator_revoke_credential),
         )
+        // An organisation's numbers, which a provisioning system leads to the organisation's flows: a number, or
+        // a block of consecutive numbers, is added to a flow's live version as a new published version. And the
+        // default flow, which hands every call to the deployment's voice bot. Written into the organisation's own
+        // audit log as the operator.
+        .route(
+            "/operator/organisations/{id}/numbers",
+            get(routes::numbers::operator_list),
+        )
+        .route(
+            "/operator/organisations/{id}/numbers/{number}",
+            put(routes::numbers::operator_put_number)
+                .delete(routes::numbers::operator_delete_number),
+        )
+        .route(
+            "/operator/organisations/{id}/number-ranges/{range}",
+            put(routes::numbers::operator_put_range).delete(routes::numbers::operator_delete_range),
+        )
+        .route(
+            "/operator/organisations/{id}/default-flow",
+            post(routes::numbers::operator_apply_default_flow),
+        )
+        // The numbers the organisation owns, which a flow may claim only from: the operator's equivalent of the
+        // administrator's `/trunks/numbers`, calling the same functions.
+        .route(
+            "/operator/organisations/{id}/owned-numbers",
+            get(routes::numbers::operator_list_owned).post(routes::numbers::operator_add_owned),
+        )
+        .route(
+            "/operator/organisations/{id}/owned-numbers/{entry}",
+            delete(routes::numbers::operator_remove_owned),
+        )
         // An organisation's transfer destinations, which a provisioning system sets from its own records. Written
         // into the organisation's own audit log as the operator.
         .route(

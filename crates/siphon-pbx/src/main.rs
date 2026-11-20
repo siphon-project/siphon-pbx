@@ -176,7 +176,8 @@ usage:
                                              those scopes (organisations:read, organisations:write,
                                              voice-bot:write, trunks:read, trunks:write,
                                              trunks:secrets, extensions:read, extensions:write,
-                                             extensions:credentials), and write it to <file>, made new with
+                                             extensions:credentials, numbers:read, numbers:write,
+                                             flows:write), and write it to <file>, made new with
                                              mode 0600; an existing file is refused, and the token is
                                              never printed; reads the server's configuration
   siphon-pbx geo clear --as <operator email>

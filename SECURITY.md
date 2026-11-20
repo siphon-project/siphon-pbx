@@ -44,7 +44,8 @@ until the first tagged release.
   every request look like that one site.
 - **An operator token is the operator, within its scopes, at the operator address only.** It can create
   organisations and set them up, manage the deployment's voice bot, read and set an organisation's trunks, and
-  read and set its extensions and their SIP credentials (`docs/integrator-api.md`), and nothing else: no token
+  read and set its extensions and their SIP credentials, lead its numbers to its flows and give it the default
+  flow (`docs/integrator-api.md`), and nothing else: no token
   enters an organisation, reaches its calls,
   recordings, transcripts or voicemail, manages operators, sessions or tokens, or reaches the mail server,
   the brand, the System view, the audit log or the captures. **No token reaches an organisation's secrets

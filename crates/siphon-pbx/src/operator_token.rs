@@ -298,19 +298,49 @@ mod tests {
             issued.scopes,
             vec![Scope::TrunksRead, Scope::TrunksWrite, Scope::TrunksSecrets]
         );
-        // A scope whose routes do not exist yet is refused, not stored for later, and the refusal lists
-        // the ones that are taken.
+        // A scope no operator route asks for is refused, not stored for later, and the refusal lists the
+        // ones that are taken.
         let refused = parse_issue(&arguments(&[
             "--as",
             "operator@example.com",
             "--scope",
-            "numbers:write",
+            "flows:read",
             "--out",
             "token",
         ]))
-        .expect_err("no such scope yet");
-        assert!(refused.contains("numbers:write"), "{refused}");
+        .expect_err("no such scope");
+        assert!(refused.contains("flows:read"), "{refused}");
         assert!(refused.contains("trunks:secrets"), "{refused}");
+    }
+
+    #[test]
+    fn operator_token_issue_takes_the_number_and_default_flow_scopes() {
+        let issued = parse_issue(&arguments(&[
+            "--as",
+            "operator@example.com",
+            "--scope",
+            "numbers:read,numbers:write",
+            "--scope",
+            "flows:write",
+            "--out",
+            "token",
+        ]))
+        .expect("parsed");
+        assert_eq!(
+            issued.scopes,
+            vec![Scope::NumbersRead, Scope::NumbersWrite, Scope::FlowsWrite]
+        );
+        // `flows:read` is an organisation token's scope, which no operator route reads.
+        let refused = parse_issue(&arguments(&[
+            "--as",
+            "operator@example.com",
+            "--scope",
+            "flows:read",
+            "--out",
+            "token",
+        ]))
+        .expect_err("refused");
+        assert!(refused.contains("flows:write"), "{refused}");
     }
 
     #[test]
@@ -365,11 +395,11 @@ mod tests {
                     "--as",
                     "operator@example.com",
                     "--scope",
-                    "numbers:write",
+                    "flows:read",
                     "--out",
                     "t",
                 ],
-                "numbers:write",
+                "flows:read",
             ),
             (
                 &[

@@ -364,7 +364,7 @@ fn no_store() -> [(axum::http::HeaderName, HeaderValue); 1] {
 
 /// The organisation an operator route names, which has to exist: an unknown one is a 404, never an empty
 /// answer or a database error.
-async fn organisation(state: &AppState, id: &str) -> ApiResult<TenantId> {
+pub(crate) async fn organisation(state: &AppState, id: &str) -> ApiResult<TenantId> {
     let tenant = organisation_id(id)?;
     tenants::get(&state.database, &tenant).await?;
     Ok(tenant)

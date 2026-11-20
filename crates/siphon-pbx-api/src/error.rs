@@ -23,7 +23,11 @@ pub struct ApiError {
     /// How many seconds to wait before trying again, sent as `Retry-After`.
     retry_after: Option<u64>,
     /// The setting a refusal is about and what it takes, for a refusal that names one.
-    field: Option<Field>,
+    ///
+    /// Boxed, with the flow's id beside it, so an error stays small enough to be returned by value.
+    field: Option<Box<Field>>,
+    /// The flow a refusal is about, for one that names an existing flow: what a retry recognises it by.
+    flow_id: Option<String>,
 }
 
 /// The setting a refusal is about, and what it takes.
@@ -46,6 +50,8 @@ struct Detail<'a> {
     field: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowed: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow_id: Option<&'a str>,
 }
 
 impl ApiError {
@@ -56,6 +62,7 @@ impl ApiError {
             message: message.into(),
             retry_after: None,
             field: None,
+            flow_id: None,
         }
     }
 
@@ -196,10 +203,10 @@ impl From<Error> for ApiError {
             // 400 rather than the 422 of a refused setting elsewhere, with the setting named and what it
             // takes beside the message, so a console can put the refusal on the row it is about.
             Error::AudioSetting(refusal) => Self {
-                field: Some(Field {
+                field: Some(Box::new(Field {
                     field: refusal.field.clone(),
                     allowed: refusal.allowed.clone(),
-                }),
+                })),
                 ..Self::new(
                     StatusCode::BAD_REQUEST,
                     "invalid_audio_setting",
@@ -284,6 +291,28 @@ impl From<Error> for ApiError {
                 tracing::error!(%error, "a change to the TLS proxy's configuration was not kept");
                 Self::new(status, code, error.to_string())
             }
+            // Not a stale revision and not a clash of names: the flow has changes nobody published, which
+            // is its own code so a provisioning system can tell "wait for the administrator" from "retry".
+            error @ Error::DraftPending(_) => {
+                Self::new(StatusCode::CONFLICT, "draft_pending", error.to_string())
+            }
+            // The flow it would have made is there: its id with the refusal, so a retry is recognisable.
+            error @ Error::FlowExists { .. } => {
+                let flow_id = match &error {
+                    Error::FlowExists { id, .. } => Some(id.as_str().to_owned()),
+                    _ => None,
+                };
+                Self {
+                    flow_id,
+                    ..Self::new(StatusCode::CONFLICT, "flow_exists", error.to_string())
+                }
+            }
+            // How the deployment is set up, not the request.
+            error @ Error::NoDeploymentVoiceBot => Self::new(
+                StatusCode::CONFLICT,
+                "no_deployment_voice_bot",
+                error.to_string(),
+            ),
             // How this siphon-pbx is set up, not who is asking.
             error @ Error::ProxyNotConfigured => Self::new(
                 StatusCode::CONFLICT,
@@ -391,6 +420,7 @@ impl IntoResponse for ApiError {
                 message: &self.message,
                 field: self.field.as_ref().map(|field| field.field.as_str()),
                 allowed: self.field.as_ref().map(|field| field.allowed.as_str()),
+                flow_id: self.flow_id.as_deref(),
             },
         };
         let mut response = (self.status, Json(body)).into_response();

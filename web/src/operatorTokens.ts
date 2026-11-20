@@ -54,6 +54,23 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Issue, rotate and revoke the SIP credential an extension's phone registers with. The password is in the answer to the issue and nowhere else, and a token that holds this scope can register a phone of its own as any extension of the organisation, so issue it only to a system you trust with that.",
   },
+  {
+    scope: "numbers:read",
+    label: "Read numbers",
+    opens: "List every number, block of numbers and catch-all an organisation's flows claim, and the flow each leads to.",
+  },
+  {
+    scope: "numbers:write",
+    label: "Attach and detach numbers",
+    opens:
+      "Lead a number or a block of numbers to one of an organisation's flows, and take it away again. Each change is a new published version of that flow, made from its live version; a flow with unpublished changes is left alone and the request is refused. It cannot read or edit anything else of a flow.",
+  },
+  {
+    scope: "flows:write",
+    label: "Apply the default flow",
+    opens:
+      "Give an organisation the flow that hands every call to the voice bot you provide. It writes no other flow.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */

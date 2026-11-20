@@ -39551,8 +39551,7 @@ async fn a_token_without_the_secret_scope_keeps_a_digest_trunk_where_it_is_and_o
 }
 
 #[tokio::test]
-async fn the_database_admits_the_operator_token_scopes_this_release_names_and_the_ones_to_come_and_no_other()
- {
+async fn the_database_admits_exactly_the_operator_token_scopes_this_release_issues_and_no_other() {
     use siphon_pbx_core::operator_tokens::Scope as OperatorScope;
     // Contracting, because the release before reads a token's scopes into a closed enum: a token with a
     // scope it does not know fails the operator's whole token list there.
@@ -39588,21 +39587,54 @@ async fn the_database_admits_the_operator_token_scopes_this_release_names_and_th
         .await;
         assert!(stored.is_ok(), "{}: {stored:?}", scope.as_str());
     }
-    // The extension scopes are among them now: issued, and stored. (The ones below are not.)
+    // Every scope the CHECK admits is one the release can issue: the table was written once, ahead of the
+    // routes, and a name it admits that `parse` refuses would be a token nobody could ask for.
     for scope in [
+        "organisations:read",
+        "organisations:write",
+        "voice-bot:write",
+        "trunks:read",
+        "trunks:write",
+        "trunks:secrets",
         "extensions:read",
         "extensions:write",
         "extensions:credentials",
+        "numbers:read",
+        "numbers:write",
+        "flows:write",
     ] {
         assert!(OperatorScope::parse(scope).is_some(), "{scope}");
-    }
-    // So are the ones whose routes come later, which the table admits now so it is written once, and none
-    // of which the release can issue (`Scope::parse` refuses them).
-    for scope in ["numbers:read", "numbers:write", "flows:write"] {
-        assert!(OperatorScope::parse(scope).is_none(), "{scope}");
-        let stored = insert(vec![scope.to_owned()], format!("token {scope}")).await;
+        let stored = insert(vec![scope.to_owned()], format!("admitted {scope}")).await;
         assert!(stored.is_ok(), "{scope}: {stored:?}");
     }
+    // And the other way round, read from the database rather than from a list kept beside it: every name the
+    // CHECK admits parses, and the release issues no scope the CHECK does not admit.
+    let definition: String = connection
+        .query_one(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+             WHERE conname = 'operator_tokens_scopes_check'",
+            &[],
+        )
+        .await
+        .expect("constraint")
+        .get(0);
+    let admitted: std::collections::BTreeSet<&str> =
+        definition.split('\'').skip(1).step_by(2).collect();
+    assert!(admitted.len() >= 12, "{definition}");
+    for name in &admitted {
+        assert!(
+            OperatorScope::parse(name).is_some(),
+            "{name} is admitted but cannot be issued"
+        );
+    }
+    for scope in OperatorScope::ALL {
+        assert!(
+            admitted.contains(scope.as_str()),
+            "{} is issued but not admitted",
+            scope.as_str()
+        );
+    }
+    assert_eq!(admitted.len(), OperatorScope::ALL.len(), "{definition}");
     // And no other, alone or beside a good one, nor none at all.
     for (n, scopes) in [
         vec!["flows:read".to_owned()],
@@ -39972,6 +40004,619 @@ async fn a_credential_needs_the_authority_for_it_and_a_token_without_the_scope_c
     assert!(
         what_siphon_sip_reads(&test, "235", "office.test")
             .await
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// How many versions of the flow are published.
+async fn published_versions(
+    database: &siphon_pbx_core::db::Database,
+    tenant: &TenantId,
+    flow: &FlowId,
+) -> usize {
+    flows::versions(database, tenant, flow)
+        .await
+        .expect("versions")
+        .len()
+}
+
+#[tokio::test]
+async fn amending_a_flows_live_version_publishes_the_change_in_one_transaction_and_a_refusal_keeps_nothing()
+ {
+    use siphon_pbx_core::flows::{Amended, Amendment, Held};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    owned_block(database, &other, "+15560177", "+15560177").await;
+    owned_block(database, &other, "+15560200", "+15560209").await;
+    let main = publish_claiming(
+        &test,
+        &tenant,
+        Actor::User(&administrator),
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("main line");
+    publish_claiming(
+        &test,
+        &other,
+        by,
+        "Their line",
+        Inbound {
+            numbers: vec!["+15560177".to_owned()],
+            ranges: vec![block_of("15560200", "15560209")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("their line");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let add = |number: &str| Amendment::AddNumber(number.to_owned());
+
+    // Added: one new published version, claimed at once, with the draft and the live document the same.
+    let published = flows::amend_inbound(database, by, &tenant, &main, &add("+15550123"), &seen)
+        .await
+        .expect("amended");
+    assert_eq!(published, Amended::Published { version: 2 });
+    let record = flows::get(database, &tenant, &main).await.expect("flow");
+    assert_eq!(record.summary.numbers, vec!["+15550100", "+15550123"]);
+    assert_eq!(record.summary.live_version, Some(2));
+    assert!(!record.summary.draft_changed);
+    assert_eq!(
+        flows::live_for_number(database, "15550123")
+            .await
+            .expect("lookup")
+            .expect("leads to it")
+            .flow_id,
+        main
+    );
+    // The audit log has what was attached, under the operator, beside the publication.
+    let actions = actions_of(database, &tenant).await;
+    assert!(
+        actions.ends_with(&[
+            "flow.published".to_owned(),
+            "flow.number_attached".to_owned()
+        ]),
+        "{actions:?}"
+    );
+
+    // Again: nothing written. The version, the revision and the log are as they were.
+    let revision = record.summary.revision;
+    let actions_before = actions_of(database, &tenant).await;
+    assert_eq!(
+        flows::amend_inbound(database, by, &tenant, &main, &add("15550123"), &seen)
+            .await
+            .expect("again"),
+        Amended::Unchanged { version: 2 }
+    );
+    assert_eq!(published_versions(database, &tenant, &main).await, 2);
+    assert_eq!(
+        flows::get(database, &tenant, &main)
+            .await
+            .expect("flow")
+            .summary
+            .revision,
+        revision
+    );
+    assert_eq!(actions_of(database, &tenant).await, actions_before);
+
+    // Refused by the publish path, each kept out entirely: a number that is not one, an emergency number,
+    // one another organisation owns, and a block over another organisation's.
+    for (amendment, says) in [
+        (add("not a number"), "would not validate"),
+        (add("112"), "would not validate"),
+        (add("+15560177"), "is not one of the organisation's numbers"),
+        (
+            Amendment::AddRange(block_of("15560205", "15560215")),
+            "is not all among the organisation's numbers",
+        ),
+    ] {
+        let refused = flows::amend_inbound(database, by, &tenant, &main, &amendment, &seen)
+            .await
+            .expect_err("refused");
+        assert!(
+            refused.to_string().contains(says),
+            "{amendment:?}: {refused}"
+        );
+    }
+    assert_eq!(published_versions(database, &tenant, &main).await, 2);
+    let after = flows::get(database, &tenant, &main).await.expect("flow");
+    assert_eq!(
+        after.summary.revision, revision,
+        "a refusal moved the draft"
+    );
+    assert_eq!(after.summary.numbers, vec!["+15550100", "+15550123"]);
+    assert_eq!(actions_of(database, &tenant).await, actions_before);
+    // The control for those four: a number nobody holds, and a block nobody holds, are accepted.
+    assert_eq!(
+        flows::amend_inbound(database, by, &tenant, &main, &add("+15550124"), &seen)
+            .await
+            .expect("free number"),
+        Amended::Published { version: 3 }
+    );
+    assert_eq!(
+        flows::amend_inbound(
+            database,
+            by,
+            &tenant,
+            &main,
+            &Amendment::AddRange(block_of("15550300", "15550309")),
+            &seen
+        )
+        .await
+        .expect("free block"),
+        Amended::Published { version: 4 }
+    );
+
+    // Detaching finds the holder in the claim tables, and takes the number or the block away.
+    assert_eq!(
+        flows::holder_of(database, &tenant, &Held::Number("15550124".to_owned()))
+            .await
+            .expect("holder"),
+        Some(main.clone())
+    );
+    assert_eq!(
+        flows::holder_of(
+            database,
+            &tenant,
+            &Held::Range(block_of("+15550300", "+15550309"))
+        )
+        .await
+        .expect("holder"),
+        Some(main.clone())
+    );
+    // Another organisation's number and block have no holder here.
+    assert_eq!(
+        flows::holder_of(database, &tenant, &Held::Number("+15560177".to_owned()))
+            .await
+            .expect("holder"),
+        None
+    );
+    assert_eq!(
+        flows::holder_of(
+            database,
+            &tenant,
+            &Held::Range(block_of("15560200", "15560209"))
+        )
+        .await
+        .expect("holder"),
+        None
+    );
+    assert_eq!(
+        flows::amend_inbound(
+            database,
+            by,
+            &tenant,
+            &main,
+            &Amendment::RemoveNumber("+15550124".to_owned()),
+            &seen
+        )
+        .await
+        .expect("removed"),
+        Amended::Published { version: 5 }
+    );
+    assert!(
+        flows::live_for_number(database, "15550124")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert_eq!(
+        flows::amend_inbound(
+            database,
+            by,
+            &tenant,
+            &main,
+            &Amendment::RemoveRange(block_of("15550300", "15550309")),
+            &seen
+        )
+        .await
+        .expect("removed"),
+        Amended::Published { version: 6 }
+    );
+    // What was removed is no longer there to remove: nothing written.
+    assert_eq!(
+        flows::amend_inbound(
+            database,
+            by,
+            &tenant,
+            &main,
+            &Amendment::RemoveNumber("+15550124".to_owned()),
+            &seen
+        )
+        .await
+        .expect("again"),
+        Amended::Unchanged { version: 6 }
+    );
+    // The listing is what the claim tables hold.
+    let claimed = flows::claimed(database, &tenant).await.expect("claimed");
+    assert_eq!(
+        claimed
+            .numbers
+            .iter()
+            .map(|claim| claim.number.as_str())
+            .collect::<Vec<_>>(),
+        vec!["+15550100", "+15550123"]
+    );
+    assert!(claimed.ranges.is_empty() && claimed.catch_all.is_none());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn amending_is_refused_for_a_draft_that_differs_a_flow_never_published_and_a_flow_of_no_use()
+{
+    use siphon_pbx_core::flows::{Amended, Amendment};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let main = publish_claiming(
+        &test,
+        &tenant,
+        Actor::User(&administrator),
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("main line");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let add = Amendment::AddNumber("+15550123".to_owned());
+
+    // A draft that differs: refused, and the draft is what the administrator saved.
+    let record = flows::get(database, &tenant, &main).await.expect("flow");
+    let mut edited = record.draft.clone();
+    edited.nodes[1].label = Some("Say goodbye".to_owned());
+    let saved = flows::save_draft(database, &tenant, &main, record.summary.revision, &edited)
+        .await
+        .expect("saved");
+    assert!(matches!(
+        flows::amend_inbound(database, by, &tenant, &main, &add, &seen).await,
+        Err(Error::DraftPending(_))
+    ));
+    let still = flows::get(database, &tenant, &main).await.expect("flow");
+    assert_eq!(still.draft, edited);
+    assert_eq!(still.summary.revision, saved.summary.revision);
+    assert_eq!(published_versions(database, &tenant, &main).await, 1);
+    // The control: the draft put back as the live version, and the same amendment goes through.
+    flows::save_draft(
+        database,
+        &tenant,
+        &main,
+        saved.summary.revision,
+        &record.draft,
+    )
+    .await
+    .expect("reverted");
+    assert_eq!(
+        flows::amend_inbound(database, by, &tenant, &main, &add, &seen)
+            .await
+            .expect("amended"),
+        Amended::Published { version: 2 }
+    );
+
+    // Never published: no live version.
+    let unpublished = flows::create(database, by, &tenant, "Not yet", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    assert!(matches!(
+        flows::amend_inbound(
+            database,
+            by,
+            &tenant,
+            &unpublished,
+            &Amendment::AddNumber("+15550124".to_owned()),
+            &seen
+        )
+        .await,
+        Err(Error::DraftPending(message)) if message.contains("not been published")
+    ));
+    // Outbound: no inbound block to amend, and 422's reason.
+    let outbound = flows::create(database, by, &tenant, "Going out", FlowDirection::Outbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    // Not published yet, and still said to be outbound rather than asked to be published.
+    assert!(matches!(
+        flows::amend_inbound(
+            database,
+            by,
+            &tenant,
+            &outbound,
+            &Amendment::AddNumber("+15550124".to_owned()),
+            &seen
+        )
+        .await,
+        Err(Error::Invalid(message)) if message.contains("outbound")
+    ));
+    flows::publish(database, by, &tenant, &outbound, 1, &seen)
+        .await
+        .expect("published");
+    assert!(matches!(
+        flows::amend_inbound(
+            database,
+            by,
+            &tenant,
+            &outbound,
+            &Amendment::AddNumber("+15550124".to_owned()),
+            &seen
+        )
+        .await,
+        Err(Error::Invalid(message)) if message.contains("outbound")
+    ));
+    // A flow of another organisation, and one that does not exist, are not found.
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    for (whose, flow) in [
+        (&other, main.clone()),
+        (&tenant, FlowId::new("00000000-0000-4000-8000-000000000001")),
+        (&tenant, FlowId::new("not-an-id")),
+    ] {
+        assert!(matches!(
+            flows::amend_inbound(database, by, whose, &flow, &add, &seen).await,
+            Err(Error::NotFound("flow"))
+        ));
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numbers_attached_to_one_flow_at_once_are_all_kept_each_as_a_version_of_its_own() {
+    use siphon_pbx_core::flows::{Amended, Amendment};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let main = publish_claiming(
+        &test,
+        &tenant,
+        Actor::User(&administrator),
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("main line");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let attach = |number: &'static str| async {
+        let amendment = Amendment::AddNumber(number.to_owned());
+        flows::amend_inbound(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &main,
+            &amendment,
+            &seen,
+        )
+        .await
+    };
+    let attached = tokio::join!(
+        attach("+15550101"),
+        attach("+15550102"),
+        attach("+15550103"),
+        attach("+15550104"),
+        attach("+15550105"),
+        attach("+15550106"),
+    );
+    for result in [
+        &attached.0,
+        &attached.1,
+        &attached.2,
+        &attached.3,
+        &attached.4,
+        &attached.5,
+    ] {
+        assert!(
+            matches!(result, Ok(Amended::Published { .. })),
+            "{result:?}"
+        );
+    }
+    // Queued on the flow's row: seven versions, seven numbers, and no attach lost to another's version.
+    assert_eq!(published_versions(database, &tenant, &main).await, 7);
+    assert_eq!(
+        flows::get(database, &tenant, &main)
+            .await
+            .expect("flow")
+            .summary
+            .numbers
+            .len(),
+        7
+    );
+    // Two requests for the same number at once leave it once, and one of them wrote nothing.
+    let same = tokio::join!(attach("+15550999"), attach("+15550999"));
+    let same = [same.0, same.1];
+    assert_eq!(
+        same.iter()
+            .filter(|result| matches!(result, Ok(Amended::Published { .. })))
+            .count(),
+        1,
+        "{same:?}"
+    );
+    assert_eq!(published_versions(database, &tenant, &main).await, 8);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_flow_is_applied_to_an_existing_organisation_once_and_only_with_a_bot() {
+    use siphon_pbx_core::new_organisation_flow;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let before = actions_of(database, &tenant).await;
+
+    // No bot: refused by name, and nothing written.
+    assert!(matches!(
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant).await,
+        Err(Error::NoDeploymentVoiceBot)
+    ));
+    assert!(
+        flows::list(database, &tenant)
+            .await
+            .expect("flows")
+            .is_empty()
+    );
+    assert_eq!(actions_of(database, &tenant).await, before);
+
+    // A bot with the switch for new organisations still off: this is the operator's own request.
+    let bot = set_operator_bot(database, &operator, &key, None).await;
+    assert!(!bot.default_flow_for_new_organisations);
+    // Two at once leave one flow, and the other is told which.
+    let both = tokio::join!(
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant),
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant),
+    );
+    let both = [both.0, both.1];
+    let created: Vec<&FlowId> = both
+        .iter()
+        .filter_map(|result| result.as_ref().ok())
+        .collect();
+    assert_eq!(created.len(), 1, "{both:?}");
+    let exists: Vec<&Error> = both
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .collect();
+    assert!(
+        matches!(exists[..], [Error::FlowExists { id, .. }] if id == created[0]),
+        "{exists:?}"
+    );
+    let listed = flows::list(database, &tenant).await.expect("flows");
+    assert_eq!(listed.len(), 1);
+    let flow = &listed[0];
+    assert_eq!(flow.name, new_organisation_flow::FLOW_NAME);
+    assert_eq!(flow.live_version, Some(1));
+    assert!(flow.catch_all && !flow.draft_changed);
+    // The same document a new organisation starts with, named after this one.
+    let name = tenants::get(database, &tenant)
+        .await
+        .expect("organisation")
+        .organisation
+        .name;
+    assert_eq!(
+        flows::live_catch_all(database, &tenant)
+            .await
+            .expect("read")
+            .expect("the catch-all leads to it")
+            .document,
+        new_organisation_flow::document(&name)
+    );
+    // Recorded as the operator, as a flow made another way is.
+    let after = actions_of(database, &tenant).await;
+    assert_eq!(
+        after[before.len()..],
+        ["flow.created", "flow.published"],
+        "{after:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_block_is_ambiguous()
+{
+    use siphon_pbx_core::{new_organisation_flow, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    set_operator_bot(database, &operator, &key, None).await;
+    let held = publish_claiming(
+        &test,
+        &tenant,
+        Actor::User(&administrator),
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("a catch-all");
+    let before = (
+        flows::list(database, &tenant).await.expect("flows"),
+        actions_of(database, &tenant).await,
+    );
+    match new_organisation_flow::apply_to_existing(database, &operator, &tenant).await {
+        Err(Error::Conflict(message)) => assert!(
+            message.contains("every other number of this organisation")
+                && message.contains("Everything else"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // Nothing of it was kept: the same flows, the same log.
+    assert_eq!(
+        (
+            flows::list(database, &tenant).await.expect("flows"),
+            actions_of(database, &tenant).await
+        ),
+        before
+    );
+    // The control: with the catch-all given up, the same call applies it.
+    flows::delete(database, Actor::Operator(&operator), &tenant, &held)
+        .await
+        .expect("deleted");
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant)
+        .await
+        .expect("applied");
+
+    // Two bots of its own make the unnamed voice block ambiguous, which the validator refuses.
+    let other = tenants::create(database, &operator, &amsterdam("Two Bots"), &a_plan())
+        .await
+        .expect("organisation");
+    for name in ["First", "Second"] {
+        voice_bots::create(
+            database,
+            Actor::Operator(&operator),
+            &other,
+            Some(&key),
+            true,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+            &endpoint_bot(name, "wss://bot.example.com/stream", None),
+        )
+        .await
+        .expect("a bot of its own");
+    }
+    match new_organisation_flow::apply_to_existing(database, &operator, &other).await {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("would not validate"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        flows::list(database, &other)
+            .await
+            .expect("flows")
             .is_empty()
     );
     test.finish().await.expect("cleanup");

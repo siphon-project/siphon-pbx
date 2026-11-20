@@ -69,6 +69,9 @@ const TRUNKS_WRITE: Access = Access::Token(Scope::TrunksWrite);
 const EXTENSIONS_READ: Access = Access::Token(Scope::ExtensionsRead);
 const EXTENSIONS_WRITE: Access = Access::Token(Scope::ExtensionsWrite);
 const EXTENSIONS_CREDENTIALS: Access = Access::Token(Scope::ExtensionsCredentials);
+const NUMBERS_READ: Access = Access::Token(Scope::NumbersRead);
+const NUMBERS_WRITE: Access = Access::Token(Scope::NumbersWrite);
+const FLOWS_WRITE: Access = Access::Token(Scope::FlowsWrite);
 const SESSION: Access = Access::Session;
 const OPEN: Access = Access::Open;
 
@@ -260,6 +263,53 @@ pub const ROUTES: &[Route] = &[
         "DELETE",
         "/operator/organisations/{id}/extensions/{number}/credential",
         EXTENSIONS_CREDENTIALS,
+    ),
+    // Its numbers, which lead to its flows, and the default flow. A number or a block is added to the live
+    // version of a flow the request names as a new published version, so `numbers:write` reaches no other part
+    // of a flow; applying the default flow writes one flow of a fixed shape, which is `flows:write`. No scope
+    // reads a flow's blocks: `flows:read` is not one an operator token has.
+    route("GET", "/operator/organisations/{id}/numbers", NUMBERS_READ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/numbers/{number}",
+        NUMBERS_WRITE,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/numbers/{number}",
+        NUMBERS_WRITE,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/number-ranges/{range}",
+        NUMBERS_WRITE,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/number-ranges/{range}",
+        NUMBERS_WRITE,
+    ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/default-flow",
+        FLOWS_WRITE,
+    ),
+    // The numbers it owns, which a flow may claim only from, so `numbers:write` can make a number claimable
+    // and `numbers:read` can read the list.
+    route(
+        "GET",
+        "/operator/organisations/{id}/owned-numbers",
+        NUMBERS_READ,
+    ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/owned-numbers",
+        NUMBERS_WRITE,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/owned-numbers/{entry}",
+        NUMBERS_WRITE,
     ),
     // Entering an organisation to act as it.
     route("POST", "/operator/organisations/{id}/view", SESSION),

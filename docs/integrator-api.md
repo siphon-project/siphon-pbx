@@ -8,9 +8,10 @@ Everything below sits under `/api/v1` on the **operator address** of the deploym
 console is served on, such as `https://pbx.example.com`), never on an organisation's own hostname: a token is
 nobody there.
 
-Each section says which scope a route needs. The scopes are listed in [Scopes](#scopes). What has no route yet is
-in [Not yet available](#not-yet-available). The routes are for [trunks](#trunks) and for
-[extensions and their SIP credentials](#extensions-and-their-sip-credentials).
+Each section says which scope a route needs. The scopes are listed in [Scopes](#scopes). The routes are for
+[trunks](#trunks), for [extensions and their SIP credentials](#extensions-and-their-sip-credentials) and for
+[numbers and the default flow](#numbers-and-the-default-flow). Nothing else of an organisation has a route here: a
+request for any other path under an organisation is refused to a token.
 
 ## Authentication
 
@@ -47,15 +48,18 @@ return, besides the ones above, are:
 
 | Status | `code` | Meaning |
 | --- | --- | --- |
-| 404 | `not_found` | The organisation, the trunk or the extension does not exist (an id that is not an id too). |
-| 409 | `conflict` | The request clashes with what exists, such as a source network another organisation holds, no master key on the deployment to seal a password under, an extension a flow still uses, an organisation with no SIP domain, or a mailbox the extension already has. |
+| 404 | `not_found` | The organisation, the trunk, the extension or the flow does not exist (an id that is not an id too); or a number or block to detach that is not attached; or `"flow": "default"` where the organisation has no default flow. |
+| 409 | `conflict` | The request clashes with what exists, such as a source network another organisation holds, no master key on the deployment to seal a password under, an extension a flow still uses, an organisation with no SIP domain, a mailbox the extension already has, or a number, block of numbers or catch-all another flow already holds. |
+| 409 | `draft_pending` | A flow has changes nobody has published (or was never published), so a number is not attached to or detached from its live version. See [Numbers](#numbers). |
+| 409 | `flow_exists` | The default flow was asked for and the organisation has a flow of that name. The answer carries its id as `error.flow_id`. |
+| 409 | `no_deployment_voice_bot` | The default flow was asked for and the deployment has no voice bot. |
 | 422 | `invalid` | The body was read and a value is refused: a setting out of range, a combination that does not fit, a name that does not match the address, a number that cannot be an extension, a `voicemail` that differs from the extension's mailbox. |
 | 422 | `bad_request` | The body is JSON but not the shape the route takes: an unknown field, a missing required field, a value of the wrong type. |
 | 400 | `bad_request` | The body is not JSON. |
 | 415 | `bad_request` | A body was sent without `Content-Type: application/json`. |
 | 503 | `database` | The database could not complete the request; repeat it. |
 
-A response to every trunk and extension route carries `Cache-Control: no-store`.
+A response to every route in this document carries `Cache-Control: no-store`.
 
 ## Scopes
 
@@ -67,9 +71,13 @@ A response to every trunk and extension route carries `Cache-Control: no-store`.
 | `extensions:read` | `GET` of an organisation's extensions. Never a credential. |
 | `extensions:write` | Creating, renaming and deleting an organisation's extensions, giving one its mailbox, and setting its registration, outbound caller id and outbound flow. **Reaches no credential**: not to issue, rotate, revoke or read one, by any route. |
 | `extensions:credentials` | Issuing, rotating and revoking the SIP credential of an extension. It opens the two credential routes and nothing else; it does not read or write extensions, so a system that provisions phones holds it **beside** `extensions:write`. |
+| `numbers:read` | `GET` of an organisation's numbers: every number, block of numbers and catch-all its live flows claim, and the flow each leads to; and `GET` of the numbers the organisation **owns**. |
+| `numbers:write` | Making an organisation the **owner** of a number or a block of numbers, and taking one away; and attaching a number or a block of numbers to one of the organisation's flows, and detaching it. Each attach or detach is a new published version of that flow. It reads and edits nothing else of a flow. |
+| `flows:write` | Applying the default flow to an organisation. It writes no other flow. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
-are described in [architecture.md](architecture.md).
+are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no
+`flows:read`, and `flows:write` and `numbers:write` write only what their section says.
 
 A token reaches an organisation's secrets never, unless it carries a secret scope. There are two:
 `trunks:secrets` and `extensions:credentials`. Issue `trunks:secrets` only to a system you trust with the carrier
@@ -390,9 +398,249 @@ audit log (`extension.created`, `extension.updated`, `extension.deleted`, `exten
 `extension.outbound_caller_id_set`, `extension.outbound_flow_set`, `mailbox.created`, `credential.issued`,
 `credential.revoked`) as the operator, with the token's name; a refused request writes nothing there.
 
-## Not yet available
+## Numbers and the default flow
 
-These have no route. A request for one is a 404, and no scope names them, so no token can be issued for them.
+A number leads to a flow because that flow's **inbound block** claims it. There are three ways a flow claims
+numbers, and a call takes the most specific that matches: a **number** named outright, a **block** of consecutive
+numbers (written `from` to `to`, both included, 7 to 15 digits each, the same length, not starting with 0), and
+the organisation's **catch-all**, which takes every other number it has. A number leads to one flow on the whole
+deployment, so one organisation cannot hold a number another does.
 
-- **Numbers and the organisation's default flow** (attaching a number or a range to a flow, applying the default
-  voice-bot flow). Scopes to come: `numbers:read`, `numbers:write`, `flows:write`.
+Attaching a number is therefore a change to a flow: **a new published version of that flow, made from its live
+version with the number added to its inbound block.** The same publish an administrator makes in the console does
+it, in one transaction, so what a number may be, who else may hold it and what the flow must still satisfy are
+that publish's own rules, with its own refusals. A request never changes a draft that somebody is editing, and
+never leaves one half-made: it either publishes the new version or changes nothing.
+
+**A flow may claim only numbers its organisation owns.** The organisation's own list, the one its administrator
+keeps under Trunks, is what an attach is held to: a number or block that is not all in it is refused, exactly as
+the administrator's own publish of that flow refuses it. So a number is **owned first** (see
+[the owned numbers](#post-operatororganisationsorganisationowned-numbers)) and **attached second**; with a token
+and no browser, both are done here.
+
+`{organisation}` is the organisation's id, `{number}` a dialled number (digits with an optional leading `+`;
+`+15550123` and `15550123` are the same number, and the one already stored is kept as it was written) and
+`{range}` a block written `from-to`, such as `15550140-15550149` or `+15550140-+15550149`. In a path, `+` is
+literal and may also be sent as `%2B`.
+
+### The numbers an organisation owns
+
+An entry of the list is one number or one block of consecutive numbers, optionally assigned to one of the
+organisation's trunks. It is read and written as the administrator's `/trunks/numbers` reads and writes it, by the
+same functions, so every rule of that list is these routes' too.
+
+```json
+{ "id": "5d0e8b2a-7f41-4c93-b6a0-3e9f1c2d4a5b", "from": "+15550123", "to": "+15550123", "label": "Reception", "trunk": null, "created_at": "2026-11-20T09:00:00Z" }
+```
+
+`to` is the same as `from` for a single number.
+
+### `GET /operator/organisations/{organisation}/owned-numbers`
+
+Scope `numbers:read`. The organisation's own numbers and blocks, in number order, assigned to a trunk or not.
+
+- 200: an array of entries as above, empty for an organisation with none.
+- 404 `not_found`: no such organisation.
+
+### `POST /operator/organisations/{organisation}/owned-numbers`
+
+Scope `numbers:write`. **Make the organisation the owner of a number, or of a block of consecutive numbers.**
+Body:
+
+| Field | Type | |
+| --- | --- | --- |
+| `from` | string | The number, or the first of the block: digits with an optional leading `+`, 7 to 15 of them, not starting with 0. |
+| `to` | string | Optional. The last number of the block, which it includes, of the same length. Left out for a single number. |
+| `label` | string | Optional. At most 100 characters. |
+| `trunk` | string | Optional. The id of one of the organisation's trunks to assign it to. |
+
+```json
+{ "from": "+15550140", "to": "+15550149", "label": "Reception" }
+```
+
+- **201** and the entry. It is the organisation's own list from then on: its administrator sees it under Trunks,
+  and a flow of the organisation may claim it.
+- 403 `missing_scope`: the token lacks `numbers:write`.
+- 404 `not_found`: no such organisation, or a `trunk` that is not one of its trunks.
+- 409 `conflict`: a number in the entry is **already held, by this organisation or by any other on the system**.
+  A number belongs to one organisation. Nothing is written.
+- 422 `invalid`: not a number or a block (the message says which end and why), or a label over the limit.
+- 422 `bad_request`: a field this route does not take.
+
+It is **not idempotent**: owning a number the organisation already owns is the 409 above, so a provisioning system
+that retries reads the list first, or treats that 409 as done once it has checked whose it is.
+
+### `DELETE /operator/organisations/{organisation}/owned-numbers/{entry}`
+
+Scope `numbers:write`. Take an entry out of the organisation's own numbers; `{entry}` is the `id` the list gives.
+
+- **204**, no body.
+- 403 `missing_scope`.
+- 404 `not_found`: no such organisation, or no such entry (which includes one already removed).
+- 409 `conflict`: **a live flow of the organisation still claims a number in the entry, or an extension presents
+  one as its caller ID.** The message says which. Detach the number from the flow first. A trunk that presented a
+  number the removal leaves outside its own numbers stops presenting it, and that is recorded in the log.
+
+### What the numbers are, as they are read
+
+```json
+{
+  "numbers": [
+    { "number": "+15550123", "flow_id": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "flow_name": "Main line" }
+  ],
+  "ranges": [
+    { "from": "15550140", "to": "15550149", "flow_id": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "flow_name": "Main line" }
+  ],
+  "catch_all": { "flow_id": "7c1e9d20-3b5a-4c6d-8e7f-0a1b2c3d4e5f", "flow_name": "Every call to the voice bot" }
+}
+```
+
+`numbers` are as the flow writes them, by number; `ranges` have their ends as digits without a `+`; `catch_all` is
+`null` when no flow of the organisation takes every other number. What is listed is what a call is **routed**
+from, the claims of the flows' live versions, and not a flow's draft.
+
+### `GET /operator/organisations/{organisation}/numbers`
+
+Scope `numbers:read`. Every number, block and catch-all of the organisation, each with the flow it leads to.
+
+- 200: the object above, with empty `numbers` and `ranges` and a `null` `catch_all` for an organisation with none.
+- 404 `not_found`: no such organisation.
+
+### `PUT /operator/organisations/{organisation}/numbers/{number}`
+
+Scope `numbers:write`. **Lead this number to this flow.** The body names the flow **one of two ways, and exactly
+one**; any other field, or both, or neither, is refused:
+
+| Field | Type | |
+| --- | --- | --- |
+| `flow_id` | string | The id of one of the organisation's flows, as the organisation's flow list gives it. |
+| `flow` | `"default"` | The organisation's [default flow](#post-operatororganisationsorganisationdefault-flow), found by its name, `Every call to the voice bot`. |
+
+```json
+{ "flow_id": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b" }
+```
+
+The answer says which flow and which version is live:
+
+```json
+{ "number": "+15550123", "flow_id": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "flow_name": "Main line", "live_version": 2 }
+```
+
+- **201** and the answer: the number was not in the flow's live version, and a new version that names it is live.
+  `live_version` is that version.
+- **200** and the answer: the flow's live version **already names it**. Nothing was written: no new version, no
+  audit entry. `live_version` is the version that was already live. A number is the same number with or without
+  its leading `+`, so `15550123` is answered 200 for a flow that names `+15550123`.
+- 403 `missing_scope`: the token lacks `numbers:write`.
+- 404 `not_found`: no such organisation; no such flow in it (another organisation's flow id is not found
+  either); or `"flow": "default"` where the organisation has no flow of that name, which says to apply it or to
+  name a flow by `flow_id`.
+- 409 `draft_pending`: the flow has **unpublished changes**, or has never been published. See below.
+- 409 `conflict`: another flow holds the number. The message says which: `... already leads to flow "X"; remove it
+  there first` for another flow of this organisation, and `... was claimed elsewhere just now; try again` when
+  two publishes raced. A number another organisation owns is not this one's to attach: it is the 422 below.
+  Nothing is written.
+- 422 `invalid`: what the flow's validator refuses: **the number is not one the organisation owns** (the message is the
+  one the administrator's own publish gives, `... is not one of the organisation's numbers: add it under Trunks
+  first`; own it with [`POST .../owned-numbers`](#post-operatororganisationsorganisationowned-numbers)), the number is not a number (digits with an optional `+`) or is
+  an emergency number of the organisation's plan or 112 or 911, and the message says so; the flow is outbound,
+  has no inbound block, or has more than one, so which block takes the number is not for a request to say; a
+  `flow_id` that is not an id; both of `flow_id` and `flow`, or neither; or `flow` of anything but `"default"`.
+- 422 `bad_request`: a field this route does not take.
+
+**Idempotency.** The number is the key. Repeating a request, or sending two at once, ends with the number once and
+no error for the second: of two concurrent first requests exactly one publishes a version (201) and the other
+finds it there (200). Attaching many numbers to one flow at once is safe: they queue on the flow, and each is a
+version of its own, made on the version before it.
+
+**Unpublished changes.** Publishing makes the flow's draft the new version, so an administrator's unpublished edit
+would go live with the number, or be thrown away by it. A request is therefore refused with 409 `draft_pending`,
+and nothing is changed, when the flow's draft differs from its live version, and when the flow was never
+published. Ask the organisation's administrator to publish or discard their changes (a draft equal to the live
+version is no change), then repeat the request. The check comes **after** the idempotent answer: a number the
+live version already names is answered 200 whatever state the draft is in, so a retry that arrives after an
+administrator has started editing is still answered.
+
+### `DELETE /operator/organisations/{organisation}/numbers/{number}`
+
+Scope `numbers:write`. **Take this number away from the flow of the organisation that names it**, as a new
+published version of that flow without it. No body, and no flow to name: a number leads to one flow.
+
+- **204**, no body.
+- 403 `missing_scope`.
+- 404 `not_found`: no such organisation, or the number is **not attached to any live flow of the organisation**,
+  which includes one already detached and one that another organisation holds: **repeating a detach answers 404**,
+  and the way to be idempotent is to treat that 404 as done. It is 404 and not 204 so that a number mistyped in
+  a deprovisioning request is told apart from one that was removed.
+- 409 `draft_pending`: the flow that names it has unpublished changes, as above.
+- 422 `invalid`: the flow that names it does not validate as it stands (a refusal of the publish).
+
+### `PUT /operator/organisations/{organisation}/number-ranges/{range}` and `DELETE`
+
+Scope `numbers:write`. The same as a number, for a **block of consecutive numbers**, written `from-to` in the
+path. The body of the `PUT` is the same (`flow_id` or `flow`), and so are the answers; the `PUT` answer carries
+the ends as the request wrote them:
+
+```json
+{ "from": "+15550140", "to": "+15550149", "flow_id": "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "flow_name": "Main line", "live_version": 3 }
+```
+
+- A block is both ends as numbers of the **same length, 7 to 15 digits, not starting with 0, the first not higher
+  than the last**. Anything else is 422 `invalid`, the message saying which end and why; so is a path that is not
+  `from-to`. Written with or without the `+`, a block is the same block, and one the flow's live version already
+  claims is 200 with no new version.
+- A block that overlaps another **block of this flow** is 422 `invalid` (a number leads to one flow, and a flow
+  does not claim a number twice); one that overlaps another **flow's** block of this organisation is 409 `conflict`; a block not all among the
+  organisation's own numbers, another organisation's included, is 422 `invalid`.
+- `DELETE` detaches the block **with exactly these ends**: a part of a block is a different block and is 404. A
+  block not attached, or another organisation's, is 404 `not_found`.
+
+### `POST /operator/organisations/{organisation}/default-flow`
+
+Scope `flows:write`. **Give the organisation the default flow:** an inbound flow named `Every call to the voice
+bot` that hands every call to the voice bot the deployment provides. No body.
+
+The flow is the **catch-all** of the organisation, so it takes every number no other flow of the organisation
+claims, and anything an administrator draws later wins over it. It claims no number by name: attach numbers to it
+with `PUT .../numbers/{number}` and `{"flow": "default"}`. It reaches the deployment's bot while the organisation
+has no bot of its own, and the organisation's own bot from the moment it sets one up; an organisation with two
+bots of its own makes that choice ambiguous, and is refused as below. It is an ordinary flow once it exists:
+published as version 1, and the organisation's administrator can edit, publish again, rename or delete it.
+
+**It needs a voice bot in the deployment, and no more.** The operator's setting that gives organisations created
+from then on this flow does not govern this route: this is the operator asking for the flow for one organisation,
+so it applies with that setting on or off.
+
+```json
+{ "flow_id": "7c1e9d20-3b5a-4c6d-8e7f-0a1b2c3d4e5f", "flow_name": "Every call to the voice bot" }
+```
+
+- **201** and the answer: the flow was created and published, in one transaction.
+- 403 `missing_scope`: the token lacks `flows:write`.
+- 404 `not_found`: no such organisation.
+- 409 `flow_exists`: the organisation has a flow of that name (whoever made it, and whether or not it is still the
+  flow it was). The answer carries its id as `error.flow_id`, so a retry of this request recognises the flow its
+  first attempt made; nothing is written. A request is therefore safe to repeat, and treating 409 `flow_exists`
+  as done is the way to be idempotent.
+- 409 `no_deployment_voice_bot`: the deployment has no voice bot. Nothing is written.
+- 409 `conflict`: another flow of the organisation already holds its catch-all (`every other number of this
+  organisation already leads to flow "X"; remove it there first`). Nothing is written.
+- 422 `invalid`: the flow does not validate against the organisation as it is, for instance because it has two
+  voice bots of its own. Nothing is written.
+
+Two requests at once leave one flow: the second is answered 409 `flow_exists`.
+
+### Effects of a write
+
+Every change to a flow is one published version, written in the organisation's audit log as the operator with the
+token's name, and a call that enters the flow afterwards enters that version; a call already in progress keeps the
+version it entered on. An attach or detach writes `flow.published` (`<flow> version <n>`) and
+`flow.number_attached`, `flow.number_detached`, `flow.number_range_attached` or `flow.number_range_detached`
+(`<number or from-to> on <flow>`); applying the default flow writes `flow.created` and `flow.published`. A request
+that changed nothing (a 200, a 404) and a refused one write nothing in the organisation's log; a refusal for a
+missing scope is in the deployment's own log. What a number leads to is read by calls from the moment the request
+is answered: nothing is restarted.
+
+Detaching a number a call is leading to does not end that call. A number that an extension's outbound caller id
+shows is no longer one of the organisation's once it is detached, and calls from that extension then show the
+trunk's number instead.

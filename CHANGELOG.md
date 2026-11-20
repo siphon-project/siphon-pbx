@@ -45,6 +45,24 @@ All notable changes to siphon-pbx are documented here. The format follows
   prompt. Ogg Vorbis, a corrupt or truncated file and an over-long stream take the block's unavailable port with
   the reason logged. The endpoint's Test decodes the same way. Adds siphon-rtp's codec crate (git tag, no default
   features) as the decoder; the control plane is still siphon-sip's only interface.
+- **An operator token leads an organisation's numbers to its flows and gives it the default flow.** New operator
+  token scopes `numbers:read`, `numbers:write` and `flows:write`, and routes under
+  `/operator/organisations/{id}`: `GET .../numbers` (every number, block and catch-all of the live flows and the
+  flow each leads to), `PUT`/`DELETE .../numbers/{number}` and `.../number-ranges/{from}-{to}`, and `POST
+  .../default-flow`. Attaching a number is a new published version of the named flow (or of the organisation's
+  `Every call to the voice bot` with `{"flow": "default"}`), made from its live version in one transaction
+  through the publish an administrator uses, so the number's rules and their 409s are the publish's own: 201 when
+  a version was made, 200 and no version when the live version already names the number, 409 `draft_pending`
+  when the flow has unpublished changes, so nobody's edit is published or overwritten, and 422 for a flow that is
+  not inbound or has not exactly one inbound block. A flow may claim only numbers its organisation owns, so a
+  number is owned first with `POST .../owned-numbers` (`GET` with `numbers:read`, `DELETE .../owned-numbers/{id}`
+  with `numbers:write`: the administrator's own numbers, by the same functions) and attached second; attaching one
+  it does not own is the publish's own 422. Detaching answers 404 for what is not attached. The default
+  flow needs a deployment voice bot, and not the setting for new organisations: 201, 409 `flow_exists` with the
+  flow's id when the organisation has one, 409 `no_deployment_voice_bot`, 409 when another flow holds its
+  catch-all. Every write is in the organisation's audit log as the operator with the token's name. The contract
+  is in `docs/integrator-api.md`.
+
 - **An operator token provisions an organisation's extensions and their SIP credentials.** New operator token
   scopes `extensions:read`, `extensions:write` and `extensions:credentials`, and routes under
   `/operator/organisations/{id}/extensions`: list, read, `PUT .../extensions/{number}` (creates with 201,

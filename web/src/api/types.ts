@@ -1223,7 +1223,10 @@ export type OperatorTokenScope =
   | "trunks:secrets"
   | "extensions:read"
   | "extensions:write"
-  | "extensions:credentials";
+  | "extensions:credentials"
+  | "numbers:read"
+  | "numbers:write"
+  | "flows:write";
 
 /** An operator token as the list shows it: never the token itself. It acts as the operator who issued it. */
 export interface OperatorToken {

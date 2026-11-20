@@ -70,11 +70,23 @@ pub enum Scope {
     /// the answer to the issue and nowhere else. A secret scope, and the one that opens its own routes.
     #[serde(rename = "extensions:credentials")]
     ExtensionsCredentials,
+    /// Read an organisation's numbers: every number, block of numbers and catch-all its live flows claim, and
+    /// the flow each leads to.
+    #[serde(rename = "numbers:read")]
+    NumbersRead,
+    /// Attach a number or a block of numbers to one of an organisation's flows, and detach it, as a new
+    /// published version of that flow. It reads no flow's blocks and edits nothing else of one.
+    #[serde(rename = "numbers:write")]
+    NumbersWrite,
+    /// Apply the default flow to an organisation: the flow that hands every call to the deployment's voice
+    /// bot. It writes no other flow.
+    #[serde(rename = "flows:write")]
+    FlowsWrite,
 }
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
@@ -84,6 +96,9 @@ impl Scope {
         Self::ExtensionsRead,
         Self::ExtensionsWrite,
         Self::ExtensionsCredentials,
+        Self::NumbersRead,
+        Self::NumbersWrite,
+        Self::FlowsWrite,
     ];
 
     /// The scope as the API and the database name it.
@@ -98,6 +113,9 @@ impl Scope {
             Self::ExtensionsRead => "extensions:read",
             Self::ExtensionsWrite => "extensions:write",
             Self::ExtensionsCredentials => "extensions:credentials",
+            Self::NumbersRead => "numbers:read",
+            Self::NumbersWrite => "numbers:write",
+            Self::FlowsWrite => "flows:write",
         }
     }
 
@@ -474,13 +492,13 @@ mod tests {
             assert_eq!(serde_json::from_str::<Scope>(&json).expect("scope"), scope);
             assert_eq!(Scope::parse(scope.as_str()), Some(scope));
         }
-        // No scope names a number or a flow yet (their routes come later), so a token cannot be issued for
-        // one that opens nothing; and an organisation token's scope is not an operator's.
+        // An operator token reads no flow's blocks, so `flows:read` names nothing; and an organisation
+        // token's scope is not an operator's.
         for refused in [
-            "numbers:write",
-            "numbers:read",
             "flows:read",
-            "flows:write",
+            "flows:publish",
+            "numbers:*",
+            "numbers:delete",
             "extensions:*",
             "extensions:secrets",
             "trunks:*",

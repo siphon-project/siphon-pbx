@@ -22995,7 +22995,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 9] = [
+const EVERY_OPERATOR_SCOPE: [&str; 12] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -23005,6 +23005,9 @@ const EVERY_OPERATOR_SCOPE: [&str; 9] = [
     "extensions:read",
     "extensions:write",
     "extensions:credentials",
+    "numbers:read",
+    "numbers:write",
+    "flows:write",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -23045,7 +23048,7 @@ async fn an_operator_issues_lists_and_revokes_operator_tokens_at_the_console() {
     let id = issued.body["id"].as_str().expect("id").to_owned();
 
     // A scope nothing has a model for is refused rather than stored; so is an organisation token's.
-    for refused in ["numbers:write", "flows:read"] {
+    for refused in ["numbers:delete", "flows:read"] {
         let answer = operator
             .json(
                 "POST",
@@ -23446,6 +23449,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{trunk_id}", "00000000-0000-4000-8000-0000000000aa")
             .replace("{name}", "calls")
             .replace("{address}", "192.0.2.1")
+            .replace("{range}", "15550140-15550149")
     };
     // Reached its handler: neither the token refusals, nor 401, nor the answer an unmounted route gets.
     let reached = |reply: &Reply| {
@@ -32863,4 +32867,1325 @@ async fn every_credential_and_registration_write_by_a_token_asks_for_siphon_sips
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
     step("deleting the extension", 5);
     test.finish().await.expect("cleanup");
+}
+
+// ---- An operator token leads numbers to flows and applies the default flow ----
+
+fn numbers_path(organisation: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/numbers")
+}
+
+fn number_path(organisation: &str, number: &str) -> String {
+    format!("{}/{number}", numbers_path(organisation))
+}
+
+fn range_path(organisation: &str, range: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/number-ranges/{range}")
+}
+
+fn default_flow_path(organisation: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/default-flow")
+}
+
+/// Make `app`'s organisation the owner of `numbers`, as its administrator does under Trunks: a flow may claim
+/// only numbers its organisation owns.
+async fn own_numbers(app: &mut App, numbers: &[&str]) {
+    for number in numbers {
+        let owned = app
+            .json("POST", "/api/v1/trunks/numbers", json!({ "from": number }))
+            .await;
+        assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.body);
+    }
+}
+
+/// A flow that answers `numbers` by hanging up, created, saved and published as an administrator would; its id.
+async fn publish_line(app: &mut App, name: &str, numbers: &[&str]) -> String {
+    let created = app
+        .json("POST", "/api/v1/flows", json!({ "name": name }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let saved = app
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{id}/draft"),
+            json!({ "revision": 1, "flow": {
+                "name": name,
+                "nodes": [
+                    { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": numbers } },
+                    { "id": "bye", "position": { "x": 200, "y": 0 }, "block": { "type": "hang_up" } }
+                ],
+                "edges": [ { "from": "inbound", "port": "next", "to": "bye" } ]
+            } }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = app
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{id}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    id
+}
+
+/// How many versions of the flow have been published.
+async fn version_count(app: &mut App, flow: &str) -> usize {
+    let versions = app.get(&format!("/api/v1/flows/{flow}/versions")).await;
+    assert_eq!(versions.status, StatusCode::OK, "{}", versions.body);
+    versions.body.as_array().expect("versions").len()
+}
+
+/// The numbers the organisation's own flow list says the flow's live version names.
+async fn live_numbers(app: &mut App, flow: &str) -> Value {
+    let listed = app.get("/api/v1/flows").await;
+    listed
+        .body
+        .as_array()
+        .expect("flows")
+        .iter()
+        .find(|entry| entry["id"] == flow)
+        .unwrap_or_else(|| panic!("no flow {flow} in {}", listed.body))["numbers"]
+        .clone()
+}
+
+/// The deployment's voice bot, set as the operator does.
+async fn provide_a_voice_bot(operator: &mut App) {
+    let stored = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+                    "secret": "the-operators-bot-secret" }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+}
+
+#[tokio::test]
+async fn an_operator_token_attaches_lists_and_detaches_a_number_and_attaching_it_again_writes_no_version()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let flow = publish_closed_line(&mut office).await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Number reader", &["numbers:read"]).await;
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+
+    // Attached: a new published version of the flow, 201, and the answer names the flow and the version.
+    let path = number_path(&id, "+15550123");
+    let attached = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "flow_id": flow })))
+        .await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.body);
+    assert_eq!(attached.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        attached.body,
+        json!({ "number": "+15550123", "flow_id": flow, "flow_name": "Main line", "live_version": 2 })
+    );
+    assert_eq!(version_count(&mut office, &flow).await, 2);
+    assert_eq!(
+        live_numbers(&mut office, &flow).await,
+        json!(["+15550100", "+15550123"])
+    );
+    // The organisation's own list says the draft is the live version: nothing is left pending.
+    let own = office.get("/api/v1/flows").await;
+    assert_eq!(own.body[0]["draft_changed"], false, "{}", own.body);
+
+    // Listed: from the claims calls are matched against, each with its flow.
+    let listed = operator
+        .as_a_program("GET", &numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        listed.body,
+        json!({
+            "numbers": [
+                { "number": "+15550100", "flow_id": flow, "flow_name": "Main line" },
+                { "number": "+15550123", "flow_id": flow, "flow_name": "Main line" },
+            ],
+            "ranges": [],
+            "catch_all": null,
+        })
+    );
+
+    // Again: the same number is already there, so 200 and no version.
+    let again = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "flow_id": flow })))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body, attached.body);
+    assert_eq!(version_count(&mut office, &flow).await, 2);
+    // And the same number written without its +, which is the same number, is the same answer.
+    let spelled = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "15550123"),
+            &writer,
+            Some(json!({ "flow_id": flow })),
+        )
+        .await;
+    assert_eq!(spelled.status, StatusCode::OK, "{}", spelled.body);
+    assert_eq!(version_count(&mut office, &flow).await, 2);
+
+    // Each scope opens only its own routes.
+    for (method, target, token, body) in [
+        ("GET", numbers_path(&id), &writer, None),
+        (
+            "PUT",
+            path.clone(),
+            &reader,
+            Some(json!({ "flow_id": flow })),
+        ),
+        ("DELETE", path.clone(), &reader, None),
+    ] {
+        let refused = operator.as_a_program(method, &target, token, body).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method} {target}");
+        assert_eq!(error_code(&refused), "missing_scope", "{method} {target}");
+    }
+    assert_eq!(version_count(&mut office, &flow).await, 2);
+
+    // Detached: a new version without it, 204; the number a call is matched against is gone.
+    let detached = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(detached.status, StatusCode::NO_CONTENT, "{}", detached.body);
+    assert_eq!(detached.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(version_count(&mut office, &flow).await, 3);
+    assert_eq!(live_numbers(&mut office, &flow).await, json!(["+15550100"]));
+    let after = operator
+        .as_a_program("GET", &numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(after.body["numbers"].as_array().expect("numbers").len(), 1);
+    // Detaching what is no longer attached is a 404 that says so, and writes nothing.
+    let twice = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(twice.status, StatusCode::NOT_FOUND, "{}", twice.body);
+    assert_eq!(error_code(&twice), "not_found");
+    assert!(
+        twice.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not attached")),
+        "{}",
+        twice.body
+    );
+    assert_eq!(version_count(&mut office, &flow).await, 3);
+    // The positive control for the 404: the number that is attached detaches.
+    let first = operator
+        .as_a_program("DELETE", &number_path(&id, "+15550100"), &writer, None)
+        .await;
+    assert_eq!(first.status, StatusCode::NO_CONTENT, "{}", first.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_number_another_flow_or_organisation_holds_is_a_conflict_and_a_free_one_is_accepted() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let main = publish_closed_line(&mut office).await;
+    let sales = publish_line(&mut office, "Sales", &["+15550111"]).await;
+    own_numbers(&mut other, &["+15560177"]).await;
+    publish_line(&mut other, "Their line", &["+15560177"]).await;
+    let versions = version_count(&mut office, &main).await;
+
+    // Owned by another organisation: this one does not own it, so the publish's own refusal for a number
+    // outside the organisation's list, which does not say whose it is.
+    let elsewhere = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15560177"),
+            &writer,
+            Some(json!({ "flow_id": main })),
+        )
+        .await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        elsewhere.body
+    );
+    assert!(
+        elsewhere.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is not one of the organisation's numbers")),
+        "{}",
+        elsewhere.body
+    );
+    // Held by another flow of this organisation: it names that flow.
+    let sibling = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550111"),
+            &writer,
+            Some(json!({ "flow_id": main })),
+        )
+        .await;
+    assert_eq!(sibling.status, StatusCode::CONFLICT, "{}", sibling.body);
+    assert!(
+        sibling.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("already leads to flow \u{201c}Sales\u{201d}")),
+        "{}",
+        sibling.body
+    );
+    // Neither wrote anything: no version, and the draft the administrator sees is the live version.
+    assert_eq!(version_count(&mut office, &main).await, versions);
+    assert_eq!(live_numbers(&mut office, &main).await, json!(["+15550100"]));
+    // The positive control: a number nobody holds is accepted by the same request.
+    let free = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550178"),
+            &writer,
+            Some(json!({ "flow_id": main })),
+        )
+        .await;
+    assert_eq!(free.status, StatusCode::CREATED, "{}", free.body);
+    // And detaching from the flow that holds it, whichever it is, takes it away.
+    let moved = operator
+        .as_a_program("DELETE", &number_path(&id, "+15550111"), &writer, None)
+        .await;
+    assert_eq!(moved.status, StatusCode::NO_CONTENT, "{}", moved.body);
+    assert_eq!(live_numbers(&mut office, &sales).await, json!([]));
+    let now_free = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550111"),
+            &writer,
+            Some(json!({ "flow_id": main })),
+        )
+        .await;
+    assert_eq!(now_free.status, StatusCode::CREATED, "{}", now_free.body);
+    // Another organisation's number is not this one's to detach: 404, as if it were nobody's.
+    let theirs = operator
+        .as_a_program("DELETE", &number_path(&id, "+15560177"), &writer, None)
+        .await;
+    assert_eq!(theirs.status, StatusCode::NOT_FOUND, "{}", theirs.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_flow_with_unpublished_changes_is_not_overwritten_and_takes_the_number_once_they_are_settled()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let flow = publish_closed_line(&mut office).await;
+    let path = number_path(&id, "+15550123");
+    let body = json!({ "flow_id": flow });
+
+    // An administrator edits the draft and has not published it.
+    let record = office.get(&format!("/api/v1/flows/{flow}")).await;
+    let live_document = record.body["draft"].clone();
+    let mut edited = live_document.clone();
+    edited["nodes"][1]["label"] = json!("Say goodbye");
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": record.body["revision"], "flow": edited }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let versions = version_count(&mut office, &flow).await;
+
+    // Refused, saying why, and nothing is written: the edit is still the draft and no version appeared.
+    let refused = operator
+        .as_a_program("PUT", &path, &writer, Some(body.clone()))
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(error_code(&refused), "draft_pending");
+    assert_eq!(version_count(&mut office, &flow).await, versions);
+    let still = office.get(&format!("/api/v1/flows/{flow}")).await;
+    assert_eq!(still.body["draft"], edited);
+    assert_eq!(still.body["revision"], saved.body["revision"]);
+    // So is a detach of what the live version names.
+    let detach = operator
+        .as_a_program("DELETE", &number_path(&id, "+15550100"), &writer, None)
+        .await;
+    assert_eq!(error_code(&detach), "draft_pending", "{}", detach.body);
+    // But a number the live version already names is answered, since nothing would be written.
+    let already = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550100"),
+            &writer,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(already.status, StatusCode::OK, "{}", already.body);
+
+    // Discarded: the draft put back as the live version, and the same attach is accepted.
+    let reverted = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": saved.body["revision"], "flow": live_document }),
+        )
+        .await;
+    assert_eq!(reverted.status, StatusCode::OK, "{}", reverted.body);
+    let accepted = operator
+        .as_a_program("PUT", &path, &writer, Some(body.clone()))
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    assert_eq!(version_count(&mut office, &flow).await, versions + 1);
+
+    // Published instead: the edit goes live as the administrator meant it, and the attach follows it.
+    let record = office.get(&format!("/api/v1/flows/{flow}")).await;
+    let mut edited = record.body["draft"].clone();
+    edited["nodes"][1]["label"] = json!("Say goodbye");
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": record.body["revision"], "flow": edited }),
+        )
+        .await;
+    let blocked = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550124"),
+            &writer,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(error_code(&blocked), "draft_pending", "{}", blocked.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": saved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    let after = operator
+        .as_a_program("PUT", &number_path(&id, "+15550124"), &writer, Some(body))
+        .await;
+    assert_eq!(after.status, StatusCode::CREATED, "{}", after.body);
+    let record = office.get(&format!("/api/v1/flows/{flow}")).await;
+    assert_eq!(record.body["draft"]["nodes"][1]["label"], "Say goodbye");
+    assert_eq!(
+        record.body["numbers"],
+        json!(["+15550100", "+15550123", "+15550124"])
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_number_is_refused_for_a_flow_that_is_not_inbound_has_no_live_version_or_is_not_a_number()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let inbound = publish_closed_line(&mut office).await;
+    let outbound = create_flow(&mut office, "Going out", "outbound").await;
+    let unpublished = create_flow(&mut office, "Not yet", "inbound").await;
+    let path = number_path(&id, "+15550123");
+
+    // The control: an inbound flow takes it.
+    let control = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "flow_id": inbound })))
+        .await;
+    assert_eq!(control.status, StatusCode::CREATED, "{}", control.body);
+
+    let outbound_refused = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "flow_id": outbound })))
+        .await;
+    assert_eq!(outbound_refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error_code(&outbound_refused), "invalid");
+    assert!(
+        outbound_refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("outbound")),
+        "{}",
+        outbound_refused.body
+    );
+    // Never published: no live version to add to.
+    let unpublished_refused = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550124"),
+            &writer,
+            Some(json!({ "flow_id": unpublished })),
+        )
+        .await;
+    assert_eq!(unpublished_refused.status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&unpublished_refused), "draft_pending");
+    // Not a number: the validator's own refusal, and no version.
+    let versions = version_count(&mut office, &inbound).await;
+    for bad in ["abc", "+", "12-34"] {
+        let refused = operator
+            .as_a_program(
+                "PUT",
+                &number_path(&id, bad),
+                &writer,
+                Some(json!({ "flow_id": inbound })),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "invalid", "{bad}");
+    }
+    // An emergency number is not one a flow may claim: the validator says so here as it does at a publish.
+    let emergency = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "112"),
+            &writer,
+            Some(json!({ "flow_id": inbound })),
+        )
+        .await;
+    assert_eq!(emergency.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(version_count(&mut office, &inbound).await, versions);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_body_names_the_flow_one_way_and_only_one_of_the_organisations_flows() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let flow = publish_closed_line(&mut office).await;
+    own_numbers(&mut other, &["+15560177"]).await;
+    let theirs = publish_line(&mut other, "Their line", &["+15560177"]).await;
+    let path = number_path(&id, "+15550123");
+
+    for (body, says) in [
+        (json!({}), "name the flow"),
+        (json!({ "flow_id": flow, "flow": "default" }), "not both"),
+        (json!({ "flow": "main line" }), "only \"default\""),
+        (json!({ "flow_id": "not-an-id" }), "flow_id"),
+    ] {
+        let refused = operator
+            .as_a_program("PUT", &path, &writer, Some(body.clone()))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}: {}",
+            refused.body
+        );
+        assert!(
+            refused.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(says)),
+            "{body}: {}",
+            refused.body
+        );
+    }
+    let unknown = operator
+        .as_a_program(
+            "PUT",
+            &path,
+            &writer,
+            Some(json!({ "flow_id": flow, "version": 2 })),
+        )
+        .await;
+    assert!(!unknown.status.is_success(), "{}", unknown.body);
+    assert_ne!(unknown.status, StatusCode::CREATED);
+    // A flow of another organisation is not found, and its draft and versions are not touched.
+    let their_versions = version_count(&mut other, &theirs).await;
+    let foreign = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "flow_id": theirs })))
+        .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    assert_eq!(version_count(&mut other, &theirs).await, their_versions);
+    // An organisation that does not exist is a 404 as well.
+    let nobody = operator
+        .as_a_program(
+            "PUT",
+            &number_path("00000000-0000-4000-8000-000000000001", "+15550123"),
+            &writer,
+            Some(json!({ "flow_id": flow })),
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND, "{}", nobody.body);
+    // The control: naming the organisation's own flow works.
+    let own = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "flow_id": flow })))
+        .await;
+    assert_eq!(own.status, StatusCode::CREATED, "{}", own.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_block_of_numbers_is_attached_and_detached_as_a_number_is_and_a_block_it_does_not_own_is_refused()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Number reader", &["numbers:read"]).await;
+    let flow = publish_closed_line(&mut office).await;
+    // The other organisation holds the block 15560200 to 15560209, as its flow claims it.
+    let owned = other
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "15560200", "to": "15560209" }),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.body);
+    let theirs = other
+        .json("POST", "/api/v1/flows", json!({ "name": "Their block" }))
+        .await;
+    let their_id = theirs.body["id"].as_str().expect("id").to_owned();
+    let saved = other
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{their_id}/draft"),
+            json!({ "revision": 1, "flow": {
+                "name": "Their block",
+                "nodes": [
+                    { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": [], "ranges": [{ "from": "15560200", "to": "15560209" }] } },
+                    { "id": "bye", "position": { "x": 200, "y": 0 }, "block": { "type": "hang_up" } }
+                ],
+                "edges": [ { "from": "inbound", "port": "next", "to": "bye" } ]
+            } }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = other
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{their_id}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    let versions = version_count(&mut office, &flow).await;
+
+    let overlapping = operator
+        .as_a_program(
+            "PUT",
+            &range_path(&id, "15560205-15560215"),
+            &writer,
+            Some(json!({ "flow_id": flow })),
+        )
+        .await;
+    assert_eq!(
+        overlapping.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        overlapping.body
+    );
+    assert!(
+        overlapping.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is not all among the organisation's numbers")),
+        "{}",
+        overlapping.body
+    );
+    assert_eq!(version_count(&mut office, &flow).await, versions);
+
+    // The control: a block that overlaps nothing is accepted by the same route.
+    let path = range_path(&id, "+15550300-+15550309");
+    let attached = operator
+        .as_a_program("PUT", &path, &writer, Some(json!({ "flow_id": flow })))
+        .await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.body);
+    assert_eq!(
+        attached.body,
+        json!({ "from": "+15550300", "to": "+15550309", "flow_id": flow, "flow_name": "Main line", "live_version": 2 })
+    );
+    let listed = operator
+        .as_a_program("GET", &numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(
+        listed.body["ranges"],
+        json!([{ "from": "15550300", "to": "15550309", "flow_id": flow, "flow_name": "Main line" }])
+    );
+    // Again, and written without the +: the same block, so 200 and no version.
+    for target in [path.clone(), range_path(&id, "15550300-15550309")] {
+        let again = operator
+            .as_a_program("PUT", &target, &writer, Some(json!({ "flow_id": flow })))
+            .await;
+        assert_eq!(again.status, StatusCode::OK, "{target}: {}", again.body);
+    }
+    assert_eq!(version_count(&mut office, &flow).await, versions + 1);
+    // A block of this flow's own that overlaps it is the validator's refusal, 422.
+    let own = operator
+        .as_a_program(
+            "PUT",
+            &range_path(&id, "15550305-15550315"),
+            &writer,
+            Some(json!({ "flow_id": flow })),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", own.body);
+    // Not a block: no dash, the ends the wrong way round, different lengths, or extension length.
+    for bad in [
+        "15550300",
+        "15550309-15550300",
+        "15550300-1555030",
+        "100-199",
+        "-15550300",
+    ] {
+        let refused = operator
+            .as_a_program(
+                "PUT",
+                &range_path(&id, bad),
+                &writer,
+                Some(json!({ "flow_id": flow })),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            refused.body
+        );
+    }
+    assert_eq!(version_count(&mut office, &flow).await, versions + 1);
+
+    let detached = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(detached.status, StatusCode::NO_CONTENT, "{}", detached.body);
+    let gone = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+    // Another organisation's block is not this one's to detach.
+    let foreign = operator
+        .as_a_program(
+            "DELETE",
+            &range_path(&id, "15560200-15560209"),
+            &writer,
+            None,
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    let after = operator
+        .as_a_program("GET", &numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(after.body["ranges"], json!([]));
+    assert_eq!(version_count(&mut office, &flow).await, versions + 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_flow_is_applied_once_needs_a_voice_bot_and_is_what_flow_default_names() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Number reader", &["numbers:read"]).await;
+    let attach = json!({ "flow": "default" });
+
+    // No default flow yet: `default` is a 404 that says how to make one, and writes nothing.
+    let none = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550123"),
+            &writer,
+            Some(attach.clone()),
+        )
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+    assert!(
+        none.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("default-flow")),
+        "{}",
+        none.body
+    );
+
+    // No voice bot in the deployment: refused with its own code, and no flow appears.
+    let without_a_bot = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(
+        without_a_bot.status,
+        StatusCode::CONFLICT,
+        "{}",
+        without_a_bot.body
+    );
+    assert_eq!(error_code(&without_a_bot), "no_deployment_voice_bot");
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+
+    // With a bot, and with the setting for new organisations still off: created, published, 201.
+    provide_a_voice_bot(&mut operator).await;
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body["default_flow_for_new_organisations"],
+        false
+    );
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    let flow = created.body["flow_id"]
+        .as_str()
+        .expect("flow id")
+        .to_owned();
+    assert_eq!(created.body["flow_name"], "Every call to the voice bot");
+    let own = office.get("/api/v1/flows").await;
+    let own = own.body.as_array().expect("flows");
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(own[0]["id"], flow);
+    assert_eq!(own[0]["live_version"], 1);
+    assert_eq!(own[0]["catch_all"], true);
+    assert_eq!(own[0]["draft_changed"], false);
+
+    // Again: a flow of that name exists, said with its id so a retry recognises it; still one flow.
+    let twice = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(twice.status, StatusCode::CONFLICT, "{}", twice.body);
+    assert_eq!(error_code(&twice), "flow_exists");
+    assert_eq!(twice.body["error"]["flow_id"], flow);
+    assert_eq!(
+        office
+            .get("/api/v1/flows")
+            .await
+            .body
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // The catch-all is listed with its flow, and `default` now names it: a number attached to it.
+    let listed = operator
+        .as_a_program("GET", &numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(
+        listed.body["catch_all"],
+        json!({ "flow_id": flow, "flow_name": "Every call to the voice bot" })
+    );
+    let attached = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, "+15550123"),
+            &writer,
+            Some(attach.clone()),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.body);
+    assert_eq!(attached.body["flow_id"], flow);
+    assert_eq!(attached.body["live_version"], 2);
+    assert_eq!(live_numbers(&mut office, &flow).await, json!(["+15550123"]));
+    let again = operator
+        .as_a_program("PUT", &number_path(&id, "+15550123"), &writer, Some(attach))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(version_count(&mut office, &flow).await, 2);
+
+    // Each scope opens only its own route.
+    for (method, target, token) in [
+        ("POST", default_flow_path(&id), &writer),
+        ("POST", default_flow_path(&id), &reader),
+        ("PUT", number_path(&id, "+15550124"), &flows_writer),
+    ] {
+        let refused = operator
+            .as_a_program(
+                method,
+                &target,
+                token,
+                (method == "PUT").then(|| json!({ "flow": "default" })),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method} {target}");
+        assert_eq!(error_code(&refused), "missing_scope", "{method} {target}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_flow_is_refused_while_another_flow_holds_every_other_number() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (mut quiet, quiet_id) =
+        onboard_other(&mut operator, "quiet.test", "quiet@example.com").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    provide_a_voice_bot(&mut operator).await;
+
+    // The office has a flow that takes every other number.
+    let catch_all = create_flow(&mut office, "Everything else", "inbound").await;
+    let record = office.get(&format!("/api/v1/flows/{catch_all}")).await;
+    let mut draft = record.body["draft"].clone();
+    draft["nodes"][0]["block"]["catch_all"] = json!(true);
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{catch_all}/draft"),
+            json!({ "revision": record.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{catch_all}/publish"),
+            json!({ "revision": saved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+
+    let refused = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("every other number of this organisation already leads to flow \u{201c}Everything else\u{201d}")),
+        "{}",
+        refused.body
+    );
+    // Nothing was kept: no second flow, and the catch-all is where it was.
+    let flows = office.get("/api/v1/flows").await;
+    assert_eq!(
+        flows.body.as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        flows.body
+    );
+    // The control: an organisation whose catch-all is free is given the flow by the same request.
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&quiet_id), &flows_writer, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(
+        quiet
+            .get("/api/v1/flows")
+            .await
+            .body
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    // An organisation that does not exist is a 404.
+    let nobody = operator
+        .as_a_program(
+            "POST",
+            &default_flow_path("00000000-0000-4000-8000-000000000001"),
+            &flows_writer,
+            None,
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND, "{}", nobody.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_number_and_default_flow_write_by_a_token_is_audited_with_the_token_and_a_refusal_is_too()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    provide_a_voice_bot(&mut operator).await;
+    let (numbers, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let flow = publish_closed_line(&mut office).await;
+    let before = office
+        .get("/api/v1/audit?limit=100")
+        .await
+        .body
+        .as_array()
+        .map(Vec::len);
+
+    for (method, target, token, body, expected) in [
+        (
+            "PUT",
+            number_path(&id, "+15550123"),
+            &numbers,
+            Some(json!({ "flow_id": flow })),
+            StatusCode::CREATED,
+        ),
+        (
+            "PUT",
+            range_path(&id, "15550300-15550309"),
+            &numbers,
+            Some(json!({ "flow_id": flow })),
+            StatusCode::CREATED,
+        ),
+        (
+            "DELETE",
+            range_path(&id, "15550300-15550309"),
+            &numbers,
+            None,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "DELETE",
+            number_path(&id, "+15550123"),
+            &numbers,
+            None,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "POST",
+            default_flow_path(&id),
+            &flows_writer,
+            None,
+            StatusCode::CREATED,
+        ),
+    ] {
+        let answer = operator.as_a_program(method, &target, token, body).await;
+        assert_eq!(
+            answer.status, expected,
+            "{method} {target}: {}",
+            answer.body
+        );
+    }
+    // Writes that changed nothing, and refusals, wrote nothing into the organisation's log.
+    for (target, body, expected) in [
+        (
+            number_path(&id, "+15550100"),
+            json!({ "flow_id": flow }),
+            StatusCode::OK,
+        ),
+        (
+            number_path(&id, "+15560177"),
+            json!({ "flow": "other" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let answer = operator
+            .as_a_program("PUT", &target, &numbers, Some(body))
+            .await;
+        assert_eq!(answer.status, expected, "{target}: {}", answer.body);
+    }
+    let refused = operator
+        .as_a_program("POST", &default_flow_path(&id), &numbers, None)
+        .await;
+    assert_eq!(error_code(&refused), "missing_scope");
+
+    let log = office.get("/api/v1/audit?limit=100").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let entries: Vec<(String, String, String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .take(log.body.as_array().map_or(0, Vec::len) - before.unwrap_or(0))
+        .filter(|entry| {
+            entry["action"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("flow."))
+        })
+        .map(|entry| {
+            (
+                entry["action"].as_str().unwrap_or_default().to_owned(),
+                entry["actor_kind"].as_str().unwrap_or_default().to_owned(),
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+                entry["subject"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let operator_as = |action: &str, token: &str, subject: &str| {
+        (
+            action.to_owned(),
+            "operator".to_owned(),
+            token.to_owned(),
+            subject.to_owned(),
+        )
+    };
+    // Newest first. An attach is its published version and what was attached; the default flow is its
+    // creation and its publication. Each as the operator with the token's name.
+    assert_eq!(
+        entries,
+        vec![
+            operator_as(
+                "flow.published",
+                "Flow writer",
+                "Every call to the voice bot version 1"
+            ),
+            operator_as("flow.created", "Flow writer", "Every call to the voice bot"),
+            operator_as(
+                "flow.number_detached",
+                "Number writer",
+                "+15550123 on Main line"
+            ),
+            operator_as("flow.published", "Number writer", "Main line version 5"),
+            operator_as(
+                "flow.number_range_detached",
+                "Number writer",
+                "15550300-15550309 on Main line"
+            ),
+            operator_as("flow.published", "Number writer", "Main line version 4"),
+            operator_as(
+                "flow.number_range_attached",
+                "Number writer",
+                "15550300-15550309 on Main line"
+            ),
+            operator_as("flow.published", "Number writer", "Main line version 3"),
+            operator_as(
+                "flow.number_attached",
+                "Number writer",
+                "+15550123 on Main line"
+            ),
+            operator_as("flow.published", "Number writer", "Main line version 2"),
+        ]
+    );
+    // The refusal is in the deployment's log, against the token that was refused.
+    let refusals = operator_audit(&mut operator, "operator_token.refused").await;
+    assert!(
+        refusals
+            .iter()
+            .any(|entry| entry["token"] == "Number writer"
+                && entry["subject"]
+                    == "POST /operator/organisations/{id}/default-flow: needs flows:write"),
+        "{refusals:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+fn owned_numbers_path(organisation: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/owned-numbers")
+}
+
+#[tokio::test]
+async fn an_operator_token_makes_an_organisation_own_a_number_before_a_flow_may_claim_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let (writer, _) = operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Number reader", &["numbers:read"]).await;
+    let (flows, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let flow = publish_closed_line(&mut office).await;
+    let versions = version_count(&mut office, &flow).await;
+    // Outside the block the test organisation owns for its other tests.
+    let number = "+15570100";
+
+    // The refusal, with what the organisation's own publish says about the same number beside it: an
+    // organisation that does not own a number cannot have a flow claim it, whoever asks.
+    let refused = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, number),
+            &writer,
+            Some(json!({ "flow_id": flow })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let session = publish_claim_refused(&mut office, number).await;
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&session)),
+        "the operator route said {} where the session's publish said {session}",
+        refused.body
+    );
+    assert_eq!(version_count(&mut office, &flow).await, versions);
+
+    // The scopes: no other token owns a number for the organisation, and the token that reads does not write.
+    for (token, method, body) in [
+        (&flows, "POST", Some(json!({ "from": number }))),
+        (&reader, "POST", Some(json!({ "from": number }))),
+        (&flows, "GET", None),
+    ] {
+        let answer = operator
+            .as_a_program(method, &owned_numbers_path(&id), token, body)
+            .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        assert_eq!(error_code(&answer), "missing_scope");
+    }
+    let listed = operator
+        .as_a_program("GET", &owned_numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert!(
+        listed
+            .body
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(|entry| entry["from"] != number)),
+        "{}",
+        listed.body
+    );
+    let before = listed.body.as_array().map_or(0, Vec::len);
+
+    // The positive control: the same organisation owns the number once the operator says so, and the same
+    // attach that was refused is accepted.
+    let owned = operator
+        .as_a_program(
+            "POST",
+            &owned_numbers_path(&id),
+            &writer,
+            Some(json!({ "from": number, "label": "Reception" })),
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CREATED, "{}", owned.body);
+    assert_eq!(owned.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(owned.body["from"], number);
+    assert_eq!(owned.body["to"], number);
+    assert_eq!(owned.body["label"], "Reception");
+    // It is the organisation's own list, the one its administrator sees under Trunks.
+    let theirs = office.get("/api/v1/trunks/numbers").await;
+    assert!(
+        theirs
+            .body
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["from"] == number)),
+        "{}",
+        theirs.body
+    );
+    let attached = operator
+        .as_a_program(
+            "PUT",
+            &number_path(&id, number),
+            &writer,
+            Some(json!({ "flow_id": flow })),
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::CREATED, "{}", attached.body);
+
+    // A number is held once on the system: owning it again is a conflict, and so is owning one that another
+    // organisation owns. A number that is not one is a 422. Nothing is written for any of them.
+    let theirs = other
+        .json(
+            "POST",
+            "/api/v1/trunks/numbers",
+            json!({ "from": "+15580100" }),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::CREATED, "{}", theirs.body);
+    for (body, status) in [
+        (json!({ "from": number }), StatusCode::CONFLICT),
+        (json!({ "from": "+15580100" }), StatusCode::CONFLICT),
+        (
+            json!({ "from": "not a number" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let answer = operator
+            .as_a_program(
+                "POST",
+                &owned_numbers_path(&id),
+                &writer,
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(answer.status, status, "{body}: {}", answer.body);
+    }
+    let entries = operator
+        .as_a_program("GET", &owned_numbers_path(&id), &reader, None)
+        .await;
+    assert_eq!(
+        entries.body.as_array().map(Vec::len),
+        Some(before + 1),
+        "{}",
+        entries.body
+    );
+
+    // Not found: an organisation that does not exist.
+    let nobody = operator
+        .as_a_program(
+            "POST",
+            &owned_numbers_path("00000000-0000-4000-8000-000000000000"),
+            &writer,
+            Some(json!({ "from": "+15590100" })),
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND, "{}", nobody.body);
+
+    // Taking it away is refused while a live flow claims it, and the refusal changes nothing; once the flow
+    // lets go of it, it goes.
+    let entry = owned.body["id"].as_str().expect("id").to_owned();
+    let entry_path = format!("{}/{entry}", owned_numbers_path(&id));
+    let held = operator
+        .as_a_program("DELETE", &entry_path, &writer, None)
+        .await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    let detached = operator
+        .as_a_program("DELETE", &number_path(&id, number), &writer, None)
+        .await;
+    assert_eq!(detached.status, StatusCode::NO_CONTENT, "{}", detached.body);
+    let removed = operator
+        .as_a_program("DELETE", &entry_path, &writer, None)
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    let gone = operator
+        .as_a_program("DELETE", &entry_path, &writer, None)
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+
+    // Written into the organisation's own audit log as the operator, with the token's name.
+    let log = office.get("/api/v1/audit?limit=100").await;
+    let actions: Vec<(String, String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| {
+            entry["action"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("number."))
+        })
+        .map(|entry| {
+            (
+                entry["action"].as_str().unwrap_or_default().to_owned(),
+                entry["actor_kind"].as_str().unwrap_or_default().to_owned(),
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let by_the_token = |action: &str| {
+        (
+            action.to_owned(),
+            "operator".to_owned(),
+            "Number writer".to_owned(),
+        )
+    };
+    assert_eq!(
+        actions,
+        vec![by_the_token("number.removed"), by_the_token("number.added")],
+        "{}",
+        log.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What the organisation's own publish says, as the validator's message, about a flow that claims `number`
+/// when the organisation does not own it.
+async fn publish_claim_refused(app: &mut App, number: &str) -> String {
+    let created = app
+        .json(
+            "POST",
+            "/api/v1/flows",
+            json!({ "name": "Claims a stranger's number" }),
+        )
+        .await;
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let mut flow = closed_line();
+    flow["name"] = json!("Claims a stranger's number");
+    flow["nodes"][0]["block"]["numbers"] = json!([number]);
+    let saved = app
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{id}/draft"),
+            json!({ "revision": 1, "flow": flow }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = app
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{id}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "refused", "{}", published.body);
+    published.body["validation"]["issues"][0]["message"]
+        .as_str()
+        .expect("message")
+        .to_owned()
 }
