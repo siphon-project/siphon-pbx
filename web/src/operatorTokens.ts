@@ -37,11 +37,28 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Set, replace or clear a trunk's password, and move a trunk that holds one. A token that holds it can send an organisation's trunk password to a host of its choosing, so issue it only to a system you trust with that. Used together with the create and change scope.",
   },
+  {
+    scope: "extensions:read",
+    label: "Read extensions",
+    opens: "List an organisation's extensions and read one: its name, mailbox and settings, never a credential.",
+  },
+  {
+    scope: "extensions:write",
+    label: "Create and change extensions",
+    opens:
+      "Create, rename and delete an organisation's extensions by number, give one its mailbox, and set its outbound caller id, outbound flow and whether its phone may register. It cannot issue, rotate, revoke or read a credential.",
+  },
+  {
+    scope: "extensions:credentials",
+    label: "Extension credentials",
+    opens:
+      "Issue, rotate and revoke the SIP credential an extension's phone registers with. The password is in the answer to the issue and nowhere else, and a token that holds this scope can register a phone of its own as any extension of the organisation, so issue it only to a system you trust with that.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */
 export const NEVER_WITH_A_TOKEN =
-  "No token can enter an organisation, read its calls, recordings, transcripts or voicemail, change the mail server, the brand or the operators, reach the System view or the captures, or issue another token. A token reaches an organisation's secrets only through a secret scope, and only the ones listed above (trunk passwords); every other secret stays out of reach.";
+  "No token can enter an organisation, read its calls, recordings, transcripts or voicemail, change the mail server, the brand or the operators, reach the System view or the captures, or issue another token. A token reaches an organisation's secrets only through a secret scope, and only the ones listed above (trunk passwords, extension credentials); every other secret stays out of reach.";
 
 /** Whether a token still works at `now`, in milliseconds. A revoked or expired one stays listed. */
 export function tokenState(

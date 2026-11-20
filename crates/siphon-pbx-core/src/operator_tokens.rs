@@ -58,17 +58,32 @@ pub enum Scope {
     /// [`Self::TrunksWrite`]; it grants no route of its own.
     #[serde(rename = "trunks:secrets")]
     TrunksSecrets,
+    /// Read an organisation's extensions: the list and one extension. Never a credential.
+    #[serde(rename = "extensions:read")]
+    ExtensionsRead,
+    /// Create, rename, change the settings of and delete an organisation's extensions, and give one its
+    /// mailbox. It reaches no credential: a token with only this scope cannot issue, rotate, revoke or read
+    /// one, which is [`Self::ExtensionsCredentials`].
+    #[serde(rename = "extensions:write")]
+    ExtensionsWrite,
+    /// Issue, rotate and revoke the SIP credential an extension's phone registers with. The password is in
+    /// the answer to the issue and nowhere else. A secret scope, and the one that opens its own routes.
+    #[serde(rename = "extensions:credentials")]
+    ExtensionsCredentials,
 }
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
         Self::TrunksRead,
         Self::TrunksWrite,
         Self::TrunksSecrets,
+        Self::ExtensionsRead,
+        Self::ExtensionsWrite,
+        Self::ExtensionsCredentials,
     ];
 
     /// The scope as the API and the database name it.
@@ -80,6 +95,9 @@ impl Scope {
             Self::TrunksRead => "trunks:read",
             Self::TrunksWrite => "trunks:write",
             Self::TrunksSecrets => "trunks:secrets",
+            Self::ExtensionsRead => "extensions:read",
+            Self::ExtensionsWrite => "extensions:write",
+            Self::ExtensionsCredentials => "extensions:credentials",
         }
     }
 
@@ -463,7 +481,8 @@ mod tests {
             "numbers:read",
             "flows:read",
             "flows:write",
-            "extensions:credentials",
+            "extensions:*",
+            "extensions:secrets",
             "trunks:*",
             "trunks:delete",
             "organisations:*",

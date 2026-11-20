@@ -374,6 +374,17 @@ async fn list_for(
         .collect()
 }
 
+/// One extension of the organisation, as the list shows it. [`Error::NotFound`] when it has none of that
+/// number.
+pub async fn get(
+    database: &Database,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<Extension> {
+    let connection = database.get().await?;
+    read_one(&*connection, tenant, number).await
+}
+
 /// Refuse with [`Error::NotFound`] unless `viewer` may see extension `number`: it exists, and for a member
 /// they hold it. Answered as not found for an extension that is somebody else's, as a mailbox is, so a
 /// member cannot learn which numbers exist by asking.
@@ -455,6 +466,65 @@ pub async fn create(
     })
 }
 
+/// What [`put`] did: the same two outcomes as setting a trunk by name.
+pub use crate::trunks::Written;
+
+/// Set the extension `number` to the name and mailbox given: create it when the organisation has none of
+/// that number, rename it when it has. Idempotent by the number (the primary key with the organisation), so
+/// a provisioning system that repeats the request, or two that race, end with one extension.
+///
+/// This is [`create`] and [`update`] composed, with their number checks (digits, the emergency numbers, the
+/// dialling plan's length) and their audit entries, not a second write.
+///
+/// **`voicemail` takes effect at creation only, as [`NewExtension::voicemail`] does.** Left out (`None`) it
+/// is the default for a new extension (a mailbox) and says nothing about one that exists. Given, on an
+/// extension that exists, and different from whether it has a mailbox now, it is refused with
+/// [`Error::Invalid`] and changes nothing, never ignored: a caller that thinks it turned the mailbox on
+/// would be wrong. Giving an extension its mailbox later is [`crate::mailboxes::create_for_extension`].
+///
+/// The race is the primary key's to decide: a create that finds the number taken (another request made it
+/// between the rename and the insert) looks again and renames that extension instead, so the loser is an
+/// update and nothing is a 500.
+pub async fn put(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    name: &str,
+    voicemail: Option<bool>,
+) -> Result<(Extension, Written)> {
+    check_number(number.as_str())?;
+    let update = ExtensionUpdate {
+        name: name.to_owned(),
+    };
+    let new = NewExtension {
+        number: number.clone(),
+        name: name.to_owned(),
+        voicemail: voicemail.unwrap_or_else(with_voicemail),
+    };
+    // An update that finds no extension creates it; a create that finds the number taken updates what is
+    // there. Three rounds is the extension being made and deleted by others at the same moment, twice over.
+    for _ in 0..3 {
+        match rename(database, by, tenant, number, &update, voicemail).await {
+            Ok(extension) => return Ok((extension, Written::Updated)),
+            Err(Error::NotFound("extension")) => {}
+            Err(error) => return Err(error),
+        }
+        match create(database, by, tenant, &new).await {
+            Ok(extension) => return Ok((extension, Written::Created)),
+            Err(Error::Conflict(message)) => {
+                if !exists(database, tenant, number.as_str()).await? {
+                    return Err(Error::Conflict(message));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::Conflict(format!(
+        "extension {number} was being created and deleted at the same time; send the request again"
+    )))
+}
+
 /// The mailbox `number` owns, if it still has one.
 async fn personal_mailbox(
     client: &impl tokio_postgres::GenericClient,
@@ -479,6 +549,19 @@ pub async fn update(
     number: &ExtensionId,
     update: &ExtensionUpdate,
 ) -> Result<Extension> {
+    rename(database, by, tenant, number, update, None).await
+}
+
+/// [`update`], and when `voicemail` is given the extension's mailbox has to be as it says, or nothing is
+/// changed. Decided in the transaction that renames it, against the mailbox as it is then.
+async fn rename(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    update: &ExtensionUpdate,
+    voicemail: Option<bool>,
+) -> Result<Extension> {
     let name = clean_name("extension", &update.name)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
@@ -494,6 +577,22 @@ pub async fn update(
     let holder = updated.get::<_, Option<String>>(0).map(UserId::new);
     mailboxes::rename_personal(&transaction, tenant, number, &name).await?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    // Dropping the transaction on the way out undoes the rename above, so a refused request changes nothing.
+    match (voicemail, mailbox.is_some()) {
+        (Some(true), false) => {
+            return Err(Error::Invalid(format!(
+                "voicemail: extension {number} has no mailbox, and `voicemail` takes effect only when the extension is created; \
+                 give it a mailbox with a POST to its mailbox route, or leave `voicemail` as it is"
+            )));
+        }
+        (Some(false), true) => {
+            return Err(Error::Invalid(format!(
+                "voicemail: extension {number} has a mailbox, and `voicemail` takes effect only when the extension is created; \
+                 removing a mailbox, and the messages in it, is the organisation's to do, so send `voicemail: true` or leave it as it is"
+            )));
+        }
+        _ => {}
+    }
     let handling = call_handling(&transaction, tenant, number).await?;
     audit::record(
         &transaction,

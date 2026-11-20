@@ -233,6 +233,12 @@
 #                                      verifies a digest over the password only that request carried. Set
 #                                      again it is the same trunk (200), moving it is refused without the
 #                                      scope, the audit log names the token, and deleting clears the binding
+#   an extension and its             a token with extensions:write alone creates the extension (201, then
+#     credential set with             200) and is refused a credential (403, naming extensions:credentials);
+#     operator tokens                 with that scope too the credential is issued once, and a phone REGISTERs
+#                                      with it (200) and not with a wrong password. Rotated, the old password
+#                                      is refused and the new one registers; revoked, none does. The audit
+#                                      log names the token and holds no password
 #   a greeting and then a bot        one 200 — the announcement's — and the bot is then given that
 #                                      answered leg rather than answering again, with the caller's audio
 #                                      crossing both ways on it. Refused outright before siphon-rtp
@@ -698,6 +704,30 @@ own_flow_numbers() {
   done < <(jq -c '.nodes[].block | select(.type == "inbound") |
     ((.numbers // [])[] | select(test("^\\+?[1-9][0-9]{6,14}$")) | {from: .}),
     ((.ranges // [])[] | {from: .from, to: .to})' <<<"$1")
+}
+
+# provisioning_token <name> <scopes>: issue an operator token with the one-shot, into a directory of its own, and
+# print it. The one-shot names a token by the second it was issued, so a second one waits it out.
+provisioning_token() {
+  local directory="$work/operator-token-$1"
+  mkdir -p "$directory"
+  SIPHON_PBX_OPERATOR_TOKEN_DIR="$directory" SIPHON_PBX_OPERATOR_TOKEN_OPERATOR=operator@example.com \
+    SIPHON_PBX_OPERATOR_TOKEN_SCOPES="$2" \
+    compose --profile operator-token run --rm --no-deps -T operator-token >/dev/null 2>&1 ||
+    fail "the operator-token one-shot could not issue the $1 token"
+  SIPHON_PBX_OPERATOR_TOKEN_DIR="$directory" \
+    compose --profile operator-token run --rm --no-deps -T --entrypoint cat operator-token /out/operator-token
+}
+# token_call <token> <method> <path> [json body]: as a program holding the token. No cookie and no
+# X-Requested-With. Prints the body, then the status on its own line.
+token_call() {
+  local token="$1" method="$2" path="$3" body="${4:-}"
+  local arguments=(--silent --show-error --resolve "pbx.test:$port:$stack_address" --request "$method"
+    --header "authorization: Bearer $token" --write-out '\n%{http_code}')
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "http://pbx.test:$port/api/v1$path"
 }
 
 # publish_flow <flow document>: creates, saves and publishes a flow; prints its id.
@@ -9661,34 +9691,11 @@ fi
 # that holds a password is refused to the token without the scope, and deleting clears the binding.
 if step 1 "a trunk set by name with an operator token registers over the password only its secrets scope may set, and is refused without that scope"; then
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
-# provisioning_token <name> <scopes>: issue an operator token with the one-shot, into a directory of its own, and
-# print it. The one-shot names a token by the second it was issued, so a second one waits it out.
-provisioning_token() {
-  local directory="$work/operator-token-$1"
-  mkdir -p "$directory"
-  SIPHON_PBX_OPERATOR_TOKEN_DIR="$directory" SIPHON_PBX_OPERATOR_TOKEN_OPERATOR=operator@example.com \
-    SIPHON_PBX_OPERATOR_TOKEN_SCOPES="$2" \
-    compose --profile operator-token run --rm --no-deps -T operator-token >/dev/null 2>&1 ||
-    fail "the operator-token one-shot could not issue the $1 token"
-  SIPHON_PBX_OPERATOR_TOKEN_DIR="$directory" \
-    compose --profile operator-token run --rm --no-deps -T --entrypoint cat operator-token /out/operator-token
-}
 plain_trunk_token="$(provisioning_token plain trunks:read,trunks:write)"
 sleep 1
 secret_trunk_token="$(provisioning_token secret trunks:read,trunks:write,trunks:secrets)"
 [[ "$plain_trunk_token" == spbx_op_* && "$secret_trunk_token" == spbx_op_* ]] ||
   fail "the trunk tokens were not issued"
-# trunk_token_call <token> <method> <path> [json body]: as a program holding the token. No cookie and no
-# X-Requested-With. Prints the body, then the status on its own line.
-trunk_token_call() {
-  local token="$1" method="$2" path="$3" body="${4:-}"
-  local arguments=(--silent --show-error --resolve "pbx.test:$port:$stack_address" --request "$method"
-    --header "authorization: Bearer $token" --write-out '\n%{http_code}')
-  if [ -n "$body" ]; then
-    arguments+=(--header "content-type: application/json" --data "$body")
-  fi
-  curl "${arguments[@]}" "http://pbx.test:$port/api/v1$path"
-}
 office_id="$(operator_call GET /operator/organisations | jq -r '.[] | select(.hostnames | index("office.test")) | .id')"
 [ -n "$office_id" ] && [ "$office_id" != null ] || fail "the office's id was not found"
 token_trunks="/operator/organisations/$office_id/trunks"
@@ -9723,7 +9730,7 @@ token_trunk_body="$(jq -cn --argjson port "$REGISTRAR_PORT" --arg host "$stack_a
 
 # Without the secrets scope the body that carries the password is refused, and says which scope it lacked; the
 # registrar has been told nothing and the organisation has no such trunk.
-refused="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
+refused="$(token_call "$plain_trunk_token" PUT "$token_trunk_path" \
   "$(jq -c --arg password "$token_trunk_password" '. + {password: $password}' <<<"$token_trunk_body")")"
 [ "$(tail -n 1 <<<"$refused")" = 403 ] || fail "a token without trunks:secrets set a trunk's password: $refused"
 head -n -1 <<<"$refused" | jq -e '.error.code == "missing_scope" and (.error.message | contains("trunks:secrets"))' \
@@ -9732,11 +9739,11 @@ api_call GET /trunks | jq -e --arg name "$token_trunk_name" 'all(.[]; .name != $
   fail "a refused request created the trunk"
 # The control: the same token, with the same body and no password, is what a trunk with nothing to guard takes.
 # (A digest trunk needs a password, so it is refused as invalid rather than for a scope: 422, not 403.)
-needs_one="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" "$token_trunk_body")"
+needs_one="$(token_call "$plain_trunk_token" PUT "$token_trunk_path" "$token_trunk_body")"
 [ "$(tail -n 1 <<<"$needs_one")" = 422 ] || fail "a digest trunk with no password was not refused as invalid: $needs_one"
 
 # With it the trunk is created (201), the password is in no answer, and siphon-sip registers it at once.
-created="$(trunk_token_call "$secret_trunk_token" PUT "$token_trunk_path" \
+created="$(token_call "$secret_trunk_token" PUT "$token_trunk_path" \
   "$(jq -c --arg password "$token_trunk_password" '. + {password: $password}' <<<"$token_trunk_body")")"
 [ "$(tail -n 1 <<<"$created")" = 201 ] || fail "the token with trunks:secrets could not create the trunk: $created"
 created="$(head -n -1 <<<"$created")"
@@ -9765,7 +9772,7 @@ wait_for_logged siphon-sip "registered successfully" $((registrations + 1))
 
 # Setting it again is an update of the same trunk, not another one. And a token without the secrets scope may
 # still change what does not move the password (here the interval), and not where it is sent.
-again="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
+again="$(token_call "$plain_trunk_token" PUT "$token_trunk_path" \
   "$(jq -c '.registration_interval_secs = 900' <<<"$token_trunk_body")")"
 [ "$(tail -n 1 <<<"$again")" = 200 ] || fail "setting the trunk again was not answered 200: $again"
 head -n -1 <<<"$again" | jq -e --arg id "$token_trunk_id" '.id == $id and .registration_interval_secs == 900 and .has_password == true' \
@@ -9785,15 +9792,15 @@ done
   docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
   fail "the trunk's new registration interval never reached the registrar"
 }
-moved="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
+moved="$(token_call "$plain_trunk_token" PUT "$token_trunk_path" \
   "$(jq -c '.host = "other.carrier.test"' <<<"$token_trunk_body")")"
 [ "$(tail -n 1 <<<"$moved")" = 403 ] || fail "a token without trunks:secrets moved a trunk that holds a password: $moved"
 api_call GET /trunks | jq -e --arg name "$token_trunk_name" --arg host "$stack_address" \
   '[.[] | select(.name == $name)] | length == 1 and .[0].host == $host' >/dev/null ||
   fail "the organisation does not have exactly the one trunk, where it was"
-[ "$(trunk_token_call "$plain_trunk_token" GET "$token_trunks" | tail -n 1)" = 200 ] ||
+[ "$(token_call "$plain_trunk_token" GET "$token_trunks" | tail -n 1)" = 200 ] ||
   fail "the token could not list the organisation's trunks"
-trunk_token_call "$secret_trunk_token" GET "$token_trunks" | head -n -1 | jq -e --arg name "$token_trunk_name" \
+token_call "$secret_trunk_token" GET "$token_trunks" | head -n -1 | jq -e --arg name "$token_trunk_name" \
   'any(.[]; .name == $name and .has_password == true)' >/dev/null || fail "the trunk is not in the token's list"
 [ "$(said "$registrar_container" "digest=bad")" -eq 0 ] || fail "a refused request reached the registrar with another password"
 
@@ -9804,7 +9811,7 @@ api_call GET '/audit?limit=100' | jq -e --arg name "$token_trunk_name" \
   fail "the audit log does not name the token beside the operator for the trunk it created"
 
 # Deleting it: the binding is cleared on the wire with Expires: 0, and the trunk is gone.
-[ "$(trunk_token_call "$plain_trunk_token" DELETE "$token_trunks/$token_trunk_id" | tail -n 1)" = 204 ] ||
+[ "$(token_call "$plain_trunk_token" DELETE "$token_trunks/$token_trunk_id" | tail -n 1)" = 204 ] ||
   fail "the token could not delete the trunk"
 cleared=""
 for _ in $(seq 90); do
@@ -9822,6 +9829,97 @@ docker rm --force "$registrar_container" >/dev/null 2>&1 || true
 registrar_container=""
 sip_after="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
 [ "$sip_after" = "$sip_before" ] || fail "siphon-sip restarted during this step"
+
+fi
+if step 1 "an extension and its credential provisioned with operator tokens register a phone: refused without the credentials scope, refused with a wrong password, and a rotated-away password stops working"; then
+# What a provisioning system does for a phone, with no browser: an extension set by its number, and the credential
+# the phone registers with issued by a token, against the real registrar. Two tokens, one with extensions:write
+# alone and one with extensions:credentials too, so the refusal stands beside the same request succeeding. A
+# REGISTER that gets the 200 proves the digests a token caused to be stored are the ones siphon-sip checks, with
+# its credential cache on, so each refusal (a wrong password, the password a rotate replaced) has its 200 beside
+# it. The number is derived, and kept afterwards, as the step that rotates a credential does: registrations are
+# shared state for the run. Port 5195 is this step's own.
+plain_extension_token="$(provisioning_token extension-plain extensions:read,extensions:write)"
+sleep 1
+credential_extension_token="$(provisioning_token extension-credential extensions:read,extensions:write,extensions:credentials)"
+[[ "$plain_extension_token" == spbx_op_* && "$credential_extension_token" == spbx_op_* ]] ||
+  fail "the extension tokens were not issued"
+office_id="$(operator_call GET /operator/organisations | jq -r '.[] | select(.hostnames | index("office.test")) | .id')"
+[ -n "$office_id" ] && [ "$office_id" != null ] || fail "the office's id was not found"
+provisioned_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$provisioned_extension" ] || fail "no numeric extension to derive a free one from"
+provisioned_path="/operator/organisations/$office_id/extensions/$provisioned_extension"
+provisioned_registers() {
+  register_phone office.test "$provisioned_extension" "$1" 10s 5195 || {
+    tail -n 40 "$work/sipp-register-$provisioned_extension-5195.log" >&2
+    fail "the provisioned extension $provisioned_extension did not register with $2"
+  }
+}
+provisioned_refuses() {
+  if register_phone office.test "$provisioned_extension" "$1" 5s 5195; then
+    fail "the provisioned extension $provisioned_extension still registered with $2"
+  fi
+}
+
+# Created (201) by the token with extensions:write; it is the organisation's own extension, with no credential.
+created="$(token_call "$plain_extension_token" PUT "$provisioned_path" '{"name": "Provisioned", "voicemail": false}')"
+[ "$(tail -n 1 <<<"$created")" = 201 ] || fail "the token with extensions:write could not create the extension: $created"
+api_call GET /extensions | jq -e --arg number "$provisioned_extension" \
+  'any(.[]; .number == $number and .name == "Provisioned")' >/dev/null ||
+  fail "the extension a token created is not in the organisation's own list"
+# Set again it is the same extension (200), not another.
+again="$(token_call "$plain_extension_token" PUT "$provisioned_path" '{"name": "Provisioned", "voicemail": false}')"
+[ "$(tail -n 1 <<<"$again")" = 200 ] || fail "setting the extension again was not answered 200: $again"
+# Without extensions:credentials no credential is issued, and the message says which scope it lacked.
+refused="$(token_call "$plain_extension_token" POST "$provisioned_path/credential")"
+[ "$(tail -n 1 <<<"$refused")" = 403 ] || fail "a token without extensions:credentials issued a credential: $refused"
+head -n -1 <<<"$refused" | jq -e '.error.code == "missing_scope" and (.error.message | contains("extensions:credentials"))' \
+  >/dev/null || fail "the credential was refused for the wrong reason: $refused"
+api_call GET /credentials | jq -e --arg number "$provisioned_extension" 'all(.[]; .number != $number)' >/dev/null ||
+  fail "a refused request issued a credential"
+
+# With it: 201, the password in that answer only.
+issued="$(token_call "$credential_extension_token" POST "$provisioned_path/credential")"
+[ "$(tail -n 1 <<<"$issued")" = 201 ] || fail "the token with extensions:credentials could not issue a credential: $issued"
+issued="$(head -n -1 <<<"$issued")"
+jq -e --arg number "$provisioned_extension" '.username == $number and .realm == "office.test"' <<<"$issued" >/dev/null ||
+  fail "the credential is not for the extension in the organisation's realm: $issued"
+first_password="$(jq -r .password <<<"$issued")"
+[ -n "$first_password" ] && [ "$first_password" != null ] || fail "the credential carried no password"
+api_call GET /credentials | jq -e --arg password "$first_password" '(tostring | contains($password)) | not' >/dev/null ||
+  fail "the password is in an answer other than the one that issued it"
+# The phone registers with it, and not with another password.
+provisioned_registers "$first_password" "the password a token issued"
+provisioned_refuses "not-the-password" "a wrong password"
+provisioned_registers "$first_password" "the password a token issued, after a refused one"
+
+# A rotate retires the old password at once and the new one registers.
+rotated="$(token_call "$credential_extension_token" POST "$provisioned_path/credential")"
+[ "$(tail -n 1 <<<"$rotated")" = 201 ] || fail "the credential was not rotated: $rotated"
+second_password="$(head -n -1 <<<"$rotated" | jq -r .password)"
+[ -n "$second_password" ] && [ "$second_password" != null ] && [ "$second_password" != "$first_password" ] ||
+  fail "the rotated credential carried no new password"
+provisioned_registers "$second_password" "the rotated password"
+provisioned_refuses "$first_password" "the password a rotate replaced"
+
+# Revoked, the phone cannot register at all; a console session or a token without the scope never could have.
+[ "$(token_call "$credential_extension_token" DELETE "$provisioned_path/credential" | tail -n 1)" = 204 ] ||
+  fail "the credential was not revoked"
+provisioned_refuses "$second_password" "a revoked credential's password"
+[ "$(token_call "$plain_extension_token" DELETE "$provisioned_path/credential" | tail -n 1)" = 403 ] ||
+  fail "a token without extensions:credentials revoked a credential"
+
+# In the organisation's own log, as the operator, with the token's name; and nowhere does it hold a password.
+audit_log="$(api_call GET '/audit?limit=200')"
+for action in extension.created credential.issued credential.revoked; do
+  jq -e --arg number "$provisioned_extension" --arg action "$action" \
+    'any(.[]; .action == $action and .subject == $number and .actor_kind == "operator"
+      and (.token | startswith("issued by siphon-pbx operator-token")))' <<<"$audit_log" >/dev/null ||
+    fail "the audit log does not name the token beside the operator for $action"
+done
+[[ "$audit_log" != *"$first_password"* && "$audit_log" != *"$second_password"* ]] ||
+  fail "a password is in the audit log"
 
 fi
 if step 1 "a feature code dialled from one of the organisation's own phones flips an override, and the same code from a stranger does nothing"; then

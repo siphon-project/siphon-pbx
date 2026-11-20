@@ -552,6 +552,39 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/trunks/{trunk_id}",
             get(routes::trunks::operator_get).delete(routes::trunks::operator_delete),
         )
+        // An organisation's extensions, which a provisioning system sets from its own records, by number, and the
+        // SIP credential each phone registers with. Written into the organisation's own audit log as the operator.
+        .route(
+            "/operator/organisations/{id}/extensions",
+            get(routes::extensions::operator_list),
+        )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}",
+            get(routes::extensions::operator_get)
+                .put(routes::extensions::operator_put)
+                .delete(routes::extensions::operator_delete),
+        )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}/registration",
+            put(routes::extensions::operator_set_registration),
+        )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}/outbound-caller-id",
+            put(routes::extensions::operator_set_outbound_caller_id),
+        )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}/outbound-flow",
+            put(routes::extensions::operator_set_outbound_flow),
+        )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}/mailbox",
+            post(routes::extensions::operator_create_mailbox),
+        )
+        .route(
+            "/operator/organisations/{id}/extensions/{number}/credential",
+            post(routes::extensions::operator_issue_credential)
+                .delete(routes::extensions::operator_revoke_credential),
+        )
         // An organisation's transfer destinations, which a provisioning system sets from its own records. Written
         // into the organisation's own audit log as the operator.
         .route(

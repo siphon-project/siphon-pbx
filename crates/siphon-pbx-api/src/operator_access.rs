@@ -19,8 +19,9 @@
 //! A token is never accepted on an organisation's own hostname at all: those routes resolve who is asking
 //! from the organisation's sessions only, so an operator token reads no organisation's calls, recordings,
 //! transcripts or voicemail there. A token reaches an organisation's secrets only through a secret scope
-//! (`trunks:secrets`), which no row of [`ROUTES`] names: it is checked in the write that would set or move
-//! one, from [`secret_authority`].
+//! (`trunks:secrets`, `extensions:credentials`): `trunks:secrets` no row of [`ROUTES`] names, it is checked in
+//! the write that would set or move one; `extensions:credentials` is a row's scope, and is checked in the
+//! write again. Both from [`secret_authority`].
 
 use axum::extract::MatchedPath;
 use axum::http::request::Parts;
@@ -65,6 +66,9 @@ const WRITE: Access = Access::Token(Scope::OrganisationsWrite);
 const VOICE_BOT: Access = Access::Token(Scope::VoiceBotWrite);
 const TRUNKS_READ: Access = Access::Token(Scope::TrunksRead);
 const TRUNKS_WRITE: Access = Access::Token(Scope::TrunksWrite);
+const EXTENSIONS_READ: Access = Access::Token(Scope::ExtensionsRead);
+const EXTENSIONS_WRITE: Access = Access::Token(Scope::ExtensionsWrite);
+const EXTENSIONS_CREDENTIALS: Access = Access::Token(Scope::ExtensionsCredentials);
 const SESSION: Access = Access::Session;
 const OPEN: Access = Access::Open;
 
@@ -202,6 +206,60 @@ pub const ROUTES: &[Route] = &[
         "DELETE",
         "/operator/organisations/{id}/trunks/{trunk_id}",
         TRUNKS_WRITE,
+    ),
+    // Its extensions, from a provisioning system, by number (unique in the organisation). Reading, writing and
+    // the credential a phone registers with have a scope each: `extensions:write` reaches no credential, and a
+    // credential is issued, rotated or revoked only with `extensions:credentials`, which the write checks
+    // again against the core's secret authority (see [`secret_authority`]).
+    route(
+        "GET",
+        "/operator/organisations/{id}/extensions",
+        EXTENSIONS_READ,
+    ),
+    route(
+        "GET",
+        "/operator/organisations/{id}/extensions/{number}",
+        EXTENSIONS_READ,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/extensions/{number}",
+        EXTENSIONS_WRITE,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/extensions/{number}",
+        EXTENSIONS_WRITE,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/extensions/{number}/registration",
+        EXTENSIONS_WRITE,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/extensions/{number}/outbound-caller-id",
+        EXTENSIONS_WRITE,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/extensions/{number}/outbound-flow",
+        EXTENSIONS_WRITE,
+    ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/extensions/{number}/mailbox",
+        EXTENSIONS_WRITE,
+    ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/extensions/{number}/credential",
+        EXTENSIONS_CREDENTIALS,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/extensions/{number}/credential",
+        EXTENSIONS_CREDENTIALS,
     ),
     // Entering an organisation to act as it.
     route("POST", "/operator/organisations/{id}/view", SESSION),
@@ -346,6 +404,30 @@ pub fn secret_authority(operator: &SessionOperator, scope: Scope) -> SecretAutho
         Some(token) if token.scopes.contains(&scope) => SecretAuthority::Granted,
         Some(_) => SecretAuthority::WithoutTheScope(scope.as_str()),
         None => SecretAuthority::ClosedInAView,
+    }
+}
+
+/// Record in the deployment's audit log that a token was refused a secret it has no scope for, saying what it
+/// asked and which scope it lacked. A refusal that is not a route's scope is otherwise not seen by
+/// [`by_token`]. Nothing for an operator in a console session, which holds no token; a refusal that cannot
+/// be recorded is logged and still answered.
+pub async fn record_secret_refusal(
+    state: &AppState,
+    operator: &SessionOperator,
+    asked: &str,
+    scope: &str,
+) {
+    if operator.via_token.is_none() {
+        return;
+    }
+    if let Err(recording) = operator_tokens::record_refusal(
+        &state.database,
+        operator,
+        &format!("{asked}: needs {scope}"),
+    )
+    .await
+    {
+        tracing::error!(%recording, operator = %operator.operator_id, asked, scope, "a refused secret write could not be recorded in the audit log");
     }
 }
 

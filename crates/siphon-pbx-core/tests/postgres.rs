@@ -8089,7 +8089,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
 
     // No realm, so no credential, until the operator gives the organisation a SIP domain.
     assert!(matches!(
-        sip_credentials::issue(database, by, &tenant, &number).await,
+        sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &number).await,
         Err(Error::Conflict(_))
     ));
     tenants::set_sip_domain(
@@ -8108,7 +8108,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
         Some(Hostname::parse("office.test").unwrap())
     );
 
-    let issued = sip_credentials::issue(database, by, &tenant, &number)
+    let issued = sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &number)
         .await
         .expect("issue");
     assert_eq!(issued.username, "201");
@@ -8118,7 +8118,14 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
         sip_credentials::PASSWORD_CHARS
     );
     assert!(matches!(
-        sip_credentials::issue(database, by, &tenant, &ExtensionId::from("299")).await,
+        sip_credentials::issue(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &ExtensionId::from("299")
+        )
+        .await,
         Err(Error::NotFound("extension"))
     ));
     let digests = |realm: &str, password: &str| {
@@ -8165,7 +8172,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     drop(connection);
 
     // Issuing again rotates: the old password stops working.
-    let rotated = sip_credentials::issue(database, by, &tenant, &number)
+    let rotated = sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &number)
         .await
         .expect("rotate");
     assert_ne!(rotated.password, issued.password);
@@ -8218,9 +8225,15 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     )
     .await
     .expect("SIP domain");
-    let theirs = sip_credentials::issue(database, by_operator, &other, &number)
-        .await
-        .expect("issue");
+    let theirs = sip_credentials::issue(
+        database,
+        by_operator,
+        SecretAuthority::Granted,
+        &other,
+        &number,
+    )
+    .await
+    .expect("issue");
     assert_eq!(
         what_siphon_sip_reads(&test, "201", "other.test").await,
         vec![digests("other.test", &theirs.password)]
@@ -8267,11 +8280,11 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     );
 
     // Revoked, and gone with its extension.
-    sip_credentials::revoke(database, by, &tenant, &number)
+    sip_credentials::revoke(database, by, SecretAuthority::Granted, &tenant, &number)
         .await
         .expect("revoke");
     assert!(matches!(
-        sip_credentials::revoke(database, by, &tenant, &number).await,
+        sip_credentials::revoke(database, by, SecretAuthority::Granted, &tenant, &number).await,
         Err(Error::NotFound(_))
     ));
     assert!(
@@ -8761,10 +8774,10 @@ async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
     )
     .await
     .expect("renamed");
-    sip_credentials::issue(database, by, &tenant, &number)
+    sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &number)
         .await
         .expect("password");
-    sip_credentials::revoke(database, by, &tenant, &number)
+    sip_credentials::revoke(database, by, SecretAuthority::Granted, &tenant, &number)
         .await
         .expect("revoked");
     let prompt = prompts::create(database, by, &tenant, "Welcome", &wav(1000))
@@ -15005,9 +15018,10 @@ async fn a_provisioning_link_hands_a_phone_its_configuration_once_and_then_never
         ),
         "a SIP domain alone is not a credential"
     );
-    let credential = sip_credentials::issue(database, by, &tenant, &number)
-        .await
-        .expect("password");
+    let credential =
+        sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &number)
+            .await
+            .expect("password");
 
     // An extension that does not exist has no link either.
     assert!(matches!(
@@ -15150,9 +15164,15 @@ async fn a_provisioning_link_stops_working_when_the_organisations_sip_domain_mov
     )
     .await
     .expect("SIP domain");
-    sip_credentials::issue(database, Actor::User(&administrator), &tenant, &number)
-        .await
-        .expect("password");
+    sip_credentials::issue(
+        database,
+        Actor::User(&administrator),
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+    )
+    .await
+    .expect("password");
     let link = provisioning::issue(database, &administrator, &tenant, &number)
         .await
         .expect("link");
@@ -15177,9 +15197,15 @@ async fn a_provisioning_link_stops_working_when_the_organisations_sip_domain_mov
         Err(Error::Conflict(_))
     ));
 
-    sip_credentials::issue(database, Actor::User(&administrator), &tenant, &number)
-        .await
-        .expect("new password");
+    sip_credentials::issue(
+        database,
+        Actor::User(&administrator),
+        SecretAuthority::Granted,
+        &tenant,
+        &number,
+    )
+    .await
+    .expect("new password");
     let link = provisioning::issue(database, &administrator, &tenant, &number)
         .await
         .expect("link");
@@ -15211,7 +15237,7 @@ async fn deleting_an_extension_takes_its_provisioning_link_with_it() {
     )
     .await
     .expect("SIP domain");
-    sip_credentials::issue(database, by, &tenant, &number)
+    sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &number)
         .await
         .expect("password");
     let link = provisioning::issue(database, &administrator, &tenant, &number)
@@ -31442,29 +31468,60 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
     assert_eq!(credential_generation(&test).await, generation);
 
     let before = the_credential_view(&test).await;
-    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
-        .await
-        .expect("issue");
+    sip_credentials::issue(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("issue");
     let generation = every_change_is_recorded(&test, "issuing", &before, generation).await;
 
     let before = the_credential_view(&test).await;
-    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
-        .await
-        .expect("reset");
+    sip_credentials::issue(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("reset");
     every_change_is_recorded(&test, "a reset", &before, generation).await;
 
-    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("252"))
-        .await
-        .expect("issue");
+    sip_credentials::issue(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("252"),
+    )
+    .await
+    .expect("issue");
     let generation = credential_generation(&test).await;
     let before = the_credential_view(&test).await;
-    sip_credentials::revoke(database, by, &tenant, &ExtensionId::from("252"))
-        .await
-        .expect("revoke");
+    sip_credentials::revoke(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("252"),
+    )
+    .await
+    .expect("revoke");
     let generation = every_change_is_recorded(&test, "revoking", &before, generation).await;
     // A revoke that found nothing rolled back, and recorded nothing with it.
     assert!(matches!(
-        sip_credentials::revoke(database, by, &tenant, &ExtensionId::from("252")).await,
+        sip_credentials::revoke(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            &ExtensionId::from("252")
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
     assert_eq!(credential_generation(&test).await, generation);
@@ -31475,9 +31532,15 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
         .expect("delete");
     every_change_is_recorded(&test, "deleting an extension", &before, generation).await;
 
-    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("252"))
-        .await
-        .expect("issue");
+    sip_credentials::issue(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("252"),
+    )
+    .await
+    .expect("issue");
     let generation = credential_generation(&test).await;
     for (allowed, what) in [
         (false, "switching registration off"),
@@ -31571,6 +31634,7 @@ async fn every_write_that_changes_what_siphon_sip_reads_records_which_credential
     sip_credentials::issue(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &branch,
         &ExtensionId::from("251"),
     )
@@ -31711,9 +31775,15 @@ async fn each_node_flushes_its_own_siphon_sip_of_every_credential_change_and_ret
     );
 
     // A credential issued (on whichever node): both nodes flush that one user, and nothing else.
-    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
-        .await
-        .expect("issue");
+    sip_credentials::issue(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("issue");
     let one_user = format!(r#"{flush} {{"realm":"office.test","username":"251"}}"#);
     let (first_at, _) = sync_once(database, &first, first_at).await;
     let (second_at, _) = sync_once(database, &second, second_at).await;
@@ -31721,9 +31791,15 @@ async fn each_node_flushes_its_own_siphon_sip_of_every_credential_change_and_ret
     assert_eq!(second_seen.lock().unwrap().last(), Some(&one_user));
 
     // A flush that cannot be delivered leaves the node where it was, and the next pass sends it.
-    sip_credentials::issue(database, by, &tenant, &ExtensionId::from("251"))
-        .await
-        .expect("reset");
+    sip_credentials::issue(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("reset");
     let nobody = {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
         let address = listener.local_addr().expect("its address");
@@ -31739,9 +31815,15 @@ async fn each_node_flushes_its_own_siphon_sip_of_every_credential_change_and_ret
     assert_eq!(first_seen.lock().unwrap().len(), 3);
 
     // The second node fell behind changes that have since been pruned: it drops everything.
-    sip_credentials::revoke(database, by, &tenant, &ExtensionId::from("251"))
-        .await
-        .expect("revoke");
+    sip_credentials::revoke(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("revoke");
     let deleted = siphon_pbx_core::credential_changes::prune(database, std::time::Duration::ZERO)
         .await
         .expect("prune");
@@ -35388,7 +35470,7 @@ async fn registration_off_takes_the_credential_out_of_the_view_and_on_restores_t
     let desk = ExtensionId::from("201");
     let other = ExtensionId::from("202");
     for number in [&desk, &other] {
-        sip_credentials::issue(database, by, &tenant, number)
+        sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, number)
             .await
             .expect("issue");
     }
@@ -35583,7 +35665,7 @@ async fn each_node_drops_the_bindings_of_an_extension_whose_registration_was_swi
     let by = Actor::User(&administrator);
     registering(&test, &tenant).await;
     let desk = ExtensionId::from("201");
-    sip_credentials::issue(database, by, &tenant, &desk)
+    sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &desk)
         .await
         .expect("issue");
 
@@ -39506,16 +39588,17 @@ async fn the_database_admits_the_operator_token_scopes_this_release_names_and_th
         .await;
         assert!(stored.is_ok(), "{}: {stored:?}", scope.as_str());
     }
-    // So are the ones whose routes come later, which the table admits now so it is written once, and none
-    // of which the release can issue (`Scope::parse` refuses them).
+    // The extension scopes are among them now: issued, and stored. (The ones below are not.)
     for scope in [
         "extensions:read",
         "extensions:write",
         "extensions:credentials",
-        "numbers:read",
-        "numbers:write",
-        "flows:write",
     ] {
+        assert!(OperatorScope::parse(scope).is_some(), "{scope}");
+    }
+    // So are the ones whose routes come later, which the table admits now so it is written once, and none
+    // of which the release can issue (`Scope::parse` refuses them).
+    for scope in ["numbers:read", "numbers:write", "flows:write"] {
         assert!(OperatorScope::parse(scope).is_none(), "{scope}");
         let stored = insert(vec![scope.to_owned()], format!("token {scope}")).await;
         assert!(stored.is_ok(), "{scope}: {stored:?}");
@@ -39597,6 +39680,299 @@ async fn trunks_set_by_the_same_name_at_once_leave_one_trunk_and_every_request_a
             .expect("list")
             .len(),
         1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+// ---- An operator token provisions an organisation's extensions ----
+
+#[tokio::test]
+async fn an_extension_set_by_number_is_created_once_then_renamed_and_never_duplicated() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let number = ExtensionId::from("231");
+    let before = extensions::list(database, &tenant)
+        .await
+        .expect("list")
+        .len();
+
+    let (created, written) = extensions::put(database, by, &tenant, &number, "Front desk", None)
+        .await
+        .expect("created");
+    assert_eq!(written, extensions::Written::Created);
+    // Left out, voicemail is the default of a new extension: a mailbox of its own.
+    assert!(created.mailbox.is_some());
+    let (renamed, written) = extensions::put(database, by, &tenant, &number, "Reception", None)
+        .await
+        .expect("renamed");
+    assert_eq!(written, extensions::Written::Updated);
+    assert_eq!(renamed.name, "Reception");
+    assert_eq!(renamed.mailbox, created.mailbox);
+    // And the mailbox is renamed with it, as the organisation's own rename does.
+    let again = extensions::put(database, by, &tenant, &number, "Reception", Some(true))
+        .await
+        .expect("again");
+    assert_eq!(again.1, extensions::Written::Updated);
+    assert_eq!(
+        extensions::list(database, &tenant)
+            .await
+            .expect("list")
+            .iter()
+            .filter(|extension| extension.number == number)
+            .count(),
+        1
+    );
+    // One audit entry per write, as the operator.
+    let entries = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit");
+    let actions: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.action.as_str())
+        .filter(|action| action.starts_with("extension."))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "extension.updated",
+            "extension.updated",
+            "extension.created"
+        ]
+    );
+
+    // The same number checks as creating one: digits, the plan's length, an emergency number.
+    for bad in ["0123", "12a", "1", "1234567"] {
+        assert!(
+            matches!(
+                extensions::put(database, by, &tenant, &ExtensionId::from(bad), "Bad", None).await,
+                Err(Error::Invalid(_))
+            ),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        extensions::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        before + 1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn voicemail_takes_effect_at_creation_and_a_different_value_on_an_existing_extension_is_refused()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let with = ExtensionId::from("232");
+    let without = ExtensionId::from("233");
+    extensions::put(database, by, &tenant, &with, "With", Some(true))
+        .await
+        .expect("with a mailbox");
+    let (bare, _) = extensions::put(database, by, &tenant, &without, "Without", Some(false))
+        .await
+        .expect("without a mailbox");
+    assert!(bare.mailbox.is_none());
+
+    // The positive controls: the value it already has is accepted, and so is none.
+    for (number, voicemail) in [(&with, Some(true)), (&without, Some(false)), (&with, None)] {
+        extensions::put(database, by, &tenant, number, "Same name", voicemail)
+            .await
+            .expect("matching voicemail");
+    }
+    // A different one is refused, says what to do, and changes nothing, not even the name beside it.
+    let refused = extensions::put(database, by, &tenant, &without, "Renamed", Some(true))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&refused, Error::Invalid(message) if message.contains("mailbox route")),
+        "{refused:?}"
+    );
+    let refused = extensions::put(database, by, &tenant, &with, "Renamed", Some(false))
+        .await
+        .expect_err("refused");
+    assert!(matches!(refused, Error::Invalid(_)), "{refused:?}");
+    for number in [&with, &without] {
+        let extension = extensions::get(database, &tenant, number)
+            .await
+            .expect("get");
+        assert_eq!(extension.name, "Same name", "{number}");
+    }
+    assert!(
+        extensions::get(database, &tenant, &without)
+            .await
+            .expect("get")
+            .mailbox
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extensions_set_by_the_same_number_at_once_leave_one_extension_and_every_request_answers() {
+    let (test, tenant, _) = set_up().await;
+    let operator = the_operator(&test).await;
+    let racers = 8;
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(racers));
+    let mut handles = Vec::new();
+    for racer in 0..racers {
+        let (database, tenant, operator, start) = (
+            test.database.clone(),
+            tenant.clone(),
+            operator.clone(),
+            start.clone(),
+        );
+        handles.push(tokio::spawn(async move {
+            start.wait().await;
+            extensions::put(
+                &database,
+                Actor::Operator(&operator),
+                &tenant,
+                &ExtensionId::from("234"),
+                &format!("Racer {racer}"),
+                None,
+            )
+            .await
+        }));
+    }
+    let mut written = Vec::new();
+    for handle in handles {
+        written.push(
+            handle
+                .await
+                .expect("a racer")
+                .expect("every racing request is answered, none with an error")
+                .1,
+        );
+    }
+    assert_eq!(
+        written
+            .iter()
+            .filter(|how| **how == extensions::Written::Created)
+            .count(),
+        1,
+        "exactly one created it: {written:?}"
+    );
+    assert_eq!(
+        extensions::list(&test.database, &tenant)
+            .await
+            .expect("list")
+            .iter()
+            .filter(|extension| extension.number.as_str() == "234")
+            .count(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_credential_needs_the_authority_for_it_and_a_token_without_the_scope_changes_nothing() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let number = ExtensionId::from("235");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    extensions::create(
+        database,
+        by,
+        &tenant,
+        &NewExtension {
+            number: number.clone(),
+            name: "Desk".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("extension");
+    let without = SecretAuthority::WithoutTheScope("extensions:credentials");
+
+    // Issuing and revoking are refused to a token without the scope, naming it, and to a view; nothing is
+    // stored and the audit log has no entry.
+    for refused in [
+        sip_credentials::issue(database, by, without, &tenant, &number)
+            .await
+            .map(|_| ()),
+        sip_credentials::revoke(database, by, without, &tenant, &number).await,
+    ] {
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NeedsSecretScope("extensions:credentials"))
+            ),
+            "{refused:?}"
+        );
+    }
+    for refused in [
+        sip_credentials::issue(
+            database,
+            by,
+            SecretAuthority::ClosedInAView,
+            &tenant,
+            &number,
+        )
+        .await
+        .map(|_| ()),
+        sip_credentials::revoke(
+            database,
+            by,
+            SecretAuthority::ClosedInAView,
+            &tenant,
+            &number,
+        )
+        .await,
+    ] {
+        assert!(
+            matches!(refused, Err(Error::HoldsASecret(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        what_siphon_sip_reads(&test, "235", "office.test").await,
+        Vec::<(String, String)>::new()
+    );
+
+    // THE POSITIVE CONTROL: with the authority, the same call issues, and the view shows its digests.
+    let issued = sip_credentials::issue(database, by, SecretAuthority::Granted, &tenant, &number)
+        .await
+        .expect("issued");
+    assert_eq!(
+        what_siphon_sip_reads(&test, "235", "office.test").await,
+        vec![(
+            sip_credentials::ha1_md5("235", "office.test", &issued.password),
+            sip_credentials::ha1_sha256("235", "office.test", &issued.password)
+        )]
+    );
+    // And a refused revoke left it in place; a granted one takes it away.
+    assert!(matches!(
+        sip_credentials::revoke(database, by, without, &tenant, &number).await,
+        Err(Error::NeedsSecretScope(_))
+    ));
+    assert_eq!(
+        what_siphon_sip_reads(&test, "235", "office.test")
+            .await
+            .len(),
+        1
+    );
+    sip_credentials::revoke(database, by, SecretAuthority::Granted, &tenant, &number)
+        .await
+        .expect("revoked");
+    assert!(
+        what_siphon_sip_reads(&test, "235", "office.test")
+            .await
+            .is_empty()
     );
     test.finish().await.expect("cleanup");
 }

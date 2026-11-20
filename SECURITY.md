@@ -43,13 +43,15 @@ until the first tagged release.
 - **Behind a reverse proxy, pass Host through unchanged.** A proxy that rewrites Host to one name makes
   every request look like that one site.
 - **An operator token is the operator, within its scopes, at the operator address only.** It can create
-  organisations and set them up, manage the deployment's voice bot, and read and set an organisation's trunks
-  (`docs/integrator-api.md`), and nothing else: no token enters an organisation, reaches its calls,
+  organisations and set them up, manage the deployment's voice bot, read and set an organisation's trunks, and
+  read and set its extensions and their SIP credentials (`docs/integrator-api.md`), and nothing else: no token
+  enters an organisation, reaches its calls,
   recordings, transcripts or voicemail, manages operators, sessions or tokens, or reaches the mail server,
   the brand, the System view, the audit log or the captures. **No token reaches an organisation's secrets
-  unless it carries a secret scope**, and the only one that exists is `trunks:secrets`: it lets a token set,
+  unless it carries a secret scope**, and there are two: `trunks:secrets` lets a token set,
   replace or clear a trunk's password and move a trunk that holds one, so it is issued separately from
-  `trunks:write`, which cannot. A password is write-only; no answer returns it. A route nobody classified is
+  `trunks:write`, which cannot; `extensions:credentials` lets a token issue, rotate and revoke an extension's SIP
+  credential, which `extensions:write` cannot reach by any route. A password is write-only; no answer returns it. A route nobody classified is
   closed to tokens. A request carrying a token is decided by the token alone, never by a cookie beside it;
   one with an `Origin` is refused. Every change made with one is audited under the operator and the token,
   and every refusal of a known token is audited too. Only a SHA-256 of it is stored.

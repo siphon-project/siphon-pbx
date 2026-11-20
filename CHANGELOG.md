@@ -45,6 +45,19 @@ All notable changes to siphon-pbx are documented here. The format follows
   prompt. Ogg Vorbis, a corrupt or truncated file and an over-long stream take the block's unavailable port with
   the reason logged. The endpoint's Test decodes the same way. Adds siphon-rtp's codec crate (git tag, no default
   features) as the decoder; the control plane is still siphon-sip's only interface.
+- **An operator token provisions an organisation's extensions and their SIP credentials.** New operator token
+  scopes `extensions:read`, `extensions:write` and `extensions:credentials`, and routes under
+  `/operator/organisations/{id}/extensions`: list, read, `PUT .../extensions/{number}` (creates with 201,
+  renames with 200, idempotent by the number, and two requests at once leave one extension), delete, and the
+  registration, outbound caller id, outbound flow and mailbox of one. `voicemail` takes effect at creation: a
+  different value on an extension that exists is 422 and says to use the mailbox route. `POST .../credential`
+  issues or rotates the SIP credential (201, `no-store`, the password in that answer only) and `DELETE` revokes
+  it; they need `extensions:credentials`, which `extensions:write` does not include, and issuing or revoking now
+  takes the secret authority in the write, so a console session or a token without the scope is refused.
+  Every write is in the organisation's audit log as the operator with the token's name. The contract is in
+  `docs/integrator-api.md`. The promise that no token reaches an organisation's secrets unless it carries a
+  secret scope now names `extensions:credentials` beside `trunks:secrets`.
+
 - **An operator token provisions an organisation's trunks.** New operator token scopes `trunks:read`,
   `trunks:write` and `trunks:secrets`, and routes under `/operator/organisations/{id}/trunks`: list, read, `PUT
   .../trunks/by-name/{name}` (creates with 201, changes with 200, idempotent by the trunk's name, and two

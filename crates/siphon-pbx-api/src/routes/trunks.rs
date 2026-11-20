@@ -20,7 +20,7 @@ use serde::Serialize;
 use siphon_pbx_core::TrunkId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::error::Error;
-use siphon_pbx_core::operator_tokens::{self, Scope};
+use siphon_pbx_core::operator_tokens::Scope;
 use siphon_pbx_core::registrations::{self, TrunkRegistration};
 use siphon_pbx_core::system::sip_admin::GatewayGroup;
 use siphon_pbx_core::tenants;
@@ -314,18 +314,13 @@ pub async fn operator_put(
     {
         Ok(done) => done,
         Err(error @ Error::NeedsSecretScope(scope)) => {
-            if operator.via_token.is_some()
-                && let Err(recording) = operator_tokens::record_refusal(
-                    &state.database,
-                    &operator,
-                    &format!(
-                        "PUT /operator/organisations/{tenant}/trunks/by-name/{name}: needs {scope}"
-                    ),
-                )
-                .await
-            {
-                tracing::error!(%recording, operator = %operator.operator_id, organisation = %tenant, "a refused trunk write could not be recorded in the audit log");
-            }
+            operator_access::record_secret_refusal(
+                &state,
+                &operator,
+                &format!("PUT /operator/organisations/{tenant}/trunks/by-name/{name}"),
+                scope,
+            )
+            .await;
             return Err(error.into());
         }
         Err(error) => return Err(error.into()),

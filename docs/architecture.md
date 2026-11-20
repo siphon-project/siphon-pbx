@@ -2098,19 +2098,25 @@ the table does not name, and a route missing from it is closed to tokens.
 | `trunks:read` | `GET …/{id}/trunks`, `GET …/{id}/trunks/{trunk_id}` |
 | `trunks:write` | `PUT …/{id}/trunks/by-name/{name}`, `DELETE …/{id}/trunks/{trunk_id}` |
 | `trunks:secrets` | no route of its own: checked beside `trunks:write` in the write, for a body that sets a password and for a change that moves, or clears the password of, a trunk that holds one |
+| `extensions:read` | `GET …/{id}/extensions`, `GET …/{id}/extensions/{number}` |
+| `extensions:write` | `PUT`/`DELETE …/{id}/extensions/{number}`, `PUT …/{number}/registration`, `…/outbound-caller-id`, `…/outbound-flow`, `POST …/{number}/mailbox` |
+| `extensions:credentials` | `POST`/`DELETE …/{id}/extensions/{number}/credential`: a row's scope, and checked again in the write as a secret scope |
 | no token, ever | the operator's own session and account, the other operators, the tokens themselves, `…/{id}/view`, the mail server, the brand, the transfer policy, the System view, the audit log, the captures |
 
 IMS routes take the organisations scopes: they are how the operator sets an organisation up, like its SIP
 domain. There is no scope for numbers yet, because there is no model of an operator's numbers to scope. On an
 organisation's own hostname a token is nobody: those routes resolve who is asking from the organisation's
 sessions only, so a token reads none of its calls, recordings, transcripts or voicemail there. **A token
-reaches an organisation's secrets never, unless it carries a secret scope** (`trunks:secrets` is the only
-one): the API layer turns how the request was authenticated into a `SecretAuthority` (`Granted` for the
+reaches an organisation's secrets never, unless it carries a secret scope** (`trunks:secrets` and
+`extensions:credentials`): the API layer turns how the request was authenticated into a `SecretAuthority` (`Granted` for the
 organisation's own users and for a token holding the scope, `ClosedInAView` for an operator in a console
 session, `WithoutTheScope` for a token without it) and hands it to the core write, which decides against
 the row it has locked. Without the scope a token may change a trunk that holds a password, but not set or
 clear the password, nor change its host, port or transport, which would send the stored password
-elsewhere: 403 `missing_scope`, recorded in the deployment's audit log against the token. The integrator
+elsewhere: 403 `missing_scope`, recorded in the deployment's audit log against the token. Issuing, rotating
+and revoking a credential (`sip_credentials::issue` and `revoke`) take the `SecretAuthority` as an argument and
+refuse anything but `Granted` before they touch a row, so `extensions:write` alone has no route to one and the
+console's operator session, which holds no token, is refused as a view is. The integrator
 contract for these routes is `docs/integrator-api.md`.
 
 A request presenting an `Authorization` header is decided by it alone; the session cookie beside it is never

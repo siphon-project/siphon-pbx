@@ -22995,13 +22995,16 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 6] = [
+const EVERY_OPERATOR_SCOPE: [&str; 9] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
     "trunks:read",
     "trunks:write",
     "trunks:secrets",
+    "extensions:read",
+    "extensions:write",
+    "extensions:credentials",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -23437,6 +23440,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{id}", &office_id)
             .replace("{hostname}", "nothing.test")
             .replace("{extension}", "999")
+            .replace("{number}", "999")
             .replace("{external_ref}", "WALK-REF")
             .replace("{kind}", "logo")
             .replace("{trunk_id}", "00000000-0000-4000-8000-0000000000aa")
@@ -31980,5 +31984,883 @@ async fn every_trunk_write_by_a_token_is_audited_with_the_token_and_so_is_a_refu
     let everything = operator.get("/api/v1/operator/audit?limit=500").await;
     assert!(!everything.body.to_string().contains(secret));
     assert!(!log.body.to_string().contains(secret));
+    test.finish().await.expect("cleanup");
+}
+
+// ---- An operator token provisions an organisation's extensions and their credentials ----
+
+fn extensions_path(organisation: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/extensions")
+}
+
+fn extension_path(organisation: &str, number: &str) -> String {
+    format!("{}/{number}", extensions_path(organisation))
+}
+
+/// Give the organisation a SIP domain, as the operator does, so a credential has a realm.
+async fn give_a_sip_domain(operator: &mut App, id: &str) {
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{id}/sip-domain"),
+            json!({ "sip_domain": "phones.office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+}
+
+/// The digests siphon-sip's credential query reads for `username`.
+async fn digests_siphon_sip_reads(test: &TestDatabase, username: &str) -> Vec<String> {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .query(
+            "SELECT ha1_md5 FROM sip_credentials WHERE username = $1 AND realm = 'phones.office.test'",
+            &[&username],
+        )
+        .await
+        .expect("digests")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_operator_token_sets_extensions_by_number_twice_without_a_duplicate_and_reads_and_deletes_them()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Extension reader", &["extensions:read"]).await;
+    let path = extension_path(&id, "331");
+    let body = json!({ "name": "Front desk", "voicemail": true });
+
+    // The control for every refusal below: the same request, with the scope it needs.
+    let created = operator
+        .as_a_program("PUT", &path, &writer, Some(body.clone()))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created.body["number"], "331");
+    assert!(created.body["mailbox"].is_string(), "{}", created.body);
+    // Exactly what the organisation's own list answers for it.
+    let own = office.get("/api/v1/extensions").await;
+    assert!(
+        own.body
+            .as_array()
+            .expect("extensions")
+            .contains(&created.body),
+        "{} in {}",
+        created.body,
+        own.body
+    );
+
+    // Again: the same extension, answered as an update (renamed here), and still one of it.
+    let again = operator
+        .as_a_program(
+            "PUT",
+            &path,
+            &writer,
+            Some(json!({ "name": "Reception", "voicemail": true })),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["name"], "Reception");
+    assert_eq!(again.body["mailbox"], created.body["mailbox"]);
+    let listed = operator
+        .as_a_program("GET", &extensions_path(&id), &reader, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(listed.body, office.get("/api/v1/extensions").await.body);
+    assert_eq!(
+        listed
+            .body
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .filter(|extension| extension["number"] == "331")
+            .count(),
+        1
+    );
+    let one = operator.as_a_program("GET", &path, &reader, None).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(one.body, again.body);
+
+    // Each scope opens only its own routes.
+    for (method, target, token, body) in [
+        ("GET", extensions_path(&id), &writer, None),
+        ("GET", path.clone(), &writer, None),
+        ("PUT", path.clone(), &reader, Some(body.clone())),
+        ("DELETE", path.clone(), &reader, None),
+    ] {
+        let refused = operator.as_a_program(method, &target, token, body).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method} {target}");
+        assert_eq!(error_code(&refused), "missing_scope", "{method} {target}");
+    }
+
+    // A voicemail that differs from the extension's mailbox is a 422 that names the mailbox route, and
+    // renames nothing; the same body with the value it has is the positive control above.
+    let mut switched_off = operator
+        .as_a_program(
+            "PUT",
+            &path,
+            &writer,
+            Some(json!({ "name": "Renamed too", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(
+        switched_off.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        switched_off.body
+    );
+    assert_eq!(error_code(&switched_off), "invalid");
+    switched_off = operator.as_a_program("GET", &path, &reader, None).await;
+    assert_eq!(switched_off.body["name"], "Reception");
+    let bare = operator
+        .as_a_program(
+            "PUT",
+            &extension_path(&id, "332"),
+            &writer,
+            Some(json!({ "name": "Doorphone", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(bare.status, StatusCode::CREATED, "{}", bare.body);
+    assert_eq!(bare.body["mailbox"], Value::Null);
+    let switched_on = operator
+        .as_a_program(
+            "PUT",
+            &extension_path(&id, "332"),
+            &writer,
+            Some(json!({ "name": "Doorphone", "voicemail": true })),
+        )
+        .await;
+    assert_eq!(
+        switched_on.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        switched_on.body
+    );
+    assert!(
+        switched_on.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("mailbox route"),
+        "{}",
+        switched_on.body
+    );
+    // Left out, voicemail is not asked about an existing extension.
+    let kept = operator
+        .as_a_program(
+            "PUT",
+            &extension_path(&id, "332"),
+            &writer,
+            Some(json!({ "name": "Doorphone 2" })),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+
+    // The organisation's own number checks, and the body's shape.
+    for (number, refused_body) in [
+        ("0123", json!({ "name": "Bad" })),
+        ("12a", json!({ "name": "Bad" })),
+        ("331", json!({ "name": "Bad", "walked_by_a_test": true })),
+        ("333", json!({ "voicemail": true })),
+        ("333", json!({ "name": "  " })),
+    ] {
+        let refused = operator
+            .as_a_program(
+                "PUT",
+                &extension_path(&id, number),
+                &writer,
+                Some(refused_body.clone()),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{number} {refused_body}: {}",
+            refused.body
+        );
+    }
+
+    // An organisation that does not exist is a 404 on every route, an id that is not an id too, and so is
+    // an extension that does not. The requests answered for the real ones above are the controls.
+    let missing = "00000000-0000-4000-8000-0000000000bb";
+    for organisation in [missing, "not-an-id"] {
+        for (method, target, token, body) in [
+            ("GET", extensions_path(organisation), &reader, None),
+            ("GET", extension_path(organisation, "331"), &reader, None),
+            (
+                "PUT",
+                extension_path(organisation, "331"),
+                &writer,
+                Some(body.clone()),
+            ),
+            ("DELETE", extension_path(organisation, "331"), &writer, None),
+        ] {
+            let answer = operator.as_a_program(method, &target, token, body).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::NOT_FOUND,
+                "{method} {target}: {}",
+                answer.body
+            );
+            assert_eq!(error_code(&answer), "not_found", "{method} {target}");
+        }
+    }
+    for (method, target, token, body) in [
+        ("GET", extension_path(&id, "399"), &reader, None),
+        ("DELETE", extension_path(&id, "399"), &writer, None),
+        (
+            "PUT",
+            format!("{}/registration", extension_path(&id, "399")),
+            &writer,
+            Some(json!({ "allowed": false })),
+        ),
+        (
+            "POST",
+            format!("{}/mailbox", extension_path(&id, "399")),
+            &writer,
+            None,
+        ),
+    ] {
+        let answer = operator.as_a_program(method, &target, token, body).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {target}");
+        assert_eq!(error_code(&answer), "not_found", "{method} {target}");
+    }
+
+    // An extension another one forwards to is held back from deletion, as in the organisation's console, and
+    // goes once nothing forwards to it: the same request, before and after.
+    let target = extension_path(&id, "333");
+    let made = operator
+        .as_a_program("PUT", &target, &writer, Some(json!({ "name": "Target" })))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let forwarded = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/331/forwarding",
+            json!({ "always": "333", "busy": null, "no_answer": null, "no_answer_seconds": 20 }),
+        )
+        .await;
+    assert_eq!(forwarded.status, StatusCode::OK, "{}", forwarded.body);
+    let held = operator
+        .as_a_program("DELETE", &target, &writer, None)
+        .await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    assert_eq!(error_code(&held), "conflict");
+    let unforwarded = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/331/forwarding",
+            json!({ "always": null, "busy": null, "no_answer": null, "no_answer_seconds": 20 }),
+        )
+        .await;
+    assert_eq!(unforwarded.status, StatusCode::OK, "{}", unforwarded.body);
+    let released = operator
+        .as_a_program("DELETE", &target, &writer, None)
+        .await;
+    assert_eq!(released.status, StatusCode::NO_CONTENT, "{}", released.body);
+
+    // Deleting: the writer's scope is enough, and it is gone from both views; again is a 404, and setting it
+    // by number again makes it anew.
+    let deleted = operator.as_a_program("DELETE", &path, &writer, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(deleted.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        operator
+            .as_a_program("GET", &path, &reader, None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        !office
+            .get("/api/v1/extensions")
+            .await
+            .body
+            .to_string()
+            .contains("\"331\"")
+    );
+    assert_eq!(
+        operator
+            .as_a_program("DELETE", &path, &writer, None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let recreated = operator
+        .as_a_program("PUT", &path, &writer, Some(body))
+        .await;
+    assert_eq!(recreated.status, StatusCode::CREATED, "{}", recreated.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_changes_an_extensions_settings_as_the_organisations_own_routes_do() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (credentials, _) =
+        operator_token(&mut operator, "Credentials", &["extensions:credentials"]).await;
+    let (reader, _) = operator_token(&mut operator, "Extension reader", &["extensions:read"]).await;
+    let path = extension_path(&id, "341");
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &path,
+            &writer,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+
+    // The mailbox: the way to turn voicemail on later; a second one is refused.
+    let mailbox = operator
+        .as_a_program("POST", &format!("{path}/mailbox"), &writer, None)
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{}", mailbox.body);
+    assert_eq!(mailbox.cache_control.as_deref(), Some("no-store"));
+    let twice = operator
+        .as_a_program("POST", &format!("{path}/mailbox"), &writer, None)
+        .await;
+    assert_eq!(twice.status, StatusCode::CONFLICT, "{}", twice.body);
+    let after = operator.as_a_program("GET", &path, &reader, None).await;
+    assert_eq!(after.body["mailbox"], mailbox.body["id"]);
+
+    // The outbound caller id: a number the organisation owns is accepted, one it does not own is not.
+    // The positive control comes first, so the refusal is the claim check and not an unreachable route.
+    publish_closed_line(&mut office).await;
+    let caller_id = format!("{path}/outbound-caller-id");
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &caller_id,
+            &writer,
+            Some(json!({ "outbound_caller_id": "+15550100" })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["outbound_caller_id"], "+15550100");
+    let refused = operator
+        .as_a_program(
+            "PUT",
+            &caller_id,
+            &writer,
+            Some(json!({ "outbound_caller_id": "+15570177" })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert_eq!(
+        operator
+            .as_a_program("GET", &path, &reader, None)
+            .await
+            .body["outbound_caller_id"],
+        "+15550100"
+    );
+    let cleared = operator
+        .as_a_program(
+            "PUT",
+            &caller_id,
+            &writer,
+            Some(json!({ "outbound_caller_id": null })),
+        )
+        .await;
+    assert_eq!(cleared.body["outbound_caller_id"], Value::Null);
+
+    // The outbound flow: an outbound flow of the organisation's own, and not an inbound one.
+    let outbound = create_flow(&mut office, "Calls out", "outbound").await;
+    let inbound = create_flow(&mut office, "Calls in", "inbound").await;
+    let flow_path = format!("{path}/outbound-flow");
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &flow_path,
+            &writer,
+            Some(json!({ "outbound_flow_id": outbound })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["outbound_flow_id"], json!(outbound));
+    let refused = operator
+        .as_a_program(
+            "PUT",
+            &flow_path,
+            &writer,
+            Some(json!({ "outbound_flow_id": inbound })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
+    // Registration: off, the credential is not offered to siphon-sip; on again, it is, unchanged.
+    let issued = operator
+        .as_a_program("POST", &format!("{path}/credential"), &credentials, None)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    let offered = digests_siphon_sip_reads(&test, "341").await;
+    assert_eq!(offered.len(), 1);
+    let registration = format!("{path}/registration");
+    let off = operator
+        .as_a_program(
+            "PUT",
+            &registration,
+            &writer,
+            Some(json!({ "allowed": false })),
+        )
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(off.body["registration_allowed"], false);
+    assert!(digests_siphon_sip_reads(&test, "341").await.is_empty());
+    let on = operator
+        .as_a_program(
+            "PUT",
+            &registration,
+            &writer,
+            Some(json!({ "allowed": true })),
+        )
+        .await;
+    assert_eq!(on.body["registration_allowed"], true);
+    assert_eq!(digests_siphon_sip_reads(&test, "341").await, offered);
+    // Every body has a closed shape.
+    for (target, body) in [
+        (&registration, json!({ "allowed": true, "extra": 1 })),
+        (
+            &caller_id,
+            json!({ "outbound_caller_id": null, "extra": 1 }),
+        ),
+        (&flow_path, json!({ "outbound_flow_id": null, "extra": 1 })),
+    ] {
+        let refused = operator
+            .as_a_program("PUT", target, &writer, Some(body))
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{target}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_credential_needs_the_credentials_scope_is_shown_once_and_rotating_it_retires_the_old_password()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let (writer, _) =
+        operator_token(&mut operator, "Extension writer", &["extensions:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Extension reader", &["extensions:read"]).await;
+    let (credentials, _) = operator_token(
+        &mut operator,
+        "Credentials",
+        &["extensions:write", "extensions:credentials"],
+    )
+    .await;
+    let path = extension_path(&id, "351");
+    let credential = format!("{path}/credential");
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &path,
+            &writer,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+
+    // Without the scope: refused, naming it, and nothing is issued. Write and read scopes alone are no way
+    // to a credential, by either verb.
+    for token in [&writer, &reader] {
+        for method in ["POST", "DELETE"] {
+            let refused = operator
+                .as_a_program(method, &credential, token, None)
+                .await;
+            assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method}");
+            assert_eq!(error_code(&refused), "missing_scope", "{method}");
+            assert!(
+                refused.body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("extensions:credentials"),
+                "{}",
+                refused.body
+            );
+        }
+    }
+    assert!(digests_siphon_sip_reads(&test, "351").await.is_empty());
+    assert_eq!(
+        office.get("/api/v1/credentials").await.body,
+        json!([]),
+        "no credential was made"
+    );
+
+    // THE POSITIVE CONTROL: the same request with the scope issues one, once, uncached, in the
+    // organisation's realm.
+    let issued = operator
+        .as_a_program("POST", &credential, &credentials, None)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert_eq!(issued.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(issued.body["username"], "351");
+    assert_eq!(issued.body["realm"], "phones.office.test");
+    let first = issued.body["password"]
+        .as_str()
+        .expect("password")
+        .to_owned();
+    assert_eq!(first.len(), 24);
+    // siphon-sip reads exactly this password's digest, so it really authenticates.
+    assert_eq!(
+        digests_siphon_sip_reads(&test, "351").await,
+        vec![siphon_pbx_core::sip_credentials::ha1_md5(
+            "351",
+            "phones.office.test",
+            &first
+        )]
+    );
+    // And it is in no other answer: not the extension, not the list of credentials, not the organisation's
+    // audit log, nor the deployment's.
+    let everywhere = [
+        operator
+            .as_a_program("GET", &path, &reader, None)
+            .await
+            .body,
+        operator
+            .as_a_program("GET", &extensions_path(&id), &reader, None)
+            .await
+            .body,
+        office.get("/api/v1/credentials").await.body,
+        office.get("/api/v1/audit?limit=100").await.body,
+        operator.get("/api/v1/operator/audit?limit=500").await.body,
+    ];
+    for body in everywhere {
+        assert!(!body.to_string().contains(&first), "{body}");
+    }
+
+    // Issuing again rotates: the old password's digest is gone and the new one's is read.
+    let rotated = operator
+        .as_a_program("POST", &credential, &credentials, None)
+        .await;
+    assert_eq!(rotated.status, StatusCode::CREATED, "{}", rotated.body);
+    let second = rotated.body["password"]
+        .as_str()
+        .expect("password")
+        .to_owned();
+    assert_ne!(second, first);
+    let read = digests_siphon_sip_reads(&test, "351").await;
+    assert_eq!(
+        read,
+        vec![siphon_pbx_core::sip_credentials::ha1_md5(
+            "351",
+            "phones.office.test",
+            &second
+        )]
+    );
+    assert_ne!(
+        read[0],
+        siphon_pbx_core::sip_credentials::ha1_md5("351", "phones.office.test", &first)
+    );
+
+    // An extension that does not exist has none to issue or revoke.
+    let none = operator
+        .as_a_program(
+            "POST",
+            &format!("{}/credential", extension_path(&id, "399")),
+            &credentials,
+            None,
+        )
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+    let unknown_organisation = operator
+        .as_a_program(
+            "POST",
+            &format!(
+                "{}/credential",
+                extension_path("00000000-0000-4000-8000-0000000000bb", "351")
+            ),
+            &credentials,
+            None,
+        )
+        .await;
+    assert_eq!(unknown_organisation.status, StatusCode::NOT_FOUND);
+
+    // Revoked: gone from what siphon-sip reads; again is a 404.
+    let revoked = operator
+        .as_a_program("DELETE", &credential, &credentials, None)
+        .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.body);
+    assert_eq!(revoked.cache_control.as_deref(), Some("no-store"));
+    assert!(digests_siphon_sip_reads(&test, "351").await.is_empty());
+    let twice = operator
+        .as_a_program("DELETE", &credential, &credentials, None)
+        .await;
+    assert_eq!(twice.status, StatusCode::NOT_FOUND, "{}", twice.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_in_a_console_view_or_session_cannot_issue_or_revoke_a_credential() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let (credentials, _) = operator_token(
+        &mut operator,
+        "Credentials",
+        &["extensions:write", "extensions:credentials"],
+    )
+    .await;
+    let path = extension_path(&id, "361");
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &path,
+            &credentials,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    // The control: a token with the scope issues one on this very extension.
+    let issued = operator
+        .as_a_program("POST", &format!("{path}/credential"), &credentials, None)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    let stored = digests_siphon_sip_reads(&test, "361").await;
+
+    // The operator's own console session holds no token and so no scope: refused, as inside a view.
+    for method in ["POST", "DELETE"] {
+        let refused = operator
+            .json(method, &format!("{path}/credential"), Value::Null)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{method}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "secret_in_a_view", "{method}");
+    }
+    // And acting as the organisation, on its own hostname.
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    for method in ["POST", "DELETE"] {
+        let refused = inside
+            .json(method, "/api/v1/extensions/361/credential", Value::Null)
+            .await;
+        assert_eq!(error_code(&refused), "secret_in_a_view", "{method}");
+    }
+    // Nothing the refusals tried reached the credential.
+    assert_eq!(digests_siphon_sip_reads(&test, "361").await, stored);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_extension_write_by_a_token_is_audited_with_the_token_and_a_refused_credential_is_too()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let (writer, _) = operator_token(&mut operator, "Plain writer", &["extensions:write"]).await;
+    let (credentials, _) = operator_token(
+        &mut operator,
+        "Credential issuer",
+        &["extensions:credentials"],
+    )
+    .await;
+    let path = extension_path(&id, "371");
+
+    for (method, target, token, body, expected) in [
+        (
+            "PUT",
+            path.clone(),
+            &writer,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+            StatusCode::CREATED,
+        ),
+        (
+            "PUT",
+            path.clone(),
+            &writer,
+            Some(json!({ "name": "Desk 2" })),
+            StatusCode::OK,
+        ),
+        (
+            "PUT",
+            format!("{path}/registration"),
+            &writer,
+            Some(json!({ "allowed": false })),
+            StatusCode::OK,
+        ),
+        (
+            "POST",
+            format!("{path}/mailbox"),
+            &writer,
+            None,
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            format!("{path}/credential"),
+            &credentials,
+            None,
+            StatusCode::CREATED,
+        ),
+        (
+            "DELETE",
+            format!("{path}/credential"),
+            &credentials,
+            None,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "DELETE",
+            path.clone(),
+            &writer,
+            None,
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        let answer = operator.as_a_program(method, &target, token, body).await;
+        assert_eq!(
+            answer.status, expected,
+            "{method} {target}: {}",
+            answer.body
+        );
+    }
+    // A refused one: the writer asks for a credential.
+    let refused = operator
+        .as_a_program("POST", &format!("{path}/credential"), &writer, None)
+        .await;
+    assert_eq!(error_code(&refused), "missing_scope");
+
+    let log = office.get("/api/v1/audit?limit=100").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let entries: Vec<(String, String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| {
+            entry["action"].as_str().is_some_and(|action| {
+                action.starts_with("extension.")
+                    || action.starts_with("credential.")
+                    || action.starts_with("mailbox.")
+            })
+        })
+        .map(|entry| {
+            (
+                entry["action"].as_str().unwrap_or_default().to_owned(),
+                entry["actor_kind"].as_str().unwrap_or_default().to_owned(),
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let operator_as =
+        |action: &str, token: &str| (action.to_owned(), "operator".to_owned(), token.to_owned());
+    // Newest first, one entry per write, each as the operator with the token's name; the refusal wrote
+    // nothing into the organisation's log.
+    assert_eq!(
+        entries,
+        vec![
+            operator_as("extension.deleted", "Plain writer"),
+            operator_as("credential.revoked", "Credential issuer"),
+            operator_as("credential.issued", "Credential issuer"),
+            operator_as("mailbox.created", "Plain writer"),
+            operator_as("extension.registration_set", "Plain writer"),
+            operator_as("extension.updated", "Plain writer"),
+            operator_as("extension.created", "Plain writer"),
+        ]
+    );
+    // The refusal is in the deployment's log, against the token that was refused, saying which scope.
+    let refusals = operator_audit(&mut operator, "operator_token.refused").await;
+    assert!(
+        refusals.iter().any(|entry| entry["token"] == "Plain writer"
+            && entry["subject"]
+                == "POST /operator/organisations/{id}/extensions/{number}/credential: needs extensions:credentials"),
+        "{refusals:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_credential_and_registration_write_by_a_token_asks_for_siphon_sips_cache_to_be_dropped()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    give_a_sip_domain(&mut operator, &id).await;
+    let (token, _) = operator_token(
+        &mut operator,
+        "Provisioning",
+        &["extensions:write", "extensions:credentials"],
+    )
+    .await;
+    let sync = Arc::clone(&operator.state.credential_cache);
+    let path = extension_path(&id, "381");
+    let credential = format!("{path}/credential");
+    let before = sync.raised();
+    let step = |label: &'static str, expected: u64| {
+        let raised = sync.raised();
+        assert_eq!(raised - before, expected, "{label}");
+    };
+
+    // The control: making the extension gives it no credential, so nothing siphon-sip reads changed.
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &path,
+            &token,
+            Some(json!({ "name": "Desk", "voicemail": false })),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    step("creating an extension", 0);
+    let issued = operator
+        .as_a_program("POST", &credential, &token, None)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    step("issuing a credential", 1);
+    let rotated = operator
+        .as_a_program("POST", &credential, &token, None)
+        .await;
+    assert_eq!(rotated.status, StatusCode::CREATED, "{}", rotated.body);
+    step("rotating it", 2);
+    let off = operator
+        .as_a_program(
+            "PUT",
+            &format!("{path}/registration"),
+            &token,
+            Some(json!({ "allowed": false })),
+        )
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    step("switching registration off", 3);
+    let revoked = operator
+        .as_a_program("DELETE", &credential, &token, None)
+        .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.body);
+    step("revoking it", 4);
+    // A revoke that found nothing changed nothing.
+    let none = operator
+        .as_a_program("DELETE", &credential, &token, None)
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+    step("a refused revoke", 4);
+    let deleted = operator.as_a_program("DELETE", &path, &token, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    step("deleting the extension", 5);
     test.finish().await.expect("cleanup");
 }

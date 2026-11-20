@@ -314,6 +314,29 @@ mod tests {
     }
 
     #[test]
+    fn operator_token_issue_takes_the_extension_scopes() {
+        let issued = parse_issue(&arguments(&[
+            "--as",
+            "operator@example.com",
+            "--scope",
+            "extensions:read,extensions:write",
+            "--scope",
+            "extensions:credentials",
+            "--out",
+            "token",
+        ]))
+        .expect("parsed");
+        assert_eq!(
+            issued.scopes,
+            vec![
+                Scope::ExtensionsRead,
+                Scope::ExtensionsWrite,
+                Scope::ExtensionsCredentials
+            ]
+        );
+    }
+
+    #[test]
     fn operator_token_issue_is_refused_without_what_it_needs_and_never_takes_the_token_on_the_line()
     {
         for (refused, says) in [

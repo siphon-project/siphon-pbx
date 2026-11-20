@@ -11,7 +11,7 @@ use ring::digest;
 use serde::Serialize;
 use siphon_pbx_flow::ids::ExtensionId;
 
-use crate::audit::{self, Actor};
+use crate::audit::{self, Actor, SecretAuthority};
 use crate::credential_changes::{self, Change};
 use crate::db::Database;
 use crate::error::{Error, Result, is_foreign_key_violation};
@@ -101,14 +101,26 @@ pub struct CredentialState {
     pub current: bool,
 }
 
+/// Refuse a credential write unless `secrets` allows it. Issuing, rotating and revoking a credential is all
+/// the same thing to the authority: setting or clearing a secret, so a view of the organisation is refused
+/// ([`Error::HoldsASecret`]) and a token without the scope for it is ([`Error::NeedsSecretScope`]). Decided
+/// here, in the write, and before it touches anything, so no caller can reach a credential by forgetting to
+/// ask.
+fn may_handle_a_credential(secrets: SecretAuthority) -> Result<()> {
+    secrets.may_write("the credential", true, true, true)
+}
+
 /// Issue a new password for an extension's phone, replacing the one it had. Refused while the
-/// organisation has no SIP domain, since the digests are made for it.
+/// organisation has no SIP domain, since the digests are made for it. `secrets` must allow handling a
+/// credential: see [`SecretAuthority`].
 pub async fn issue(
     database: &Database,
     by: Actor<'_>,
+    secrets: SecretAuthority,
     tenant: &TenantId,
     number: &ExtensionId,
 ) -> Result<IssuedCredential> {
+    may_handle_a_credential(secrets)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     // Holds off a change of SIP domain until the digests for this one are stored.
@@ -177,13 +189,16 @@ pub async fn issue(
     })
 }
 
-/// Take an extension's credential away: its phone can no longer register.
+/// Take an extension's credential away: its phone can no longer register. `secrets` must allow handling a
+/// credential: see [`SecretAuthority`].
 pub async fn revoke(
     database: &Database,
     by: Actor<'_>,
+    secrets: SecretAuthority,
     tenant: &TenantId,
     number: &ExtensionId,
 ) -> Result<()> {
+    may_handle_a_credential(secrets)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let revoked = transaction
