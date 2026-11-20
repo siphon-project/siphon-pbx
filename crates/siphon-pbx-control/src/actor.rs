@@ -12,6 +12,7 @@ use std::time::Duration;
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::call_context::{self, BotContext, CallFacts};
 use siphon_pbx_core::calls::{CallDetails, CallRecord, EndedBy};
+use siphon_pbx_core::live_call_registry::{EndReply, LiveCall, LiveCallRegistry};
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_bot_media::BotMedia;
 use siphon_pbx_core::voice_sessions::{
@@ -50,6 +51,11 @@ use crate::unroutable::{self, UnroutableCalls};
 /// What siphon-sip is told a dropped call was dropped for. It reaches its log and its CDR, which
 /// records the call as ended by the control plane with no response code.
 const UNSOLICITED: &str = "unsolicited";
+
+/// The `Reason` header (RFC 3326) on the BYE every leg of a call gets when an administrator ends it from
+/// the console, so the far end's log says the call was ended on purpose: Q.850 cause 16, normal clearing,
+/// with text that names no one. Who ended it is on the call's record and in the audit log, not on the wire.
+const ENDED_FROM_THE_CONSOLE: &str = "Q.850;cause=16;text=\"Call ended by an administrator\"";
 
 /// How many inputs may wait for a call's actor before the sender has to wait too.
 pub const MAILBOX_DEPTH: usize = 64;
@@ -353,6 +359,9 @@ pub struct Services {
     /// Tells a voice bot about a call before it is answered, and that it is not coming. Called from a task
     /// the actor spawns, never inline: a slow bot must not stall the call's own mailbox.
     pub preparation: Arc<dyn BotPreparation>,
+    /// The calls this node carries, which each call's actor registers itself in and publishes to. Shared
+    /// with the HTTP API, which lists them and asks an actor to end its call.
+    pub live_calls: Arc<LiveCallRegistry>,
 }
 
 /// How a call ended.
@@ -799,6 +808,32 @@ pub async fn run(
         );
         control.caller_through_teams(teams.clone());
     }
+    // What the live-calls view says about this call that never changes, read before the flow is moved into
+    // the executor. The block each node is named by in the editor is kept for the same reason.
+    let live_facts = LiveFacts {
+        id: sip_call_id.to_owned(),
+        tenant: tenant.clone(),
+        node: services.live_calls.node().to_string(),
+        caller_number: handover.call.caller_number.clone(),
+        caller_name: handover.call.caller_name.clone(),
+        dialled_number: number.clone(),
+        caller_extension: caller_extension
+            .as_ref()
+            .map(|extension| extension.as_str().to_owned()),
+        direction: flow
+            .direction()
+            .map_or("inbound", siphon_pbx_flow::model::FlowDirection::as_str)
+            .to_owned(),
+        flow_id: flow_id.as_ref().map(|id| id.as_str().to_owned()),
+        flow_name: flow.name.clone(),
+        flow_version: version,
+        labels: flow
+            .nodes
+            .iter()
+            .filter_map(|node| Some((node.id.clone(), node.label.clone()?)))
+            .collect(),
+        started_at,
+    };
     let (mut executor, first) =
         CallExecutor::start(flow, info, services.clock.now(), directory.as_ref());
     let mut calling = Calling {
@@ -837,7 +872,14 @@ pub async fn run(
         transfer_permit: None,
         consult: None,
         remote_audio: None,
+        ended_by_the_console: None,
     };
+    // Registered from here to the end of this function, however it is left: the guard removes the call
+    // from the registry when it drops. `end_requests` is where an administrator's request to end the call
+    // arrives, answered only once the hang-up has been carried out.
+    let (live, mut end_requests) = services
+        .live_calls
+        .register(live_facts.snapshot(&calling, &executor));
     calling
         .carry_out(
             &mut executor,
@@ -852,7 +894,22 @@ pub async fn run(
         // The point every pass over the loop starts from, and so the one place that sees an answer a verb
         // made, however it was reached.
         calling.note_the_answer(services.clock.now());
+        live.publish(live_facts.snapshot(&calling, &executor));
         let event = tokio::select! {
+            // An administrator ends the call from the console. The hang-up is carried out first and the
+            // flow is told afterwards, so a hang-up siphon-sip refuses leaves the call exactly as it was,
+            // with its flow still driving it, instead of finishing a flow whose call is still up. Only a
+            // hang-up that went through (or found the call already gone) ends the flow, as the caller's
+            // own would.
+            Some(request) = end_requests.recv() => {
+                let reply = calling.end_from_the_console(&request.by).await;
+                let carried_out = !matches!(reply, EndReply::Failed(_));
+                let _ = request.reply.send(reply);
+                if !carried_out {
+                    continue;
+                }
+                Event::CallerHungUp
+            },
             input = mailbox.recv() => {
                 // **One hook for "the ring is over", before anything that might `continue` past it.**
                 // Every outcome of a ring arrives here, and several of the arms below return early, so a
@@ -1245,6 +1302,7 @@ pub async fn run(
         )
         .await;
     let unsupported = calling.unsupported;
+    let ended_by_the_console = calling.ended_by_the_console.take();
     let record = CallRecord {
         tenant,
         sip_call_id: handover.sip_call_id.clone(),
@@ -1258,7 +1316,21 @@ pub async fn run(
         ended_at,
         final_code,
         outcome,
-        trace: executor.trace().to_vec(),
+        trace: {
+            let mut trace = executor.trace().to_vec();
+            // The last line of a call an administrator ended says who: the call log's path is where a
+            // colleague finds out why a call stopped.
+            if let Some(by) = &ended_by_the_console {
+                trace.push(siphon_pbx_flow::executor::TraceEntry {
+                    at: ended_at,
+                    node: None,
+                    step: siphon_pbx_flow::executor::Step::Note {
+                        text: format!("ended by {by}"),
+                    },
+                });
+            }
+            trace
+        },
         legs,
         details,
     };
@@ -1395,6 +1467,80 @@ struct Calling<'a> {
     /// The consult of a voice bot's warm transfer, from the moment it is placed until it is hung up or,
     /// joined to the caller, the call is over.
     consult: Option<ActiveConsult>,
+    /// Who ended the call from the console, once a hang-up they asked for was carried out. The call's
+    /// record says it was ended by them, and the path it took ends with their name.
+    ended_by_the_console: Option<String>,
+}
+
+/// What the live-calls view says about a call that never changes after it starts, and how to say the rest.
+struct LiveFacts {
+    id: String,
+    tenant: TenantId,
+    node: String,
+    caller_number: String,
+    caller_name: String,
+    dialled_number: String,
+    caller_extension: Option<String>,
+    direction: String,
+    flow_id: Option<String>,
+    flow_name: String,
+    flow_version: i32,
+    /// The editor's name for each block that has one.
+    labels: HashMap<siphon_pbx_flow::ids::NodeId, String>,
+    started_at: jiff::Timestamp,
+}
+
+impl LiveFacts {
+    /// The call as it stands: the block it is in, who is ringing, who it is connected to.
+    fn snapshot(&self, calling: &Calling<'_>, executor: &CallExecutor) -> LiveCall {
+        // The last block the call entered, by its label in the editor when it has one.
+        let block = executor.trace().iter().rev().find_map(|entry| {
+            let siphon_pbx_flow::executor::Step::Entered { block } = &entry.step else {
+                return None;
+            };
+            Some(
+                entry
+                    .node
+                    .as_ref()
+                    .and_then(|node| self.labels.get(node))
+                    .cloned()
+                    .unwrap_or_else(|| (*block).to_owned()),
+            )
+        });
+        // Connected to a phone only when a ring was answered: a call the flow answered itself, or one
+        // placed out through a carrier, is connected to no extension.
+        let connected_to = (calling.bridged && calling.dialling != Some(Dialling::OutThroughTrunk))
+            .then(|| calling.phone_that_answered())
+            .map(|extension| extension.as_str().to_owned())
+            .filter(|number| !number.is_empty());
+        let ringing = if calling.bridged {
+            Vec::new()
+        } else {
+            calling
+                .ringing
+                .iter()
+                .map(|extension| extension.as_str().to_owned())
+                .collect()
+        };
+        LiveCall {
+            id: self.id.clone(),
+            tenant: self.tenant.clone(),
+            node: self.node.clone(),
+            caller_number: self.caller_number.clone(),
+            caller_name: self.caller_name.clone(),
+            dialled_number: self.dialled_number.clone(),
+            caller_extension: self.caller_extension.clone(),
+            direction: self.direction.clone(),
+            flow_id: self.flow_id.clone(),
+            flow_name: self.flow_name.clone(),
+            flow_version: self.flow_version,
+            block,
+            ringing,
+            connected_to,
+            started_at: self.started_at,
+            answered_at: calling.answered_at,
+        }
+    }
 }
 
 /// A warm transfer's consult: its own leg, placed on this call's control connection, and the consult
@@ -1941,6 +2087,9 @@ impl Calling<'_> {
     /// flow heard and the flow's answer to it was to hang up.
     fn ended_by(&self, outcome: &Outcome) -> EndedBy {
         match (outcome, self.ended_as_reported) {
+            // Recorded as this PBX's own ending, the closest the stored values come: the person is named on
+            // the path the call took (`ended by <name>`) and in the audit log.
+            _ if self.ended_by_the_console.is_some() => EndedBy::Flow,
             (Outcome::Transferred { .. }, _) => EndedBy::Transfer,
             (_, Some(reported)) => reported,
             // The caller's hang-up reaches the flow without a `StasisEnd` too, as a verb that finds the call
@@ -6857,6 +7006,44 @@ impl Calling<'_> {
         ))
     }
 
+    /// End the call because an administrator asked to, naming the reason on the BYE every leg gets (or on the
+    /// final response an unanswered call gets). Answers how it went, which the registry hands back to
+    /// whoever asked: a hang-up siphon-sip refused is [`EndReply::Failed`] and leaves the call alone.
+    async fn end_from_the_console(&mut self, by: &str) -> EndReply {
+        match self
+            .control
+            .hangup_with_reason(ENDED_FROM_THE_CONSOLE)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    by,
+                    "the call was ended from the console"
+                );
+                self.ended_by_the_console = Some(by.to_owned());
+                EndReply::Ended
+            }
+            Err(VerbError::Gone) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    by,
+                    "the call was already gone when it was ended from the console"
+                );
+                EndReply::AlreadyGone
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    by,
+                    %error,
+                    "the call could not be ended from the console; it carries on"
+                );
+                EndReply::Failed(error.to_string())
+            }
+        }
+    }
+
     async fn hang_up(&self) {
         match self.control.hangup().await {
             Ok(()) => {}
@@ -8039,6 +8226,8 @@ mod tests {
         Play(String),
         Stop,
         Hangup,
+        /// A hang-up that names its reason, which is what ending a call from the console is.
+        HangupWithReason(&'static str),
         Reject(u16, &'static str),
         /// The channel this call was joined to. Carried because which channel a bridge names is the
         /// whole of whether the two parties that meet are the right two.
@@ -8226,6 +8415,8 @@ mod tests {
         /// are the people on it. A transfer arrives exactly there, and `preload` would deliver it
         /// before the dial had even been placed.
         while_connected: Vec<CallInput>,
+        /// Somebody ends the call from the console, by this name, once its phones are ringing.
+        console_end_by: Option<&'static str>,
         /// The rail refuses to carry the decline of a transfer. Its own field because the call must
         /// survive it: the phone goes unanswered by us and siphon-sip's own deadline answers it, which
         /// is not the call's problem and must not be made into one.
@@ -8858,6 +9049,11 @@ mod tests {
 
         fn hangup(&self) -> VerbFuture<'_> {
             self.record(Verb::Hangup);
+            self.settle(self.hangup.clone())
+        }
+
+        fn hangup_with_reason(&self, reason: &'static str) -> VerbFuture<'_> {
+            self.record(Verb::HangupWithReason(reason));
             self.settle(self.hangup.clone())
         }
 
@@ -12600,6 +12796,9 @@ mod tests {
         fn hangup(&self) -> VerbFuture<'_> {
             self.did("hangup")
         }
+        fn hangup_with_reason(&self, _reason: &'static str) -> VerbFuture<'_> {
+            self.did("hangup_with_reason")
+        }
         fn reject(&self, _code: u16, _phrase: &'static str) -> VerbFuture<'_> {
             self.did("reject")
         }
@@ -12755,6 +12954,14 @@ mod tests {
         }
     }
 
+    /// What a test that ends a call from the console saw: the call as it was listed while its phones rang, what
+    /// another organisation's attempt to end it was answered, and what the organisation's own was.
+    struct ConsoleEnd {
+        listed: LiveCall,
+        by_another_organisation: Result<(), siphon_pbx_core::live_call_registry::EndError>,
+        answer: Result<(), siphon_pbx_core::live_call_registry::EndError>,
+    }
+
     struct Finished {
         summary: CallSummary,
         /// The endpoints a call looked up, by id.
@@ -12819,6 +13026,10 @@ mod tests {
         pickups_asked: Vec<(ExtensionId, String)>,
         /// Whether a pickup dialled as the call was rejected found anything to take, once per reject.
         pickups_found_at_reject: Vec<bool>,
+        /// What ending the call from the console saw and was answered, when the plan did.
+        console_end: Option<ConsoleEnd>,
+        /// How many calls the registry still held once the call was over and its actor had returned.
+        live_calls_left: usize,
         /// Every voice bot's transfer written to an audit log, in order.
         audited_transfers: Vec<AuditedTransfer>,
         /// Every time a bot was told about the call before it was answered.
@@ -12877,6 +13088,9 @@ mod tests {
             ..FakeAnnouncements::default()
         });
         let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
+        let live_calls = Arc::new(LiveCallRegistry::new(
+            siphon_pbx_core::instances::NodeId::default(),
+        ));
         let ringing = Arc::new(crate::ringing::RingingCalls::new());
         let control = FakeControl {
             sessions: Some(Arc::clone(&voice_sessions)),
@@ -13007,8 +13221,50 @@ mod tests {
             ),
             placer: Arc::clone(&placer) as Arc<dyn crate::originate::Placer>,
             preparation: Arc::clone(&preparation) as Arc<dyn BotPreparation>,
+            live_calls: Arc::clone(&live_calls),
         };
+        let console = plan.console_end_by.map(|by| {
+            let registry = Arc::clone(&live_calls);
+            let inputs = sender.clone();
+            let id = handover.sip_call_id.clone();
+            tokio::spawn(async move {
+                let tenant = TenantId::new(TENANT);
+                // Until the call is parked at its ring: registered, and its phones published as ringing.
+                let listed = loop {
+                    if let Some(call) = registry
+                        .list(&tenant)
+                        .into_iter()
+                        .find(|call| !call.ringing.is_empty())
+                    {
+                        break call;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let by_another_organisation = registry
+                    .end(&TenantId::new("another-organisation"), &id, by)
+                    .await;
+                let answer = registry.end(&tenant, &id, by).await;
+                // A hang-up that did not go through leaves the call up and driving; the caller then leaves,
+                // which is what lets the test finish.
+                if answer.is_err() {
+                    let _ = inputs
+                        .send(CallInput::Ended {
+                            reason: "bye".to_owned(),
+                        })
+                        .await;
+                }
+                ConsoleEnd {
+                    listed,
+                    by_another_organisation,
+                    answer,
+                }
+            })
+        });
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
+        let console_end = match console {
+            Some(task) => Some(task.await.unwrap_or_else(|error| panic!("{error}"))),
+            None => None,
+        };
         drop(sender);
         // The notice that a call is not coming is sent from a task of its own, so it has had its turn by the
         // time the call's own record is read.
@@ -13099,7 +13355,151 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
+            console_end,
+            live_calls_left: live_calls.len(),
         }
+    }
+
+    // ── ending a call from the console ──────────────────────────────────────────────────────────
+
+    /// The call is parked at a ring that is never answered, so the only thing that can move it is what the
+    /// test does to it.
+    fn ringing_call_plan(console_end_by: &'static str) -> Plan {
+        Plan {
+            console_end_by: Some(console_end_by),
+            ..Plan::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_listed_while_it_rings_and_the_registry_is_empty_once_it_is_over() {
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            ringing_call_plan("Alex"),
+            FakeHistory::default(),
+        )
+        .await;
+        let seen = finished.console_end.expect("the plan ended the call");
+        assert_eq!(seen.listed.id, "e2e-1@example.invalid");
+        assert_eq!(seen.listed.tenant, TenantId::new(TENANT));
+        assert_eq!(seen.listed.dialled_number, NUMBER);
+        assert_eq!(seen.listed.caller_number, "+15550142");
+        assert_eq!(seen.listed.ringing, vec!["201".to_owned()]);
+        assert_eq!(seen.listed.connected_to, None);
+        assert_eq!(seen.listed.flow_version, 3);
+        assert_eq!(seen.listed.direction, "inbound");
+        assert!(seen.listed.block.is_some());
+        // The steady-state leak test: every registered call is gone once its actor has returned.
+        assert_eq!(finished.live_calls_left, 0);
+    }
+
+    #[tokio::test]
+    async fn ending_a_call_from_the_console_hangs_up_with_a_reason_and_names_who_in_its_record() {
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            ringing_call_plan("Alex"),
+            FakeHistory::default(),
+        )
+        .await;
+        let seen = finished
+            .console_end
+            .as_ref()
+            .expect("the plan ended the call");
+        // The positive control beside the negative: another organisation is refused, the call's own is not.
+        assert_eq!(
+            seen.by_another_organisation,
+            Err(siphon_pbx_core::live_call_registry::EndError::NotFound)
+        );
+        assert_eq!(seen.answer, Ok(()));
+        // The BYE fires: the verb that tears every leg down, carrying the reason.
+        assert!(
+            finished
+                .verbs
+                .contains(&Verb::HangupWithReason(ENDED_FROM_THE_CONSOLE)),
+            "{:?}",
+            finished.verbs
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        let last = record.trace.last().expect("a path");
+        assert_eq!(
+            last.step,
+            siphon_pbx_flow::executor::Step::Note {
+                text: "ended by Alex".to_owned()
+            }
+        );
+        assert_eq!(record.details.ended_by, Some(EndedBy::Flow));
+        assert_eq!(finished.live_calls_left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_hang_up_siphon_sip_refuses_leaves_the_call_up_and_says_so() {
+        let plan = Plan {
+            hangup: Some(VerbError::Connection("away".to_owned())),
+            ..ringing_call_plan("Alex")
+        };
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        let seen = finished
+            .console_end
+            .as_ref()
+            .expect("the plan ended the call");
+        assert!(
+            matches!(
+                seen.answer,
+                Err(siphon_pbx_core::live_call_registry::EndError::Failed(_))
+            ),
+            "{:?}",
+            seen.answer
+        );
+        // The call was not finished on the strength of a hang-up that did not happen: it ended when the
+        // caller left, and its record does not say a person ended it.
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.details.ended_by, Some(EndedBy::Caller));
+        assert!(!record.trace.iter().any(|entry| matches!(
+            &entry.step,
+            siphon_pbx_flow::executor::Step::Note { text } if text.starts_with("ended by")
+        )));
+    }
+
+    #[tokio::test]
+    async fn ending_a_call_siphon_sip_no_longer_has_is_gone_and_not_credited_to_the_person() {
+        let plan = Plan {
+            hangup: Some(VerbError::Gone),
+            ..ringing_call_plan("Alex")
+        };
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        let seen = finished
+            .console_end
+            .as_ref()
+            .expect("the plan ended the call");
+        assert_eq!(
+            seen.answer,
+            Err(siphon_pbx_core::live_call_registry::EndError::Gone)
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(!record.trace.iter().any(|entry| matches!(
+            &entry.step,
+            siphon_pbx_flow::executor::Step::Note { text } if text.starts_with("ended by")
+        )));
     }
 
     // ── call pickup ─────────────────────────────────────────────────────────────────────────────

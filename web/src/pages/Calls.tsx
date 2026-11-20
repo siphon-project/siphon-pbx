@@ -37,6 +37,7 @@ import type { Flow } from "../flow/model";
 import { ago, duration, offset } from "../format";
 import { callPartFileName } from "../recordings";
 import { navigate, useLocation } from "../router";
+import { CallTabs } from "./LiveCalls";
 import { useViewing, whyUnavailable } from "../view";
 
 /** How many calls a window lists at most; the API allows up to 500. */
@@ -73,14 +74,17 @@ export function Calls({ member = false }: { member?: boolean }) {
         title="Calls"
         note={calls ? `${calls.length} ${calls.length === 1 ? "call" : "calls"}` : undefined}
         actions={
-          <WindowPicker
-            hours={hours}
-            onChange={(chosen) => {
-              // A window is a list of calls again, not the one call a recording linked to.
-              if (linkedCall) navigate("/calls");
-              setHours(chosen);
-            }}
-          />
+          <>
+            <CallTabs on="log" />
+            <WindowPicker
+              hours={hours}
+              onChange={(chosen) => {
+                // A window is a list of calls again, not the one call a recording linked to.
+                if (linkedCall) navigate("/calls");
+                setHours(chosen);
+              }}
+            />
+          </>
         }
       />
       <div className="page">

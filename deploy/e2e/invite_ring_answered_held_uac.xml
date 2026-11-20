@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller whose call is answered by a phone and who then stays on the line until the PBX ends the call: INVITE,
+  the ring, the 200 a rung phone's own answer produced, the ACK, and then it waits for the BYE an administrator
+  ending the call from the console makes siphon-sip send, answers it, and checks it names why.
+
+  What ends the call here is not this scenario but the step that runs it (the organisation's live-calls
+  endpoint), so a BYE that never comes fails this run by its timeout, which is the whole point: an endpoint that
+  answered 204 and tore nothing down is the stub shape.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the step can name the call to the API and look it up afterwards
+-->
+<scenario name="A call a rung phone answers, ended by the console">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="180" optional="true" />
+
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Up, and held until the PBX ends it. -->
+  <recv request="BYE" timeout="60000">
+    <action>
+      <!-- Told why: the Reason the console's hang-up carries (RFC 3326), Q.850 cause 16 normal clearing. -->
+      <ereg regexp="Q\.850;cause=16" search_in="hdr" header="Reason:"
+            check_it="true" assign_to="reason" />
+      <log message="the BYE said why: [$reason]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

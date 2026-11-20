@@ -1,0 +1,321 @@
+//! The live-calls view across nodes: asking the other nodes what they carry, and asking the owning node to
+//! end a call.
+//!
+//! Each node's calls live in that node's own call actors ([`siphon_pbx_core::live_call_registry`]), so there
+//! is nothing in the database to read them from and nothing stale to filter out: this node asks every other
+//! live member, at the cluster address it registered, the way [`siphon_pbx_core::session_forwarding`] hands a
+//! bot's request to the node that holds its session. What differs is the trust. A forwarded bot request
+//! carries the bot's own credential, so it needs no signature of its own; these carry nothing the receiving
+//! node can check, so each is signed under a key only the nodes hold ([`siphon_pbx_core::cluster_request`]).
+//! The receiving node then answers for the organisation the signed request names, which the sending node
+//! already authenticated.
+//!
+//! Only a **live member inside the cluster network** is ever sent anything, by the same rule the voice
+//! forwarding follows ([`siphon_pbx_core::session_forwarding::Forwarding::target`]). A node that does not
+//! answer is reported, not skipped silently.
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use serde::{Deserialize, Serialize};
+use siphon_pbx_core::TenantId;
+use siphon_pbx_core::cluster_request::{self, RequestKey};
+use siphon_pbx_core::https;
+use siphon_pbx_core::instances::{self, Instance, NodeId};
+use siphon_pbx_core::live_call_registry::{EndError, LiveCall};
+
+use crate::AppState;
+
+/// Where a node lists the calls it carries for an organisation.
+const LIST_TARGET: &str = "/cluster/calls/live";
+/// Where a node is asked to end one.
+const END_TARGET: &str = "/cluster/calls/live/end";
+
+/// How long one node may take to answer. A list is a read of memory, and an end is one control-plane verb.
+const LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+const END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
+    siphon_pbx_core::live_call_registry::END_ANSWER_DEADLINE.as_secs() + 3,
+);
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Every node's calls for one organisation.
+#[derive(Debug, Default)]
+pub struct Gathered {
+    pub calls: Vec<LiveCall>,
+    /// Members that did not answer.
+    pub unreachable: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct EndBody {
+    tenant: TenantId,
+    id: String,
+    by: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FailedBody {
+    reason: String,
+}
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// What reaching the other nodes takes, when this node is one of several: its forwarding rules, the key
+/// requests are signed under, and who the live members are. `None` on a node with no cluster address, which
+/// asks nobody.
+struct Peers {
+    key: RequestKey,
+    members: Vec<Instance>,
+}
+
+async fn peers(state: &AppState) -> Option<Peers> {
+    state.voice_forwarding.as_deref()?;
+    let master = state.master_key.as_deref()?;
+    match instances::live(&state.database).await {
+        Ok(members) => Some(Peers {
+            key: RequestKey::derive(master),
+            members,
+        }),
+        Err(error) => {
+            tracing::error!(%error, "the live members could not be read, so only this node's calls are listed");
+            None
+        }
+    }
+}
+
+/// Ask `node` for something and return what it answered, or why it could not be asked.
+async fn ask(
+    state: &AppState,
+    peers: &Peers,
+    node: &NodeId,
+    method: &'static str,
+    target: &str,
+    body: Vec<u8>,
+    deadline: std::time::Duration,
+) -> Result<https::Response, String> {
+    let forwarding = state
+        .voice_forwarding
+        .as_deref()
+        .ok_or_else(|| "this node has no cluster address".to_owned())?;
+    let address = forwarding
+        .target(node, &peers.members)
+        .map_err(|reason| reason.to_string())?;
+    let signature = peers
+        .key
+        .sign(forwarding.node(), method, target, &body, now())
+        .map_err(|error| error.to_string())?;
+    let url = format!("http://{address}{target}");
+    let request = match method {
+        "GET" => https::Request::get(&url),
+        _ => https::Request::post(&url, "application/json", body),
+    }
+    .and_then(|request| request.secret_header("x-siphon-cluster-request", &signature))
+    .map(https::Request::on_the_cluster_network)
+    .map_err(|error| error.to_string())?;
+    https::send(
+        request,
+        https::Limits {
+            deadline,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The other live members' node ids, each once.
+fn others(state: &AppState, peers: &Peers) -> Vec<NodeId> {
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for member in &peers.members {
+        let Ok(node) = NodeId::parse(&member.node_id) else {
+            continue;
+        };
+        if node != state.node && !nodes.contains(&node) {
+            nodes.push(node);
+        }
+    }
+    nodes
+}
+
+/// `tenant`'s calls on this node and on every other live member.
+pub async fn gather(state: &AppState, tenant: &TenantId) -> Gathered {
+    let mut gathered = Gathered {
+        calls: state.live_call_registry.list(tenant),
+        unreachable: Vec::new(),
+    };
+    let Some(peers) = peers(state).await else {
+        return gathered;
+    };
+    let target = format!("{LIST_TARGET}?tenant={tenant}");
+    for node in others(state, &peers) {
+        let answer = ask(
+            state,
+            &peers,
+            &node,
+            "GET",
+            &target,
+            Vec::new(),
+            LIST_DEADLINE,
+        )
+        .await;
+        match answer {
+            Ok(response) if response.status == 200 => {
+                match serde_json::from_slice::<Vec<LiveCall>>(&response.body) {
+                    // Only what the node says is the organisation's: the request named it, and a node that
+                    // answered with another's calls is not believed.
+                    Ok(calls) => gathered
+                        .calls
+                        .extend(calls.into_iter().filter(|call| &call.tenant == tenant)),
+                    Err(error) => {
+                        tracing::warn!(%node, %error, "a node's live calls could not be read");
+                        gathered.unreachable.push(node.to_string());
+                    }
+                }
+            }
+            Ok(response) => {
+                tracing::warn!(%node, status = response.status, "a node refused to list its live calls");
+                gathered.unreachable.push(node.to_string());
+            }
+            Err(reason) => {
+                tracing::warn!(%node, %reason, "a node could not be asked for its live calls");
+                gathered.unreachable.push(node.to_string());
+            }
+        }
+    }
+    gathered.calls.sort_by(|first, second| {
+        first
+            .started_at
+            .cmp(&second.started_at)
+            .then_with(|| first.id.cmp(&second.id))
+    });
+    gathered
+}
+
+/// Ask `node`, which carries the call, to end it, `by` being who asked. The answer is the owning node's actor's.
+pub async fn end_on(
+    state: &AppState,
+    node: &str,
+    tenant: &TenantId,
+    id: &str,
+    by: &str,
+) -> Result<(), EndError> {
+    let node = NodeId::parse(node).map_err(|_| EndError::NotFound)?;
+    let Some(peers) = peers(state).await else {
+        return Err(EndError::Failed(
+            "the node that carries the call cannot be reached from here".to_owned(),
+        ));
+    };
+    let body = serde_json::to_vec(&EndBody {
+        tenant: tenant.clone(),
+        id: id.to_owned(),
+        by: by.to_owned(),
+    })
+    .map_err(|error| EndError::Failed(error.to_string()))?;
+    let response = ask(state, &peers, &node, "POST", END_TARGET, body, END_DEADLINE)
+        .await
+        .map_err(|reason| {
+            tracing::warn!(%node, %reason, "the node carrying a call could not be asked to end it");
+            EndError::Failed(format!("node {node} could not be reached"))
+        })?;
+    match response.status {
+        204 => Ok(()),
+        404 => Err(EndError::NotFound),
+        410 => Err(EndError::Gone),
+        _ => {
+            let reason = serde_json::from_slice::<FailedBody>(&response.body)
+                .map(|body| body.reason)
+                .unwrap_or_else(|_| format!("node {node} answered {}", response.status));
+            Err(EndError::Failed(reason))
+        }
+    }
+}
+
+/// The node that signed `headers`' request, when it is a live member other than this one and the
+/// signature covers exactly this request. Everything else is answered `404`, as a route that is not there.
+async fn from_a_node(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<(), StatusCode> {
+    let master = state.master_key.as_deref().ok_or(StatusCode::NOT_FOUND)?;
+    let header = headers
+        .get(cluster_request::HEADER)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let from = match RequestKey::derive(master).verify(header, method, target, body, now()) {
+        Ok(from) => from,
+        Err(reason) => {
+            tracing::warn!(%reason, "a request to the cluster's live-calls routes was not a node's");
+            return Err(StatusCode::NOT_FOUND);
+        }
+    };
+    let members = instances::live(&state.database).await.map_err(|error| {
+        tracing::error!(%error, "the live members could not be read to check a cluster request");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
+    if from == state.node || !members.iter().any(|member| member.node_id == from.as_str()) {
+        tracing::warn!(%from, "a cluster request named a node that is not another live member");
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantQuery {
+    tenant: TenantId,
+}
+
+/// Another node asks what this one carries for an organisation.
+pub async fn list_here(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    Query(query): Query<TenantQuery>,
+) -> Result<Json<Vec<LiveCall>>, StatusCode> {
+    let target = uri
+        .path_and_query()
+        .map_or(LIST_TARGET, |target| target.as_str());
+    from_a_node(&state, &headers, "GET", target, &[]).await?;
+    Ok(Json(state.live_call_registry.list(&query.tenant)))
+}
+
+/// Another node asks this one's actor to end a call it carries.
+pub async fn end_here(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, Json<FailedBodyOut>)> {
+    let refuse = |status: StatusCode| (status, Json(FailedBodyOut::default()));
+    from_a_node(&state, &headers, "POST", END_TARGET, &body)
+        .await
+        .map_err(refuse)?;
+    let request: EndBody =
+        serde_json::from_slice(&body).map_err(|_| refuse(StatusCode::BAD_REQUEST))?;
+    match state
+        .live_call_registry
+        .end(&request.tenant, &request.id, &request.by)
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(EndError::NotFound) => Err(refuse(StatusCode::NOT_FOUND)),
+        Err(EndError::Gone) => Err(refuse(StatusCode::GONE)),
+        Err(error) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(FailedBodyOut {
+                reason: error.to_string(),
+            }),
+        )),
+    }
+}
+
+/// The reason a node gives for an end it could not carry out.
+#[derive(Debug, Default, Serialize)]
+pub struct FailedBodyOut {
+    reason: String,
+}

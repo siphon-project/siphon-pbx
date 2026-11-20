@@ -91,7 +91,7 @@ impl HopKey {
 
 /// HKDF-SHA256 (RFC 5869) into `okm`, which is at most 255 × 32 bytes. Split out so it is held to the
 /// RFC's own vectors rather than to a round trip.
-fn hkdf_sha256(salt: &[u8], input: &[u8], info: &[u8], okm: &mut [u8]) {
+pub(crate) fn hkdf_sha256(salt: &[u8], input: &[u8], info: &[u8], okm: &mut [u8]) {
     struct Length(usize);
     impl hkdf::KeyType for Length {
         fn len(&self) -> usize {

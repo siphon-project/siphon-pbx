@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A registered desk phone that answers what the PBX rings it: 100, 180, 200 with SRTP, then the BYE when the
+  call is ended from the console, which has to name why (a Reason header).
+
+  The same phone as phone_answers_uas.xml, which waits for the caller's own BYE; this one is for the call an
+  administrator ends. Kept as a file of its own so the older scenario's assertions are not loosened.
+
+  The harness had no answering phone before this. A ring could only be asserted as far as the dial verb's
+  arguments and the port the flow left by, never on the leg the ring actually placed — which is the one an
+  operator wants to look at when a call went wrong, and which the console could not show at all.
+
+  This is the UAS half only. Registering is a separate run (register_uac.xml, through the harness's
+  register_phone) on the very port this then binds, because one SIPp scenario cannot do both: the INVITE
+  arrives under a Call-ID siphon-sip generated for the B-leg, which SIPp will not route into the call
+  instance that sent the REGISTER. The registration outlives that run, so this binds the port it freed and
+  the ring arrives here.
+
+  The To-tag is this scenario's to add, as in carrier_uas.xml: SIPp reflects the request's own To header,
+  which on a UAS answer carries no tag of its own.
+
+  **It answers SRTP, because the PBX offers a phone nothing else.** Every ring is anchored under the `phone`
+  media profile, whose transport is RTP/SAVP both ways, so an answer without an `a=crypto` line is refused
+  by the media engine and the call concludes 500 — which is what a plain-RTP answer here did. The key below
+  is RFC 4568's own example, and this phone sends no media: SIPp cannot encrypt, so what it proves is the
+  ladder and the legs of the call, not the audio. The audio through the relay is what the call-out-behind-NAT
+  step proves, with a plain-RTP carrier at the far end.
+-->
+<scenario name="A registered phone answers a ring and is told why it ended">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <!-- Shown the caller at the organisation's own SIP domain, which siphon-pbx names on each branch.
+           Left unnamed the host is siphon-sip's advertised address, so a desk phone shows and keeps a
+           number at an IP address. `phone_answers_bridged_uas.xml` asserts the same of a phone rung
+           after a prompt, which is placed down a different path. -->
+      <ereg regexp="@office\.test&gt;" search_in="hdr" header="From:"
+            check_it="true" assign_to="caller_at_our_domain" />
+      <log message="shown the caller at the organisation's domain: [$caller_at_our_domain]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=phone[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- A real phone rings before it answers. Sent back to back, siphon-sip may handle the 200 on one worker
+       before the 180 on another and then, correctly, drop the 180 for a caller that already has its final
+       response; a step counting the provisional's Contact would then fail at random under load. -->
+  <pause milliseconds="300" />
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=phone[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-phone
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=phone 4351 4351 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/SAVP 0
+a=rtpmap:0 PCMU/8000
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:PS1uQCVeeCFCanVmcjpPywjNWhcYD0mXXtxaVBR/
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The call is ended from the console, not by the caller, so the BYE this phone gets is the PBX's and
+       carries why. 60 s: the step lists the call, then ends it. -->
+  <recv request="BYE" timeout="60000">
+    <action>
+      <ereg regexp="Q\.850;cause=16" search_in="hdr" header="Reason:"
+            check_it="true" assign_to="reason" />
+      <log message="the BYE said why: [$reason]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

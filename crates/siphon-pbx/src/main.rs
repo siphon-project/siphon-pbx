@@ -934,6 +934,10 @@ async fn serve(
     let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::for_node(
         config.cluster_address.map(|_| config.node_id.clone()),
     ));
+    // The calls this node carries, registered by each call's actor and read by the API. One per process.
+    let live_call_registry = Arc::new(siphon_pbx_core::live_call_registry::LiveCallRegistry::new(
+        config.node_id.clone(),
+    ));
     let voice_forwarding = config.cluster_address.map(|_| {
         Arc::new(siphon_pbx_core::session_forwarding::Forwarding::new(
             config.node_id.clone(),
@@ -1112,6 +1116,7 @@ async fn serve(
                     Arc::clone(&voice_bot_private_networks),
                     config.base_url(),
                 )),
+                live_calls: Arc::clone(&live_call_registry),
             };
             let originator = siphon_pbx_control::originate::Originator::new(
                 siphon_pbx_control::originate::Facilities::from(&services),
@@ -1267,6 +1272,7 @@ async fn serve(
         sip_notifier,
         trunk_hosts,
         voice_sessions,
+        live_call_registry,
         voice_forwarding,
         dialog_presence,
         voice_runtime,

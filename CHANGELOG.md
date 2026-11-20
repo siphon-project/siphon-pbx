@@ -32,6 +32,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   behind it), and the designer's fixed caller ID picks from it. Existing flow claims become the list when the
   update runs, given to the organisation's only trunk when it has exactly one. API: `/trunks/numbers` and
   `PUT /trunks/{id}/presented-number`.
+- **An organisation sees its live calls and can end one.** A Live now tab beside the call log lists the calls
+  that are up (caller, dialled number, flow and version, block, who it is ringing or connected to, direction,
+  age) from the call actors themselves, across every node, and an End call button (with a confirmation) hangs
+  the call up through the call's own actor: every leg gets a BYE with a `Reason`, the call's path ends with
+  `ended by <name>`, and the audit log records it. A member sees and ends only calls on their own extensions.
+  `GET /api/v1/calls/live` and `POST /api/v1/calls/live/{id}/hang-up`; the nodes ask each other over the cluster
+  network under a signed request (`X-Siphon-Cluster-Request`).
+
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,
   the switch for organisations adding their own, and removal that says why it is refused). An organisation's

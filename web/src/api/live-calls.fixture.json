@@ -1,0 +1,42 @@
+{
+  "calls": [
+    {
+      "answered_at": null,
+      "block": "Reception",
+      "caller_extension": null,
+      "caller_name": "Test Caller",
+      "caller_number": "+15550142",
+      "connected_to": null,
+      "dialled_number": "+15550100",
+      "direction": "inbound",
+      "flow_id": null,
+      "flow_name": "Main line",
+      "flow_version": 2,
+      "id": "ringing@example.invalid",
+      "node": "siphon-pbx",
+      "ringing": [
+        "201",
+        "202"
+      ],
+      "started_at": "2026-09-16T15:28:00Z"
+    },
+    {
+      "answered_at": "2026-09-16T15:29:04Z",
+      "block": null,
+      "caller_extension": "203",
+      "caller_name": "Test Caller",
+      "caller_number": "+15550142",
+      "connected_to": "201",
+      "dialled_number": "+15550100",
+      "direction": "outbound",
+      "flow_id": null,
+      "flow_name": "Main line",
+      "flow_version": 2,
+      "id": "connected@example.invalid",
+      "node": "siphon-pbx",
+      "ringing": [],
+      "started_at": "2026-09-16T15:29:00Z"
+    }
+  ],
+  "unreachable_nodes": []
+}

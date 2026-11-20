@@ -26,6 +26,7 @@ import { OperatorJoin } from "./operator/OperatorJoin";
 import { OperatorSetup } from "./operator/OperatorSetup";
 import { AiProviders } from "./pages/AiProviders";
 import { Calls } from "./pages/Calls";
+import { LiveCalls } from "./pages/LiveCalls";
 import { Recordings } from "./pages/Recordings";
 import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
@@ -431,6 +432,7 @@ function Shell({
   // would call routes the API refuses.
   if (path !== "/" && !offers(access, path)) page = null;
   else if (path.startsWith("/you") && account) page = <You me={me} account={account} />;
+  else if (path === "/calls/live") page = <LiveCalls member={!access.administrator} />;
   else if (path.startsWith("/calls")) page = <Calls member={!access.administrator} />;
   else if (path.startsWith("/recordings")) page = <Recordings />;
   else if (path.startsWith("/voicemail")) page = holds(access, "mailboxes") ? <Mailboxes /> : <MemberVoicemail />;

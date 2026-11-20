@@ -10055,6 +10055,139 @@ api_call DELETE "/feature-codes/$(uri_encoded '*8')" >/dev/null ||
   fail "the pickup code was not given up"
 
 fi
+if step 1 "an organisation's live calls: a connected call is listed, ended through the API, and both legs get a BYE that says why"; then
+# **THE STEP THE ORGANISATION'S LIVE-CALLS VIEW EXISTS FOR, and the one thing a unit test cannot reach: the
+# end request has to come out of the call's own actor as a BYE on EVERY leg.** The list is the actors' own
+# snapshots, so it is asserted on a call that is really connected (the phone answered, siphon-sip bridged the
+# pair), and the end is asserted on the wire: the caller's SIPp and the phone's SIPp each wait for a BYE that
+# carries a Reason header and fail by their own timeout if none comes. An endpoint that answered 204 and
+# tore nothing down is the stub this step is here to catch.
+#
+# Both parties are SIPp, as the call pickup step's are: a carrier-shaped caller that stays on the line, and a
+# registered phone that answers. The phone answers SRTP (the phone profile's only offer) and SIPp cannot
+# encrypt, so this proves the ladder and the teardown, not audio.
+#
+# Its own extension, derived from one read, for the reason the pickup step records.
+live_highest="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max end')"
+[ -n "$live_highest" ] || fail "no numeric extension to derive a free one from for the live-calls step"
+live_extension="$((live_highest + 30))"
+api_call POST /extensions "$(jq -cn --arg number "$live_extension" \
+  '{number: $number, name: "Takes the live call", voicemail: false}')" >/dev/null
+live_password="$(api_call POST "/extensions/$live_extension/credential" | jq -r .password)"
+[ -n "$live_password" ] && [ "$live_password" != null ] ||
+  fail "no credential was issued for the live-calls extension"
+register_phone office.test "$live_extension" "$live_password" 30s 5300 || {
+  tail -n 40 "$work/sipp-register-$live_extension-5300.log" >&2
+  fail "the live-calls extension $live_extension did not register"
+}
+live_seen=""
+for _ in $(seq 40); do
+  live_seen="$(api_call GET /extensions/registrations |
+    jq -r --arg number "$live_extension" --arg port ":5300;" \
+      '[.[] | select(.number == $number) | .contacts[] | .source // empty |
+        select(contains($port))] | first // empty')"
+  [ -n "$live_seen" ] && break
+  sleep 0.5
+done
+[ -n "$live_seen" ] ||
+  fail "the binding for extension $live_extension from port 5300 never reached siphon-pbx"
+live_flow="$(publish_flow "$(jq -cn --arg extension "$live_extension" '{
+  name: "Live calls line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550138"]}},
+    {id: "desk", position: {x: 200, y: 0}, label: "The desk",
+     block: {type: "ring_extension", extension: $extension, timeout_secs: 60}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [{from: "inbound", port: "next", to: "desk"},
+          {from: "desk", port: "no_answer", to: "bye"},
+          {from: "desk", port: "busy", to: "bye"},
+          {from: "desk", port: "unavailable", to: "bye"}]
+}')")"
+cp "$here/phone_answers_ended_uas.xml" "$work/scenarios/phone_answers_ended_uas.xml"
+cp "$here/invite_ring_answered_held_uac.xml" "$work/scenarios/invite_ring_answered_held_uac.xml"
+live_phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_ended_uas.xml \
+  -i "$stack_address" -p 5300 -mi "$stack_address" -mp 6300 \
+  -m 1 -timeout 120s)"
+live_call="e2e-livecalls-$run@example.invalid"
+live_caller_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_ring_answered_held_uac.xml \
+  -i "$stack_address" -p 5301 -mi "$stack_address" -mp 6304 \
+  -s +15550138 -cid_str "$live_call" \
+  -m 1 -timeout 100s -timeout_error "$stack_address:5060")"
+
+# Listed as connected: the call is up the moment it is handed over, and who it is connected to is known only
+# once the phone has answered, so waiting for that is what makes the assertions below about a connected call.
+live_listed=""
+for _ in $(seq 80); do
+  live_listed="$(api_call GET /calls/live |
+    jq -c --arg id "$live_call" --arg extension "$live_extension" \
+      'first(.calls[] | select(.id == $id and .connected_to == $extension)) // empty')"
+  [ -n "$live_listed" ] && break
+  sleep 0.5
+done
+if [ -z "$live_listed" ]; then
+  api_call GET /calls/live >&2 || true
+  docker logs "$live_caller_container" 2>&1 | tail -n 30 >&2 || true
+  docker logs "$live_phone_container" 2>&1 | tail -n 30 >&2 || true
+  fail "the connected call is not in the organisation's live calls"
+fi
+printf '   (%s)\n' "$live_listed"
+jq -e --arg flow "$live_flow" --arg extension "$live_extension" \
+  '.flow_id == $flow and .flow_name == "Live calls line" and .flow_version >= 1
+   and .direction == "inbound" and .dialled_number == "+15550138" and .caller_number == "+15550142"
+   and .connected_to == $extension and .ringing == [] and .answered_at != null
+   and .block == "The desk" and (.node | length > 0) and (.started_at | length > 0)' \
+  <<<"$live_listed" >/dev/null ||
+  fail "the live call does not say what it is: $live_listed"
+# Nobody without a session sees the calls that are up.
+[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --resolve "office.test:$port:$stack_address" "http://office.test:$port/api/v1/calls/live")" = 401 ] ||
+  fail "the live calls were listed to a caller with no session"
+# A call that is not up is not found, and nothing is ended on its account.
+[ "$(office_status_for POST "/calls/live/$(uri_encoded "e2e-no-such-call-$run")/hang-up")" = 404 ] ||
+  fail "ending a call that is not up was not answered 404"
+
+# The end, through the call's own actor. 204 only once the hang-up was carried out.
+[ "$(office_status_for POST "/calls/live/$(uri_encoded "$live_call")/hang-up")" = 204 ] ||
+  fail "the connected call was not ended through the API"
+# The side effect, not the answer: BOTH legs were sent a BYE naming why, which each SIPp scenario checks and
+# answers 200 to, and exits non-zero without.
+if ! timeout 60 docker wait "$live_caller_container" | grep -q '^0$'; then
+  docker logs "$live_caller_container" 2>&1 | tail -n 40 >&2 || true
+  fail "the caller was not sent a BYE naming why, though the API said the call was ended"
+fi
+docker rm --force "$live_caller_container" >/dev/null 2>&1 || true
+phone_passed "$live_phone_container" "the phone is sent a BYE naming why when the call is ended from the console"
+docker rm --force "$live_phone_container" >/dev/null 2>&1 || true
+# Over: gone from the list, and ending it again is not found rather than a second success.
+live_gone=""
+for _ in $(seq 40); do
+  live_gone="$(api_call GET /calls/live | jq -r --arg id "$live_call" 'all(.calls[]; .id != $id)')"
+  [ "$live_gone" = true ] && break
+  sleep 0.5
+done
+[ "$live_gone" = true ] || fail "the call is still listed after it was ended"
+[ "$(office_status_for POST "/calls/live/$(uri_encoded "$live_call")/hang-up")" = 404 ] ||
+  fail "ending a call that is over was not answered 404"
+# The record says who: answered, ended by the PBX on a person's say-so, and the path's last line names them.
+live_record="$(call_record "$live_call")"
+jq -e --arg flow "$live_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .ended_by == "flow"
+  and (.trace | last | .step == "note" and (.text | startswith("ended by ")))' \
+  <<<"$live_record" >/dev/null ||
+  fail "the ended call was kept as $live_record"
+api_call GET /audit | jq -e --arg call "$live_call" \
+  'any(.[]; .action == "call.ended" and .subject == $call)' >/dev/null ||
+  fail "ending the call was not written to the audit log"
+
+# Retire what this step added.
+office_status_for DELETE "/extensions/$live_extension" >/dev/null
+
+fi
 if step 1 "a call queue: the caller waits with hold music, an agent is rung, and the one who answers is bridged onto the caller"; then
 # **THE STEP A LIVE QUEUE EXISTS FOR, and the first of four that are one feature between them.** A queue is
 # the only block whose state is not the call's own — several callers wait in one line and several agents

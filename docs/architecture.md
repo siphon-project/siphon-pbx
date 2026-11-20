@@ -336,6 +336,34 @@ the name resolved to. So the request is handed to the node that holds the sessio
   port>` serves the two session routes and nothing else (`cluster_router`). `/internal/*` and the rest of the
   application are not served there. A wildcard bind already covers it.
 
+### Live calls: an organisation's view of the calls that are up, and ending one
+
+`GET /api/v1/calls/live` lists the organisation's calls that are up now: the caller, the dialled number, the
+flow and its version, the block the call is in, who it is ringing or connected to, its direction and its start.
+`POST /api/v1/calls/live/{id}/hang-up` ends one (`{id}` is the SIP Call-ID). Both belong to the `calls` section;
+a member sees and may end only the calls on their own extensions (placed from, ringing or connected to one),
+unless a permission group grants them `calls`. A call that is not theirs is `404`, as one that is not up is.
+
+- **The actors' own snapshots.** Each call's actor registers itself in the node's `LiveCallRegistry` when its
+  flow starts and publishes a snapshot into a `watch` channel it alone writes each time something changes; the
+  registry holds only the receiving halves and the actor's mailbox of end requests. Dropping the actor's guard
+  removes the entry, so every way out of the actor leaves the registry empty (a steady-state leak test holds
+  that). No lock is held over a call's state.
+- **Ending goes through the actor.** The request reaches the actor's mailbox and is answered only once the actor
+  has asked siphon-sip to hang up with a `Reason` header (`Q.850;cause=16`), which makes siphon-sip send a BYE
+  to every leg of an answered call or a final response to an unanswered one. A hang-up siphon-sip refuses
+  leaves the call and its flow as they were (`502`); one that finds the call already gone is `410`. Once it
+  went through the flow is told as if the caller had left, the call's record says it was ended by this PBX
+  and its path ends with `ended by <name>`, and the audit log gets `call.ended`.
+- **Every node's calls.** Calls of one organisation may be on several nodes. The node asked lists its own
+  registry and asks every other live member at its cluster address (`GET /cluster/calls/live?tenant=`), and
+  sends an end request to the node the call is on (`POST /cluster/calls/live/end`). These carry no credential
+  the receiving node can check, so each is signed: `X-Siphon-Cluster-Request: v1;from;ts;n;mac`, an
+  HMAC-SHA256 over those fields, the method, the request target and the body's digest, under a key derived from
+  the master key with its own HKDF label, valid for 60 s either way. A node that is a member but does not answer
+  is named in `unreachable_nodes` rather than silently missing. Only a live member inside the cluster network is
+  ever sent anything.
+
 ### Several nodes on one database: one set of certificates for every node's proxy
 
 Each node runs its own Caddy, and by default each keeps its certificates, keys, ACME account and issuance

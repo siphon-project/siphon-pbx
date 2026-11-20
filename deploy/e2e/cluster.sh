@@ -96,6 +96,7 @@ mkdir "$work/scenarios" "$work/registrars"
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap \
+  invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
 done
@@ -592,6 +593,68 @@ jq -e '[.legs[] | select(.extension_number == "202" and .outcome == "answered")]
 hops_after="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop"}')"
 [ "$((hops_after - hops_before))" -ge 2 ] ||
   fail "the second node served $((hops_after - hops_before)) hops for B1 and B2, not 2"
+
+step "B2b: a call the first node owns, connected to 202 on the second: listed and ended through the second node's API"
+# The organisation's live calls span the nodes. The call is the first node's (its flow ran there, its actor
+# holds it) and its far leg is a phone registered on the second; the administrator asks the SECOND node, which
+# has to list the first node's call and send the end to the node that owns it, signed under the cluster key.
+# Asserted on the wire as the single-node step does: both legs get a BYE that names why.
+live_flow="$(api_call POST /flows '{"name": "Held across both nodes"}' | jq -r .id)"
+api_call PUT "/flows/$live_flow/draft" "$(jq -cn '{revision: 1, flow: {
+  name: "Held across both nodes",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550114"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension", extension: "202", timeout_secs: 60}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the held call's flow does not validate"
+api_call POST "/flows/$live_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the held call's flow was not published"
+phone="$(sipp_detached -sf /scenarios/phone_answers_ended_uas.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+call_id="cluster-live-$(date +%s%N)@example.invalid"
+caller="$(sipp_detached -sf /scenarios/invite_ring_answered_held_uac.xml \
+  -i "$first_address" -p 5087 -mi "$first_address" -mp 6087 \
+  -s +15550114 -cid_str "$call_id" -m 1 -timeout 100s -timeout_error "$first_address:5060")"
+listed=""
+for _ in $(seq 80); do
+  listed="$(request "$second_address" office.test "$office_cookies" GET /calls/live |
+    jq -c --arg id "$call_id" --arg node "$first_node" \
+      'first(.calls[] | select(.id == $id and .node == $node and .connected_to == "202")) // empty')"
+  [ -n "$listed" ] && break
+  sleep 0.5
+done
+if [ -z "$listed" ]; then
+  request "$second_address" office.test "$office_cookies" GET /calls/live >&2 || true
+  docker logs "$caller" 2>&1 | tail -n 30 >&2 || true
+  fail "the second node's live calls do not list the first node's connected call"
+fi
+printf '   (%s)\n' "$listed"
+request "$second_address" office.test "$office_cookies" GET /calls/live |
+  jq -e '.unreachable_nodes == []' >/dev/null || fail "the second node could not reach the first for its live calls"
+request "$second_address" office.test "$office_cookies" POST \
+  "/calls/live/$(jq -rn --arg value "$call_id" '$value | @uri')/hang-up" >/dev/null ||
+  fail "the first node's call was not ended through the second node"
+[ "$(timeout 60 docker wait "$caller" 2>/dev/null || echo "did not finish")" = 0 ] || {
+  docker logs "$caller" 2>&1 | tail -n 40 >&2 || true
+  fail "the caller on the first node was not sent a BYE naming why"
+}
+phone_passed "$phone" "202, on the second node, is sent a BYE naming why when the first node's call is ended from the second"
+record=""
+for _ in $(seq 30); do
+  record="$(api_call GET "/calls?call_id=$(jq -rn --arg value "$call_id" '$value | @uri')" | jq -c '.[0] // empty')"
+  [ -n "$record" ] && break
+  sleep 1
+done
+[ -n "$record" ] || fail "the first node kept no record of the call it ended"
+jq -e '.ended_by == "flow" and (.trace | last | .step == "note" and (.text | startswith("ended by ")))' \
+  <<<"$record" >/dev/null || fail "the call ended from the second node was kept as $record"
+step "a call is listed and ended from whichever node is asked: passed"
 
 step "B3: a hop header from outside the cluster network and one with a bad MAC are dropped and counted"
 refused_before="$(metric second "$second_address" 'siphon_pbx_calls_ended_total{outcome="cluster_hop_refused"}')"

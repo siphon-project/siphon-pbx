@@ -13,6 +13,7 @@ pub mod extensions;
 pub mod feature_codes;
 pub mod flows;
 pub mod identity_providers;
+pub mod live_calls;
 pub mod mail;
 pub mod mailboxes;
 pub mod numbers;

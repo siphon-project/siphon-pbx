@@ -56,7 +56,8 @@ impl Actor<'_> {
         }
     }
 
-    fn name(&self) -> &str {
+    /// The account's name, as it is recorded and as a call it ended says who ended it.
+    pub fn name(&self) -> &str {
         match self {
             Self::User(user) => &user.name,
             Self::Operator(operator) => &operator.name,
@@ -244,6 +245,22 @@ pub async fn record_stack_change(
         subject,
     )
     .await
+}
+
+/// Record that an account ended one of `tenant`'s live calls, by the call's SIP Call-ID.
+///
+/// Written once the call's own actor has carried the hang-up out, so the log never says a call was ended that
+/// still stands. Not in a transaction of its own making: the call is over on siphon-sip by the time this is
+/// written, so a failure to write leaves it ended and unrecorded, which the caller logs loudly rather than
+/// failing the request that already succeeded.
+pub async fn record_call_ended(
+    database: &Database,
+    tenant: &TenantId,
+    actor: Actor<'_>,
+    sip_call_id: &str,
+) -> Result<()> {
+    let connection = database.get().await?;
+    record(&*connection, Some(tenant), actor, "call.ended", sip_call_id).await
 }
 
 /// Record something an organisation's API token did: in the token columns an operator token's change is

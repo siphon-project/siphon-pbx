@@ -1,0 +1,444 @@
+//! The calls this node is carrying right now, as each call's own actor says they are.
+//!
+//! **A call's state is its actor's alone.** The actor publishes a snapshot of what an administrator would
+//! ask about it (who called, what flow, which block, who is ringing or connected) into a `watch` channel it
+//! alone writes, and the registry keeps only the receiving half. The registry's own lock guards the index of
+//! those receivers, held for one map operation at a time and never across an `.await`; no lock is ever
+//! taken over a call's state, and a reader sees the last snapshot the actor published.
+//!
+//! **A call is registered for exactly as long as its actor holds the [`LiveCallGuard`].** Dropping the guard
+//! removes the entry, so every way out of the actor, returns and panics included, leaves the registry as it
+//! found it. The registry draining to nothing once the calls are over is the property the leak test holds.
+//!
+//! **Ending a call goes through its actor.** The registry holds the sending half of a small mailbox the
+//! actor reads, and [`LiveCallRegistry::end`] sends an [`EndRequest`] and waits for the actor's answer, so a
+//! success means the actor carried the hang-up out and not merely that a command was queued. A call already
+//! over by then answers [`EndError::Gone`] rather than success.
+//!
+//! The registry is per node. Calls of one organisation may be on several nodes; reaching the others is
+//! `siphon_pbx_api`'s cluster routes, which ask each node's registry.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::TenantId;
+use crate::instances::NodeId;
+
+/// How many end requests may wait for a call's actor. A second request for a call already being ended is
+/// answered at once, so a handful is more than any real use.
+pub const END_MAILBOX_DEPTH: usize = 4;
+
+/// How long [`LiveCallRegistry::end`] waits for the actor to carry the hang-up out: one control-plane verb
+/// and a reply, with room for a slow siphon-sip.
+pub const END_ANSWER_DEADLINE: Duration = Duration::from_secs(10);
+
+/// What an administrator may ask about a call that is up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveCall {
+    /// The call's SIP Call-ID, which names it to every route and to the call log once it is over.
+    pub id: String,
+    /// The organisation the call belongs to. What every read is filtered by.
+    pub tenant: TenantId,
+    /// The node carrying the call, which is where an end request has to go.
+    pub node: String,
+    pub caller_number: String,
+    pub caller_name: String,
+    pub dialled_number: String,
+    /// The organisation's own extension that placed the call, when one of its registered phones did.
+    pub caller_extension: Option<String>,
+    /// `inbound` or `outbound`, as the flow the call runs says.
+    pub direction: String,
+    /// The stored flow the call runs, or `None` for one an auto-generated flow handles.
+    pub flow_id: Option<String>,
+    pub flow_name: String,
+    pub flow_version: i32,
+    /// The block the call is in: its label in the editor when it has one, otherwise the kind of block.
+    pub block: Option<String>,
+    /// The extensions ringing now, in the order they were dialled.
+    pub ringing: Vec<String>,
+    /// The extension the caller is connected to, once one answered.
+    pub connected_to: Option<String>,
+    pub started_at: jiff::Timestamp,
+    pub answered_at: Option<jiff::Timestamp>,
+}
+
+impl LiveCall {
+    /// Whether one of these extensions is the call's caller, is ringing, or is connected: what makes a call
+    /// a member's, who holds those extensions and no others.
+    pub fn involves(&self, extensions: &[String]) -> bool {
+        self.caller_extension
+            .iter()
+            .chain(self.ringing.iter())
+            .chain(self.connected_to.iter())
+            .any(|number| extensions.contains(number))
+    }
+}
+
+/// An administrator's request that a call be ended, as the call's actor receives it.
+#[derive(Debug)]
+pub struct EndRequest {
+    /// Who asked, for the call's record: the path it took ends with "ended by" this.
+    pub by: String,
+    /// Where the actor says how it went, once it has carried the hang-up out.
+    pub reply: oneshot::Sender<EndReply>,
+}
+
+/// How an actor's attempt to end its call went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndReply {
+    /// Every leg was ended: a BYE to an answered call's legs, a final response to an unanswered one.
+    Ended,
+    /// siphon-sip no longer had the call: the caller or the callee hung up first.
+    AlreadyGone,
+    /// siphon-sip refused or could not carry it out.
+    Failed(String),
+}
+
+/// Why a call could not be ended through the registry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EndError {
+    /// This node carries no such call for the organisation.
+    #[error("no such live call")]
+    NotFound,
+    /// The call was here and was over before its actor could carry the hang-up out.
+    #[error("the call is already over")]
+    Gone,
+    /// The actor tried and siphon-sip would not.
+    #[error("the call could not be ended: {0}")]
+    Failed(String),
+    /// The actor did not answer in time.
+    #[error("the call did not answer the request to end it in time")]
+    TimedOut,
+}
+
+struct Entry {
+    tenant: TenantId,
+    snapshot: watch::Receiver<LiveCall>,
+    end: mpsc::Sender<EndRequest>,
+}
+
+/// The calls on this node. Cheap to share: one per process, handed to every call's actor and to the API.
+pub struct LiveCallRegistry {
+    node: NodeId,
+    index: Mutex<HashMap<String, Entry>>,
+}
+
+impl std::fmt::Debug for LiveCallRegistry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LiveCallRegistry")
+            .field("calls", &self.len())
+            .finish()
+    }
+}
+
+impl LiveCallRegistry {
+    /// An empty registry for the calls `node` carries.
+    pub fn new(node: NodeId) -> Self {
+        Self {
+            node,
+            index: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The node whose calls these are: what every snapshot published here names.
+    pub fn node(&self) -> &NodeId {
+        &self.node
+    }
+
+    /// Register a call with the snapshot it starts with. The guard publishes later snapshots and removes
+    /// the call when dropped; the receiver is the actor's mailbox of end requests.
+    pub fn register(
+        self: &Arc<Self>,
+        first: LiveCall,
+    ) -> (LiveCallGuard, mpsc::Receiver<EndRequest>) {
+        let (publisher, snapshot) = watch::channel(first.clone());
+        let (end, requests) = mpsc::channel(END_MAILBOX_DEPTH);
+        self.lock().insert(
+            first.id.clone(),
+            Entry {
+                tenant: first.tenant,
+                snapshot,
+                end: end.clone(),
+            },
+        );
+        (
+            LiveCallGuard {
+                registry: Arc::clone(self),
+                id: first.id,
+                publisher,
+                end,
+            },
+            requests,
+        )
+    }
+
+    /// The calls of `tenant` on this node, oldest first.
+    pub fn list(&self, tenant: &TenantId) -> Vec<LiveCall> {
+        let mut calls: Vec<LiveCall> = self
+            .lock()
+            .values()
+            .filter(|entry| &entry.tenant == tenant)
+            .map(|entry| entry.snapshot.borrow().clone())
+            .collect();
+        calls.sort_by(|first, second| {
+            first
+                .started_at
+                .cmp(&second.started_at)
+                .then_with(|| first.id.cmp(&second.id))
+        });
+        calls
+    }
+
+    /// How many calls are registered, of every organisation.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether no call is registered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Ask the actor of `tenant`'s call `id` to end it, `by` being who asked, and wait for it to say it did.
+    ///
+    /// A call of another organisation is [`EndError::NotFound`], exactly as one that does not exist is, so
+    /// the answer does not say that the Call-ID is somebody else's.
+    pub async fn end(&self, tenant: &TenantId, id: &str, by: &str) -> Result<(), EndError> {
+        let sender = {
+            let index = self.lock();
+            match index.get(id) {
+                Some(entry) if &entry.tenant == tenant => entry.end.clone(),
+                _ => return Err(EndError::NotFound),
+            }
+        };
+        let (reply, answer) = oneshot::channel();
+        let request = EndRequest {
+            by: by.to_owned(),
+            reply,
+        };
+        tokio::time::timeout(END_ANSWER_DEADLINE, async {
+            // A closed mailbox or a dropped reply is the actor having finished the call while this waited.
+            sender.send(request).await.map_err(|_| EndError::Gone)?;
+            match answer.await {
+                Ok(EndReply::Ended) => Ok(()),
+                Ok(EndReply::AlreadyGone) | Err(_) => Err(EndError::Gone),
+                Ok(EndReply::Failed(reason)) => Err(EndError::Failed(reason)),
+            }
+        })
+        .await
+        .unwrap_or(Err(EndError::TimedOut))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
+        self.index.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A registered call, for as long as its actor holds it.
+pub struct LiveCallGuard {
+    registry: Arc<LiveCallRegistry>,
+    id: String,
+    publisher: watch::Sender<LiveCall>,
+    end: mpsc::Sender<EndRequest>,
+}
+
+impl LiveCallGuard {
+    /// Publish what the call is now. Nothing is sent, and nobody woken, when it is what was published last.
+    pub fn publish(&self, now: LiveCall) {
+        self.publisher.send_if_modified(|current| {
+            if *current == now {
+                false
+            } else {
+                *current = now;
+                true
+            }
+        });
+    }
+}
+
+impl Drop for LiveCallGuard {
+    fn drop(&mut self) {
+        let mut index = self.registry.lock();
+        // Only this call's own entry: a second call that came in under the same Call-ID has replaced it and
+        // is not ours to remove.
+        if index
+            .get(&self.id)
+            .is_some_and(|entry| entry.end.same_channel(&self.end))
+        {
+            index.remove(&self.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tenant(name: &str) -> TenantId {
+        TenantId::new(name)
+    }
+
+    fn call(id: &str, owner: &str) -> LiveCall {
+        LiveCall {
+            id: id.to_owned(),
+            tenant: tenant(owner),
+            node: "pbx-a".to_owned(),
+            caller_number: "+15550100".to_owned(),
+            caller_name: String::new(),
+            dialled_number: "+15550101".to_owned(),
+            caller_extension: None,
+            direction: "inbound".to_owned(),
+            flow_id: None,
+            flow_name: "Main".to_owned(),
+            flow_version: 1,
+            block: Some("Greeting".to_owned()),
+            ringing: Vec::new(),
+            connected_to: None,
+            started_at: jiff::Timestamp::UNIX_EPOCH,
+            answered_at: None,
+        }
+    }
+
+    #[test]
+    fn a_call_is_listed_for_its_organisation_and_for_no_other() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (_guard, _requests) = registry.register(call("one", "org-a"));
+        // The positive control beside the negative: its own organisation sees it.
+        assert_eq!(registry.list(&tenant("org-a")).len(), 1);
+        assert!(registry.list(&tenant("org-b")).is_empty());
+    }
+
+    #[test]
+    fn the_registry_drains_when_the_guards_are_dropped() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let guards: Vec<_> = (0..50)
+            .map(|index| registry.register(call(&format!("call-{index}"), "org-a")))
+            .collect();
+        assert_eq!(registry.len(), 50);
+        drop(guards);
+        assert!(registry.is_empty(), "every ended call leaves the registry");
+    }
+
+    #[test]
+    fn a_later_snapshot_replaces_the_earlier_one() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (guard, _requests) = registry.register(call("one", "org-a"));
+        let mut next = call("one", "org-a");
+        next.ringing = vec!["100".to_owned()];
+        next.block = Some("Ring".to_owned());
+        guard.publish(next.clone());
+        assert_eq!(registry.list(&tenant("org-a")), vec![next]);
+    }
+
+    #[test]
+    fn a_dropped_guard_does_not_remove_a_call_that_replaced_it() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (first, _first_requests) = registry.register(call("same", "org-a"));
+        let (_second, _second_requests) = registry.register(call("same", "org-a"));
+        drop(first);
+        assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn the_extensions_a_member_holds_pick_out_the_calls_that_involve_them() {
+        let mut ringing = call("one", "org-a");
+        ringing.ringing = vec!["101".to_owned(), "102".to_owned()];
+        let mut connected = call("two", "org-a");
+        connected.connected_to = Some("103".to_owned());
+        let mut placed = call("three", "org-a");
+        placed.caller_extension = Some("104".to_owned());
+        let held = vec!["102".to_owned(), "103".to_owned(), "104".to_owned()];
+        assert!(ringing.involves(&held));
+        assert!(connected.involves(&held));
+        assert!(placed.involves(&held));
+        assert!(!call("four", "org-a").involves(&held));
+        assert!(!ringing.involves(&["999".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn ending_a_call_waits_for_the_actor_and_reports_what_it_said() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (_guard, mut requests) = registry.register(call("one", "org-a"));
+        let actor = tokio::spawn(async move {
+            let request = requests.recv().await.expect("a request");
+            assert_eq!(request.by, "Alex");
+            let _ = request.reply.send(EndReply::Ended);
+        });
+        assert_eq!(registry.end(&tenant("org-a"), "one", "Alex").await, Ok(()));
+        actor.await.expect("the actor ran");
+    }
+
+    #[tokio::test]
+    async fn a_call_of_another_organisation_cannot_be_ended() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (_guard, mut requests) = registry.register(call("one", "org-a"));
+        assert_eq!(
+            registry.end(&tenant("org-b"), "one", "Alex").await,
+            Err(EndError::NotFound)
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "the actor was never asked on another organisation's say-so"
+        );
+        // And the control: its own organisation's request reaches it.
+        let actor = tokio::spawn(async move {
+            let request = requests.recv().await.expect("a request");
+            let _ = request.reply.send(EndReply::Ended);
+        });
+        assert_eq!(registry.end(&tenant("org-a"), "one", "Alex").await, Ok(()));
+        actor.await.expect("the actor ran");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ended_while_the_request_waited_is_gone_not_ended() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (guard, requests) = registry.register(call("one", "org-a"));
+        // The actor is finished with the call: its mailbox is gone, but the guard has not dropped yet.
+        drop(requests);
+        assert_eq!(
+            registry.end(&tenant("org-a"), "one", "Alex").await,
+            Err(EndError::Gone)
+        );
+        drop(guard);
+        assert_eq!(
+            registry.end(&tenant("org-a"), "one", "Alex").await,
+            Err(EndError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_actor_is_reported_and_not_swallowed() {
+        let registry = Arc::new(LiveCallRegistry::new(
+            NodeId::parse("pbx-a").expect("a node id"),
+        ));
+        let (_guard, mut requests) = registry.register(call("one", "org-a"));
+        let actor = tokio::spawn(async move {
+            let request = requests.recv().await.expect("a request");
+            let _ = request.reply.send(EndReply::Failed("busy".to_owned()));
+        });
+        assert_eq!(
+            registry.end(&tenant("org-a"), "one", "Alex").await,
+            Err(EndError::Failed("busy".to_owned()))
+        );
+        actor.await.expect("the actor ran");
+    }
+}

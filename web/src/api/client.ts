@@ -29,6 +29,7 @@ import type {
   Branding,
   BrandSettings,
   CallRecord,
+  LiveCallList,
   CallTranscript,
   CertificateStatus,
   CopilotAvailability,
@@ -960,6 +961,10 @@ export const api = {
   /** The call history: each call a flow took, how it ended and the path it took, newest first. */
   calls: {
     list: (hours: number, limit: number) => get<CallRecord[]>(`/calls?hours=${hours}&limit=${limit}`),
+    /** The calls that are up now: every node's, and for a member only those on their own extensions. */
+    live: () => get<LiveCallList>("/calls/live"),
+    /** End a call that is up, by its SIP Call-ID. Answered once the call's own actor has hung it up. */
+    endLive: (callId: string) => post<null>(`/calls/live/${segment(callId)}/hang-up`),
     /** The calls carrying one SIP Call-ID, which is how a recording links to its call. */
     bySipCallId: (sipCallId: string) => get<CallRecord[]>(`/calls?call_id=${encodeURIComponent(sipCallId)}`),
   },

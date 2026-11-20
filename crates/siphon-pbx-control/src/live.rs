@@ -226,6 +226,15 @@ impl CallControl for LiveCall {
         Box::pin(async move { self.call.hangup().await.map_err(verb_error) })
     }
 
+    fn hangup_with_reason(&self, reason: &'static str) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .hangup_with_reason(reason)
+                .await
+                .map_err(verb_error)
+        })
+    }
+
     fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call

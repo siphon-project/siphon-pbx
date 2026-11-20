@@ -2361,6 +2361,37 @@ export interface CallRecord {
  */
 export type EndedBy = "caller" | "bridged_party" | "bot" | "flow" | "transfer";
 
+/** A call that is up now, as `GET /calls/live` says it. */
+export interface LiveCallView {
+  /** The call's SIP Call-ID, which `POST /calls/live/{id}/hang-up` takes. */
+  id: string;
+  /** The node carrying it, which matters only where several nodes share one deployment. */
+  node: string;
+  caller_number: string;
+  caller_name: string;
+  dialled_number: string;
+  /** The extension of the organisation that placed it, when one of its phones did. */
+  caller_extension: string | null;
+  direction: "inbound" | "outbound";
+  flow_id: string | null;
+  flow_name: string;
+  flow_version: number;
+  /** The block the call is in: its label in the editor, otherwise the kind of block. */
+  block: string | null;
+  /** Extensions ringing now. */
+  ringing: string[];
+  /** The extension the caller is talking to, once one answered. */
+  connected_to: string | null;
+  started_at: string;
+  answered_at: string | null;
+}
+
+/** The calls that are up, and the nodes that did not answer (so their calls may be missing). */
+export interface LiveCallList {
+  calls: LiveCallView[];
+  unreachable_nodes: string[];
+}
+
 /** A voice bot a call was handed to, and what it reported. */
 export interface CallVoiceBot {
   id: string;

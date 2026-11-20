@@ -552,6 +552,9 @@ impl CallControl for FakeControl {
         self.say(self.on_hangup.clone());
         Box::pin(async { Ok(()) })
     }
+    fn hangup_with_reason(&self, _reason: &'static str) -> VerbFuture<'_> {
+        self.other("hangup_with_reason")
+    }
     fn reject(&self, _code: u16, _phrase: &'static str) -> VerbFuture<'_> {
         self.other("reject")
     }

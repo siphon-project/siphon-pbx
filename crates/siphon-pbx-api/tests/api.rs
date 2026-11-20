@@ -120,6 +120,11 @@ impl App {
             // No cluster address, so no forwarding: a session this server does not hold is a 404, as on a
             // single node. The tests that need a second node build it with `as_a_node`.
             voice_forwarding: None,
+            live_call_registry: Arc::new(
+                siphon_pbx_core::live_call_registry::LiveCallRegistry::new(
+                    siphon_pbx_core::instances::NodeId::default(),
+                ),
+            ),
             dialog_presence: Arc::default(),
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.
@@ -14976,6 +14981,8 @@ fn member_route(method: &str, path: &str) -> bool {
                 || path == messages
                 || path == format!("{message}/audio")
                 || path == "/api/v1/calls"
+                // The calls that are up now, which a member sees on their own extensions only.
+                || path == "/api/v1/calls/live"
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/transcript"
                 // A call's recording, on the same terms as its transcript: which calls a member may
                 // hear is the store's decision, and this only says the route does not turn them away
@@ -14991,6 +14998,9 @@ fn member_route(method: &str, path: &str) -> bool {
             path == message
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording"
         }
+        // A member ends a call that is up on one of their own extensions, and the route says for itself
+        // which those are.
+        "POST" => path == "/api/v1/calls/live/00000000-0000-4000-8000-000000000000/hang-up",
         // A member sets do-not-disturb and the forwards of the extensions they hold, and the route says
         // for itself which those are.
         "PUT" => {
@@ -30839,6 +30849,496 @@ async fn calls_and_recordings_are_granted_separately() {
         listed_recordings(&lee.get("/api/v1/recordings").await.body),
         0,
         "the delete took the recording"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+// ── an organisation's live calls ───────────────────────────────────────────────────────────────────────────
+
+/// A call as its actor would publish it: `ringing` is who it is ringing.
+fn a_live_call(
+    tenant: &siphon_pbx_core::TenantId,
+    node: &str,
+    id: &str,
+    ringing: &[&str],
+) -> siphon_pbx_core::live_call_registry::LiveCall {
+    siphon_pbx_core::live_call_registry::LiveCall {
+        id: id.to_owned(),
+        tenant: tenant.clone(),
+        node: node.to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_extension: None,
+        direction: "inbound".to_owned(),
+        flow_id: None,
+        flow_name: "Main line".to_owned(),
+        flow_version: 2,
+        block: Some("Reception".to_owned()),
+        ringing: ringing.iter().map(|number| (*number).to_owned()).collect(),
+        connected_to: None,
+        started_at: "2026-09-16T15:28:00Z".parse().expect("timestamp"),
+        answered_at: None,
+    }
+}
+
+/// Register `call` in `registry` and stand in for its actor: it answers the first request to end the call
+/// as `reply` says, then the call is over. Returns what the actor was asked, by whom.
+fn an_actor_for(
+    registry: &Arc<siphon_pbx_core::live_call_registry::LiveCallRegistry>,
+    call: siphon_pbx_core::live_call_registry::LiveCall,
+    reply: Option<siphon_pbx_core::live_call_registry::EndReply>,
+) -> tokio::task::JoinHandle<Option<String>> {
+    let (guard, mut requests) = registry.register(call);
+    tokio::spawn(async move {
+        let request = requests.recv().await?;
+        let by = request.by.clone();
+        if let Some(reply) = reply {
+            let _ = request.reply.send(reply);
+        }
+        // Without a reply the sender is dropped: the actor finished the call while the request waited.
+        drop(guard);
+        Some(by)
+    })
+}
+
+async fn live_ids(app: &mut App) -> Vec<String> {
+    let listed = app.get("/api/v1/calls/live").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    listed.body["calls"]
+        .as_array()
+        .expect("calls")
+        .iter()
+        .map(|call| call["id"].as_str().expect("id").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_organisation_lists_and_ends_its_own_live_calls_and_never_another_organisations() {
+    use siphon_pbx_core::live_call_registry::EndReply;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let office_tenant = tenant_of(&test, "office.test").await;
+    let other_tenant = tenant_of(&test, "other.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let ours = an_actor_for(
+        &registry,
+        a_live_call(
+            &office_tenant,
+            "siphon-pbx",
+            "ours@example.invalid",
+            &["201"],
+        ),
+        Some(EndReply::Ended),
+    );
+    let theirs = an_actor_for(
+        &registry,
+        a_live_call(
+            &other_tenant,
+            "siphon-pbx",
+            "theirs@example.invalid",
+            &["201"],
+        ),
+        Some(EndReply::Ended),
+    );
+
+    // Each organisation lists its own and not the other's.
+    assert_eq!(live_ids(&mut office).await, vec!["ours@example.invalid"]);
+    assert_eq!(live_ids(&mut other).await, vec!["theirs@example.invalid"]);
+    let listed = office.get("/api/v1/calls/live").await;
+    let call = &listed.body["calls"][0];
+    assert_eq!(call["caller_number"], "+15550142");
+    assert_eq!(call["dialled_number"], "+15550100");
+    assert_eq!(call["flow_name"], "Main line");
+    assert_eq!(call["flow_version"], 2);
+    assert_eq!(call["block"], "Reception");
+    assert_eq!(call["ringing"], json!(["201"]));
+    assert_eq!(call["direction"], "inbound");
+    assert_eq!(call["started_at"], "2026-09-16T15:28:00Z");
+    assert_eq!(listed.body["unreachable_nodes"], json!([]));
+
+    // The office cannot end the other organisation's call: not found, and its actor is never asked.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/calls/live/theirs@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert!(
+        !theirs.is_finished(),
+        "the other organisation's actor was asked to end its call"
+    );
+
+    // The control beside it: the office ends its own, through its actor, and the audit log says who.
+    let ended = office
+        .json(
+            "POST",
+            "/api/v1/calls/live/ours@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::NO_CONTENT, "{}", ended.body);
+    assert_eq!(
+        ours.await.expect("the actor"),
+        Some("Alex Morgan".to_owned())
+    );
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "call.ended"
+                && entry["subject"] == "ours@example.invalid"
+                && entry["actor"] == "Alex Morgan"),
+        "{}",
+        log.body
+    );
+    // It is over: not up any more, and a second request finds nothing to end.
+    assert!(live_ids(&mut office).await.is_empty());
+    let again = office
+        .json(
+            "POST",
+            "/api/v1/calls/live/ours@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    // And the other organisation's call is untouched.
+    assert_eq!(live_ids(&mut other).await, vec!["theirs@example.invalid"]);
+    theirs.abort();
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_call_that_ends_while_the_request_waits_is_gone_and_one_siphon_sip_refuses_is_a_bad_gateway()
+ {
+    use siphon_pbx_core::live_call_registry::EndReply;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let _vanishing = an_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "gone@example.invalid", &["201"]),
+        None,
+    );
+    let _refusing = an_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "refused@example.invalid", &["201"]),
+        Some(EndReply::Failed("siphon-sip refused it".to_owned())),
+    );
+    let _late = an_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "late@example.invalid", &["201"]),
+        Some(EndReply::AlreadyGone),
+    );
+    let gone = office
+        .json(
+            "POST",
+            "/api/v1/calls/live/gone@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::GONE, "{}", gone.body);
+    let late = office
+        .json(
+            "POST",
+            "/api/v1/calls/live/late@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(late.status, StatusCode::GONE, "{}", late.body);
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/calls/live/refused@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_GATEWAY, "{}", refused.body);
+    assert_eq!(error_code(&refused), "hang_up_failed");
+    // A refused hang-up is not an ended call: nothing was written to the audit log for it.
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        !log.body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "call.ended"),
+        "{}",
+        log.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_sees_and_ends_only_the_calls_on_their_own_extensions() {
+    use siphon_pbx_core::live_call_registry::EndReply;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    for (number, email) in [("202", "sam@example.com")] {
+        let holder = user_id(&mut office, email).await;
+        let held = office
+            .json(
+                "PUT",
+                &format!("/api/v1/extensions/{number}/holder"),
+                json!({ "holder": holder }),
+            )
+            .await;
+        assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    }
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let mine = an_actor_for(
+        &registry,
+        a_live_call(
+            &tenant,
+            "siphon-pbx",
+            "mine@example.invalid",
+            &["201", "202"],
+        ),
+        Some(EndReply::Ended),
+    );
+    let colleagues = an_actor_for(
+        &registry,
+        a_live_call(
+            &tenant,
+            "siphon-pbx",
+            "colleagues@example.invalid",
+            &["201"],
+        ),
+        Some(EndReply::Ended),
+    );
+
+    // The administrator sees both; Sam, whose extension is 202, sees the one that rings it.
+    let mut everything = live_ids(&mut office).await;
+    everything.sort();
+    assert_eq!(
+        everything,
+        vec!["colleagues@example.invalid", "mine@example.invalid"]
+    );
+    assert_eq!(live_ids(&mut sam).await, vec!["mine@example.invalid"]);
+
+    // Sam cannot end a colleague's call, and its actor is never asked...
+    let refused = sam
+        .json(
+            "POST",
+            "/api/v1/calls/live/colleagues@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert!(!colleagues.is_finished());
+    // ...and can end their own.
+    let ended = sam
+        .json(
+            "POST",
+            "/api/v1/calls/live/mine@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::NO_CONTENT, "{}", ended.body);
+    assert_eq!(
+        mine.await.expect("the actor"),
+        Some("Sam Carter".to_owned())
+    );
+    colleagues.abort();
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn two_nodes_list_each_others_calls_and_a_hang_up_reaches_the_node_that_owns_the_call() {
+    use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
+    // Two nodes on one database. Node A carries a call and is reached at its cluster address; node B is where
+    // the administrator's request lands. Nothing is faked between them: B reads the membership from the
+    // database and asks A over the network, signed, and A's actor answers.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mut node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    node_a.router = router(node_a.state.clone());
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    node_b.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_b.state.node.clone()));
+    node_b.router = router(node_b.state.clone());
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+
+    let on_a = an_actor_for(
+        &node_a.state.live_call_registry,
+        a_live_call(&tenant, "node-a", "on-a@example.invalid", &["201"]),
+        Some(EndReply::Ended),
+    );
+    let _on_b = an_actor_for(
+        &node_b.state.live_call_registry,
+        a_live_call(&tenant, "node-b", "on-b@example.invalid", &["202"]),
+        Some(EndReply::Ended),
+    );
+
+    // B lists its own call and A's.
+    let mut ids = live_ids(&mut node_b).await;
+    ids.sort();
+    assert_eq!(ids, vec!["on-a@example.invalid", "on-b@example.invalid"]);
+    let listed = node_b.get("/api/v1/calls/live").await;
+    assert_eq!(listed.body["unreachable_nodes"], json!([]));
+
+    // A node that is a member and cannot be reached is named, and the calls that can be listed still are.
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let listed = node_b.get("/api/v1/calls/live").await;
+    assert_eq!(
+        listed.body["unreachable_nodes"],
+        json!(["node-c"]),
+        "{}",
+        listed.body
+    );
+    assert_eq!(listed.body["calls"].as_array().expect("calls").len(), 2);
+
+    // Ending A's call from B reaches A's actor, which is told who asked.
+    let ended = node_b
+        .json(
+            "POST",
+            "/api/v1/calls/live/on-a@example.invalid/hang-up",
+            json!({}),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::NO_CONTENT, "{}", ended.body);
+    assert_eq!(
+        on_a.await.expect("the actor"),
+        Some("Alex Morgan".to_owned())
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cluster_request_that_is_not_a_nodes_is_not_found_and_ends_nothing() {
+    use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mut node_a = office.as_a_node("node-a", 0, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    let _kept = an_actor_for(
+        &node_a.state.live_call_registry,
+        a_live_call(&tenant, "node-a", "kept@example.invalid", &["201"]),
+        Some(EndReply::Ended),
+    );
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let cluster = siphon_pbx_api::cluster_router(node_a.state.clone());
+    let body = json!({ "tenant": tenant.as_str(), "id": "kept@example.invalid", "by": "Mallory" })
+        .to_string();
+    let end = |signature: Option<String>| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/cluster/calls/live/end")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(signature) = signature {
+            builder = builder.header(siphon_pbx_core::cluster_request::HEADER, signature);
+        }
+        builder.body(Body::from(body.clone())).unwrap()
+    };
+    // No signature, a signature for another body, and a signature from this very node are all not found.
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        node_a.state.master_key.as_deref().expect("a master key"),
+    );
+    let now = jiff::Timestamp::now().as_second();
+    let node = |text: &str| siphon_pbx_core::instances::NodeId::parse(text).expect("node id");
+    let other_body = key
+        .sign(
+            &node("node-b"),
+            "POST",
+            "/cluster/calls/live/end",
+            b"{}",
+            now,
+        )
+        .expect("signed");
+    let from_itself = key
+        .sign(
+            &node("node-a"),
+            "POST",
+            "/cluster/calls/live/end",
+            body.as_bytes(),
+            now,
+        )
+        .expect("signed");
+    for signature in [None, Some(other_body), Some(from_itself)] {
+        let answered = cluster
+            .clone()
+            .oneshot(connected(end(signature)))
+            .await
+            .expect("answered");
+        assert_eq!(answered.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        node_a.state.live_call_registry.len(),
+        1,
+        "the call was left alone"
+    );
+    // The control: another live member's signature over exactly this request ends it.
+    let genuine = key
+        .sign(
+            &node("node-b"),
+            "POST",
+            "/cluster/calls/live/end",
+            body.as_bytes(),
+            now,
+        )
+        .expect("signed");
+    let answered = cluster
+        .clone()
+        .oneshot(connected(end(Some(genuine))))
+        .await
+        .expect("answered");
+    assert_eq!(answered.status(), StatusCode::NO_CONTENT);
+    test.finish().await.expect("cleanup");
+}
+
+/// The live calls as the web app reads them, pinned to `web/src/api/live-calls.fixture.json`: one call
+/// ringing two phones and one connected to a phone, so the page's parsing is held to what the server really
+/// sends.
+#[tokio::test]
+async fn the_live_calls_are_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let mut ringing = a_live_call(
+        &tenant,
+        "siphon-pbx",
+        "ringing@example.invalid",
+        &["201", "202"],
+    );
+    ringing.started_at = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    let mut connected = a_live_call(&tenant, "siphon-pbx", "connected@example.invalid", &[]);
+    connected.caller_extension = Some("203".to_owned());
+    connected.direction = "outbound".to_owned();
+    connected.connected_to = Some("201".to_owned());
+    connected.block = None;
+    connected.started_at = "2026-09-16T15:29:00Z".parse().expect("timestamp");
+    connected.answered_at = Some("2026-09-16T15:29:04Z".parse().expect("timestamp"));
+    let _first = an_actor_for(&registry, ringing, None);
+    let _second = an_actor_for(&registry, connected, None);
+    let reply = office.get("/api/v1/calls/live").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&reply.body).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/live-calls.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/live-calls.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }

@@ -13,6 +13,7 @@
 
 mod certificates;
 mod client_address;
+mod cluster_calls;
 mod error;
 mod internal;
 mod mcp;
@@ -170,6 +171,10 @@ pub struct AppState {
     /// that node. `None` on a node with no cluster address, which forwards nothing: a request for a session
     /// it does not hold is answered `404`, as it always was.
     pub voice_forwarding: Option<Arc<siphon_pbx_core::session_forwarding::Forwarding>>,
+    /// The calls this node carries, as their actors publish them: what the live-calls view lists and ends
+    /// a call through. Shared with the live adapter. Other nodes' calls are asked of those nodes over the
+    /// cluster routes.
+    pub live_call_registry: Arc<siphon_pbx_core::live_call_registry::LiveCallRegistry>,
     /// Which extensions have dialogs and which phones are watching them, shared with the live adapter:
     /// the adapter is told a dialog changed and pushes, this side accepts the subscriptions. In memory,
     /// because everything in it is derived from state that cannot outlive siphon-sip's own process —
@@ -237,6 +242,17 @@ pub struct AppState {
 
 /// The voice session routes a bot fetches its brief from and reports to. See the comment where
 /// [`router`] merges them for why they sit outside `/api/v1`.
+/// What one node asks another about the organisations' live calls, signed under the cluster key
+/// ([`cluster_calls`]). On the cluster listener and on the main one alike, because a main listener bound to a
+/// wildcard already covers the cluster address; outside `/api/v1` and every session gate for the same reason
+/// the voice routes are, since what calls these is a node and not a browser.
+fn cluster_calls_router() -> Router<AppState> {
+    Router::new()
+        .route("/cluster/calls/live", get(cluster_calls::list_here))
+        .route("/cluster/calls/live/end", post(cluster_calls::end_here))
+        .layer(DefaultBodyLimit::max(4 * 1024))
+}
+
 fn voice_router() -> Router<AppState> {
     Router::new()
         .route("/voice/sessions/{token}", get(routes::voice::brief))
@@ -262,6 +278,7 @@ fn voice_router() -> Router<AppState> {
 /// arriving here is never forwarded again.
 pub fn cluster_router(state: AppState) -> Router {
     voice_router()
+        .merge(cluster_calls_router())
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(log_request))
@@ -1113,6 +1130,12 @@ pub fn router(state: AppState) -> Router {
             "/calls",
             get(routes::calls::list).post(routes::placed_calls::originate),
         )
+        // Before `/calls/{id}` in reading order only: a literal segment wins over a parameter in the router.
+        .route("/calls/live", get(routes::live_calls::list))
+        .route(
+            "/calls/live/{id}/hang-up",
+            post(routes::live_calls::hang_up),
+        )
         .route("/calls/{id}", get(routes::placed_calls::placed))
         .route("/calls/{id}/transcript", get(routes::calls::transcript))
         .route(
@@ -1239,6 +1262,7 @@ pub fn router(state: AppState) -> Router {
     let mut top = Router::new()
         .nest("/api/v1", api)
         .merge(voice)
+        .merge(cluster_calls_router())
         .merge(transcription)
         .merge(mcp)
         .merge(well_known)

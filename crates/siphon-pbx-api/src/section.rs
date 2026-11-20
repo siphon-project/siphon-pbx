@@ -18,7 +18,7 @@
 //! | [`Queues`]       | `/queues*` |
 //! | [`Extensions`]   | `/extensions*` (incl. credential, holder, mailbox, registrations), `/credentials`, `/extensions/{number}/provisioning` |
 //! | [`Mailboxes`]    | `/mailboxes*` (create, update, delete, members; reading and message handling are the member's own routes, widened to every mailbox) |
-//! | [`Calls`]        | `/calls` (read), `/calls/{id}/transcript` (members' own routes, widened to every call) |
+//! | [`Calls`]        | `/calls` (read), `/calls/live` and `/calls/live/{id}/hang-up`, `/calls/{id}/transcript` (members' own routes, widened to every call) |
 //! | [`Recordings`]   | `/calls/{id}/recording*`, `/recordings*` (members' own routes, widened to every recording) |
 //! | [`FeatureCodes`] | `/feature-codes*` |
 //! | [`Trunks`]       | `/trunks*` |
