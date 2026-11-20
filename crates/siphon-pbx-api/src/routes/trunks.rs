@@ -19,20 +19,37 @@ use axum::response::IntoResponse;
 use serde::Serialize;
 use siphon_pbx_core::TrunkId;
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::error::Error;
+use siphon_pbx_core::operator_tokens::{self, Scope};
 use siphon_pbx_core::registrations::{self, TrunkRegistration};
 use siphon_pbx_core::system::sip_admin::GatewayGroup;
-use siphon_pbx_core::trunks::{self, Authentication, Direction, TrunkSettings};
+use siphon_pbx_core::tenants;
+use siphon_pbx_core::trunks::{self, Authentication, Direction, TrunkSettings, Written};
 
+use super::operator::organisation_id;
 use super::operator_system::Reading;
 use crate::AppState;
 use crate::error::ApiResult;
+use crate::operator_access;
 use crate::section;
-use crate::session::{Acting, ApiJson, Destroying};
+use crate::session::{Acting, ApiJson, CurrentOperator, Destroying};
 
 /// The header every trunk answer carries: a trunk is the organisation's account with a carrier, not
 /// something for a cache to keep.
 fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
+}
+
+/// What every write to a trunk asks for afterwards: the trunk hosts resolved again, siphon-sip to re-read
+/// the trunks and carriers siphon-pbx serves it ([`siphon_pbx_core::system::refresh`]), and this node to
+/// decide again now which trunks it registers, so a trunk that started registering is taken at once rather
+/// than at the next heartbeat (that beat refreshes siphon-sip again if it changed what this node serves).
+/// Nudges, so none of them can block the save or fail it. One function, so the console's routes and the
+/// operator's cannot drift apart.
+fn changed(state: &AppState) {
+    state.trunk_hosts.resolve_soon();
+    state.provisioning_refresh.refresh_soon();
+    state.trunk_ownership.beat_soon();
 }
 
 /// The organisation's trunks, by name. Whether each has a password, never the password.
@@ -181,19 +198,13 @@ pub async fn create(
     let created = trunks::create(
         &state.database,
         acting.audit_actor(),
+        acting.secret_authority(),
         acting.organisation(),
         state.master_key.as_deref(),
         &body,
     )
     .await?;
-    state.trunk_hosts.resolve_soon();
-    // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
-    // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
-    state.provisioning_refresh.refresh_soon();
-    // And this node decides again now which trunks it registers, so a trunk that started registering is
-    // taken at once rather than at the next heartbeat; that beat refreshes siphon-sip again if it changed
-    // what this node serves.
-    state.trunk_ownership.beat_soon();
+    changed(&state);
     Ok((StatusCode::CREATED, no_store(), Json(created)))
 }
 
@@ -216,20 +227,14 @@ pub async fn update(
     let updated = trunks::update(
         &state.database,
         acting.audit_actor(),
+        acting.secret_authority(),
         acting.organisation(),
         state.master_key.as_deref(),
         &id,
         &body,
     )
     .await?;
-    state.trunk_hosts.resolve_soon();
-    // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
-    // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
-    state.provisioning_refresh.refresh_soon();
-    // And this node decides again now which trunks it registers, so a trunk that started registering is
-    // taken at once rather than at the next heartbeat; that beat refreshes siphon-sip again if it changed
-    // what this node serves.
-    state.trunk_ownership.beat_soon();
+    changed(&state);
     Ok((no_store(), Json(updated)))
 }
 
@@ -246,14 +251,117 @@ pub async fn delete(
         &TrunkId::new(id),
     )
     .await?;
-    state.trunk_hosts.resolve_soon();
-    // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
-    // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
-    state.provisioning_refresh.refresh_soon();
-    // And this node decides again now which trunks it registers, so a trunk that started registering is
-    // taken at once rather than at the next heartbeat; that beat refreshes siphon-sip again if it changed
-    // what this node serves.
-    state.trunk_ownership.beat_soon();
+    changed(&state);
+    Ok((StatusCode::NO_CONTENT, no_store()))
+}
+
+/// An organisation's trunks, for the operator: from the console or with a `trunks:read` token. As the
+/// organisation's own list answers, for an organisation that exists; an unknown one is a 404, not an
+/// empty list.
+pub async fn operator_list(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    Ok((
+        no_store(),
+        Json(trunks::list(&state.database, &tenant).await?),
+    ))
+}
+
+/// One of an organisation's trunks, for the operator.
+pub async fn operator_get(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path((id, trunk_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    let trunk = trunks::get(&state.database, &tenant, &TrunkId::new(trunk_id)).await?;
+    Ok((no_store(), Json(trunk)))
+}
+
+/// Set an organisation's trunk of this name to exactly the body: created (201) when it has none, changed
+/// (200) when it has one, from the console or with a `trunks:write` token. Idempotent by the name.
+///
+/// **A password is a secret and needs more than `trunks:write`.** A body that sets one, and any change that
+/// moves a trunk holding one or clears its password, is refused with 403 `missing_scope` unless the token
+/// also carries `trunks:secrets`; that refusal is recorded in the deployment's audit log against the token
+/// (a refusal that is not a route's scope is not otherwise seen by `operator_access`). The write itself,
+/// its checks and its audit entry in the organisation's own log are [`trunks::put_by_name`]'s, which is
+/// [`create`] and [`update`] composed: there is one implementation of a trunk write.
+pub async fn operator_put(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, name)): Path<(String, String)>,
+    ApiJson(body): ApiJson<TrunkSettings>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    let secrets = operator_access::secret_authority(&operator, Scope::TrunksSecrets);
+    let (trunk, written) = match trunks::put_by_name(
+        &state.database,
+        Actor::Operator(&operator),
+        secrets,
+        &tenant,
+        state.master_key.as_deref(),
+        &name,
+        &body,
+    )
+    .await
+    {
+        Ok(done) => done,
+        Err(error @ Error::NeedsSecretScope(scope)) => {
+            if operator.via_token.is_some()
+                && let Err(recording) = operator_tokens::record_refusal(
+                    &state.database,
+                    &operator,
+                    &format!(
+                        "PUT /operator/organisations/{tenant}/trunks/by-name/{name}: needs {scope}"
+                    ),
+                )
+                .await
+            {
+                tracing::error!(%recording, operator = %operator.operator_id, organisation = %tenant, "a refused trunk write could not be recorded in the audit log");
+            }
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    changed(&state);
+    tracing::info!(
+        organisation = %tenant,
+        operator = %operator.operator_id,
+        trunk = %trunk.id,
+        created = written == Written::Created,
+        "an organisation's trunk was set by the operator"
+    );
+    let status = match written {
+        Written::Created => StatusCode::CREATED,
+        Written::Updated => StatusCode::OK,
+    };
+    Ok((status, no_store(), Json(trunk)))
+}
+
+/// Delete an organisation's trunk, its password and its source networks with it, from the console or with
+/// a `trunks:write` token. Recorded in the organisation's own audit log as the operator.
+pub async fn operator_delete(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, trunk_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation_id(&id)?;
+    tenants::get(&state.database, &tenant).await?;
+    trunks::delete(
+        &state.database,
+        Actor::Operator(&operator),
+        &tenant,
+        &TrunkId::new(trunk_id),
+    )
+    .await?;
+    changed(&state);
     Ok((StatusCode::NO_CONTENT, no_store()))
 }
 

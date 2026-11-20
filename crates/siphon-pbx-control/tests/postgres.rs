@@ -16,7 +16,7 @@ use siphon_pbx_control::prompts::{DatabasePrompts, PromptSource};
 use siphon_pbx_control::resolve::{
     DatabaseResolver, FlowResolver, IscPolicy, LiveFlows, Peer, Resolution,
 };
-use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::audit::{Actor, SecretAuthority};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::directory;
 use siphon_pbx_core::extensions::{self, NewExtension};
@@ -1409,6 +1409,7 @@ async fn carrier_on(
     trunks::create(
         database,
         Actor::Operator(operator),
+        SecretAuthority::Granted,
         tenant,
         Some(&MasterKey::new([7; 32])),
         &TrunkSettings {
@@ -1708,6 +1709,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     let by_network = trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -1745,6 +1747,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -1948,6 +1951,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
     let carrier = trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -2154,6 +2158,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     let trunk = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &settings(Identification::PresentedNumber),
@@ -2168,6 +2173,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
         trunks::update(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             Some(&key),
             &trunk.id,
@@ -2192,6 +2198,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &trunk.id,
@@ -4480,6 +4487,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     let trunk = trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&master()),
         &settings(true),
@@ -4647,6 +4655,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     trunks::update(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&master()),
         &trunk.id,
@@ -4659,6 +4668,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
     trunks::update(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&master()),
         &trunk.id,
@@ -5402,9 +5412,16 @@ async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carr
     };
 
     // A trunk that does not carry extensions changes nothing: the number is a wrong extension.
-    let trunk = trunks::create(database, by, &tenant, Some(&key), &settings(false))
-        .await
-        .expect("trunk");
+    let trunk = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &settings(false),
+    )
+    .await
+    .expect("trunk");
     for number in ["250", "20", "123456"] {
         let resolution = resolve(number).await;
         assert!(refused(&resolution), "{number}: {resolution:?}");
@@ -5414,6 +5431,7 @@ async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carr
     trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &trunk.id,
@@ -5429,6 +5447,7 @@ async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carr
     trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &trunk.id,

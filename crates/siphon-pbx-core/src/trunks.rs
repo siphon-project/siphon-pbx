@@ -20,7 +20,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{GenericClient, Row, Transaction};
 
-use crate::audit::{self, Actor};
+use crate::audit::{self, Actor, SecretAuthority};
 use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, is_exclusion_violation};
@@ -1525,15 +1525,18 @@ fn opened_outbound(row: &Row, key: &MasterKey) -> Result<OutboundTrunk> {
     })
 }
 
-/// Create a trunk. A digest trunk needs a password and the master key to seal it under.
+/// Create a trunk. A digest trunk needs a password and the master key to seal it under, and
+/// `secrets` must allow setting one.
 pub async fn create(
     database: &Database,
     by: Actor<'_>,
+    secrets: SecretAuthority,
     tenant: &TenantId,
     key: Option<&MasterKey>,
     settings: &TrunkSettings,
 ) -> Result<Trunk> {
     let checked = checked(settings)?;
+    secrets.may_write("the trunk", false, checked.password.is_some(), false)?;
     let password = match checked.authentication {
         Authentication::Ip => None,
         Authentication::Digest => {
@@ -1593,10 +1596,12 @@ pub async fn create(
 }
 
 /// Change a trunk. A digest trunk given no password keeps the one stored; a trunk switched to
-/// authentication by IP loses it.
+/// authentication by IP loses it. `secrets` decides what may be done to one that holds a password: see
+/// [`SecretAuthority`].
 pub async fn update(
     database: &Database,
     by: Actor<'_>,
+    secrets: SecretAuthority,
     tenant: &TenantId,
     key: Option<&MasterKey>,
     id: &TrunkId,
@@ -1610,18 +1615,27 @@ pub async fn update(
     };
     let mut connection = database.get().await?;
     let mut transaction = connection.transaction().await?;
-    let has_password: bool = transaction
+    let stored = transaction
         .query_opt(
-            "SELECT password IS NOT NULL FROM trunks
+            "SELECT password IS NOT NULL, host, port, transport FROM trunks
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
-        .ok_or(Error::NotFound("trunk"))?
-        .get(0);
-    // Its host, port and transport are where the password goes, so a trunk holding one is the
-    // organisation's alone to change. This covers clearing it by moving to authentication by IP as well.
-    by.may_change_what_holds_a_secret("the trunk", has_password)?;
+        .ok_or(Error::NotFound("trunk"))?;
+    let has_password: bool = stored.get(0);
+    // Its host, port and transport are where the password goes, so a change of any of them, or of
+    // authentication to IP, which clears it, is a change to the secret like any other.
+    let moves_it = checked.authentication == Authentication::Ip
+        || stored.get::<_, String>(1) != checked.host.as_str()
+        || stored.get::<_, Option<i32>>(2) != checked.port
+        || stored.get::<_, String>(3) != checked.transport.as_str();
+    secrets.may_write(
+        "the trunk",
+        has_password,
+        checked.password.is_some(),
+        has_password && moves_it,
+    )?;
     // Whether the stored password stays, and what replaces it otherwise: a new one sealed, or none.
     let (keep, sealed) = match (key, checked.password) {
         (Some(key), Some(password)) => (false, Some(seal_password(key, id, password)?)),
@@ -1675,6 +1689,89 @@ pub async fn update(
     audit::record(&transaction, Some(tenant), by, "trunk.updated", &trunk.name).await?;
     transaction.commit().await?;
     Ok(trunk)
+}
+
+/// What [`put_by_name`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// No trunk had the name, so one was created.
+    Created,
+    /// The organisation's trunk of that name was set to the settings.
+    Updated,
+}
+
+/// The id of the organisation's trunk named `name`, if it has one. The name as [`clean_name`] keeps it.
+async fn id_by_name(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    name: &str,
+) -> Result<Option<TrunkId>> {
+    Ok(client
+        .query_opt(
+            "SELECT id::text FROM trunks WHERE tenant_id = $1::text::uuid AND name = $2",
+            &[&tenant.as_str(), &name],
+        )
+        .await?
+        .map(|row| TrunkId::new(row.get::<_, String>(0))))
+}
+
+/// Set the organisation's trunk named `name` to exactly `settings`: create it when there is none, change it
+/// when there is. Idempotent by the name, which is unique per organisation, so a provisioning system that
+/// repeats the request, or two that race, end with one trunk. It never renames: `settings.name` has to be
+/// `name`, or the request is [`Error::Invalid`].
+///
+/// This is [`create`] and [`update`] composed, with their checks and their audit entries, not a second
+/// write. The race is the unique constraint's to decide: a create that finds the name taken (another
+/// request made it between the lookup and the insert) looks again and changes that trunk instead, so the
+/// loser is an update and nothing is a 500.
+pub async fn put_by_name(
+    database: &Database,
+    by: Actor<'_>,
+    secrets: SecretAuthority,
+    tenant: &TenantId,
+    key: Option<&MasterKey>,
+    name: &str,
+    settings: &TrunkSettings,
+) -> Result<(Trunk, Written)> {
+    let name = clean_name("trunk", name)?;
+    if clean_name("trunk", &settings.name)? != name {
+        return Err(Error::Invalid(format!(
+            "the trunk in the body is named {:?}, not {name:?} as the address says: this address sets the trunk it names and never renames one",
+            settings.name.trim()
+        )));
+    }
+    // A create that loses a race, or a change that finds the trunk deleted, looks again once; losing twice
+    // means the trunk was being made and deleted at the same moment, which is the caller's to repeat.
+    for _ in 0..2 {
+        let existing = {
+            let connection = database.get().await?;
+            id_by_name(&*connection, tenant, &name).await?
+        };
+        if let Some(id) = existing {
+            match update(database, by, secrets, tenant, key, &id, settings).await {
+                Ok(trunk) => return Ok((trunk, Written::Updated)),
+                // Deleted between the lookup and the change: look again, which creates it.
+                Err(Error::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        match create(database, by, secrets, tenant, key, settings).await {
+            Ok(trunk) => return Ok((trunk, Written::Created)),
+            Err(Error::Conflict(message)) => {
+                let taken = {
+                    let connection = database.get().await?;
+                    id_by_name(&*connection, tenant, &name).await?
+                };
+                if taken.is_none() {
+                    return Err(Error::Conflict(message));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::Conflict(format!(
+        "a trunk named {name:?} was being created and deleted at the same time; send the request again"
+    )))
 }
 
 /// Delete a trunk, and its source networks with it.

@@ -20,6 +20,9 @@ describe("operator tokens", () => {
       "organisations:read",
       "organisations:write",
       "voice-bot:write",
+      "trunks:read",
+      "trunks:write",
+      "trunks:secrets",
     ]);
     for (const scope of issued.scopes) {
       expect(OPERATOR_SCOPES.some((entry) => entry.scope === scope)).toBe(true);

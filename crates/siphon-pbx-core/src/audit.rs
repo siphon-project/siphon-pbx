@@ -48,6 +48,51 @@ impl ActorKind {
     }
 }
 
+/// Whether whoever makes a change may set, replace or clear a stored secret, or move a record that holds
+/// one. **Decided by the API layer from how the request was authenticated and handed to the core write**,
+/// never inferred from the kind of [`Actor`]: an operator is one actor kind and three different authorities.
+///
+/// A secret decides where it goes, so the record that holds it is the one thing about it that has to be
+/// guarded: a trunk's host, port and transport are where its password is sent next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretAuthority {
+    /// May do all of it: the organisation's own users, and an operator token that holds the scope for the
+    /// secret in question (`trunks:secrets` for a trunk).
+    Granted,
+    /// An operator acting as the organisation from the console. May change nothing about a record that holds
+    /// a secret, and set none ([`Error::HoldsASecret`]): a secret would still work after the session ends.
+    ClosedInAView,
+    /// An operator token without the scope for the secret. May change a record that holds one so long as the
+    /// change neither sets, replaces or clears the secret nor moves the record to where the secret would go
+    /// ([`Error::NeedsSecretScope`], naming the scope).
+    WithoutTheScope(&'static str),
+}
+
+impl SecretAuthority {
+    /// Refuse a write to a record that may hold a secret, by what the write does.
+    ///
+    /// `holds_one`: the record holds a secret now. `sets_one`: the write sets, replaces or clears one.
+    /// `moves_it`: the write would send the stored secret somewhere else (a new host, port or transport).
+    /// Decided in the core write against the row it has locked, so a secret stored while a change is in
+    /// flight cannot slip through between a check and the write.
+    pub(crate) fn may_write(
+        self,
+        what: &'static str,
+        holds_one: bool,
+        sets_one: bool,
+        moves_it: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Granted => Ok(()),
+            Self::ClosedInAView if holds_one || sets_one => Err(Error::HoldsASecret(what)),
+            Self::WithoutTheScope(scope) if sets_one || moves_it => {
+                Err(Error::NeedsSecretScope(scope))
+            }
+            Self::ClosedInAView | Self::WithoutTheScope(_) => Ok(()),
+        }
+    }
+}
+
 impl Actor<'_> {
     fn kind(self) -> ActorKind {
         match self {
@@ -464,4 +509,79 @@ pub async fn list(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod secret_authority_tests {
+    use super::*;
+
+    const SCOPE: &str = "trunks:secrets";
+
+    fn refusal(result: Result<()>) -> &'static str {
+        match result {
+            Ok(()) => "allowed",
+            Err(Error::HoldsASecret(_)) => "closed in a view",
+            Err(Error::NeedsSecretScope(scope)) if scope == SCOPE => "needs the scope",
+            Err(other) => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_granted_authority_may_do_everything_to_a_record_holding_a_secret() {
+        for (holds, sets, moves) in [
+            (true, true, true),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                refusal(SecretAuthority::Granted.may_write("the trunk", holds, sets, moves)),
+                "allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_in_a_view_is_refused_anything_to_a_record_that_holds_a_secret_or_sets_one() {
+        let view = SecretAuthority::ClosedInAView;
+        // Holding one is enough, however small the change: the whole record is closed.
+        assert_eq!(
+            refusal(view.may_write("the trunk", true, false, false)),
+            "closed in a view"
+        );
+        assert_eq!(
+            refusal(view.may_write("the trunk", false, true, false)),
+            "closed in a view"
+        );
+        // The positive control: a record with no secret and a change that sets none stays the operator's.
+        assert_eq!(
+            refusal(view.may_write("the trunk", false, false, false)),
+            "allowed"
+        );
+    }
+
+    #[test]
+    fn a_token_without_the_scope_may_change_a_record_holding_a_secret_unless_it_sets_or_moves_it() {
+        let token = SecretAuthority::WithoutTheScope(SCOPE);
+        assert_eq!(
+            refusal(token.may_write("the trunk", true, true, false)),
+            "needs the scope"
+        );
+        assert_eq!(
+            refusal(token.may_write("the trunk", true, false, true)),
+            "needs the scope"
+        );
+        assert_eq!(
+            refusal(token.may_write("the trunk", false, true, false)),
+            "needs the scope"
+        );
+        // The positive control: the same record, changed in a way that neither sets nor moves the secret.
+        assert_eq!(
+            refusal(token.may_write("the trunk", true, false, false)),
+            "allowed"
+        );
+        assert_eq!(
+            refusal(token.may_write("the trunk", false, false, false)),
+            "allowed"
+        );
+    }
 }

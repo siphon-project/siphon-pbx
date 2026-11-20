@@ -928,6 +928,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 102,
         sql: include_str!("../migrations/0103_organisation_numbers.sql"),
     },
+    // Contracting: an operator token's scopes gain the trunk scopes (and those of the extensions, numbers and
+    // default flow that follow). The release before this reads a token's scopes into a closed enum that
+    // refuses a value it does not know, and fails the operator's whole token list on one such row.
+    // `compatible_from` is therefore 104.
+    Migration {
+        version: 104,
+        name: "operator provisioning scopes",
+        compatible_from: 104,
+        sql: include_str!("../migrations/0104_operator_provisioning_scopes.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

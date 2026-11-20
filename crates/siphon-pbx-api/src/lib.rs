@@ -538,6 +538,20 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/access",
             get(routes::access::operator_list).delete(routes::access::operator_clear),
         )
+        // An organisation's trunks, which a provisioning system sets from its own records, by the trunk's name
+        // (unique in the organisation). Written into the organisation's own audit log as the operator.
+        .route(
+            "/operator/organisations/{id}/trunks",
+            get(routes::trunks::operator_list),
+        )
+        .route(
+            "/operator/organisations/{id}/trunks/by-name/{name}",
+            put(routes::trunks::operator_put),
+        )
+        .route(
+            "/operator/organisations/{id}/trunks/{trunk_id}",
+            get(routes::trunks::operator_get).delete(routes::trunks::operator_delete),
+        )
         // An organisation's transfer destinations, which a provisioning system sets from its own records. Written
         // into the organisation's own audit log as the operator.
         .route(

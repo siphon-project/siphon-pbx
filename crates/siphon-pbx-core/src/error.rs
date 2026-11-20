@@ -38,6 +38,12 @@ pub enum Error {
         "{0} holds a stored secret, so only the organisation can change it: it decides where the secret is sent"
     )]
     HoldsASecret(&'static str),
+    /// An operator token without the scope for a secret tried to set, replace or clear one, or to move a
+    /// record that holds one, which would send it elsewhere. Carries the scope that would allow it.
+    #[error(
+        "this change sets, replaces or clears a stored secret, or moves a record that holds one, and the operator token does not have the {0} scope"
+    )]
+    NeedsSecretScope(&'static str),
     /// An operator acting as an organisation tried to change what one of its voice bots is told about the
     /// organisation's callers. Who called and on which number is the organisation's to disclose, so only its
     /// own administrator may widen or narrow it.

@@ -234,6 +234,11 @@ impl From<Error> for ApiError {
             // organisation is kept from: the console shows it the same way.
             Error::HoldsASecret(_) => Refused::ASecret.into(),
             Error::DisclosureInAView => Refused::Disclosure.into(),
+            // The token's scope, not the organisation: the same answer and code as a route the token has no
+            // scope for, so one client branch handles both.
+            error @ Error::NeedsSecretScope(_) => {
+                Self::new(StatusCode::FORBIDDEN, "missing_scope", error.to_string())
+            }
             // The operator's decision, not the request's: its own code, so the console can say who decides.
             error @ Error::OrganisationBotsNotAllowed => Self::new(
                 StatusCode::CONFLICT,

@@ -17,7 +17,7 @@ use siphon_pbx_core::ai::providers::{
 use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
-use siphon_pbx_core::audit::{self, Actor, AuditScope};
+use siphon_pbx_core::audit::{self, Actor, AuditScope, SecretAuthority};
 use siphon_pbx_core::brand_apply;
 use siphon_pbx_core::branding;
 use siphon_pbx_core::call_recordings;
@@ -58,7 +58,7 @@ use siphon_pbx_core::transcripts;
 use siphon_pbx_core::trunk_hosts;
 use siphon_pbx_core::trunks::{
     self, Authentication, CarrierMedia, Direction, DiversionHeaders, Identification, Password,
-    Transport, Trunk, TrunkMedia, TrunkSettings,
+    Transport, Trunk, TrunkMedia, TrunkSettings, Written,
 };
 use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, Viewing};
@@ -1762,7 +1762,8 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // thing a feature code may do, the node each process runs as with the leader lease, whether an
     // organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
     // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section. No mailbox
+    // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner, how the engine treats a voice bot's audio, the operator's country and network rules, the operator's address rules for the proxy, its rate limit, a recording's id, source, format and channels, the token scope that reads recordings, the operator's wildcard certificate, an organisation's transfer destinations, its transfer hold prompt, a voice bot as an audit log's actor, a voice bot's own audio settings, a trunk's optional port, the facts a call keeps for a recording's receiver, the receiver settings with the upload outbox, an organisation's announcement endpoints, a voice bot's prepare URL and instance domain, the signing secret that replaced an announcement endpoint's token, and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
+    // token's trunk routes need. No mailbox
     // reads any of them.
     assert_eq!(
         report.applied,
@@ -1770,7 +1771,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
         ]
     );
     drop(connection);
@@ -3831,7 +3832,8 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // second thing a feature code may do, the node each process runs as with the leader lease, whether
         // an organisation is disabled, the order registration pushes are kept in, the Teams subdomain of an
         // organisation with the extensions that ring a Teams user, the node each registration, call and leg
-        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, none of which
+        // was written by, which SIP credentials changed, which node registers each trunk, a voice bot's wider plain-ws check, whether organisations may add bots, an organisation's own address rules, whether a call out leaves from a trunk's owner how the engine treats a voice bot's audio, the operator's country and network rules the operator's address rules for the proxy its rate limit, a recording's id, source, format and channels and the token scope that reads recordings and the operator's wildcard certificate and an organisation's transfer destinations and its transfer hold prompt and a voice bot as an audit log's actor and a voice bot's own audio settings and a trunk's optional port and the facts a call keeps for a recording's receiver and the receiver settings with the upload outbox and an organisation's announcement endpoints and a voice bot's prepare URL and instance domain and the signing secret of an announcement endpoint and the announcement endpoint the operator provides, and whether a trunk carries extension numbers, and an extension's outbound caller id, and an extension's own outbound flow, and whether an extension's phone may register, and an extension's own forwards and do not disturb, and the feature codes that set forwards and do not disturb, and an organisation's permission groups and who is in them, and an organisation's identity providers and the sign-ins through them, and which of password, passkey and the provider an organisation allows, and linking a signed-in person to one, and the recordings permission section, and the scopes an operator
+        // token's trunk routes need, none of which
         // a capture reads.
         assert_eq!(
             report.applied,
@@ -3839,7 +3841,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
             ]
         );
     }
@@ -7557,6 +7559,7 @@ async fn captured_sip_is_attributed_to_the_peer_it_names_and_read_back_per_peer(
     let ours_carrier = trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&MasterKey::new([7; 32])),
         &TrunkSettings {
@@ -7597,6 +7600,7 @@ async fn captured_sip_is_attributed_to_the_peer_it_names_and_read_back_per_peer(
     let theirs_carrier = trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &other,
         None,
         &TrunkSettings {
@@ -7906,6 +7910,7 @@ async fn the_peers_traffic_is_attributed_against_are_read_from_what_is_configure
     trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -12799,6 +12804,7 @@ async fn every_network_a_carrier_is_configured_at_is_collected_for_the_abuse_con
     trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -12813,6 +12819,7 @@ async fn every_network_a_carrier_is_configured_at_is_collected_for_the_abuse_con
     trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -12827,6 +12834,7 @@ async fn every_network_a_carrier_is_configured_at_is_collected_for_the_abuse_con
     trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -12863,6 +12871,7 @@ async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
     let by_network = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -12877,6 +12886,7 @@ async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
     let by_address = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -12890,6 +12900,7 @@ async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
     let by_ipv6_address = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -12903,6 +12914,7 @@ async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
     let by_name = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -13034,6 +13046,7 @@ async fn a_trunk_host_that_is_a_name_is_resolved_to_its_addresses_and_one_that_i
     let loopback = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -13048,6 +13061,7 @@ async fn a_trunk_host_that_is_a_name_is_resolved_to_its_addresses_and_one_that_i
     trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -13094,6 +13108,7 @@ async fn a_trunk_host_that_is_a_name_is_resolved_to_its_addresses_and_one_that_i
     trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -13141,9 +13156,16 @@ async fn a_trunk_with_no_port_reads_back_without_one_and_a_trunk_with_a_port_kee
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
 
-    let portless = trunks::create(database, by, &tenant, None, &ip_trunk("Portless", &[]))
-        .await
-        .expect("a trunk with no port");
+    let portless = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &ip_trunk("Portless", &[]),
+    )
+    .await
+    .expect("a trunk with no port");
     assert_eq!(portless.port, None);
     let stored: Option<i32> = test
         .database
@@ -13162,6 +13184,7 @@ async fn a_trunk_with_no_port_reads_back_without_one_and_a_trunk_with_a_port_kee
     let ported = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -13186,6 +13209,7 @@ async fn a_trunk_with_no_port_reads_back_without_one_and_a_trunk_with_a_port_kee
     let cleared = trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ported.id,
@@ -13208,6 +13232,7 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     let created = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -13261,6 +13286,7 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     let second = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -13287,7 +13313,15 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
 
     // A name is used once per organisation, and settings that are not a trunk store nothing.
     assert!(matches!(
-        trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[])).await,
+        trunks::create(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            None,
+            &ip_trunk("Carrier", &[])
+        )
+        .await,
         Err(Error::Conflict(_))
     ));
     for refused in [
@@ -13326,7 +13360,15 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     ] {
         assert!(
             matches!(
-                trunks::create(database, by, &tenant, None, &refused).await,
+                trunks::create(
+                    database,
+                    by,
+                    SecretAuthority::Granted,
+                    &tenant,
+                    None,
+                    &refused
+                )
+                .await,
                 Err(Error::Invalid(_))
             ),
             "{}",
@@ -13352,6 +13394,7 @@ async fn what_a_carrier_recognises_a_trunk_by_is_stored_changed_and_guarded_by_t
     let trunk = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &digest_trunk("Registrar", Some("carrier secret for the office")),
@@ -13372,6 +13415,7 @@ async fn what_a_carrier_recognises_a_trunk_by_is_stored_changed_and_guarded_by_t
         let updated = trunks::update(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             Some(&key),
             &trunk.id,
@@ -13398,6 +13442,7 @@ async fn what_a_carrier_recognises_a_trunk_by_is_stored_changed_and_guarded_by_t
     trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &trunk.id,
@@ -13491,9 +13536,16 @@ async fn which_diversion_headers_a_carrier_takes_is_stored_and_read_back_for_any
     let by = Actor::User(&administrator);
     let key = MasterKey::new([9; 32]);
 
-    let by_address = trunks::create(database, by, &tenant, Some(&key), &ip_trunk("Carrier", &[]))
-        .await
-        .expect("create");
+    let by_address = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &ip_trunk("Carrier", &[]),
+    )
+    .await
+    .expect("create");
     assert_eq!(
         by_address.diversion_headers,
         DiversionHeaders::Both,
@@ -13502,6 +13554,7 @@ async fn which_diversion_headers_a_carrier_takes_is_stored_and_read_back_for_any
     let digest = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &digest_trunk("Registrar", Some("carrier secret")),
@@ -13522,6 +13575,7 @@ async fn which_diversion_headers_a_carrier_takes_is_stored_and_read_back_for_any
             let updated = trunks::update(
                 database,
                 by,
+                SecretAuthority::Granted,
                 &tenant,
                 Some(&key),
                 id,
@@ -13573,6 +13627,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
     match trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &digest_trunk("Registrar", Some(secret)),
@@ -13586,6 +13641,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
         trunks::create(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             Some(&key),
             &digest_trunk("Registrar", None)
@@ -13597,6 +13653,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
     let trunk = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &digest_trunk("Registrar", Some(secret)),
@@ -13635,6 +13692,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
     let other = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &digest_trunk("Second registrar", Some(secret)),
@@ -13660,6 +13718,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
     let renamed = trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &trunk.id,
@@ -13682,6 +13741,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
     trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &trunk.id,
@@ -13700,6 +13760,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
         trunks::update(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             None,
             &trunk.id,
@@ -13713,6 +13774,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
     let by_address = trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &trunk.id,
@@ -13731,6 +13793,7 @@ async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_o
         trunks::update(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             Some(&key),
             &trunk.id,
@@ -13792,6 +13855,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
     let carrier = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("Carrier", &["198.51.100.0/24", "2001:db8:10::/48"]),
@@ -13803,6 +13867,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
     match trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("Backup", &["198.51.100.128/25"]),
@@ -13821,6 +13886,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
         trunks::create(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             None,
             &ip_trunk("Backup", &["203.0.113.0/24", "203.0.113.64/26"])
@@ -13832,6 +13898,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
     let carrier = trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &carrier.id,
@@ -13848,6 +13915,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
     let backup = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("Backup", &["192.0.2.0/24"]),
@@ -13858,6 +13926,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
         trunks::update(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             None,
             &backup.id,
@@ -13878,6 +13947,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
     match trunks::create(
         database,
         by_operator,
+        SecretAuthority::Granted,
         &other,
         None,
         &ip_trunk("Their carrier", &["2001:db8:10:ff::/64"]),
@@ -13911,6 +13981,7 @@ async fn source_networks_never_overlap_and_a_clash_across_organisations_names_no
     trunks::create(
         database,
         by_operator,
+        SecretAuthority::Granted,
         &other,
         None,
         &ip_trunk("Their carrier", &["2001:db8:10:ff::/64"]),
@@ -13935,6 +14006,7 @@ async fn another_organisation_cannot_read_change_or_delete_a_trunk() {
     let trunk = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -13959,6 +14031,7 @@ async fn another_organisation_cannot_read_change_or_delete_a_trunk() {
         trunks::update(
             database,
             by_operator,
+            SecretAuthority::Granted,
             &other,
             Some(&key),
             &trunk.id,
@@ -13980,6 +14053,7 @@ async fn another_organisation_cannot_read_change_or_delete_a_trunk() {
         trunks::update(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             None,
             &malformed,
@@ -14817,6 +14891,7 @@ async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
     let trunk = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &digest_trunk("Carrier", Some("s3cret")),
@@ -19698,6 +19773,7 @@ async fn the_directory_a_call_runs_against_holds_do_not_disturb_forwards_and_the
         trunks::create(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             None,
             &TrunkSettings {
@@ -21491,6 +21567,7 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
     let trunk = trunks::create(
         database,
         organisation,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &digest_trunk("Carrier", Some("the carrier's secret")),
@@ -21505,6 +21582,7 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
         trunks::update(
             database,
             acting_as_it,
+            SecretAuthority::ClosedInAView,
             &tenant,
             Some(&key),
             &trunk.id,
@@ -21522,6 +21600,7 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
     let theirs = trunks::update(
         database,
         organisation,
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &trunk.id,
@@ -28604,6 +28683,7 @@ async fn the_trunk_a_call_came_over_is_exactly_one_of_the_calling_organisations_
     let ours = trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -28617,6 +28697,7 @@ async fn the_trunk_a_call_came_over_is_exactly_one_of_the_calling_organisations_
     let other_admin_trunk = trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &other,
         None,
         &TrunkSettings {
@@ -28659,6 +28740,7 @@ async fn the_trunk_a_call_came_over_is_exactly_one_of_the_calling_organisations_
     trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -28689,6 +28771,7 @@ async fn an_unresolved_name_withholds_the_trunk_only_from_an_organisation_with_a
     let ours = trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -28709,6 +28792,7 @@ async fn an_unresolved_name_withholds_the_trunk_only_from_an_organisation_with_a
     trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -29000,12 +29084,20 @@ async fn a_call_keeps_the_facts_a_recordings_receiver_needs_and_reads_each_back(
         .await
         .expect("organisation");
     let key = MasterKey::new([0x5a; 32]);
-    let trunk = trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[]))
-        .await
-        .expect("trunk");
+    let trunk = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &[]),
+    )
+    .await
+    .expect("trunk");
     let their_trunk = trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &other,
         None,
         &ip_trunk("Their carrier", &["203.0.113.0/24"]),
@@ -29255,12 +29347,20 @@ async fn a_call_placed_through_the_api_is_kept_with_its_token_and_trunk_and_read
     )
     .await
     .expect("their token");
-    let trunk = trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[]))
-        .await
-        .expect("trunk");
+    let trunk = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &[]),
+    )
+    .await
+    .expect("trunk");
     let their_trunk = trunks::create(
         database,
         Actor::Operator(&operator),
+        SecretAuthority::Granted,
         &other,
         None,
         &ip_trunk("Their carrier", &["203.0.113.0/24"]),
@@ -29846,10 +29946,17 @@ async fn a_deleted_organisation_takes_every_row_of_its_own_and_nothing_else() {
     )
     .await
     .expect("published");
-    let trunk = trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[]))
-        .await
-        .expect("trunk")
-        .id;
+    let trunk = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &[]),
+    )
+    .await
+    .expect("trunk")
+    .id;
     let at: jiff::Timestamp = "2026-10-01T09:00:00Z".parse().expect("timestamp");
     calls::record(
         database,
@@ -30322,6 +30429,7 @@ mod registrations_per_node {
         let trunk = trunks::create(
             database,
             by,
+            SecretAuthority::Granted,
             &tenant,
             Some(&key),
             &digest_trunk("Carrier", Some("s3cret")),
@@ -31858,6 +31966,7 @@ async fn a_trunk_carries_extensions_only_when_told_to_and_only_if_it_places_call
     let plain = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("Carrier", &["198.51.100.7"]),
@@ -31874,6 +31983,7 @@ async fn a_trunk_carries_extensions_only_when_told_to_and_only_if_it_places_call
     let linked = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -31901,6 +32011,7 @@ async fn a_trunk_carries_extensions_only_when_told_to_and_only_if_it_places_call
     trunks::update(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &linked.id,
@@ -31918,6 +32029,7 @@ async fn a_trunk_carries_extensions_only_when_told_to_and_only_if_it_places_call
     match trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -31935,6 +32047,7 @@ async fn a_trunk_carries_extensions_only_when_told_to_and_only_if_it_places_call
     trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &TrunkSettings {
@@ -31988,6 +32101,7 @@ async fn registering_trunks(test: &TestDatabase, tenant: &TenantId, count: usize
         let trunk = trunks::create(
             &test.database,
             Actor::User(&administrator),
+            SecretAuthority::Granted,
             tenant,
             Some(&key),
             &registering_as(&format!("Carrier {number}"), &format!("account-{number}")),
@@ -32067,6 +32181,7 @@ async fn a_single_node_owns_every_registering_trunk_and_a_restart_moves_none() {
     let by_address = trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("By address", &["198.51.100.0/24"]),
@@ -32301,6 +32416,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
     let pinned = trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -32338,6 +32454,7 @@ async fn a_pinned_trunk_goes_to_its_node_and_a_pin_to_a_node_not_running_does_no
     let other = trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         Some(&key),
         &TrunkSettings {
@@ -32467,6 +32584,7 @@ async fn a_beat_asks_siphon_sip_to_read_again_only_when_something_it_serves_chan
     trunks::create(
         database,
         Actor::User(&administrator),
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("By address", &["198.51.100.0/24"]),
@@ -36503,13 +36621,18 @@ mod identity_provider_sign_in {
 
     #[tokio::test]
     async fn the_identity_provider_migration_is_contracting_and_makes_a_password_optional() {
-        let last = MIGRATIONS.iter().find(|m| m.version == 99).unwrap();
-        assert_eq!((last.version, last.name), (99, "identity providers"));
+        // Found by its version, not as the last one: later migrations are written after it.
+        let at = MIGRATIONS
+            .iter()
+            .position(|migration| migration.version == 99)
+            .unwrap();
+        let this = &MIGRATIONS[at];
+        assert_eq!((this.version, this.name), (99, "identity providers"));
         assert_eq!(
-            last.compatible_from, 99,
+            this.compatible_from, 99,
             "an older release reads the password as a String"
         );
-        let before = MIGRATIONS.iter().find(|m| m.version == 98).unwrap();
+        let before = &MIGRATIONS[at - 1];
         assert_eq!((before.version, before.compatible_from), (98, 97));
         let linking = MIGRATIONS.iter().find(|m| m.version == 101).unwrap();
         assert_eq!((linking.version, linking.compatible_from), (101, 100));
@@ -38660,7 +38783,7 @@ async fn the_numbers_start_as_what_the_flows_claimed_and_go_to_the_only_trunk_th
     .await;
     let mut connection = test.database.get().await.expect("connection");
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![103]);
+    assert_eq!(report.applied, vec![103, 104]);
     drop(connection);
 
     let only = Some(carrier.clone());
@@ -38756,10 +38879,17 @@ async fn a_number_is_held_once_on_the_whole_system_and_never_outside_what_a_numb
         );
     }
     // A trunk of another organisation is not found, so a number cannot be given to it.
-    let strange = trunks::create(database, by, &other, None, &ip_trunk("Theirs", &[]))
-        .await
-        .expect("their trunk")
-        .id;
+    let strange = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &other,
+        None,
+        &ip_trunk("Theirs", &[]),
+    )
+    .await
+    .expect("their trunk")
+    .id;
     let refused = numbers::add(
         database,
         by,
@@ -38801,6 +38931,7 @@ async fn a_trunk_presents_only_a_number_assigned_to_it_and_stops_when_the_number
     let carrier = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("Carrier", &["203.0.113.0/25"]),
@@ -38811,6 +38942,7 @@ async fn a_trunk_presents_only_a_number_assigned_to_it_and_stops_when_the_number
     let backup = trunks::create(
         database,
         by,
+        SecretAuthority::Granted,
         &tenant,
         None,
         &ip_trunk("Backup", &["203.0.113.128/25"]),
@@ -39105,6 +39237,366 @@ async fn a_flow_claims_only_numbers_the_organisation_owns_checked_at_publish_and
     assert!(
         matches!(&refused, Err(Error::Invalid(message)) if message.contains("Trunks")),
         "{refused:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_set_by_name_is_created_once_then_updated_and_never_renamed_or_duplicated() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let name = "Carrier";
+
+    let (created, written) = trunks::put_by_name(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        name,
+        &ip_trunk(name, &[]),
+    )
+    .await
+    .expect("created");
+    assert_eq!(written, Written::Created);
+    // The name as the path writes it is the name as the body does: surrounding space is not a difference.
+    let (updated, written) = trunks::put_by_name(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        None,
+        " Carrier ",
+        &TrunkSettings {
+            host: "other.example.com".to_owned(),
+            ..ip_trunk("Carrier", &[])
+        },
+    )
+    .await
+    .expect("updated");
+    assert_eq!(written, Written::Updated);
+    assert_eq!(updated.id, created.id);
+    assert_eq!(updated.host.as_str(), "other.example.com");
+    assert_eq!(
+        trunks::list(database, &tenant).await.expect("list").len(),
+        1
+    );
+
+    // A body naming another trunk is refused whether or not that name exists, and changes nothing.
+    for other in ["Another", "carrier"] {
+        assert!(
+            matches!(
+                trunks::put_by_name(
+                    database,
+                    by,
+                    SecretAuthority::Granted,
+                    &tenant,
+                    None,
+                    name,
+                    &ip_trunk(other, &[]),
+                )
+                .await,
+                Err(Error::Invalid(_))
+            ),
+            "{other}"
+        );
+    }
+    assert_eq!(
+        trunks::list(database, &tenant).await.expect("list").len(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_without_the_secret_scope_keeps_a_digest_trunk_where_it_is_and_one_with_it_may_move_it()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let key = MasterKey::new([7; 32]);
+    let without = SecretAuthority::WithoutTheScope("trunks:secrets");
+    let secret = "carrier secret for the office";
+
+    // The scope sets the password; the token without it cannot, on a new trunk or an old one.
+    assert!(matches!(
+        trunks::create(
+            database,
+            by,
+            without,
+            &tenant,
+            Some(&key),
+            &digest_trunk("Registrar", Some(secret))
+        )
+        .await,
+        Err(Error::NeedsSecretScope("trunks:secrets"))
+    ));
+    assert!(
+        trunks::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    let trunk = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Registrar", Some(secret)),
+    )
+    .await
+    .expect("created with the scope");
+    let sealed = stored_password(&test, &trunk.id).await.expect("sealed");
+
+    let attempts = [
+        // A new password.
+        digest_trunk("Registrar", Some("another")),
+        // Each part of where the password is sent.
+        TrunkSettings {
+            host: "other.example.com".to_owned(),
+            ..digest_trunk("Registrar", None)
+        },
+        TrunkSettings {
+            port: Some(5099),
+            ..digest_trunk("Registrar", None)
+        },
+        TrunkSettings {
+            transport: Transport::Tcp,
+            ..digest_trunk("Registrar", None)
+        },
+        // Clearing it.
+        TrunkSettings {
+            registers: false,
+            username: None,
+            realm: None,
+            ..ip_trunk("Registrar", &[])
+        },
+    ];
+    for attempt in attempts {
+        assert!(
+            matches!(
+                trunks::update(
+                    database,
+                    by,
+                    without,
+                    &tenant,
+                    Some(&key),
+                    &trunk.id,
+                    &attempt
+                )
+                .await,
+                Err(Error::NeedsSecretScope("trunks:secrets"))
+            ),
+            "{attempt:?}"
+        );
+    }
+    assert_eq!(
+        stored_password(&test, &trunk.id).await.as_deref(),
+        Some(sealed.as_slice())
+    );
+    assert_eq!(
+        trunks::get(database, &tenant, &trunk.id)
+            .await
+            .expect("trunk")
+            .host
+            .as_str(),
+        "registrar.example.com"
+    );
+
+    // The control: a change that moves nothing is the token's, and keeps the stored password as sealed.
+    let retimed = trunks::update(
+        database,
+        by,
+        without,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &TrunkSettings {
+            registration_interval_secs: Some(900),
+            ..digest_trunk("Registrar", None)
+        },
+    )
+    .await
+    .expect("a change that moves nothing");
+    assert_eq!(retimed.registration_interval_secs, 900);
+    assert_eq!(
+        stored_password(&test, &trunk.id).await.as_deref(),
+        Some(sealed.as_slice())
+    );
+
+    // And a console view stays closed to the whole record, which is what `without` is finer than.
+    assert!(matches!(
+        trunks::update(
+            database,
+            by,
+            SecretAuthority::ClosedInAView,
+            &tenant,
+            Some(&key),
+            &trunk.id,
+            &TrunkSettings {
+                registration_interval_secs: Some(900),
+                ..digest_trunk("Registrar", None)
+            },
+        )
+        .await,
+        Err(Error::HoldsASecret(_))
+    ));
+    // With the scope the move goes through.
+    let moved = trunks::update(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &TrunkSettings {
+            host: "other.example.com".to_owned(),
+            ..digest_trunk("Registrar", None)
+        },
+    )
+    .await
+    .expect("moved with the scope");
+    assert_eq!(moved.host.as_str(), "other.example.com");
+    assert_eq!(
+        stored_password(&test, &trunk.id).await.as_deref(),
+        Some(sealed.as_slice())
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_database_admits_the_operator_token_scopes_this_release_names_and_the_ones_to_come_and_no_other()
+ {
+    use siphon_pbx_core::operator_tokens::Scope as OperatorScope;
+    // Contracting, because the release before reads a token's scopes into a closed enum: a token with a
+    // scope it does not know fails the operator's whole token list there.
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 104)
+        .unwrap();
+    assert_eq!(migration.name, "operator provisioning scopes");
+    assert_eq!(migration.compatible_from, 104);
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let robin = first_operator(database).await;
+    let connection = database.get().await.expect("connection");
+    let insert = |scopes: Vec<String>, name: String| {
+        let operator = robin.operator_id.as_str().to_owned();
+        let connection = &connection;
+        async move {
+            connection
+                .execute(
+                    "INSERT INTO operator_tokens (operator_id, name, token_hash, hint, scopes, expires_at)
+                     VALUES ($1::text::uuid, $2, sha256(convert_to($2, 'UTF8')), 'abcd', $3, now() + interval '1 day')",
+                    &[&operator, &name, &scopes],
+                )
+                .await
+        }
+    };
+    // Every scope the release issues is stored, each as its own token.
+    for scope in OperatorScope::ALL {
+        let stored = insert(
+            vec![scope.as_str().to_owned()],
+            format!("token {}", scope.as_str()),
+        )
+        .await;
+        assert!(stored.is_ok(), "{}: {stored:?}", scope.as_str());
+    }
+    // So are the ones whose routes come later, which the table admits now so it is written once, and none
+    // of which the release can issue (`Scope::parse` refuses them).
+    for scope in [
+        "extensions:read",
+        "extensions:write",
+        "extensions:credentials",
+        "numbers:read",
+        "numbers:write",
+        "flows:write",
+    ] {
+        assert!(OperatorScope::parse(scope).is_none(), "{scope}");
+        let stored = insert(vec![scope.to_owned()], format!("token {scope}")).await;
+        assert!(stored.is_ok(), "{scope}: {stored:?}");
+    }
+    // And no other, alone or beside a good one, nor none at all.
+    for (n, scopes) in [
+        vec!["flows:read".to_owned()],
+        vec!["trunks:*".to_owned()],
+        vec!["trunks:read".to_owned(), "bogus".to_owned()],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stored = insert(scopes.clone(), format!("refused {n}")).await;
+        assert!(stored.is_err(), "{scopes:?} was stored");
+    }
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trunks_set_by_the_same_name_at_once_leave_one_trunk_and_every_request_answers() {
+    let (test, tenant, _) = set_up().await;
+    let operator = the_operator(&test).await;
+    // Released together, so each looks for the trunk before any has made it, and the ones that lose the
+    // insert to the unique name have to find the winner and change it instead of failing.
+    let racers = 8;
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(racers));
+    let mut handles = Vec::new();
+    for number in 0..racers {
+        let (database, tenant, operator, start) = (
+            test.database.clone(),
+            tenant.clone(),
+            operator.clone(),
+            start.clone(),
+        );
+        handles.push(tokio::spawn(async move {
+            start.wait().await;
+            trunks::put_by_name(
+                &database,
+                Actor::Operator(&operator),
+                SecretAuthority::Granted,
+                &tenant,
+                None,
+                "Carrier",
+                &TrunkSettings {
+                    registration_interval_secs: None,
+                    host: format!("carrier{number}.example.com"),
+                    ..ip_trunk("Carrier", &[])
+                },
+            )
+            .await
+        }));
+    }
+    let mut written = Vec::new();
+    for handle in handles {
+        let (trunk, how) = handle
+            .await
+            .expect("a racer")
+            .expect("every racing request is answered, none with an error");
+        written.push((trunk.id, how));
+    }
+    assert_eq!(
+        written
+            .iter()
+            .filter(|(_, how)| *how == Written::Created)
+            .count(),
+        1,
+        "exactly one created it"
+    );
+    assert!(
+        written.iter().all(|(id, _)| *id == written[0].0),
+        "{written:?}"
+    );
+    assert_eq!(
+        trunks::list(&test.database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        1
     );
     test.finish().await.expect("cleanup");
 }

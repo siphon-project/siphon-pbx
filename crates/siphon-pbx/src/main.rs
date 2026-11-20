@@ -174,7 +174,8 @@ usage:
                                   [--expires <days>] [--name <name>] --out <file>
                                              issue an operator token acting as that operator, with
                                              those scopes (organisations:read, organisations:write,
-                                             voice-bot:write), and write it to <file>, made new with
+                                             voice-bot:write, trunks:read, trunks:write,
+                                             trunks:secrets), and write it to <file>, made new with
                                              mode 0600; an existing file is refused, and the token is
                                              never printed; reads the server's configuration
   siphon-pbx geo clear --as <operator email>

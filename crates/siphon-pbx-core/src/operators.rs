@@ -59,6 +59,10 @@ pub struct ViaToken {
     pub id: OperatorTokenId,
     /// The token's name, as it is now; the audit log keeps it as it was.
     pub name: String,
+    /// What the token may do, as it was issued. Filled for a token that works; empty for a revoked or
+    /// expired one, which does nothing. The API reads it to decide a secret authority
+    /// ([`crate::audit::SecretAuthority`]); the core never infers one from it.
+    pub scopes: Vec<crate::operator_tokens::Scope>,
 }
 
 /// Whether any operator exists. Until one does, the operator address offers only setup.

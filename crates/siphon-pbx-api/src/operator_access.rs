@@ -18,11 +18,14 @@
 //!
 //! A token is never accepted on an organisation's own hostname at all: those routes resolve who is asking
 //! from the organisation's sessions only, so an operator token reads no organisation's calls, recordings,
-//! transcripts or voicemail there and sets none of its secrets.
+//! transcripts or voicemail there. A token reaches an organisation's secrets only through a secret scope
+//! (`trunks:secrets`), which no row of [`ROUTES`] names: it is checked in the write that would set or move
+//! one, from [`secret_authority`].
 
 use axum::extract::MatchedPath;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
+use siphon_pbx_core::audit::SecretAuthority;
 use siphon_pbx_core::operator_tokens::{self, Presented, Scope};
 use siphon_pbx_core::operators::SessionOperator;
 
@@ -60,6 +63,8 @@ const fn route(method: &'static str, path: &'static str, access: Access) -> Rout
 const READ: Access = Access::Token(Scope::OrganisationsRead);
 const WRITE: Access = Access::Token(Scope::OrganisationsWrite);
 const VOICE_BOT: Access = Access::Token(Scope::VoiceBotWrite);
+const TRUNKS_READ: Access = Access::Token(Scope::TrunksRead);
+const TRUNKS_WRITE: Access = Access::Token(Scope::TrunksWrite);
 const SESSION: Access = Access::Session;
 const OPEN: Access = Access::Open;
 
@@ -179,6 +184,25 @@ pub const ROUTES: &[Route] = &[
         WRITE,
     ),
     route("POST", "/operator/organisations/{id}/invite", WRITE),
+    // Its trunks, from a provisioning system. Reading and writing have scopes of their own, and a trunk's
+    // password a third (`trunks:secrets`) that is checked beside `trunks:write` in the write itself: setting
+    // or moving a secret is not a route's decision but the body's, so it is not a row here.
+    route("GET", "/operator/organisations/{id}/trunks", TRUNKS_READ),
+    route(
+        "GET",
+        "/operator/organisations/{id}/trunks/{trunk_id}",
+        TRUNKS_READ,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/trunks/by-name/{name}",
+        TRUNKS_WRITE,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/trunks/{trunk_id}",
+        TRUNKS_WRITE,
+    ),
     // Entering an organisation to act as it.
     route("POST", "/operator/organisations/{id}/view", SESSION),
     // The mail server, whose password a write sets.
@@ -311,6 +335,18 @@ fn invalid_token() -> ApiError {
         "invalid_token",
         "the operator token is not valid: it is unknown, revoked or expired",
     )
+}
+
+/// What the operator making a request may do with an organisation's stored secrets of the kind `scope`
+/// names: everything for a token issued with it, the rest for a token without it, and nothing for an
+/// operator in a console session, which has no scope to show and whose secrets are never an organisation's.
+/// The one place a token's secret scope becomes the core's [`SecretAuthority`].
+pub fn secret_authority(operator: &SessionOperator, scope: Scope) -> SecretAuthority {
+    match &operator.via_token {
+        Some(token) if token.scopes.contains(&scope) => SecretAuthority::Granted,
+        Some(_) => SecretAuthority::WithoutTheScope(scope.as_str()),
+        None => SecretAuthority::ClosedInAView,
+    }
 }
 
 /// 403 for a route no token may use.

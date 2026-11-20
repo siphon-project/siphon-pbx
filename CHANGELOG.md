@@ -45,6 +45,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   prompt. Ogg Vorbis, a corrupt or truncated file and an over-long stream take the block's unavailable port with
   the reason logged. The endpoint's Test decodes the same way. Adds siphon-rtp's codec crate (git tag, no default
   features) as the decoder; the control plane is still siphon-sip's only interface.
+- **An operator token provisions an organisation's trunks.** New operator token scopes `trunks:read`,
+  `trunks:write` and `trunks:secrets`, and routes under `/operator/organisations/{id}/trunks`: list, read, `PUT
+  .../trunks/by-name/{name}` (creates with 201, changes with 200, idempotent by the trunk's name, and two
+  requests at once leave one trunk) and delete. Without `trunks:secrets` a token cannot set or clear a
+  trunk's password or move a trunk that holds one to another host, port or transport, which would send the
+  stored password there: 403 `missing_scope`, recorded against the token; a console view stays refused as
+  before. Every write is in the organisation's audit log as the operator with the token's name. The contract
+  is in `docs/integrator-api.md`. The promise that no token reaches an organisation's secrets is now "never,
+  unless the token carries a secret scope" (SECURITY.md, the architecture notes, the token page). Migration
+  104 widens the scopes a token may hold, to those the later extension and number routes will take too; it is
+  contracting, since the release before reads a token's scopes into a closed set.
 
 - **The deployment announcement endpoint in the operator console and the designer.** The operator console has an
   Announcement endpoint page (name, address, optional signing secret shown once, a new secret, what it is told,

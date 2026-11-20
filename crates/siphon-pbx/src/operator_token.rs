@@ -284,6 +284,36 @@ mod tests {
     }
 
     #[test]
+    fn operator_token_issue_takes_the_trunk_scopes_and_names_every_scope_it_refuses_one_beside() {
+        let issued = parse_issue(&arguments(&[
+            "--as",
+            "operator@example.com",
+            "--scope",
+            "trunks:read,trunks:write,trunks:secrets",
+            "--out",
+            "token",
+        ]))
+        .expect("parsed");
+        assert_eq!(
+            issued.scopes,
+            vec![Scope::TrunksRead, Scope::TrunksWrite, Scope::TrunksSecrets]
+        );
+        // A scope whose routes do not exist yet is refused, not stored for later, and the refusal lists
+        // the ones that are taken.
+        let refused = parse_issue(&arguments(&[
+            "--as",
+            "operator@example.com",
+            "--scope",
+            "numbers:write",
+            "--out",
+            "token",
+        ]))
+        .expect_err("no such scope yet");
+        assert!(refused.contains("numbers:write"), "{refused}");
+        assert!(refused.contains("trunks:secrets"), "{refused}");
+    }
+
+    #[test]
     fn operator_token_issue_is_refused_without_what_it_needs_and_never_takes_the_token_on_the_line()
     {
         for (refused, says) in [

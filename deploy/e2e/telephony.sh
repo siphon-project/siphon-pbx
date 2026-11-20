@@ -228,6 +228,11 @@
 #                                      Saving it also pushes: siphon-sip logs a refresh of both sources,
 #                                      which its own poll never writes, so the binding exists seconds
 #                                      after the save rather than up to a minute later
+#   a trunk set by name with an      refused its password without the trunks:secrets scope (403) and
+#     operator token                   nothing created; with it, created (201), and the fake registrar
+#                                      verifies a digest over the password only that request carried. Set
+#                                      again it is the same trunk (200), moving it is refused without the
+#                                      scope, the audit log names the token, and deleting clears the binding
 #   a greeting and then a bot        one 200 — the announcement's — and the bot is then given that
 #                                      answered leg rather than answering again, with the caller's audio
 #                                      crossing both ways on it. Refused outright before siphon-rtp
@@ -9645,6 +9650,163 @@ registrants_query="$(compose run --rm --no-deps -T --entrypoint sh init-telephon
   --header "authorization: Bearer $internal_token" \
   "http://$stack_address:$port/internal/registrants")" = 409 ] ||
   fail "a named node serves its trunks to a poll that does not name it"
+
+fi
+# What a provisioning system does for a carrier, with no browser: a trunk set by its name with an operator
+# token, a password only the secrets scope may carry, and a fake registrar that verifies the digest siphon-sip
+# answers with. Two tokens issued by the one-shot, one with trunks:write alone and one with trunks:secrets too,
+# so each refusal stands beside the same request succeeding. The password goes nowhere but the sealed column, so
+# the registrar granting a binding over it proves the trunk a token created is the one siphon-sip registers,
+# with the password the token set. The refused body is checked to have created nothing, the move of a trunk
+# that holds a password is refused to the token without the scope, and deleting clears the binding.
+if step 1 "a trunk set by name with an operator token registers over the password only its secrets scope may set, and is refused without that scope"; then
+cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
+# provisioning_token <name> <scopes>: issue an operator token with the one-shot, into a directory of its own, and
+# print it. The one-shot names a token by the second it was issued, so a second one waits it out.
+provisioning_token() {
+  local directory="$work/operator-token-$1"
+  mkdir -p "$directory"
+  SIPHON_PBX_OPERATOR_TOKEN_DIR="$directory" SIPHON_PBX_OPERATOR_TOKEN_OPERATOR=operator@example.com \
+    SIPHON_PBX_OPERATOR_TOKEN_SCOPES="$2" \
+    compose --profile operator-token run --rm --no-deps -T operator-token >/dev/null 2>&1 ||
+    fail "the operator-token one-shot could not issue the $1 token"
+  SIPHON_PBX_OPERATOR_TOKEN_DIR="$directory" \
+    compose --profile operator-token run --rm --no-deps -T --entrypoint cat operator-token /out/operator-token
+}
+plain_trunk_token="$(provisioning_token plain trunks:read,trunks:write)"
+sleep 1
+secret_trunk_token="$(provisioning_token secret trunks:read,trunks:write,trunks:secrets)"
+[[ "$plain_trunk_token" == spbx_op_* && "$secret_trunk_token" == spbx_op_* ]] ||
+  fail "the trunk tokens were not issued"
+# trunk_token_call <token> <method> <path> [json body]: as a program holding the token. No cookie and no
+# X-Requested-With. Prints the body, then the status on its own line.
+trunk_token_call() {
+  local token="$1" method="$2" path="$3" body="${4:-}"
+  local arguments=(--silent --show-error --resolve "pbx.test:$port:$stack_address" --request "$method"
+    --header "authorization: Bearer $token" --write-out '\n%{http_code}')
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "http://pbx.test:$port/api/v1$path"
+}
+office_id="$(operator_call GET /operator/organisations | jq -r '.[] | select(.hostnames | index("office.test")) | .id')"
+[ -n "$office_id" ] && [ "$office_id" != null ] || fail "the office's id was not found"
+token_trunks="/operator/organisations/$office_id/trunks"
+token_trunk_name="Token carrier"
+token_trunk_path="$token_trunks/by-name/$(uri_encoded "$token_trunk_name")"
+
+sip_before="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
+registrations="$(logged siphon-sip "registered successfully")"
+asked_registrants="$(logged siphon-sip "admin: registrant source refreshed")"
+token_trunk_password="a secret only an operator token with the secrets scope set"
+registrar_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/fake_registrar.py --host "$stack_address" --port "$REGISTRAR_PORT" \
+  --realm carrier.example --username office-pbx --password "$token_trunk_password" --seconds 240)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$registrar_container" "the registrar is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 20 >&2
+  fail "the fake registrar did not start listening"
+}
+token_trunk_body="$(jq -cn --argjson port "$REGISTRAR_PORT" --arg host "$stack_address" --arg name "$token_trunk_name" '{
+  name: $name, direction: "inbound", host: $host, port: $port, transport: "udp", authentication: "digest",
+  username: "office-pbx", realm: "carrier.example", registers: true, registration_interval_secs: 600,
+  source_networks: []
+}')"
+
+# Without the secrets scope the body that carries the password is refused, and says which scope it lacked; the
+# registrar has been told nothing and the organisation has no such trunk.
+refused="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
+  "$(jq -c --arg password "$token_trunk_password" '. + {password: $password}' <<<"$token_trunk_body")")"
+[ "$(tail -n 1 <<<"$refused")" = 403 ] || fail "a token without trunks:secrets set a trunk's password: $refused"
+head -n -1 <<<"$refused" | jq -e '.error.code == "missing_scope" and (.error.message | contains("trunks:secrets"))' \
+  >/dev/null || fail "the password was refused for the wrong reason: $refused"
+api_call GET /trunks | jq -e --arg name "$token_trunk_name" 'all(.[]; .name != $name)' >/dev/null ||
+  fail "a refused request created the trunk"
+# The control: the same token, with the same body and no password, is what a trunk with nothing to guard takes.
+# (A digest trunk needs a password, so it is refused as invalid rather than for a scope: 422, not 403.)
+needs_one="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" "$token_trunk_body")"
+[ "$(tail -n 1 <<<"$needs_one")" = 422 ] || fail "a digest trunk with no password was not refused as invalid: $needs_one"
+
+# With it the trunk is created (201), the password is in no answer, and siphon-sip registers it at once.
+created="$(trunk_token_call "$secret_trunk_token" PUT "$token_trunk_path" \
+  "$(jq -c --arg password "$token_trunk_password" '. + {password: $password}' <<<"$token_trunk_body")")"
+[ "$(tail -n 1 <<<"$created")" = 201 ] || fail "the token with trunks:secrets could not create the trunk: $created"
+created="$(head -n -1 <<<"$created")"
+jq -e '.has_password == true and (has("password") | not)' <<<"$created" >/dev/null ||
+  fail "the created trunk's answer is not the password-free shape: $created"
+[[ "$created" != *"$token_trunk_password"* ]] || fail "the password came back in the answer"
+token_trunk_id="$(jq -r .id <<<"$created")"
+wait_for_logged siphon-sip "admin: registrant source refreshed" $((asked_registrants + 1))
+accepted=0
+for _ in $(seq 60); do
+  accepted="$(said "$registrar_container" "accepted aor=")"
+  [ "$accepted" -ge 1 ] && break
+  sleep 1
+done
+[ "$accepted" -ge 1 ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  compose logs --no-color siphon-sip | tail -n 30 >&2
+  fail "the trunk an operator token created never registered"
+}
+# The registrar checked a digest over the password only the token's request carried, and nothing was refused.
+[ "$(said "$registrar_container" "digest=ok")" -ge 1 ] ||
+  fail "the registrar granted a binding without checking a digest"
+[ "$(said "$registrar_container" "digest=bad")" -eq 0 ] ||
+  fail "siphon-sip registered with a password other than the one the token set"
+wait_for_logged siphon-sip "registered successfully" $((registrations + 1))
+
+# Setting it again is an update of the same trunk, not another one. And a token without the secrets scope may
+# still change what does not move the password (here the interval), and not where it is sent.
+again="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
+  "$(jq -c '.registration_interval_secs = 900' <<<"$token_trunk_body")")"
+[ "$(tail -n 1 <<<"$again")" = 200 ] || fail "setting the trunk again was not answered 200: $again"
+head -n -1 <<<"$again" | jq -e --arg id "$token_trunk_id" '.id == $id and .registration_interval_secs == 900 and .has_password == true' \
+  >/dev/null || fail "setting the trunk again made another trunk or lost its password: $again"
+moved="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
+  "$(jq -c '.host = "other.carrier.test"' <<<"$token_trunk_body")")"
+[ "$(tail -n 1 <<<"$moved")" = 403 ] || fail "a token without trunks:secrets moved a trunk that holds a password: $moved"
+api_call GET /trunks | jq -e --arg name "$token_trunk_name" --arg host "$stack_address" \
+  '[.[] | select(.name == $name)] | length == 1 and .[0].host == $host' >/dev/null ||
+  fail "the organisation does not have exactly the one trunk, where it was"
+[ "$(trunk_token_call "$plain_trunk_token" GET "$token_trunks" | tail -n 1)" = 200 ] ||
+  fail "the token could not list the organisation's trunks"
+trunk_token_call "$secret_trunk_token" GET "$token_trunks" | head -n -1 | jq -e --arg name "$token_trunk_name" \
+  'any(.[]; .name == $name and .has_password == true)' >/dev/null || fail "the trunk is not in the token's list"
+[ "$(said "$registrar_container" "digest=bad")" -eq 0 ] || fail "a refused request reached the registrar with another password"
+
+# In the organisation's own log, as the operator, with the token's name.
+api_call GET '/audit?limit=100' | jq -e --arg name "$token_trunk_name" \
+  'any(.[]; .action == "trunk.created" and .subject == $name and .actor_kind == "operator"
+    and (.token | startswith("issued by siphon-pbx operator-token")))' >/dev/null ||
+  fail "the audit log does not name the token beside the operator for the trunk it created"
+
+# Deleting it: the binding is cleared on the wire with Expires: 0, and the trunk is gone.
+[ "$(trunk_token_call "$plain_trunk_token" DELETE "$token_trunks/$token_trunk_id" | tail -n 1)" = 204 ] ||
+  fail "the token could not delete the trunk"
+cleared=""
+for _ in $(seq 90); do
+  if [ "$(said "$registrar_container" "expires=0 digest=")" -ge 1 ]; then
+    cleared=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$cleared" ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  fail "the deleted trunk was never de-registered"
+}
+docker rm --force "$registrar_container" >/dev/null 2>&1 || true
+registrar_container=""
+sip_after="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
+[ "$sip_after" = "$sip_before" ] || fail "siphon-sip restarted during this step"
 
 fi
 if step 1 "a feature code dialled from one of the organisation's own phones flips an override, and the same code from a stranger does nothing"; then

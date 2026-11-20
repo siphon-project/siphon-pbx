@@ -1214,7 +1214,13 @@ export interface IssuedApiToken extends ApiToken {
 }
 
 /** What an operator token may do at the operator address. */
-export type OperatorTokenScope = "organisations:read" | "organisations:write" | "voice-bot:write";
+export type OperatorTokenScope =
+  | "organisations:read"
+  | "organisations:write"
+  | "voice-bot:write"
+  | "trunks:read"
+  | "trunks:write"
+  | "trunks:secrets";
 
 /** An operator token as the list shows it: never the token itself. It acts as the operator who issued it. */
 export interface OperatorToken {

@@ -514,6 +514,16 @@ impl<S: Scope> Acting<S> {
         }
     }
 
+    /// What whoever is acting may do with a stored secret: everything for the organisation's own user,
+    /// nothing for an operator inside a live session, which is the rule [`Self::may_set_a_secret`] states.
+    /// Handed to the core write that needs it, which decides against the row it locks.
+    pub fn secret_authority(&self) -> audit::SecretAuthority {
+        match &self.who {
+            Who::TheOrganisationsUser(_) => audit::SecretAuthority::Granted,
+            Who::AnOperator { .. } => audit::SecretAuthority::ClosedInAView,
+        }
+    }
+
     /// Refuse the request when an operator is making it and it sets or clears one of the organisation's
     /// stored secrets: a trunk's password, an AI provider's key, the voice bot's secret.
     ///

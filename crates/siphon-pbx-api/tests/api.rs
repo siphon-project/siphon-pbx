@@ -22995,10 +22995,13 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 3] = [
+const EVERY_OPERATOR_SCOPE: [&str; 6] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
+    "trunks:read",
+    "trunks:write",
+    "trunks:secrets",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -23436,6 +23439,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{extension}", "999")
             .replace("{external_ref}", "WALK-REF")
             .replace("{kind}", "logo")
+            .replace("{trunk_id}", "00000000-0000-4000-8000-0000000000aa")
             .replace("{name}", "calls")
             .replace("{address}", "192.0.2.1")
     };
@@ -31340,5 +31344,641 @@ async fn the_live_calls_are_the_shape_the_web_app_reads() {
         actual == expected,
         "web/src/api/live-calls.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ---- An operator token provisions an organisation's trunks ----
+
+/// A trunk the organisation registers with, as an operator token sets one by name.
+fn carrier_by_name(host: &str, interval: u32) -> Value {
+    json!({
+        "name": "Carrier",
+        "direction": "both",
+        "host": host,
+        "port": 5060,
+        "transport": "udp",
+        "authentication": "digest",
+        "username": "office-pbx",
+        "realm": "carrier.example",
+        "registers": true,
+        "registration_interval_secs": interval,
+        "source_networks": ["198.51.100.0/24"]
+    })
+}
+
+fn with_password(mut trunk: Value, password: &str) -> Value {
+    trunk["password"] = json!(password);
+    trunk
+}
+
+fn trunks_path(organisation: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/trunks")
+}
+
+fn trunk_by_name(organisation: &str, name: &str) -> String {
+    format!("{}/by-name/{name}", trunks_path(organisation))
+}
+
+/// What siphon-sip would be told to register: the registrant rows, after this node has taken its trunks.
+async fn registrants_of(office: &App) -> Vec<Value> {
+    let mut server = office.with_registration_token("t0ken");
+    server.beat_for_trunks().await;
+    let served = server
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    served.body["registrants"]
+        .as_array()
+        .expect("registrants")
+        .clone()
+}
+
+#[tokio::test]
+async fn an_operator_token_sets_trunks_by_name_twice_without_a_duplicate_and_reads_and_deletes_them()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (writer, _) = operator_token(&mut operator, "Trunk writer", &["trunks:write"]).await;
+    let (reader, _) = operator_token(&mut operator, "Trunk reader", &["trunks:read"]).await;
+    let by_name = trunk_by_name(&id, "Carrier");
+    let body = address_trunk("Carrier", &["198.51.100.0/24"]);
+
+    // The control for every refusal below: the same request, with the scope it needs.
+    let created = operator
+        .as_a_program("PUT", &by_name, &writer, Some(body.clone()))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    let trunk_id = created.body["id"].as_str().expect("id").to_owned();
+    assert_eq!(created.body["name"], "Carrier");
+    assert_eq!(created.body["has_password"], false);
+    // Exactly what the organisation's own route answers for the same trunk.
+    let own = office.get(&format!("/api/v1/trunks/{trunk_id}")).await;
+    assert_eq!(own.body, created.body);
+
+    // Again: the same trunk, answered as an update, and still one of it.
+    let again = operator
+        .as_a_program("PUT", &by_name, &writer, Some(body.clone()))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["id"], created.body["id"]);
+    assert_eq!(again.cache_control.as_deref(), Some("no-store"));
+    let listed = operator
+        .as_a_program("GET", &trunks_path(&id), &reader, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(listed.body.as_array().expect("trunks").len(), 1);
+    assert_eq!(listed.body, office.get("/api/v1/trunks").await.body);
+    let one = operator
+        .as_a_program(
+            "GET",
+            &format!("{}/{trunk_id}", trunks_path(&id)),
+            &reader,
+            None,
+        )
+        .await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.body);
+    assert_eq!(one.body, again.body);
+
+    // Each scope opens only its own routes.
+    let read_with_the_writer = operator
+        .as_a_program("GET", &trunks_path(&id), &writer, None)
+        .await;
+    assert_eq!(error_code(&read_with_the_writer), "missing_scope");
+    let write_with_the_reader = operator
+        .as_a_program("PUT", &by_name, &reader, Some(body.clone()))
+        .await;
+    assert_eq!(error_code(&write_with_the_reader), "missing_scope");
+
+    // The body is exactly the path's trunk: another name is refused, and nothing is created or renamed.
+    let mut other = body.clone();
+    other["name"] = json!("Another");
+    let mismatched = operator
+        .as_a_program("PUT", &by_name, &writer, Some(other))
+        .await;
+    assert_eq!(
+        mismatched.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        mismatched.body
+    );
+    assert_eq!(error_code(&mismatched), "invalid");
+    // An invalid body is the organisation route's answer too, and so is a setting that does not fit.
+    let mut digest_without_username = body.clone();
+    digest_without_username["authentication"] = json!("digest");
+    let invalid = operator
+        .as_a_program("PUT", &by_name, &writer, Some(digest_without_username))
+        .await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        invalid.body
+    );
+    let unknown_field = operator
+        .as_a_program("PUT", &by_name, &writer, Some(json!({ "walked": true })))
+        .await;
+    assert_eq!(
+        unknown_field.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unknown_field.body
+    );
+    assert_eq!(listed.body.as_array().expect("trunks").len(), 1);
+    assert_eq!(
+        operator
+            .as_a_program("GET", &trunks_path(&id), &reader, None)
+            .await
+            .body
+            .as_array()
+            .expect("trunks")
+            .len(),
+        1
+    );
+
+    // An organisation that does not exist is a 404 on every route, not a database error; an id that is not
+    // an id too. The same requests answered for the real one above are the controls.
+    let missing = "00000000-0000-4000-8000-0000000000bb";
+    for organisation in [missing, "not-an-id"] {
+        for (method, path, token, body) in [
+            ("GET", trunks_path(organisation), &reader, None),
+            (
+                "GET",
+                format!("{}/{trunk_id}", trunks_path(organisation)),
+                &reader,
+                None,
+            ),
+            (
+                "PUT",
+                trunk_by_name(organisation, "Carrier"),
+                &writer,
+                Some(body.clone()),
+            ),
+            (
+                "DELETE",
+                format!("{}/{trunk_id}", trunks_path(organisation)),
+                &writer,
+                None,
+            ),
+        ] {
+            let answer = operator.as_a_program(method, &path, token, body).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::NOT_FOUND,
+                "{method} {path}: {}",
+                answer.body
+            );
+            assert_eq!(error_code(&answer), "not_found", "{method} {path}");
+        }
+    }
+
+    // Deleting: the writer's scope is enough, and the trunk is gone from both views.
+    let deleted = operator
+        .as_a_program(
+            "DELETE",
+            &format!("{}/{trunk_id}", trunks_path(&id)),
+            &writer,
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(deleted.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(office.get("/api/v1/trunks").await.body, json!([]));
+    let gone = operator
+        .as_a_program(
+            "GET",
+            &format!("{}/{trunk_id}", trunks_path(&id)),
+            &reader,
+            None,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+    let twice = operator
+        .as_a_program(
+            "DELETE",
+            &format!("{}/{trunk_id}", trunks_path(&id)),
+            &writer,
+            None,
+        )
+        .await;
+    assert_eq!(twice.status, StatusCode::NOT_FOUND, "{}", twice.body);
+    // And setting it again by name makes a new one.
+    let recreated = operator
+        .as_a_program("PUT", &by_name, &writer, Some(body))
+        .await;
+    assert_eq!(recreated.status, StatusCode::CREATED, "{}", recreated.body);
+    assert_ne!(recreated.body["id"], created.body["id"]);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_password_needs_the_secrets_scope_and_a_digest_trunk_stays_where_it_is_without_it()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (plain, _) = operator_token(&mut operator, "Plain writer", &["trunks:write"]).await;
+    let (secret_writer, _) = operator_token(
+        &mut operator,
+        "Secret writer",
+        &["trunks:write", "trunks:secrets"],
+    )
+    .await;
+    let (secrets_alone, _) =
+        operator_token(&mut operator, "Secrets alone", &["trunks:secrets"]).await;
+    let by_name = trunk_by_name(&id, "Carrier");
+    let secret = "the carrier's shared secret";
+    let first = carrier_by_name("carrier.example", 600);
+
+    // Without the secrets scope the very same body that carries a password is refused, and nothing is made.
+    let refused = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &plain,
+            Some(with_password(first.clone(), secret)),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "missing_scope");
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("trunks:secrets"),
+        "{}",
+        refused.body
+    );
+    assert!(
+        !refused.body.to_string().contains(secret),
+        "{}",
+        refused.body
+    );
+    assert_eq!(office.get("/api/v1/trunks").await.body, json!([]));
+    // The secrets scope alone opens no route, so it cannot write a trunk at all.
+    let alone = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &secrets_alone,
+            Some(with_password(first.clone(), secret)),
+        )
+        .await;
+    assert_eq!(error_code(&alone), "missing_scope");
+    assert_eq!(office.get("/api/v1/trunks").await.body, json!([]));
+
+    // With it the password is accepted, never echoed, and is the one siphon-sip is told to register with:
+    // it was sealed and is opened for the registrant list.
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &secret_writer,
+            Some(with_password(first.clone(), secret)),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["has_password"], true);
+    assert!(
+        !created.body.to_string().contains(secret),
+        "{}",
+        created.body
+    );
+    let rows = registrants_of(&office).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["password"], secret);
+    assert_eq!(rows[0]["username"], "office-pbx");
+    assert_eq!(rows[0]["registrar"], "sip:carrier.example:5060");
+    let listed = office.get("/api/v1/trunks").await;
+    assert!(!listed.body.to_string().contains(secret), "{}", listed.body);
+
+    // A token without the scope may still change what does not move the password: here the registration
+    // interval, with no password in the body, which keeps the stored one. The positive control for the
+    // refusals that follow.
+    let retimed = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &plain,
+            Some(carrier_by_name("carrier.example", 900)),
+        )
+        .await;
+    assert_eq!(retimed.status, StatusCode::OK, "{}", retimed.body);
+    assert_eq!(retimed.body["registration_interval_secs"], 900);
+    assert_eq!(registrants_of(&office).await[0]["password"], secret);
+
+    // But not move it: another host, port or transport would send the stored password there.
+    let mut elsewhere = carrier_by_name("other.carrier.example", 900);
+    let mut other_port = carrier_by_name("carrier.example", 900);
+    other_port["port"] = json!(5080);
+    let mut other_transport = carrier_by_name("carrier.example", 900);
+    other_transport["transport"] = json!("tcp");
+    elsewhere["realm"] = json!("carrier.example");
+    for moved in [elsewhere.clone(), other_port, other_transport] {
+        let refused = operator
+            .as_a_program("PUT", &by_name, &plain, Some(moved.clone()))
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{moved}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "missing_scope", "{moved}");
+    }
+    // Nor replace the password, nor clear it by moving to authentication by IP.
+    let replaced = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &plain,
+            Some(with_password(
+                carrier_by_name("carrier.example", 900),
+                "another",
+            )),
+        )
+        .await;
+    assert_eq!(error_code(&replaced), "missing_scope", "{}", replaced.body);
+    let mut to_ip = address_trunk("Carrier", &["198.51.100.0/24"]);
+    to_ip["host"] = json!("carrier.example");
+    let cleared = operator
+        .as_a_program("PUT", &by_name, &plain, Some(to_ip.clone()))
+        .await;
+    assert_eq!(error_code(&cleared), "missing_scope", "{}", cleared.body);
+    // Every refusal left the trunk exactly as it was.
+    let rows = registrants_of(&office).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["password"], secret);
+    assert_eq!(rows[0]["registrar"], "sip:carrier.example:5060");
+    assert_eq!(rows[0]["transport"], "udp");
+
+    // With the scope the same moves go through, and the stored password moves with the trunk.
+    let moved = operator
+        .as_a_program("PUT", &by_name, &secret_writer, Some(elsewhere))
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    let rows = registrants_of(&office).await;
+    assert_eq!(rows[0]["registrar"], "sip:other.carrier.example:5060");
+    assert_eq!(rows[0]["password"], secret);
+    let replaced = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &secret_writer,
+            Some(with_password(
+                carrier_by_name("other.carrier.example", 900),
+                NEW_TRUNK_PASSWORD,
+            )),
+        )
+        .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    assert_eq!(
+        registrants_of(&office).await[0]["password"],
+        NEW_TRUNK_PASSWORD
+    );
+    let cleared = operator
+        .as_a_program("PUT", &by_name, &secret_writer, Some(to_ip))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["has_password"], false);
+    assert_eq!(registrants_of(&office).await, Vec::<Value>::new());
+
+    // A token without the scope can still create a trunk with no password to guard, and move it freely.
+    let mut by_address = address_trunk("By address", &["203.0.113.0/24"]);
+    let made = operator
+        .as_a_program(
+            "PUT",
+            &trunk_by_name(&id, "By%20address"),
+            &plain,
+            Some(by_address.clone()),
+        )
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    by_address["host"] = json!("moved.example.com");
+    let moved = operator
+        .as_a_program(
+            "PUT",
+            &trunk_by_name(&id, "By%20address"),
+            &plain,
+            Some(by_address),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    assert_eq!(moved.body["host"], "moved.example.com");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_in_a_console_view_still_cannot_set_or_move_a_trunk_password() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (secret_writer, _) = operator_token(
+        &mut operator,
+        "Secret writer",
+        &["trunks:write", "trunks:secrets"],
+    )
+    .await;
+    let secret = "the carrier's shared secret";
+    // The control: a token holding the secrets scope sets this trunk and its password.
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &trunk_by_name(&id, "Carrier"),
+            &secret_writer,
+            Some(with_password(
+                carrier_by_name("carrier.example", 600),
+                secret,
+            )),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let trunk_id = created.body["id"].as_str().expect("id").to_owned();
+
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let path = format!("/api/v1/trunks/{trunk_id}");
+    for body in [
+        with_password(
+            carrier_by_name("carrier.example", 600),
+            "the operator's own",
+        ),
+        carrier_by_name("other.carrier.example", 600),
+        carrier_by_name("carrier.example", 900),
+    ] {
+        let refused = inside.json("PUT", &path, body.clone()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{body}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "secret_in_a_view", "{body}");
+    }
+    let new = inside
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            with_password(
+                {
+                    let mut other = carrier_by_name("carrier.example", 600);
+                    other["name"] = json!("Second");
+                    other
+                },
+                "the operator's own",
+            ),
+        )
+        .await;
+    assert_eq!(error_code(&new), "secret_in_a_view", "{}", new.body);
+    // The console's operator session on the operator address, which holds no token and so no scope: the
+    // same refusal for a password, and a trunk with none is its to set.
+    let by_name = trunk_by_name(&id, "Console");
+    let mut console_trunk = address_trunk("Console", &["203.0.113.0/24"]);
+    let made = operator.json("PUT", &by_name, console_trunk.clone()).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    console_trunk["host"] = json!("carrier.example");
+    console_trunk["authentication"] = json!("digest");
+    console_trunk["username"] = json!("office-pbx");
+    console_trunk["source_networks"] = json!([]);
+    let with_a_password = operator
+        .json(
+            "PUT",
+            &by_name,
+            with_password(console_trunk, "console secret"),
+        )
+        .await;
+    assert_eq!(
+        error_code(&with_a_password),
+        "secret_in_a_view",
+        "{}",
+        with_a_password.body
+    );
+    // Nothing the refusals tried reached the trunk.
+    assert_eq!(registrants_of(&office).await[0]["password"], secret);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_trunk_write_by_a_token_is_audited_with_the_token_and_so_is_a_refused_secret() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (plain, _) = operator_token(&mut operator, "Plain writer", &["trunks:write"]).await;
+    let (secret_writer, _) = operator_token(
+        &mut operator,
+        "Secret writer",
+        &["trunks:write", "trunks:secrets"],
+    )
+    .await;
+    let by_name = trunk_by_name(&id, "Carrier");
+    let secret = "the carrier's shared secret";
+
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &secret_writer,
+            Some(with_password(
+                carrier_by_name("carrier.example", 600),
+                secret,
+            )),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let trunk_id = created.body["id"].as_str().expect("id").to_owned();
+    let refused = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &plain,
+            Some(with_password(
+                carrier_by_name("carrier.example", 600),
+                "another",
+            )),
+        )
+        .await;
+    assert_eq!(error_code(&refused), "missing_scope");
+    let updated = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &plain,
+            Some(carrier_by_name("carrier.example", 900)),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    let deleted = operator
+        .as_a_program(
+            "DELETE",
+            &format!("{}/{trunk_id}", trunks_path(&id)),
+            &plain,
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+
+    // One entry per write in the organisation's own log, in order, each as the operator with the token's name;
+    // the refused one wrote nothing there.
+    let log = office.get("/api/v1/audit?limit=50").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let entries: Vec<(String, String, String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| {
+            entry["action"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("trunk."))
+        })
+        .map(|entry| {
+            (
+                entry["action"].as_str().unwrap_or_default().to_owned(),
+                entry["actor_kind"].as_str().unwrap_or_default().to_owned(),
+                entry["actor"].as_str().unwrap_or_default().to_owned(),
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let operator_name = "Robin Hale".to_owned();
+    assert_eq!(
+        entries,
+        vec![
+            (
+                "trunk.deleted".to_owned(),
+                "operator".to_owned(),
+                operator_name.clone(),
+                "Plain writer".to_owned()
+            ),
+            (
+                "trunk.updated".to_owned(),
+                "operator".to_owned(),
+                operator_name.clone(),
+                "Plain writer".to_owned()
+            ),
+            (
+                "trunk.created".to_owned(),
+                "operator".to_owned(),
+                operator_name,
+                "Secret writer".to_owned()
+            ),
+        ],
+        "newest first"
+    );
+    // The refusal is in the deployment's log, against the token that was refused, saying what it lacked.
+    let refusals = operator_audit(&mut operator, "operator_token.refused").await;
+    assert!(
+        refusals.iter().any(|entry| entry["token"] == "Plain writer"
+            && entry["subject"]
+                .as_str()
+                .is_some_and(|subject| subject.contains("trunks/by-name/Carrier")
+                    && subject.ends_with("needs trunks:secrets"))),
+        "{refusals:?}"
+    );
+    // No entry anywhere holds the password.
+    let everything = operator.get("/api/v1/operator/audit?limit=500").await;
+    assert!(!everything.body.to_string().contains(secret));
+    assert!(!log.body.to_string().contains(secret));
     test.finish().await.expect("cleanup");
 }

@@ -46,14 +46,29 @@ pub enum Scope {
     /// Set, read and remove the voice bot the deployment provides for every organisation.
     #[serde(rename = "voice-bot:write")]
     VoiceBotWrite,
+    /// Read an organisation's trunks: the list and one trunk, never a password.
+    #[serde(rename = "trunks:read")]
+    TrunksRead,
+    /// Create, change and delete an organisation's trunks, as long as no password is set and no trunk
+    /// holding one is moved: that is [`Self::TrunksSecrets`].
+    #[serde(rename = "trunks:write")]
+    TrunksWrite,
+    /// Set, replace or clear a trunk's password, and move a trunk that holds one to another host, port or
+    /// transport, which would send the stored password there. Only ever checked beside
+    /// [`Self::TrunksWrite`]; it grants no route of its own.
+    #[serde(rename = "trunks:secrets")]
+    TrunksSecrets,
 }
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 6] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
+        Self::TrunksRead,
+        Self::TrunksWrite,
+        Self::TrunksSecrets,
     ];
 
     /// The scope as the API and the database name it.
@@ -62,6 +77,9 @@ impl Scope {
             Self::OrganisationsRead => "organisations:read",
             Self::OrganisationsWrite => "organisations:write",
             Self::VoiceBotWrite => "voice-bot:write",
+            Self::TrunksRead => "trunks:read",
+            Self::TrunksWrite => "trunks:write",
+            Self::TrunksSecrets => "trunks:secrets",
         }
     }
 
@@ -336,6 +354,7 @@ pub async fn authenticate(database: &Database, presented: &str) -> Result<Presen
         via_token: Some(ViaToken {
             id: id.clone(),
             name: row.get(1),
+            scopes: Vec::new(),
         }),
     };
     if row.get::<_, bool>(3) {
@@ -345,6 +364,10 @@ pub async fn authenticate(database: &Database, presented: &str) -> Result<Presen
         return Ok(Presented::Expired(operator));
     }
     let scopes = stored_scopes(&row.get::<_, Vec<String>>(2))?;
+    let mut operator = operator;
+    if let Some(token) = operator.via_token.as_mut() {
+        token.scopes.clone_from(&scopes);
+    }
     // The use is stamped only if the token still works at this instant, so a revocation landing between
     // the read above and this write is not undone by it and the use is answered as revoked.
     let stamped = connection
@@ -433,8 +456,19 @@ mod tests {
             assert_eq!(serde_json::from_str::<Scope>(&json).expect("scope"), scope);
             assert_eq!(Scope::parse(scope.as_str()), Some(scope));
         }
-        // Numbers have no model yet, so no scope names them; and an organisation token's scope is not one.
-        for refused in ["numbers:write", "flows:read", "organisations:*", ""] {
+        // No scope names a number or a flow yet (their routes come later), so a token cannot be issued for
+        // one that opens nothing; and an organisation token's scope is not an operator's.
+        for refused in [
+            "numbers:write",
+            "numbers:read",
+            "flows:read",
+            "flows:write",
+            "extensions:credentials",
+            "trunks:*",
+            "trunks:delete",
+            "organisations:*",
+            "",
+        ] {
             assert_eq!(Scope::parse(refused), None, "{refused}");
             assert!(serde_json::from_str::<Scope>(&format!("\"{refused}\"")).is_err());
         }
@@ -452,6 +486,7 @@ mod tests {
         operator.via_token = Some(ViaToken {
             id: OperatorTokenId::new("00000000-0000-4000-8000-000000000002"),
             name: "Provisioning".to_owned(),
+            scopes: vec![Scope::OrganisationsWrite],
         });
         assert!(matches!(in_a_session(&operator), Err(Error::Invalid(_))));
     }
