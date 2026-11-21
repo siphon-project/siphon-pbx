@@ -32489,7 +32489,10 @@ async fn an_owner_that_keeps_beating_keeps_its_trunks_past_its_first_lease() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     registering_trunks(&test, &tenant, 2).await;
-    let lease = std::time::Duration::from_millis(400);
+    // The lease runs on the database's clock, so the test is only as good as its margin: two beats and a
+    // query must fit between renewals with room to spare on a loaded runner. 400 ms with 150 ms sleeps lapsed
+    // there and handed a trunk to the other node.
+    let lease = std::time::Duration::from_secs(2);
     let beat = |node: &'static str| {
         let database = database.clone();
         async move {
@@ -32507,16 +32510,19 @@ async fn an_owner_that_keeps_beating_keeps_its_trunks_past_its_first_lease() {
     trunk_node(database, "pbx-node-b").await;
     // Several leases' worth of beats, each well inside a lease: the owner renews every time, so the other
     // node only ever starts a handoff, which moves nothing until it has registered.
-    for _ in 0..8 {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let mut renewed = std::time::Instant::now();
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let since_renewal = renewed.elapsed();
         beat("pbx-node-a").await;
+        renewed = std::time::Instant::now();
         beat("pbx-node-b").await;
         let owners = trunk_owners(database).await;
         assert!(
             owners
                 .values()
                 .all(|(owner, _)| owner.as_deref() == Some("pbx-node-a")),
-            "{owners:?}"
+            "{owners:?}, {since_renewal:?} since the owner's last renewal against a {lease:?} lease"
         );
     }
     test.finish().await.expect("cleanup");
