@@ -1771,7 +1771,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
-            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
+            89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
         ]
     );
     drop(connection);
@@ -3841,7 +3841,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104,
+                90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
             ]
         );
     }
@@ -38870,7 +38870,10 @@ async fn the_numbers_start_as_what_the_flows_claimed_and_go_to_the_only_trunk_th
     )
     .await;
     let mut connection = test.database.get().await.expect("connection");
-    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    // Only through 104: what this test is about is what 103 and 104 do with the claims, not later ones.
+    let report = migrate(&mut connection, &MIGRATIONS[..104])
+        .await
+        .expect("migrate");
     assert_eq!(report.applied, vec![103, 104]);
     drop(connection);
 
@@ -40624,6 +40627,383 @@ async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_b
             .await
             .expect("flows")
             .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A flow's claim as the claim index holds it: the numbers stored for it, in order.
+async fn stored_claims(test: &TestDatabase, flow: &FlowId) -> Vec<String> {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query(
+            "SELECT number FROM flow_numbers WHERE flow_id = $1::text::uuid ORDER BY number",
+            &[&flow.as_str()],
+        )
+        .await
+        .expect("claims")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn one_number_written_with_and_without_its_plus_is_one_claim_inside_an_organisation() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // The positive control: the flow that claims the number alone is published and the number routes to
+    // it, spelled either way. Without this the refusal below could be a flow that never got live.
+    let first = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Main line",
+        Inbound {
+            numbers: vec!["15550123".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("the first claim");
+    for dialled in ["15550123", "+15550123"] {
+        let live = flows::live_for_number(database, dialled)
+            .await
+            .expect("lookup")
+            .unwrap_or_else(|| panic!("{dialled} reaches nothing"));
+        assert_eq!(live.flow_id, first, "{dialled}");
+    }
+
+    // The same number under the other spelling is the same claim: refused, naming the flow that holds it.
+    match publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Support line",
+        Inbound {
+            numbers: vec!["+15550123".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    {
+        Err(Error::Conflict(message)) => assert!(
+            message.contains("already leads to flow \u{201c}Main line\u{201d}"),
+            "{message}"
+        ),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert_eq!(stored_claims(&test, &first).await, vec!["15550123"]);
+    let live = flows::live_for_number(database, "+15550123")
+        .await
+        .expect("lookup")
+        .expect("still routed");
+    assert_eq!(live.flow_id, first);
+
+    // A flow may name its own number twice, once under each spelling, and holds it once.
+    let both = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Sales line",
+        Inbound {
+            numbers: vec!["+15550124".to_owned(), "15550124".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("one flow naming a number both ways");
+    assert_eq!(stored_claims(&test, &both).await, vec!["15550124"]);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_number_the_list_cannot_hold_is_claimed_once_across_organisations_whichever_way_it_is_spelled()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    let by_operator = Actor::Operator(&operator);
+
+    for (held, other_spelling) in [("0201234", "+0201234"), ("98765", "+98765")] {
+        // The positive control: the first organisation's claim is published and routes.
+        let first = publish_claiming(
+            &test,
+            &tenant,
+            by,
+            &format!("Line {held}"),
+            Inbound {
+                numbers: vec![held.to_owned()],
+                ..Inbound::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{held} was refused to the one claiming it: {error:?}"));
+        let live = flows::live_for_number(database, held)
+            .await
+            .expect("lookup")
+            .unwrap_or_else(|| panic!("{held} reaches nothing"));
+        assert_eq!(live.flow_id, first, "{held}");
+
+        // The other organisation cannot hold it under the other spelling, where routing, which ignores
+        // the plus, would find two flows.
+        match publish_claiming(
+            &test,
+            &other,
+            by_operator,
+            &format!("Intruder {other_spelling}"),
+            Inbound {
+                numbers: vec![other_spelling.to_owned()],
+                ..Inbound::default()
+            },
+        )
+        .await
+        {
+            Err(Error::Conflict(message)) => {
+                assert!(message.contains("in use elsewhere"), "{held}: {message}")
+            }
+            other => panic!("{held}: expected a conflict, got {other:?}"),
+        }
+        let live = flows::live_for_number(database, held)
+            .await
+            .expect("lookup")
+            .expect("still routed");
+        assert_eq!(live.flow_id, first, "{held}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// Publish `name` in `tenant` claiming `number`, then write the claim as the release before this one left
+/// it: exactly the text an administrator typed.
+async fn claimed_as_typed(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    by: Actor<'_>,
+    name: &str,
+    number: &str,
+    typed: &str,
+) -> FlowId {
+    let flow = publish_claiming(
+        test,
+        tenant,
+        by,
+        name,
+        Inbound {
+            numbers: vec![number.to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish");
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE flow_numbers SET number = $2 WHERE flow_id = $1::text::uuid",
+            &[&flow.as_str(), &typed],
+        )
+        .await
+        .expect("an old claim");
+    flow
+}
+
+#[tokio::test]
+async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route() {
+    let (test, tenant, _) = set_up_at(104).await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let plus = claimed_as_typed(&test, &tenant, by, "Plus", "15550101", "+15550101").await;
+    let bare = claimed_as_typed(&test, &tenant, by, "Bare", "15550102", "15550102").await;
+    let short = claimed_as_typed(&test, &tenant, by, "Short", "98765", "+98765").await;
+    let zero = claimed_as_typed(&test, &tenant, by, "Zero", "0201234", "+0201234").await;
+    assert_eq!(stored_claims(&test, &plus).await, vec!["+15550101"]);
+    // The release before let one flow name a number under both spellings: it holds it once, not twice.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO flow_numbers (number, tenant_id, flow_id)
+             VALUES ('15550101', $1::text::uuid, $2::text::uuid)",
+            &[&tenant.as_str(), &plus.as_str()],
+        )
+        .await
+        .expect("the same number under the other spelling");
+
+    let mut connection = database.get().await.expect("connection");
+    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    assert_eq!(report.applied, vec![105]);
+    drop(connection);
+
+    for (flow, canonical) in [
+        (&plus, "15550101"),
+        (&bare, "15550102"),
+        (&short, "98765"),
+        (&zero, "0201234"),
+    ] {
+        assert_eq!(stored_claims(&test, flow).await, vec![canonical]);
+        for dialled in [canonical.to_owned(), format!("+{canonical}")] {
+            let live = flows::live_for_number(database, &dialled)
+                .await
+                .expect("lookup")
+                .unwrap_or_else(|| panic!("{dialled} reaches nothing"));
+            assert_eq!(&live.flow_id, flow, "{dialled}");
+        }
+    }
+    // The database now holds one claim per number whatever the spelling: the second is refused outright.
+    let connection = database.get().await.expect("connection");
+    assert!(
+        connection
+            .execute(
+                "INSERT INTO flow_numbers (number, tenant_id, flow_id)
+                 VALUES ('+15550102', $1::text::uuid, $2::text::uuid)",
+                &[&tenant.as_str(), &plus.as_str()],
+            )
+            .await
+            .is_err()
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_migration_refuses_to_pick_a_winner_between_two_claims_of_one_number() {
+    let (test, tenant, _) = set_up_at(104).await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"), &a_plan())
+        .await
+        .expect("second organisation");
+    // Two claims of 15550101 within one organisation, and two of 0201234 across two, each pair in both
+    // spellings, which the old release's key on the literal text allowed.
+    claimed_as_typed(&test, &tenant, by, "Main line", "15550101", "15550101").await;
+    claimed_as_typed(&test, &tenant, by, "Support line", "15550102", "+15550101").await;
+    claimed_as_typed(&test, &tenant, by, "Zero line", "0201234", "0201234").await;
+    claimed_as_typed(
+        &test,
+        &other,
+        Actor::Operator(&operator),
+        "Other zero line",
+        "0201235",
+        "+0201234",
+    )
+    .await;
+
+    let mut connection = database.get().await.expect("connection");
+    let failure = migrate(&mut connection, MIGRATIONS)
+        .await
+        .expect_err("a clash is refused");
+    let message = match failure {
+        MigrationError::Database(error) => error
+            .as_db_error()
+            .map(|database_error| database_error.message().to_owned())
+            .unwrap_or_else(|| error.to_string()),
+        other => panic!("{other:?}"),
+    };
+    for needle in [
+        "15550101",
+        "0201234",
+        "Main line",
+        "Support line",
+        "Zero line",
+        "Other zero line",
+        "Example Office",
+        "Other Office",
+    ] {
+        assert!(message.contains(needle), "{needle} missing from: {message}");
+    }
+    // Nothing was rewritten and the schema did not move.
+    assert_eq!(schema_version(&*connection).await.expect("version"), 104);
+    let rows = connection
+        .query(
+            "SELECT number FROM flow_numbers ORDER BY number COLLATE \"C\"",
+            &[],
+        )
+        .await
+        .expect("rows");
+    let stored: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(stored, vec!["+0201234", "+15550101", "0201234", "15550101"]);
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_flow_list_the_flow_and_the_claim_list_show_a_number_as_the_administrator_typed_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let plus = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "With plus",
+        Inbound {
+            numbers: vec!["+15550100".to_owned(), "+0201234".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish");
+    let bare = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Without plus",
+        Inbound {
+            numbers: vec!["15550101".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish");
+
+    // The claim index is canonical, and nothing shown to the administrator is.
+    assert_eq!(
+        stored_claims(&test, &plus).await,
+        vec!["0201234", "15550100"]
+    );
+    let listed = flows::list(database, &tenant).await.expect("list");
+    let numbers_of_listed = |flow: &FlowId| {
+        listed
+            .iter()
+            .find(|entry| &entry.id == flow)
+            .expect("listed")
+            .numbers
+            .clone()
+    };
+    assert_eq!(numbers_of_listed(&plus), vec!["+0201234", "+15550100"]);
+    assert_eq!(numbers_of_listed(&bare), vec!["15550101"]);
+    let record = flows::get(database, &tenant, &plus).await.expect("flow");
+    assert_eq!(record.summary.numbers, vec!["+0201234", "+15550100"]);
+    let record = flows::get(database, &tenant, &bare).await.expect("flow");
+    assert_eq!(record.summary.numbers, vec!["15550101"]);
+    let claimed = flows::claimed(database, &tenant).await.expect("claimed");
+    let mut claims: Vec<(&str, &str)> = claimed
+        .numbers
+        .iter()
+        .map(|claim| (claim.number.as_str(), claim.flow.flow_name.as_str()))
+        .collect();
+    claims.sort();
+    assert_eq!(
+        claims,
+        vec![
+            ("+0201234", "With plus"),
+            ("+15550100", "With plus"),
+            ("15550101", "Without plus")
+        ]
     );
     test.finish().await.expect("cleanup");
 }

@@ -1047,6 +1047,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A number is claimed once, whichever way it is spelled.** Routing has always matched a DID with or without
+  its leading `+`, but the claim index kept the two spellings apart, so within one organisation two flows could
+  claim `15550123` and `+15550123`, and across organisations two could claim a number the organisation's list
+  cannot hold (a short one, one with a leading zero). A claim is now stored, compared and looked up as the
+  digits without the `+`, and the second flow gets the usual conflict. Migration 0105 rewrites existing claims
+  and refuses, naming each number with its flows and organisations, if two flows already hold one. The flow
+  document and every list of a flow's numbers (flow list, flow detail, claimed-numbers API) keep the spelling the
+  administrator typed.
+
 - **A flow's direction comes from what it answers, not from a stray block.** An inbound flow whose draft held an
   unconnected Outbound block, left over from dragging blocks onto the canvas, was listed as outbound: the Go to flow
   picker hid it and the outbound pickers offered it. The direction is now the entry block of the live version, or of

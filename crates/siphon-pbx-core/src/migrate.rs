@@ -938,6 +938,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 104,
         sql: include_str!("../migrations/0104_operator_provisioning_scopes.sql"),
     },
+    // Expanding: the claims are rewritten to the spelling the release before already finds (it tries both
+    // spellings of a number), and a unique index over that spelling is added, which the release before can
+    // only trip by claiming a number twice, answered there as a claim lost to a race. `compatible_from`
+    // stays at the migration before's.
+    Migration {
+        version: 105,
+        name: "flow number canonical",
+        compatible_from: 104,
+        sql: include_str!("../migrations/0105_flow_number_canonical.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

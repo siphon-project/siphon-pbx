@@ -229,7 +229,12 @@ pub fn inbound_claims(flow: &Flow) -> Result<Claims> {
     let mut ranges = BTreeSet::new();
     for node in &flow.nodes {
         if let Block::Inbound(inbound) = &node.block {
-            numbers.extend(inbound.numbers.iter().cloned());
+            numbers.extend(
+                inbound
+                    .numbers
+                    .iter()
+                    .map(|number| canonical_number(number)),
+            );
             claims.catch_all |= inbound.catch_all;
             for range in &inbound.ranges {
                 let (first, last) = range.bounds().map_err(|fault| {
@@ -248,6 +253,39 @@ pub fn inbound_claims(flow: &Flow) -> Result<Claims> {
     claims.numbers = numbers.into_iter().collect();
     claims.ranges = ranges.into_iter().collect();
     Ok(claims)
+}
+
+/// [`canonical_number`] as one SQL expression over a row of `flow_numbers`. The unique index of migration
+/// 0105 is over exactly this expression, so a query written with it uses the index, and a row an older
+/// release wrote under the other spelling during a rolling upgrade is still found and still collides.
+macro_rules! canonical_claim_sql {
+    () => {
+        "(CASE WHEN flow_numbers.number ~ '^\\+[0-9]+$' THEN substr(flow_numbers.number, 2)
+               ELSE flow_numbers.number END)"
+    };
+}
+
+/// The spelling the administrator typed for the number of one `flow_numbers` row, as one SQL expression: the
+/// matching name in the inbound blocks of the flow's live document, and the row's own (canonical) number when
+/// the document no longer names it. The claim index is canonical (see [`canonical_number`]) and is for the
+/// database to compare; what an administrator is shown is what they wrote.
+macro_rules! typed_claim_sql {
+    () => {
+        "COALESCE((SELECT named.number
+                   FROM flows AS owner
+                   JOIN flow_versions ON flow_versions.flow_id = owner.id
+                                     AND flow_versions.version = owner.live_version,
+                        jsonb_array_elements(flow_versions.document -> 'nodes') AS node,
+                        jsonb_array_elements_text(
+                            CASE WHEN node -> 'block' ->> 'type' = 'inbound'
+                                 THEN COALESCE(node -> 'block' -> 'numbers', '[]'::jsonb)
+                                 ELSE '[]'::jsonb END) AS named (number)
+                   WHERE owner.id = flow_numbers.flow_id
+                     AND (CASE WHEN named.number ~ '^\\+[0-9]+$' THEN substr(named.number, 2)
+                               ELSE named.number END) = flow_numbers.number
+                   LIMIT 1),
+                  flow_numbers.number)"
+    };
 }
 
 /// The way a flow goes, as one SQL expression over a row of `flows`: the entry block of the version that is
@@ -271,24 +309,31 @@ macro_rules! flow_direction_sql {
 
 pub(crate) use flow_direction_sql;
 
-const SUMMARY: &str = concat!("
+const SUMMARY: &str = concat!(
+    "
     flows.id::text,
     flows.name,
     flows.revision,
     flows.live_version,
     latest.version,
-    COALESCE((SELECT array_agg(number ORDER BY number) FROM flow_numbers WHERE flow_id = flows.id), '{}'),
+    COALESCE((SELECT array_agg(",
+    typed_claim_sql!(),
+    " ORDER BY flow_numbers.number)
+              FROM flow_numbers WHERE flow_numbers.flow_id = flows.id), '{}'),
     flows.draft IS DISTINCT FROM latest.document,
     flows.updated_at,
     flows.draft::text,
-    ", flow_direction_sql!(), ",
+    ",
+    flow_direction_sql!(),
+    ",
     COALESCE((SELECT jsonb_agg(jsonb_build_object('from', lower(span)::text,
                                                  'to', (upper(span) - 1)::text)
                                ORDER BY lower(span))
               FROM flow_number_ranges WHERE flow_id = flows.id), '[]'::jsonb)::text,
     EXISTS (SELECT 1 FROM flow_catch_all WHERE flow_id = flows.id),
     EXISTS (SELECT 1 FROM tenants
-            WHERE tenants.id = flows.tenant_id AND tenants.outbound_flow_id = flows.id)");
+            WHERE tenants.id = flows.tenant_id AND tenants.outbound_flow_id = flows.id)"
+);
 
 const FROM: &str = "
     FROM flows
@@ -496,11 +541,15 @@ async fn claim_numbers(
     }
     let taken = client
         .query_opt(
-            "SELECT flows.name, flow_numbers.tenant_id = $1::text::uuid, flow_numbers.number
-             FROM flow_numbers JOIN flows ON flows.id = flow_numbers.flow_id
-             WHERE flow_numbers.number = ANY($3) AND flow_numbers.flow_id <> $2::text::uuid
-             ORDER BY flow_numbers.number
-             LIMIT 1",
+            concat!(
+                "SELECT flows.name, flow_numbers.tenant_id = $1::text::uuid, flow_numbers.number
+                 FROM flow_numbers JOIN flows ON flows.id = flow_numbers.flow_id
+                 WHERE ",
+                canonical_claim_sql!(),
+                " = ANY($3) AND flow_numbers.flow_id <> $2::text::uuid
+                 ORDER BY flow_numbers.number
+                 LIMIT 1"
+            ),
             &[&tenant.as_str(), &id.as_str(), &claims.numbers],
         )
         .await?;
@@ -731,7 +780,7 @@ pub(crate) async fn publish_in(
 pub enum Amendment {
     /// Name a number outright.
     AddNumber(String),
-    /// Stop naming a number (under either of its two spellings, see [`dialled_number_forms`]).
+    /// Stop naming a number (under either of its two spellings, see [`canonical_number`]).
     RemoveNumber(String),
     /// Claim a block of consecutive numbers.
     AddRange(NumberRange),
@@ -767,12 +816,10 @@ pub enum Amended {
     Published { version: i32 },
 }
 
-/// Whether `number` and `other` are one number: the same text, or the same E.164 number with its leading
-/// `+` written or left off ([`dialled_number_forms`]).
+/// Whether `number` and `other` are one number: the same text, or the same number with its leading `+`
+/// written or left off ([`canonical_number`]).
 fn same_number(number: &str, other: &str) -> bool {
-    dialled_number_forms(number)
-        .iter()
-        .any(|form| form == other)
+    canonical_number(number) == canonical_number(other)
 }
 
 /// Whether two blocks are the same block: the same ends as numbers, whether or not either is written with
@@ -969,9 +1016,13 @@ pub async fn holder_of(
         Held::Number(number) => {
             connection
                 .query_opt(
-                    "SELECT flow_id::text FROM flow_numbers
-                     WHERE tenant_id = $1::text::uuid AND number = ANY($2) LIMIT 1",
-                    &[&tenant.as_str(), &dialled_number_forms(number)],
+                    concat!(
+                        "SELECT flow_id::text FROM flow_numbers
+                         WHERE tenant_id = $1::text::uuid AND ",
+                        canonical_claim_sql!(),
+                        " = $2 LIMIT 1"
+                    ),
+                    &[&tenant.as_str(), &canonical_number(number)],
                 )
                 .await?
         }
@@ -1065,10 +1116,14 @@ pub async fn claimed(database: &Database, tenant: &TenantId) -> Result<Claimed> 
     };
     let numbers = transaction
         .query(
-            "SELECT flow_numbers.number, flows.id::text, flows.name
-             FROM flow_numbers JOIN flows ON flows.id = flow_numbers.flow_id
-             WHERE flow_numbers.tenant_id = $1::text::uuid
-             ORDER BY flow_numbers.number",
+            concat!(
+                "SELECT ",
+                typed_claim_sql!(),
+                ", flows.id::text, flows.name
+                 FROM flow_numbers JOIN flows ON flows.id = flow_numbers.flow_id
+                 WHERE flow_numbers.tenant_id = $1::text::uuid
+                 ORDER BY flow_numbers.number"
+            ),
             &[&tenant.as_str()],
         )
         .await?
@@ -1268,34 +1323,28 @@ pub struct LiveFlow {
     pub document: Flow,
 }
 
-/// The forms of a dialled number a flow may have been claimed under: the number as it arrived, and the
-/// same E.164 number with its leading `+` toggled. Carriers deliver a DID without the `+` in the
-/// Request-URI (`15550123`) while an operator naturally enters it with one (`+15550123`), so the
-/// two must reach the same flow. The exact form comes first, so it wins when both are claimed.
+/// The one spelling a claimed or dialled number is held and matched under: the digits, without a leading
+/// `+`. Carriers deliver a DID without the `+` in the Request-URI (`15550123`) while an operator naturally
+/// enters it with one (`+15550123`), and the two must reach the same flow, so a claim is stored, compared
+/// for collisions and looked up in this form and never in the one that was typed. The flow's own document
+/// keeps what its author typed; only the claim index is canonical.
 ///
-/// The extra form is added only for something that looks like an external number — already `+`-prefixed,
-/// or all digits and longer than an extension — so a short internal number (an extension) is never given
-/// a spurious `+` form that could shadow its auto-ring. National-prefix normalisation (a `0`/`00` trunk
-/// prefix) needs the organisation's dial plan and is not attempted here.
-pub fn dialled_number_forms(number: &str) -> Vec<String> {
-    if let Some(without) = number.strip_prefix('+') {
-        if !without.is_empty() && without.bytes().all(|byte| byte.is_ascii_digit()) {
-            return vec![number.to_owned(), without.to_owned()];
+/// Only a `+` followed by digits alone is stripped: a name, a feature code or a bare `+` is left as it is.
+/// Anything with a leading `0` or too short to be a DID is canonicalised the same way, because routing
+/// ignores the `+` for every number, and a rule that held for some numbers only would leave two flows
+/// claiming one of the others.
+pub fn canonical_number(number: &str) -> String {
+    match number.strip_prefix('+') {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+            digits.to_owned()
         }
-        return vec![number.to_owned()];
-    }
-    let is_did = number.len() > *crate::extensions::NUMBER_DIGITS.end()
-        && number.bytes().all(|byte| byte.is_ascii_digit());
-    if is_did {
-        vec![number.to_owned(), format!("+{number}")]
-    } else {
-        vec![number.to_owned()]
+        _ => number.to_owned(),
     }
 }
 
 /// The flow version a call to `number` enters, if a published flow claims the number. A number leads
 /// to one flow on the whole system, so the number alone also decides the tenant. The number matches a
-/// flow claimed under either E.164 form (with or without the leading `+`); see [`dialled_number_forms`].
+/// flow claimed under either spelling (with or without the leading `+`); see [`canonical_number`].
 /// The live version of one flow of this organisation, whatever numbers it claims. How an outbound
 /// flow is found: it claims no number, so it is named rather than matched.
 pub async fn live_by_id(
@@ -1328,7 +1377,7 @@ pub async fn live_by_id(
 }
 
 pub async fn live_for_number(database: &Database, number: &str) -> Result<Option<LiveFlow>> {
-    let forms = dialled_number_forms(number);
+    let canonical = canonical_number(number);
     // A number the block claims is read as a number so both its spellings land in the same block. A
     // dialled number that is not one of those — an extension, a name, anything with a leading zero —
     // reads as nothing, and the block half of the query then matches nothing rather than being skipped,
@@ -1340,17 +1389,18 @@ pub async fn live_for_number(database: &Database, number: &str) -> Result<Option
             // The two claims a number can match are gathered and then ORDERED, so which one wins is
             // stated here rather than left to whichever row the planner reaches first: a number named
             // outright beats a block that holds it, which is what makes a direct line inside a
-            // department's block work. Within the named numbers the exact spelling comes first, for the
-            // same reason it always has. At most one block can match — no two may overlap — so the
+            // department's block work. A number is claimed once under its canonical spelling, so at most
+            // one named number matches, and at most one block can — no two may overlap — so the
             // ordering needs nothing to separate them.
-            "WITH claim AS (
-                 SELECT flow_numbers.tenant_id, flow_numbers.flow_id, 0 AS tier,
-                        array_position($1, flow_numbers.number) AS within_tier
+            concat!(
+                "WITH claim AS (
+                 SELECT flow_numbers.tenant_id, flow_numbers.flow_id, 0 AS tier
                  FROM flow_numbers
-                 WHERE flow_numbers.number = ANY($1)
+                 WHERE ",
+                canonical_claim_sql!(),
+                " = $1
                  UNION ALL
-                 SELECT flow_number_ranges.tenant_id, flow_number_ranges.flow_id, 1 AS tier,
-                        1 AS within_tier
+                 SELECT flow_number_ranges.tenant_id, flow_number_ranges.flow_id, 1 AS tier
                  FROM flow_number_ranges
                  WHERE flow_number_ranges.span @> $2::bigint
              )
@@ -1360,9 +1410,10 @@ pub async fn live_for_number(database: &Database, number: &str) -> Result<Option
              JOIN flows ON flows.id = claim.flow_id
              JOIN flow_versions ON flow_versions.flow_id = flows.id
                                AND flow_versions.version = flows.live_version
-             ORDER BY claim.tier, claim.within_tier
-             LIMIT 1",
-            &[&forms, &value],
+             ORDER BY claim.tier
+             LIMIT 1"
+            ),
+            &[&canonical, &value],
         )
         .await?;
     live_flow(row)
@@ -1558,20 +1609,18 @@ mod tests {
     }
 
     #[test]
-    fn a_dialled_number_matches_either_e164_form_with_the_exact_one_first() {
-        // A carrier delivers a DID without the +, an operator enters it with one: both forms are tried,
-        // the exact one first so it wins when both are claimed.
-        assert_eq!(
-            dialled_number_forms("15550123"),
-            vec!["15550123".to_owned(), "+15550123".to_owned()]
-        );
-        assert_eq!(
-            dialled_number_forms("+15550123"),
-            vec!["+15550123".to_owned(), "15550123".to_owned()]
-        );
-        // An extension or a non-numeric target matches only itself: no + is invented for it.
-        assert_eq!(dialled_number_forms("201"), vec!["201".to_owned()]);
-        assert_eq!(dialled_number_forms("sales"), vec!["sales".to_owned()]);
-        assert_eq!(dialled_number_forms("+"), vec!["+".to_owned()]);
+    fn a_number_has_one_spelling_with_or_without_its_plus() {
+        // A carrier delivers a DID without the +, an operator enters it with one: one canonical form.
+        assert_eq!(canonical_number("15550123"), "15550123");
+        assert_eq!(canonical_number("+15550123"), "15550123");
+        // The same for a number the list cannot hold: a leading zero, a short number.
+        assert_eq!(canonical_number("+0201234"), "0201234");
+        assert_eq!(canonical_number("+98765"), "98765");
+        // A non-numeric target is left alone, and so is a bare plus.
+        assert_eq!(canonical_number("sales"), "sales");
+        assert_eq!(canonical_number("+"), "+");
+        assert_eq!(canonical_number("+12+3"), "+12+3");
+        assert!(same_number("+15550123", "15550123"));
+        assert!(!same_number("15550123", "15550124"));
     }
 }
