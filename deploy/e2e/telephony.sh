@@ -9770,6 +9770,21 @@ again="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
 [ "$(tail -n 1 <<<"$again")" = 200 ] || fail "setting the trunk again was not answered 200: $again"
 head -n -1 <<<"$again" | jq -e --arg id "$token_trunk_id" '.id == $id and .registration_interval_secs == 900 and .has_password == true' \
   >/dev/null || fail "setting the trunk again made another trunk or lost its password: $again"
+# The new interval reaches the carrier: siphon-sip refreshes the binding it holds with the new Expires. Waited
+# for before the delete below, because siphon-sip reads a changed trunk as unregistered until that refresh is
+# accepted, and a trunk removed in that window is not de-registered at all.
+refreshed=""
+for _ in $(seq 60); do
+  if [ "$(said "$registrar_container" "expires=900 source=")" -ge 1 ]; then
+    refreshed=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$refreshed" ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  fail "the trunk's new registration interval never reached the registrar"
+}
 moved="$(trunk_token_call "$plain_trunk_token" PUT "$token_trunk_path" \
   "$(jq -c '.host = "other.carrier.test"' <<<"$token_trunk_body")")"
 [ "$(tail -n 1 <<<"$moved")" = 403 ] || fail "a token without trunks:secrets moved a trunk that holds a password: $moved"
