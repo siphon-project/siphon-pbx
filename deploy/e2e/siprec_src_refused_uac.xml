@@ -63,11 +63,11 @@ Content-Disposition: recording-session
 ]]>
   </send>
 
-  <recv response="100" optional="true" />
-  <recv response="403" optional="true" next="refused">
+  <recv response="100" response_txn="invite" optional="true" />
+  <recv response="403" response_txn="invite" optional="true" next="refused">
     <action><log message="refused with 403" /></action>
   </recv>
-  <recv response="404" next="refused">
+  <recv response="404" response_txn="invite" next="refused">
     <action><log message="refused with 404" /></action>
   </recv>
 
