@@ -9085,7 +9085,7 @@ jq -e 'length == 1 and .[0].position == 1 and .[0].format == "ogg_opus" and .[0]
   and .[0].duration_ms > 1000' <<<"$parts" >/dev/null ||
   fail "the SIPREC session is not one stereo Ogg Opus part of some length: $parts"
 api_call GET "/recordings?source=siprec" | jq -e --arg call "$siprec_call" \
-  'any(.[]; .call.id == $call and .call.direction == null and .source == "siprec")' >/dev/null ||
+  'any(.recordings[]; .call.id == $call and .call.direction == null and .source == "siprec")' >/dev/null ||
   fail "the SIPREC session is not listed among the organisation's recordings from another PBX"
 api_call GET "/calls/$siprec_call/recording/1" >"$work/siprec-part-1.opus"
 # The client sends audio on the first stream only, so one side of the stereo part carries sound.
