@@ -851,7 +851,7 @@ case ",$held," in *,203,*) ;; *)
   fail "203's registration after the restart never reached the second node's rows (got: $held)" ;;
 esac
 if [ "$registrar_mode" = valkey ]; then
-  [ "$(sip_log second | grep 'restored contacts from Redis backend' | tail -n 1 | grep -c 'aors=1 contacts=1$' || true)" = 1 ] ||
+  [ "$(sip_log second | grep 'restored contacts from Redis backend' | tail -n 1 | grep -Ec 'aors=1 contacts=1( |$)' || true)" = 1 ] ||
     fail "the restarted siphon-sip did not restore exactly 202's binding: $(sip_log second | grep 'restored contacts' | tail -n 1)"
   [ "$held" = "202,203" ] || fail "the restarted siphon-sip does not hold 202's restored binding beside 203 (got: $held)"
   held="$(api_call GET /extensions/registrations |
