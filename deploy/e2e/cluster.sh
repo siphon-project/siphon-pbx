@@ -815,22 +815,10 @@ if [ "$registrar_mode" = valkey ]; then
 else
   step "R2: the second node's siphon-sip restarts with its registrar in memory and holds only what registers after it (the control)"
 fi
-handshake_line="control: handshake complete"
-handshakes_before="$(second_pbx_log | grep -c "$handshake_line" || true)"
 second restart siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not restart"
-# The control client reconnects on its own and says nothing when it does, so siphon-pbx reads the restarted
-# process's registrar at the first event that carries its new epoch. 203 registering is that event: once
-# 203 is held, the second node's rows are the whole of what the restarted siphon-sip holds. It registers
-# only once the client is back: an event siphon-sip sends while no app is connected is not kept for it, and
-# siphon-pbx is told of no reconnect it could read again on.
-handshakes=""
-for _ in $(seq 60); do
-  handshakes="$(second_pbx_log | grep -c "$handshake_line" || true)"
-  [ "$handshakes" -gt "$handshakes_before" ] && break
-  sleep 0.5
-done
-[ "$handshakes" -gt "$handshakes_before" ] ||
-  fail "the second node's siphon-pbx did not reconnect to its restarted siphon-sip"
+# 203 registers as soon as the restarted siphon-sip answers, whether or not siphon-pbx's control client is
+# back yet: an event siphon-sip sends while no app is connected is not kept for it, but the client announces
+# its reconnect and siphon-pbx then reads the registrar again, so the registration is seen either way.
 password_203="$(api_call POST /extensions/203/credential | jq -r .password)"
 [ -n "$password_203" ] && [ "$password_203" != null ] || fail "extension 203 has no SIP password"
 register "$second_address" 203 "$password_203" 5083

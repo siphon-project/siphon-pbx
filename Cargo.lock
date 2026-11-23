@@ -1410,7 +1410,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a253edfdea34032da21af84e16fcc94f4c7a6ba237f9f3bc2dbf43cea8535c44"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -1547,9 +1547,9 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "siphon-control-client"
-version = "0.11.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96ef08df99b4a56fea6a329ef3e7e5461c7a6449850b8041a97cf3fec2ae8698"
+checksum = "4b87882c6c4bae796fad8de9df5288429de97f86455b829c078f1ea365e9b7ff"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -1564,9 +1564,9 @@ dependencies = [
 
 [[package]]
 name = "siphon-control-proto"
-version = "0.11.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9981b2fa0eb0d80328d4c9b6d62f9c3fa0afc1af94e660686fefb42be7afa7e5"
+checksum = "a3aa330237ee3e8dcee74e11c54220cc8261c2796ec9bb3b97217277baeef170"
 dependencies = [
  "serde",
  "serde_json",

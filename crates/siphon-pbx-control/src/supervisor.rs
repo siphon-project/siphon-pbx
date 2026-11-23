@@ -20,7 +20,7 @@ use crate::incoming;
 use crate::live::{LiveCall, pump_events, pump_siprec_events};
 use crate::originate::{ControlSlot, Originator, Reattachments};
 use crate::presence::Presence;
-use crate::registration_sync::{self, Change, RegistrationRail, RegistrationStore};
+use crate::registration_sync::{self, Change, RegistrationRail, RegistrationStore, Update};
 use crate::siprec;
 
 /// How long the first retry waits.
@@ -116,8 +116,14 @@ pub async fn supervise(
         // write, and neither may sit in the loop that accepts calls, nor wait on the other.
         let (dialog_states, dialog_receiver) = mpsc::unbounded_channel();
         let (registration_changes, registration_receiver) = mpsc::unbounded_channel();
+        let reconnected = registration_changes.clone();
         client.set_app_event_handler(move |event| {
             route_app_event(event, &dialog_states, &registration_changes);
+        });
+        // Events pushed while the client was away are not replayed, so what is kept from them is read
+        // again the moment it says the connection is back, before any event of the new one.
+        client.set_reconnect_handler(move |instance_epoch| {
+            route_reconnect(instance_epoch.as_deref(), &reconnected);
         });
         let lamps = tokio::spawn(watch_dialog_state(
             dialog_receiver,
@@ -191,13 +197,22 @@ pub async fn supervise(
     live.set_connected(false);
 }
 
+/// Tell the registration task the control connection is back. A task that has stopped is not an error.
+fn route_reconnect(
+    instance_epoch: Option<&str>,
+    registration_changes: &mpsc::UnboundedSender<Update>,
+) {
+    tracing::info!(?instance_epoch, "reconnected to siphon-sip's control plane");
+    let _ = registration_changes.send(Update::Reconnected);
+}
+
 /// Hand one application-level event to the task that follows its class. A class nothing here follows is
 /// left alone: `events` decides which arrive, and a release of siphon-sip may publish one this release
 /// does not read. A task that has stopped (one that has nothing to do on this deployment) is not an error.
 fn route_app_event(
     event: AppEvent,
     dialog_states: &mpsc::UnboundedSender<AppEvent>,
-    registration_changes: &mpsc::UnboundedSender<Change>,
+    registration_changes: &mpsc::UnboundedSender<Update>,
 ) {
     match event.kind {
         SipEvent::DialogStateChanged => {
@@ -205,7 +220,7 @@ fn route_app_event(
         }
         SipEvent::RegistrationChanged | SipEvent::RegistrantChanged => match Change::of(&event) {
             Some(change) => {
-                let _ = registration_changes.send(change);
+                let _ = registration_changes.send(Update::Change(change));
             }
             // Not one this release can read, so it cannot be applied; the next one that can is out of
             // order with it and reads the whole state again, which is what puts this right.
@@ -441,6 +456,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_reconnect_reaches_the_registration_task_and_an_event_does_not_look_like_one() {
+        let (dialog_states, _dialogs) = mpsc::unbounded_channel();
+        let (updates, mut received) = mpsc::unbounded_channel();
+        // The positive control: an event routed on the same channel is not a reconnect.
+        route_app_event(
+            app_event("SomethingNew", serde_json::json!({})),
+            &dialog_states,
+            &updates,
+        );
+        assert!(received.try_recv().is_err());
+        route_reconnect(Some("3c1f8a52-6e0d-4b7a-9f21-0d5e8c4b7a10"), &updates);
+        assert!(matches!(received.try_recv(), Ok(Update::Reconnected)));
+    }
+
     /// Each class reaches the task that follows it, read from the event names siphon-sip puts on the wire:
     /// a phone's and a trunk's registration change to the registration task, typed, and a dialog state to
     /// the lamps; a class nothing here follows reaches neither.
@@ -476,7 +506,7 @@ mod tests {
         route(app_event("SomethingNew", serde_json::json!({})));
 
         match changes.try_recv() {
-            Ok(Change::Phone(payload)) => {
+            Ok(Update::Change(Change::Phone(payload))) => {
                 assert_eq!(payload.seq, Some(4));
                 assert_eq!(
                     payload.contacts[0].received.as_deref(),
@@ -486,7 +516,9 @@ mod tests {
             other => panic!("the phone's change did not reach the registration task: {other:?}"),
         }
         match changes.try_recv() {
-            Ok(Change::Trunk(payload)) => assert_eq!(payload.registration.status_code, Some(403)),
+            Ok(Update::Change(Change::Trunk(payload))) => {
+                assert_eq!(payload.registration.status_code, Some(403))
+            }
             other => panic!("the trunk's change did not reach the registration task: {other:?}"),
         }
         assert!(

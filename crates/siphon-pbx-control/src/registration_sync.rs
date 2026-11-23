@@ -24,8 +24,9 @@
 //! whole current state, numbered like everything else.
 //!
 //! The connection the events arrive on is driven by the control client, which reconnects on its own and
-//! says nothing when it does. Anything lost while it was away shows as a gap at the next event; for a
-//! loss with no event after it, the whole state is also read again every [`READ_AGAIN_EVERY`].
+//! says so ([`Update::Reconnected`], from its reconnect handler, before any event of the new connection):
+//! events pushed while it was away are not replayed, so the whole state is read again at once. The same
+//! read also happens every [`READ_AGAIN_EVERY`], a backstop for a loss nothing else showed.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -44,8 +45,7 @@ use siphon_pbx_core::registrations::{self, AorBindings, Binding, TrunkReport, Tr
 use tokio::sync::mpsc;
 
 /// How often the whole state is read again although nothing said it must be. A backstop for an event
-/// lost with nothing after it to show the gap, such as a phone deregistering while the control client
-/// was reconnecting; every other loss is caught at the next event.
+/// lost with nothing to show the gap; a reconnect and every skipped number are already caught.
 pub const READ_AGAIN_EVERY: Duration = Duration::from_secs(300);
 
 /// A future the rail or the store answers with.
@@ -241,6 +241,16 @@ impl Change {
             .map(Self::Phone)
             .or_else(|| event.registrant().map(Self::Trunk))
     }
+}
+
+/// What the task that follows a node's registrations is told, in the order it happened.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Update {
+    /// One change siphon-sip reported.
+    Change(Change),
+    /// The control client lost its connection and has it again. Events pushed while it was away are not
+    /// replayed, so the whole state is read again at once.
+    Reconnected,
 }
 
 /// One node's registration state, kept in step with its siphon-sip.
@@ -466,8 +476,8 @@ fn trunk_report(registration: &OutboundRegistration, event: Option<&str>) -> Tru
 }
 
 /// Keep this node's registration state in step with its siphon-sip for as long as the connection lasts:
-/// the whole state first, then each change in the order it arrives, and the whole state again every
-/// [`READ_AGAIN_EVERY`].
+/// the whole state first, then each change in the order it arrives, the whole state again as soon as the
+/// control client says it reconnected, and again every [`READ_AGAIN_EVERY`] as a backstop.
 ///
 /// One task, applying one change at a time, so a later change of an AoR can never be written before an
 /// earlier one. The changes arrive on their own channel so that following them never waits on anything
@@ -475,7 +485,7 @@ fn trunk_report(registration: &OutboundRegistration, event: Option<&str>) -> Tru
 pub async fn follow(
     rail: Arc<dyn RegistrationRail>,
     store: Arc<dyn RegistrationStore>,
-    mut changes: mpsc::UnboundedReceiver<Change>,
+    mut updates: mpsc::UnboundedReceiver<Update>,
 ) {
     let mut sync = RegistrationSync::new(rail, store);
     // The first tick is at once: that is the read on connecting.
@@ -484,8 +494,12 @@ pub async fn follow(
     loop {
         tokio::select! {
             _ = again.tick() => sync.read_all().await,
-            change = changes.recv() => match change {
-                Some(change) => sync.apply(change).await,
+            update = updates.recv() => match update {
+                Some(Update::Change(change)) => sync.apply(change).await,
+                Some(Update::Reconnected) => {
+                    tracing::info!("the control connection is back; reading every registration again");
+                    sync.read_all().await;
+                }
                 None => return,
             },
         }
@@ -798,6 +812,52 @@ mod tests {
         sync.apply(changed(2, PHONE, vec![contact(PHONE, SECOND)]))
             .await;
         assert_eq!(store.sources(PHONE), vec![Some(SECOND.to_owned())]);
+    }
+
+    /// Runs [`follow`] on a paused clock and lets everything that can run, run, without reaching the
+    /// next read-again tick.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_reads_every_registration_again_before_the_timer() {
+        let rail = Arc::new(FakeRail::default());
+        rail.phones.lock().expect("replies").extend([
+            registrations(10, &[("sip:101@example.test", "203.0.113.5:5060")]),
+            registrations(
+                3,
+                &[
+                    ("sip:101@example.test", "203.0.113.5:5060"),
+                    ("sip:203@example.test", "203.0.113.9:5060"),
+                ],
+            ),
+        ]);
+        let store = Arc::new(FakeStore::default());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let following = tokio::spawn(follow(
+            Arc::clone(&rail) as Arc<dyn RegistrationRail>,
+            Arc::clone(&store) as Arc<dyn RegistrationStore>,
+            receiver,
+        ));
+        settle().await;
+        // Positive control for the next read: connecting read once, and nothing else has yet.
+        assert_eq!(*rail.phone_reads.lock().expect("reads"), 1);
+        assert!(store.sources("sip:203@example.test").is_empty());
+
+        // The negative control: well short of the timer, with no reconnect, nothing is read.
+        tokio::time::sleep(READ_AGAIN_EVERY / 2).await;
+        assert_eq!(*rail.phone_reads.lock().expect("reads"), 1);
+
+        sender.send(Update::Reconnected).expect("the task runs");
+        settle().await;
+        assert_eq!(*rail.phone_reads.lock().expect("reads"), 2);
+        assert_eq!(
+            store.sources("sip:203@example.test"),
+            vec![Some("203.0.113.9:5060".to_owned())],
+            "a phone that registered while the connection was away is stored"
+        );
+        following.abort();
     }
 
     fn outbound(seq: u64, state: &str) -> OutboundRegistrationsReply {

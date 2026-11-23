@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Registrations are read again the moment the control connection is back.** The control client now
+  announces a reconnect (siphon-control-client 0.14.0, siphon-sip 1.17.0), before any event of the new
+  connection. Events pushed while it was away are never replayed, so a phone that registered or dropped in that
+  window was only noticed at the next event or the five-minute re-read. The registration task now reads every
+  registration again on the announcement, through the same read a skipped event number triggers; the
+  five-minute read stays as a backstop. The cluster end-to-end test no longer waits for the reconnect before
+  registering a phone on a restarted siphon-sip.
+
 - **A signed-in person can link their account to the organisation's identity provider, and people can be
   renamed.** A person whose provider address differs from their account's was given a second account with the
   same name on their first provider sign-in. The You page now links the signed-in account through the same
