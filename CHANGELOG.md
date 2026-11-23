@@ -1023,6 +1023,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **The telephony stack runs siphon-sip 1.17.0** (was 1.16.0), pinned by digest. It adds `srs.backend: none`, which
+  the rendered configuration uses so SIPREC recordings are stored by siphon-pbx alone.
 - **Every table now lives in its own Postgres schema, `siphon_pbx`, so the database can be shared.** Migration
   106 moves every table, the `sip_credentials` view, the capture partitions and the migration bookkeeping out of
   `public` (metadata only, no row is rewritten); a database made from scratch is created in the schema from the
