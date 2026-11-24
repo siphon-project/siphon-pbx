@@ -83,7 +83,12 @@ impl Kind {
     pub fn is_swept(self) -> bool {
         matches!(
             self,
-            Self::Recordings | Self::SipTraces | Self::DeliveryOutboxes
+            Self::CallHistory
+                | Self::Recordings
+                | Self::Transcripts
+                | Self::AuditLog
+                | Self::SipTraces
+                | Self::DeliveryOutboxes
         )
     }
 
@@ -847,6 +852,13 @@ pub enum Hold {
 }
 
 impl Hold {
+    /// The hold a stored `legal_hold_by` names.
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Operator, Self::Organisation]
+            .into_iter()
+            .find(|hold| hold.as_str() == text)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Operator => "operator",
@@ -1192,9 +1204,15 @@ mod tests {
         assert!(policy.check().is_ok());
         policy
             .rules
-            .insert(Kind::CallHistory, rule(30, 1, 365, true));
-        let refusal = policy.check().expect_err("call history is not swept yet");
-        assert!(refusal.to_string().contains("call_history"), "{refusal}");
+            .insert(Kind::VoicemailHeard, rule(30, 1, 365, true));
+        let refusal = policy.check().expect_err("voicemail is not swept yet");
+        assert!(refusal.to_string().contains("voicemail_heard"), "{refusal}");
+        // The control: the kinds swept since are accepted.
+        for kind in [Kind::CallHistory, Kind::Transcripts, Kind::AuditLog] {
+            assert!(kind.is_swept(), "{kind:?}");
+            assert!(kind.refusal().is_none(), "{kind:?}");
+        }
+        assert!(!Kind::VoicemailUnheard.is_swept());
     }
 
     #[test]

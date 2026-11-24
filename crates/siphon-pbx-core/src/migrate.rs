@@ -1003,6 +1003,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0109_retention.sql"),
     },
+    // Expanding: an index on `audit_log (tenant_id, at)` for the retention sweep. `compatible_from` stays at 106.
+    Migration {
+        version: 110,
+        name: "audit log retention index",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0110_audit_log_retention_index.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

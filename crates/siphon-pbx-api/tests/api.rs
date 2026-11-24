@@ -34486,12 +34486,12 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
     let (mut operator, mut office) = onboard(&test).await;
     for (rules, why) in [
         (
-            json!({ "call_history": a_rule(30, 1, 90, false) }),
-            "call history is not swept yet",
+            json!({ "voicemail_heard": a_rule(30, 1, 90, false) }),
+            "heard voicemail is not swept yet",
         ),
         (
-            json!({ "audit_log": a_rule(30, 1, 90, false) }),
-            "the audit log is not swept yet",
+            json!({ "voicemail_unheard": a_rule(30, 1, 90, false) }),
+            "unheard voicemail is not swept yet",
         ),
         (
             json!({ "recordings": a_rule(100, 7, 90, false) }),
@@ -34541,11 +34541,16 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
         .json(
             "PUT",
             "/api/v1/operator/retention",
-            json!({ "rules": { "recordings": a_rule(30, 1, 90, true) } }),
+            json!({ "rules": {
+                "recordings": a_rule(30, 1, 90, true),
+                "call_history": a_rule(30, 1, 90, true),
+                "transcripts": a_rule(30, 1, 90, true),
+                "audit_log": a_rule(30, 1, 90, true),
+            } }),
         )
         .await;
     assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
-    for kind in ["call_history", "sip_traces", "nonsense"] {
+    for kind in ["voicemail_heard", "sip_traces", "nonsense"] {
         let refused = office
             .json(
                 "PUT",
@@ -34567,6 +34572,17 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
         .json("PUT", "/api/v1/retention/recordings", json!({ "days": 10 }))
         .await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    // The kinds swept since are accepted for an organisation too.
+    for kind in ["call_history", "transcripts", "audit_log"] {
+        let accepted = office
+            .json(
+                "PUT",
+                &format!("/api/v1/retention/{kind}"),
+                json!({ "days": 10 }),
+            )
+            .await;
+        assert_eq!(accepted.status, StatusCode::OK, "{kind}: {}", accepted.body);
+    }
     test.finish().await.expect("cleanup");
 }
 
@@ -34819,6 +34835,119 @@ async fn the_retention_views_are_the_shape_the_web_app_reads() {
     assert!(
         actual == expected,
         "web/src/api/retention.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A call says whether it is under legal hold and who placed the hold, pinned to
+/// `web/src/api/call-holds.fixture.json`: an open call, one the organisation holds and one the operator holds,
+/// which the organisation cannot lift.
+#[tokio::test]
+async fn a_call_says_whether_it_is_held_and_by_whom_and_the_organisation_cannot_lift_the_operators()
+{
+    use siphon_pbx_core::calls::{CallDetails, CallRecord};
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    let node = siphon_pbx_core::instances::NodeId::default();
+    let mut ids = Vec::new();
+    for name in ["open", "ours", "theirs"] {
+        let id = siphon_pbx_core::calls::record(
+            &test.database,
+            &node,
+            &CallRecord {
+                details: CallDetails::default(),
+                tenant: tenant.clone(),
+                sip_call_id: format!("{name}@example.invalid"),
+                dialled_number: "+15550100".to_owned(),
+                caller_number: "+15550142".to_owned(),
+                caller_name: "Test Caller".to_owned(),
+                caller_extension: None,
+                flow_id: None,
+                flow_version: 0,
+                started_at: at,
+                ended_at: at,
+                final_code: Some(200),
+                outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                    node: siphon_pbx_flow::ids::NodeId::from("bye"),
+                },
+                trace: Vec::new(),
+                legs: Vec::new(),
+            },
+        )
+        .await
+        .expect("record");
+        ids.push(id);
+    }
+    let held = |id: &str| format!("/api/v1/calls/{id}/legal-hold");
+    let placed = office.json("PUT", &held(&ids[1]), json!({})).await;
+    assert_eq!(placed.status, StatusCode::OK, "{}", placed.body);
+    assert_eq!(placed.body["legal_hold"], "organisation");
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE calls SET legal_hold_at = now(), legal_hold_by = 'operator' WHERE id = $1::text::uuid",
+            &[&ids[2]],
+        )
+        .await
+        .expect("the operator holds a call");
+
+    let mut listed = Vec::new();
+    for name in ["open", "ours", "theirs"] {
+        let reply = office
+            .get(&format!("/api/v1/calls?call_id={name}@example.invalid"))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        listed.push(reply.body[0].clone());
+    }
+    assert_eq!(listed[0]["legal_hold"], Value::Null);
+    assert_eq!(listed[1]["legal_hold"], "organisation");
+    assert_eq!(listed[2]["legal_hold"], "operator");
+
+    // The organisation cannot lift the operator's hold, and the refusal leaves it in place.
+    let refused = bare(&mut office, "DELETE", &held(&ids[2])).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let still = office
+        .get("/api/v1/calls?call_id=theirs@example.invalid")
+        .await;
+    assert_eq!(still.body[0]["legal_hold"], "operator");
+    // The control: it lifts its own.
+    let lifted = bare(&mut office, "DELETE", &held(&ids[1])).await;
+    assert_eq!(lifted.status, StatusCode::NO_CONTENT, "{}", lifted.body);
+    let gone = office
+        .get("/api/v1/calls?call_id=ours@example.invalid")
+        .await;
+    assert_eq!(gone.body[0]["legal_hold"], Value::Null);
+    let again = office.json("PUT", &held(&ids[1]), json!({})).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+
+    let mut calls = Vec::new();
+    for (position, name) in ["open", "ours", "theirs"].into_iter().enumerate() {
+        let reply = office
+            .get(&format!("/api/v1/calls?call_id={name}@example.invalid"))
+            .await;
+        let mut call = reply.body[0].clone();
+        call["id"] = json!(format!("00000000-0000-4000-8000-00000000010{position}"));
+        calls.push(call);
+    }
+    let fixture = json!({ "calls": calls, "hold_response": placed.body });
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/call-holds.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/call-holds.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }

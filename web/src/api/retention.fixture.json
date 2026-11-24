@@ -35,7 +35,7 @@
         "fallback_days": null,
         "kind": "call_history",
         "rule": null,
-        "swept": false
+        "swept": true
       },
       {
         "fallback_days": 30,
@@ -52,7 +52,7 @@
         "fallback_days": null,
         "kind": "transcripts",
         "rule": null,
-        "swept": false
+        "swept": true
       },
       {
         "fallback_days": null,
@@ -81,7 +81,7 @@
         "fallback_days": null,
         "kind": "audit_log",
         "rule": null,
-        "swept": false
+        "swept": true
       },
       {
         "fallback_days": null,

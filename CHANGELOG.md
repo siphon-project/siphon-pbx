@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Retention now covers call history, transcripts and the audit log.** The operator can set a window for each (and an
+  organisation its own, where allowed); the sweep deletes calls with their legs, transcripts and finished uploads,
+  transcripts alone, and audit rows, never a held call or organisation, never a call still holding recorded audio or a
+  queued upload (the next sweep takes it). Rows of no organisation follow the deployment default. A call shows
+  whether it is under legal hold and who placed it, and an organisation administrator can hold or lift its own hold
+  on the Calls page; the operator's hold cannot be lifted there. Migration 0110 adds an audit log index.
 - **The operator bounds how long data is kept, and can put an organisation under legal hold.** A policy per kind
   gives a default and the range an organisation may choose within (recorded audio, SIP traces and finished
   recording uploads in this release; the other kinds are refused until their sweeps exist, so nothing is accepted

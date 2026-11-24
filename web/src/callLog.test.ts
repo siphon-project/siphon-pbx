@@ -98,6 +98,7 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     caller_withheld: null,
     voice_bots: null,
     siprec: null,
+    legal_hold: null,
     ...overrides,
   };
 }

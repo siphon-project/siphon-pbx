@@ -36,6 +36,7 @@ import type {
   BrandAssetKind,
   Branding,
   BrandSettings,
+  CallHold,
   CallRecord,
   LiveCallList,
   CallTranscript,
@@ -1010,6 +1011,10 @@ export const api = {
     live: () => get<LiveCallList>("/calls/live"),
     /** End a call that is up, by its SIP Call-ID. Answered once the call's own actor has hung it up. */
     endLive: (callId: string) => post<null>(`/calls/live/${segment(callId)}/hang-up`),
+    /** Hold a call: nothing about it is deleted by age until it is released. */
+    hold: (id: string) => put<CallHold>(`/calls/${segment(id)}/legal-hold`, {}),
+    /** Release a hold the organisation placed. Refused (409) for one the operator placed. */
+    release: (id: string) => remove(`/calls/${segment(id)}/legal-hold`),
     /** The calls carrying one SIP Call-ID, which is how a recording links to its call. */
     bySipCallId: (sipCallId: string) => get<CallRecord[]>(`/calls?call_id=${encodeURIComponent(sipCallId)}`),
   },

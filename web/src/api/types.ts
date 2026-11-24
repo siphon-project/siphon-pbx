@@ -2373,6 +2373,17 @@ export interface CallRecord {
   voice_bots: CallVoiceBot[] | null;
   /** For a recording session another PBX sent (`origin` `siprec`): its final metadata. Null for every other call. */
   siprec: SiprecSession | null;
+  /** Who holds the call against deletion by age, or null when nobody does. An organisation cannot lift the
+   *  operator's hold. */
+  legal_hold: CallHolder | null;
+}
+
+/** Who placed a call's legal hold. */
+export type CallHolder = "operator" | "organisation";
+
+/** What `PUT /calls/{id}/legal-hold` answers. */
+export interface CallHold {
+  legal_hold: CallHolder;
 }
 
 /** A recording session's metadata (RFC 7865) as siphon-sip reports it: who took part, the streams, and which

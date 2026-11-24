@@ -1,0 +1,103 @@
+{
+  "calls": [
+    {
+      "answered_at": null,
+      "api_token": null,
+      "caller_extension": null,
+      "caller_name": "Test Caller",
+      "caller_number": "+15550142",
+      "caller_withheld": null,
+      "dialled_number": "+15550100",
+      "direction": null,
+      "ended_at": "2026-09-16T15:28:00Z",
+      "ended_by": null,
+      "final_code": 200,
+      "flow_id": null,
+      "flow_name": null,
+      "flow_version": 0,
+      "id": "00000000-0000-4000-8000-000000000100",
+      "legal_hold": null,
+      "legs": [],
+      "missed": null,
+      "origin": "sip",
+      "outcome": {
+        "node": "bye",
+        "outcome": "hung_up"
+      },
+      "sip_call_id": "open@example.invalid",
+      "siprec": null,
+      "started_at": "2026-09-16T15:28:00Z",
+      "trace": [],
+      "trunk_id": null,
+      "trunk_name": null,
+      "voice_bots": []
+    },
+    {
+      "answered_at": null,
+      "api_token": null,
+      "caller_extension": null,
+      "caller_name": "Test Caller",
+      "caller_number": "+15550142",
+      "caller_withheld": null,
+      "dialled_number": "+15550100",
+      "direction": null,
+      "ended_at": "2026-09-16T15:28:00Z",
+      "ended_by": null,
+      "final_code": 200,
+      "flow_id": null,
+      "flow_name": null,
+      "flow_version": 0,
+      "id": "00000000-0000-4000-8000-000000000101",
+      "legal_hold": "organisation",
+      "legs": [],
+      "missed": null,
+      "origin": "sip",
+      "outcome": {
+        "node": "bye",
+        "outcome": "hung_up"
+      },
+      "sip_call_id": "ours@example.invalid",
+      "siprec": null,
+      "started_at": "2026-09-16T15:28:00Z",
+      "trace": [],
+      "trunk_id": null,
+      "trunk_name": null,
+      "voice_bots": []
+    },
+    {
+      "answered_at": null,
+      "api_token": null,
+      "caller_extension": null,
+      "caller_name": "Test Caller",
+      "caller_number": "+15550142",
+      "caller_withheld": null,
+      "dialled_number": "+15550100",
+      "direction": null,
+      "ended_at": "2026-09-16T15:28:00Z",
+      "ended_by": null,
+      "final_code": 200,
+      "flow_id": null,
+      "flow_name": null,
+      "flow_version": 0,
+      "id": "00000000-0000-4000-8000-000000000102",
+      "legal_hold": "operator",
+      "legs": [],
+      "missed": null,
+      "origin": "sip",
+      "outcome": {
+        "node": "bye",
+        "outcome": "hung_up"
+      },
+      "sip_call_id": "theirs@example.invalid",
+      "siprec": null,
+      "started_at": "2026-09-16T15:28:00Z",
+      "trace": [],
+      "trunk_id": null,
+      "trunk_name": null,
+      "voice_bots": []
+    }
+  ],
+  "hold_response": {
+    "legal_hold": "organisation"
+  }
+}

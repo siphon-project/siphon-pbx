@@ -7,8 +7,8 @@
 //!
 //! **Per organisation**, because the window is one: each organisation's rows are deleted by its own window,
 //! and an organisation under legal hold is not visited at all. A call under hold keeps its recording whatever
-//! the window says. The kinds this release sweeps are recorded audio, finished recording uploads and SIP
-//! traces; [`crate::retention::Kind::is_swept`] is the list, and each step answers [`Swept`] so the sweep can
+//! the window says. The kinds this release sweeps are recorded audio, finished recording uploads, SIP
+//! traces, transcripts, the call history itself and the audit log; [`crate::retention::Kind::is_swept`] is the list, and each step answers [`Swept`] so the sweep can
 //! say what it did.
 
 use std::collections::BTreeMap;
@@ -27,6 +27,12 @@ use crate::time;
 const RECORDING_BATCH: i64 = 50;
 /// How many finished uploads one batch deletes.
 const OUTBOX_BATCH: i64 = 500;
+/// How many transcripts one batch deletes.
+const TRANSCRIPT_BATCH: i64 = 500;
+/// How many calls one batch deletes, each with its legs, transcript and finished upload.
+const CALL_BATCH: i64 = 500;
+/// How many audit rows one batch deletes. A row is small.
+const AUDIT_BATCH: i64 = 5000;
 /// The pause after a batch that was full, so what is left does not starve the calls the database answers.
 const PAUSE: Duration = Duration::from_millis(100);
 
@@ -166,6 +172,104 @@ pub async fn outboxes(
     .await
 }
 
+/// Delete `tenant`'s transcripts created before `cutoff`, except what a hold keeps: a call held, or the
+/// organisation. The call's own record stays; that is the call history's.
+pub async fn transcripts(
+    database: &Database,
+    registration: &Registration,
+    tenant: &TenantId,
+    cutoff: jiff::Timestamp,
+) -> Result<Option<(u64, u64)>> {
+    in_batches(
+        database,
+        registration,
+        "WITH doomed AS (
+             SELECT call_id FROM call_transcripts
+             WHERE tenant_id = $1::text::uuid AND created_at < $2
+               AND NOT EXISTS (SELECT 1 FROM calls
+                               WHERE calls.id = call_transcripts.call_id AND calls.legal_hold_at IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM tenants
+                               WHERE tenants.id = call_transcripts.tenant_id AND tenants.legal_hold_at IS NOT NULL)
+             ORDER BY created_at
+             LIMIT $3
+         ), gone AS (
+             DELETE FROM call_transcripts USING doomed
+             WHERE call_transcripts.call_id = doomed.call_id
+             RETURNING pg_column_size(call_transcripts.segments) AS bytes
+         )
+         SELECT count(*)::bigint, coalesce(sum(bytes), 0)::bigint FROM gone",
+        &[&tenant.as_str(), &time::system_time(cutoff), &TRANSCRIPT_BATCH],
+        TRANSCRIPT_BATCH,
+    )
+    .await
+}
+
+/// Delete `tenant`'s calls that ended before `cutoff`, with their legs, transcript and finished upload (the
+/// foreign keys cascade). Not a call held, nor any of a held organisation's.
+///
+/// **A call that still has recorded audio is skipped**, and so is one whose upload is not settled: the audio
+/// is the recordings step's to delete by its own window, which runs first, and a batch limit can leave a part
+/// behind. Taking the call with it would drop audio that step has not accounted for, and a queued upload that
+/// has not been sent. The next sweep takes the call once nothing hangs on it.
+pub async fn call_history(
+    database: &Database,
+    registration: &Registration,
+    tenant: &TenantId,
+    cutoff: jiff::Timestamp,
+) -> Result<Option<(u64, u64)>> {
+    in_batches(
+        database,
+        registration,
+        "WITH doomed AS (
+             SELECT id FROM calls
+             WHERE tenant_id = $1::text::uuid AND ended_at < $2 AND legal_hold_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM tenants
+                               WHERE tenants.id = calls.tenant_id AND tenants.legal_hold_at IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM call_recordings WHERE call_recordings.call_id = calls.id)
+               AND NOT EXISTS (SELECT 1 FROM recording_upload_outbox
+                               WHERE recording_upload_outbox.call_id = calls.id
+                                 AND recording_upload_outbox.state IN ('awaiting_recordings', 'due'))
+             ORDER BY ended_at
+             LIMIT $3
+         ), gone AS (
+             DELETE FROM calls USING doomed WHERE calls.id = doomed.id RETURNING 1
+         )
+         SELECT count(*)::bigint, 0::bigint FROM gone",
+        &[&tenant.as_str(), &time::system_time(cutoff), &CALL_BATCH],
+        CALL_BATCH,
+    )
+    .await
+}
+
+/// Delete audit rows of `tenant` (or, for `None`, of no organisation: changes to the system itself) older than
+/// `cutoff`. An organisation under hold is not visited by the sweep, and this refuses it as well.
+pub async fn audit_log(
+    database: &Database,
+    registration: &Registration,
+    tenant: Option<&TenantId>,
+    cutoff: jiff::Timestamp,
+) -> Result<Option<(u64, u64)>> {
+    let tenant = tenant.map(|tenant| tenant.as_str().to_owned());
+    in_batches(
+        database,
+        registration,
+        "WITH doomed AS (
+             SELECT id FROM audit_log
+             WHERE tenant_id IS NOT DISTINCT FROM $1::text::uuid AND at < $2
+               AND NOT EXISTS (SELECT 1 FROM tenants
+                               WHERE tenants.id = audit_log.tenant_id AND tenants.legal_hold_at IS NOT NULL)
+             ORDER BY at
+             LIMIT $3
+         ), gone AS (
+             DELETE FROM audit_log USING doomed WHERE audit_log.id = doomed.id RETURNING 1
+         )
+         SELECT count(*)::bigint, 0::bigint FROM gone",
+        &[&tenant, &time::system_time(cutoff), &AUDIT_BATCH],
+        AUDIT_BATCH,
+    )
+    .await
+}
+
 fn before(now: jiff::Timestamp, days: i32) -> jiff::Timestamp {
     now - jiff::SignedDuration::from_hours(24 * i64::from(days))
 }
@@ -209,6 +313,16 @@ pub async fn run(
                 None => return Ok(Some(swept)),
             }
         }
+        if let Retention::Days { days, .. } = resolved[&Kind::Transcripts] {
+            match transcripts(database, registration, &organisation.id, before(now, days)).await? {
+                Some((rows, bytes)) => swept.push(Swept {
+                    kind: Kind::Transcripts,
+                    rows,
+                    bytes,
+                }),
+                None => return Ok(Some(swept)),
+            }
+        }
         let (delivered_before, dead_before) = outbox_cutoffs(&policy, &resolved, fallbacks, now);
         match outboxes(
             database,
@@ -221,6 +335,47 @@ pub async fn run(
         {
             Some((rows, bytes)) => swept.push(Swept {
                 kind: Kind::DeliveryOutboxes,
+                rows,
+                bytes,
+            }),
+            None => return Ok(Some(swept)),
+        }
+        // After everything that hangs on a call, so what the call history finds is what is left of it.
+        if let Retention::Days { days, .. } = resolved[&Kind::CallHistory] {
+            match call_history(database, registration, &organisation.id, before(now, days)).await? {
+                Some((rows, bytes)) => swept.push(Swept {
+                    kind: Kind::CallHistory,
+                    rows,
+                    bytes,
+                }),
+                None => return Ok(Some(swept)),
+            }
+        }
+        if let Retention::Days { days, .. } = resolved[&Kind::AuditLog] {
+            match audit_log(
+                database,
+                registration,
+                Some(&organisation.id),
+                before(now, days),
+            )
+            .await?
+            {
+                Some((rows, bytes)) => swept.push(Swept {
+                    kind: Kind::AuditLog,
+                    rows,
+                    bytes,
+                }),
+                None => return Ok(Some(swept)),
+            }
+        }
+    }
+    // Changes to the system itself belong to no organisation, so no organisation's window or hold applies:
+    // the deployment's default does.
+    let deployment = retention::resolve(&policy, fallbacks, &BTreeMap::new(), false);
+    if let Retention::Days { days, .. } = deployment[&Kind::AuditLog] {
+        match audit_log(database, registration, None, before(now, days)).await? {
+            Some((rows, bytes)) => swept.push(Swept {
+                kind: Kind::AuditLog,
                 rows,
                 bytes,
             }),

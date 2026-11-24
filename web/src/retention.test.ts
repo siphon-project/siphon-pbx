@@ -50,7 +50,16 @@ describe("daysProblem", () => {
 describe("the operator's policy form", () => {
   it("reads a stored policy as drafts, only for the kinds a sweep enforces", () => {
     const drafts = draftsOf(policy);
-    expect(Object.keys(drafts).sort()).toEqual(["delivery_outboxes", "recordings", "sip_traces"]);
+    expect(Object.keys(drafts).sort()).toEqual([
+      "audit_log",
+      "call_history",
+      "delivery_outboxes",
+      "recordings",
+      "sip_traces",
+      "transcripts",
+    ]);
+    // The control: the voicemail kinds have no sweep yet, so the form has no row for them.
+    expect(Object.keys(drafts).some((kind) => kind.startsWith("voicemail"))).toBe(false);
     expect(drafts.recordings).toEqual({
       enabled: true,
       default_days: 20,

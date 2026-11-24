@@ -304,6 +304,9 @@ pub struct Call {
     /// For a recording session another PBX sent (`origin` `siprec`): its final metadata, in siphon-sip's
     /// `recording_session` shape, which says who took part. Null for every other call.
     pub siprec: Option<serde_json::Value>,
+    /// Who holds the call against deletion by age, or null when nobody does. An organisation cannot lift the
+    /// operator's hold.
+    pub legal_hold: Option<crate::retention::Hold>,
 }
 
 /// A voice bot a call was handed to, as the record kept it.
@@ -339,7 +342,7 @@ fn select_calls(member: usize) -> String {
                 calls.ended_at, calls.final_code, calls.outcome::text, calls.trace::text, flows.name,
                 calls.caller_extension, {}, calls.api_token_id::text, calls.api_token_name,
                 calls.trunk_id::text, trunks.name, calls.answered_at, calls.ended_by, calls.direction,
-                calls.caller_withheld, calls.voice_bots::text, calls.siprec::text
+                calls.caller_withheld, calls.voice_bots::text, calls.siprec::text, calls.legal_hold_by
          FROM calls
          LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id
          LEFT JOIN trunks ON trunks.tenant_id = calls.tenant_id AND trunks.id = calls.trunk_id",
@@ -934,7 +937,17 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         .get::<_, Option<String>>(24)
         .map(|stored| parse_stored::<serde_json::Value>("SIPREC session metadata", &stored))
         .transpose()?;
+    let legal_hold = row
+        .get::<_, Option<String>>(25)
+        .map(|stored| {
+            crate::retention::Hold::parse(&stored).ok_or_else(|| Error::Corrupt {
+                what: "call",
+                reason: format!("legal_hold_by {stored} is not one this release knows"),
+            })
+        })
+        .transpose()?;
     Ok(Call {
+        legal_hold,
         origin: if api_token.is_some() {
             ORIGIN_API
         } else if siprec.is_some() {

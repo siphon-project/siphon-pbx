@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::call_recordings::{self, Format, NewPart};
-use siphon_pbx_core::calls::{self, CallDetails, CallRecord};
+use siphon_pbx_core::calls::{self, CallDetails, CallRecord, LegRecord};
 use siphon_pbx_core::capture::{self, TracePolicy};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::error::Error;
@@ -704,7 +704,7 @@ async fn kinds_without_a_sweep_and_traces_for_an_organisation_are_refused() {
     let world = set_up().await;
     let database = &world.test.database;
     let policy = Policy {
-        rules: [(Kind::CallHistory, rule(30, 1, 90, false))].into(),
+        rules: [(Kind::VoicemailHeard, rule(30, 1, 90, false))].into(),
         limits: Limits::default(),
     };
     let refused = retention::apply_policy(database, &world.operator, &policy, true).await;
@@ -713,7 +713,7 @@ async fn kinds_without_a_sweep_and_traces_for_an_organisation_are_refused() {
         database,
         Actor::Operator(&world.operator),
         &world.first,
-        Kind::AuditLog,
+        Kind::VoicemailUnheard,
         30,
     )
     .await;
@@ -727,9 +727,15 @@ async fn kinds_without_a_sweep_and_traces_for_an_organisation_are_refused() {
     )
     .await;
     assert!(matches!(traces, Err(Error::Invalid(_))), "{traces:?}");
-    // The control: a kind that is swept is accepted.
+    // The control: kinds that are swept are accepted.
     let accepted = Policy {
-        rules: [(Kind::Recordings, rule(30, 1, 90, false))].into(),
+        rules: [
+            (Kind::Recordings, rule(30, 1, 90, false)),
+            (Kind::CallHistory, rule(30, 1, 90, false)),
+            (Kind::Transcripts, rule(30, 1, 90, false)),
+            (Kind::AuditLog, rule(30, 1, 90, false)),
+        ]
+        .into(),
         limits: Limits::default(),
     };
     retention::apply_policy(database, &world.operator, &accepted, true)
@@ -913,4 +919,601 @@ async fn organisation_user(world: &World) -> siphon_pbx_core::sessions::SessionU
         email: "admin@example.com".to_owned(),
         role: siphon_pbx_core::users::Role::Admin,
     }
+}
+
+/// A finished call of `tenant`'s that ended `age_days` ago, with no recording.
+async fn a_call(world: &World, tenant: &TenantId, name: &str, age_days: i64) -> String {
+    let ended = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * age_days);
+    calls::record(
+        &world.test.database,
+        &instances::NodeId::default(),
+        &CallRecord {
+            details: CallDetails::default(),
+            tenant: tenant.clone(),
+            sip_call_id: format!("{name}@example.invalid"),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: ended,
+            ended_at: ended,
+            final_code: Some(200),
+            outcome: Outcome::HungUp {
+                node: NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: vec![LegRecord {
+                leg_id: format!("leg-{name}"),
+                sip_call_id: format!("leg-{name}@example.invalid"),
+                target: "sip:203.0.113.7".to_owned(),
+                aor: None,
+                extension_number: None,
+                started_at: ended,
+                ended: None,
+            }],
+        },
+    )
+    .await
+    .expect("record the call")
+}
+
+async fn a_transcript(world: &World, tenant: &TenantId, call: &str, age_days: i32) {
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO call_transcripts (call_id, tenant_id, segments, created_at)
+             VALUES ($1::text::uuid, $2::text::uuid, '[]'::jsonb, now() - make_interval(days => $3))",
+            &[&call, &tenant.as_str(), &age_days],
+        )
+        .await
+        .expect("a transcript");
+}
+
+async fn transcribed_calls(world: &World, tenant: &TenantId) -> Vec<String> {
+    names(
+        world,
+        "SELECT calls.sip_call_id FROM call_transcripts JOIN calls ON calls.id = call_transcripts.call_id
+         WHERE call_transcripts.tenant_id = $1::text::uuid ORDER BY 1",
+        tenant,
+    )
+    .await
+}
+
+async fn kept_calls(world: &World, tenant: &TenantId) -> Vec<String> {
+    names(
+        world,
+        "SELECT sip_call_id FROM calls WHERE tenant_id = $1::text::uuid ORDER BY 1",
+        tenant,
+    )
+    .await
+}
+
+async fn names(world: &World, statement: &str, tenant: &TenantId) -> Vec<String> {
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query(statement, &[&tenant.as_str()])
+        .await
+        .expect("names")
+        .iter()
+        .map(|row| row.get::<_, String>(0).replace("@example.invalid", ""))
+        .collect()
+}
+
+async fn count_of(world: &World, statement: &str, call: &str) -> i64 {
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(statement, &[&call])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+async fn hold(world: &World, tenant: &TenantId, call: &str) {
+    retention::hold_call(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        tenant,
+        call,
+    )
+    .await
+    .expect("hold the call");
+}
+
+#[tokio::test]
+async fn transcripts_past_the_window_go_and_a_held_call_an_in_window_one_and_the_neighbour_stay() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[
+            (Kind::CallHistory, rule(365, 1, 3650, false)),
+            (Kind::Transcripts, rule(10, 1, 365, true)),
+        ],
+        Limits::default(),
+    )
+    .await;
+    retention::set_choice(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.second,
+        Kind::Transcripts,
+        90,
+    )
+    .await
+    .expect("the neighbour keeps them longer");
+    let old = a_call(&world, &world.first, "old", 40).await;
+    let fresh = a_call(&world, &world.first, "fresh", 40).await;
+    let held = a_call(&world, &world.first, "held", 40).await;
+    let neighbour = a_call(&world, &world.second, "neighbour", 40).await;
+    a_transcript(&world, &world.first, &old, 40).await;
+    a_transcript(&world, &world.first, &fresh, 2).await;
+    a_transcript(&world, &world.first, &held, 40).await;
+    a_transcript(&world, &world.second, &neighbour, 40).await;
+    hold(&world, &world.first, &held).await;
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::Transcripts), 1);
+    assert_eq!(
+        transcribed_calls(&world, &world.first).await,
+        ["fresh", "held"]
+    );
+    assert_eq!(
+        transcribed_calls(&world, &world.second).await,
+        ["neighbour"]
+    );
+    assert_eq!(
+        kept_calls(&world, &world.first).await,
+        ["fresh", "held", "old"],
+        "only the transcript goes; the call's own record is the call history's"
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_held_organisation_keeps_its_transcripts_calls_and_audit_rows() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[
+            (Kind::CallHistory, rule(10, 1, 365, false)),
+            (Kind::Transcripts, rule(10, 1, 365, false)),
+            (Kind::AuditLog, rule(10, 1, 365, false)),
+        ],
+        Limits::default(),
+    )
+    .await;
+    for tenant in [&world.first, &world.second] {
+        let call = a_call(&world, tenant, "old", 40).await;
+        a_transcript(&world, tenant, &call, 40).await;
+        an_audit_row(&world, Some(tenant), "test.old", 40).await;
+    }
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.first, true)
+        .await
+        .expect("hold");
+
+    sweep(&world).await;
+
+    assert_eq!(kept_calls(&world, &world.first).await, ["old"]);
+    assert_eq!(transcribed_calls(&world, &world.first).await, ["old"]);
+    assert_eq!(audit_rows(&world, Some(&world.first), "test.old").await, 1);
+    assert!(kept_calls(&world, &world.second).await.is_empty());
+    assert!(transcribed_calls(&world, &world.second).await.is_empty());
+    assert_eq!(audit_rows(&world, Some(&world.second), "test.old").await, 0);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn call_history_deletes_ended_calls_past_the_window_with_their_legs_and_transcripts() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::CallHistory, rule(30, 1, 365, false))],
+        Limits::default(),
+    )
+    .await;
+    let old = a_call(&world, &world.first, "old", 40).await;
+    assert_eq!(
+        count_of(
+            &world,
+            "SELECT count(*) FROM call_legs WHERE call_id = $1::text::uuid",
+            &old
+        )
+        .await,
+        1,
+        "the call has a leg to cascade"
+    );
+    a_call(&world, &world.first, "recent", 5).await;
+    a_call(&world, &world.second, "neighbour-recent", 5).await;
+    let neighbour_old = a_call(&world, &world.second, "neighbour-old", 40).await;
+    let held = a_call(&world, &world.first, "held", 40).await;
+    a_transcript(&world, &world.first, &old, 1).await;
+    a_transcript(&world, &world.first, &held, 1).await;
+    hold(&world, &world.first, &held).await;
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::CallHistory), 2);
+    assert_eq!(
+        kept_calls(&world, &world.first).await,
+        ["held", "recent"],
+        "the held call and the one inside the window stay beside the one that went"
+    );
+    assert_eq!(
+        kept_calls(&world, &world.second).await,
+        ["neighbour-recent"]
+    );
+    assert_eq!(
+        count_of(
+            &world,
+            "SELECT count(*) FROM call_transcripts WHERE call_id = $1::text::uuid",
+            &old
+        )
+        .await,
+        0,
+        "the transcript goes with its call"
+    );
+    assert_eq!(
+        count_of(
+            &world,
+            "SELECT count(*) FROM call_transcripts WHERE call_id = $1::text::uuid",
+            &held
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count_of(
+            &world,
+            "SELECT count(*) FROM call_legs WHERE call_id = $1::text::uuid",
+            &old
+        )
+        .await,
+        0,
+        "and the leg goes with it"
+    );
+    assert_eq!(
+        count_of(
+            &world,
+            "SELECT count(*) FROM calls WHERE id = $1::text::uuid",
+            &neighbour_old
+        )
+        .await,
+        0
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_call_still_holding_recorded_audio_or_a_queued_upload_is_left_for_the_next_sweep() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::CallHistory, rule(30, 1, 365, false))],
+        Limits::default(),
+    )
+    .await;
+    // Its audio is inside the window although the call itself ended before it, as when a batch left parts behind.
+    let recorded_call = recorded(&world, &world.first, "recorded", 1).await;
+    // A finished upload, and one still queued, of calls past the window.
+    let delivered = a_call(&world, &world.first, "delivered", 40).await;
+    let queued = a_call(&world, &world.first, "queued", 40).await;
+    a_call(&world, &world.first, "plain", 40).await;
+    for (call, state) in [(&delivered, "delivered"), (&queued, "due")] {
+        world
+            .test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .execute(
+                "INSERT INTO recording_upload_outbox (call_id, tenant_id, state, expected_parts)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, 1)",
+                &[call, &world.first.as_str(), &state],
+            )
+            .await
+            .expect("an upload");
+    }
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE calls SET started_at = now() - interval '40 days', ended_at = now() - interval '40 days'
+             WHERE id = $1::text::uuid",
+            &[&recorded_call],
+        )
+        .await
+        .expect("age the call");
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::CallHistory), 2, "plain and delivered");
+    assert_eq!(
+        kept_calls(&world, &world.first).await,
+        ["queued", "recorded"]
+    );
+    assert_eq!(
+        parts_of(&world, &world.first).await,
+        ["part-recorded"],
+        "the audio was not deleted with a call that could still be asked for it"
+    );
+
+    // Once the audio is past its window the recordings step removes it and the next sweep, the call.
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE call_recordings SET created_at = now() - interval '40 days'",
+            &[],
+        )
+        .await
+        .expect("age the audio");
+    sweep(&world).await;
+    assert!(parts_of(&world, &world.first).await.is_empty());
+    assert_eq!(kept_calls(&world, &world.first).await, ["queued"]);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_recordings_step_runs_before_call_history_so_one_sweep_clears_both() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::CallHistory, rule(30, 1, 365, false))],
+        Limits::default(),
+    )
+    .await;
+    let call = recorded(&world, &world.first, "both", 40).await;
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE calls SET started_at = now() - interval '40 days', ended_at = now() - interval '40 days'
+             WHERE id = $1::text::uuid",
+            &[&call],
+        )
+        .await
+        .expect("age the call");
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::Recordings), 1);
+    assert_eq!(rows_of(&swept, Kind::CallHistory), 1);
+    assert!(kept_calls(&world, &world.first).await.is_empty());
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_call_that_has_not_ended_a_window_ago_is_never_deleted() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::CallHistory, rule(1, 1, 365, false))],
+        Limits::default(),
+    )
+    .await;
+    // Started long ago and only just over: the window runs from the end, not the start.
+    let long = a_call(&world, &world.first, "long-call", 0).await;
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE calls SET started_at = now() - interval '3 days' WHERE id = $1::text::uuid",
+            &[&long],
+        )
+        .await
+        .expect("a long call");
+    a_call(&world, &world.first, "gone", 3).await;
+
+    sweep(&world).await;
+
+    assert_eq!(kept_calls(&world, &world.first).await, ["long-call"]);
+    world.test.finish().await.expect("cleanup");
+}
+
+async fn an_audit_row(world: &World, tenant: Option<&TenantId>, action: &str, age_days: i32) {
+    let tenant = tenant.map(|tenant| tenant.as_str().to_owned());
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO audit_log (tenant_id, at, actor_kind, actor_id, actor_name, action, subject)
+             VALUES ($1::text::uuid, now() - make_interval(days => $3), 'operator', gen_random_uuid(),
+                     'Robin Hale', $2, 'subject')",
+            &[&tenant, &action, &age_days],
+        )
+        .await
+        .expect("an audit row");
+}
+
+async fn audit_rows(world: &World, tenant: Option<&TenantId>, action: &str) -> i64 {
+    let tenant = tenant.map(|tenant| tenant.as_str().to_owned());
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT count(*) FROM audit_log
+             WHERE tenant_id IS NOT DISTINCT FROM $1::text::uuid AND action = $2",
+            &[&tenant, &action],
+        )
+        .await
+        .expect("count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn audit_rows_go_by_their_organisations_window_and_system_rows_by_the_deployment_default() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::AuditLog, rule(30, 1, 365, true))],
+        Limits::default(),
+    )
+    .await;
+    retention::set_choice(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.second,
+        Kind::AuditLog,
+        90,
+    )
+    .await
+    .expect("the neighbour keeps its log longer");
+    for tenant in [Some(&world.first), Some(&world.second), None] {
+        an_audit_row(&world, tenant, "test.old", 60).await;
+        an_audit_row(&world, tenant, "test.recent", 5).await;
+    }
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::AuditLog), 2);
+    assert_eq!(audit_rows(&world, Some(&world.first), "test.old").await, 0);
+    assert_eq!(
+        audit_rows(&world, Some(&world.first), "test.recent").await,
+        1
+    );
+    assert_eq!(
+        audit_rows(&world, Some(&world.second), "test.old").await,
+        1,
+        "sixty days is inside the neighbour's ninety"
+    );
+    assert_eq!(
+        audit_rows(&world, None, "test.old").await,
+        0,
+        "a row of no organisation follows the deployment default"
+    );
+    assert_eq!(audit_rows(&world, None, "test.recent").await, 1);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn with_no_policy_for_the_new_kinds_nothing_of_them_is_deleted() {
+    let world = set_up().await;
+    let call = a_call(&world, &world.first, "ancient", 2000).await;
+    a_transcript(&world, &world.first, &call, 2000).await;
+    an_audit_row(&world, Some(&world.first), "test.old", 2000).await;
+    an_audit_row(&world, None, "test.old", 2000).await;
+
+    let swept = sweep(&world).await;
+
+    for kind in [Kind::CallHistory, Kind::Transcripts, Kind::AuditLog] {
+        assert_eq!(rows_of(&swept, kind), 0, "{kind:?}");
+    }
+    assert_eq!(kept_calls(&world, &world.first).await, ["ancient"]);
+    assert_eq!(transcribed_calls(&world, &world.first).await, ["ancient"]);
+    assert_eq!(audit_rows(&world, Some(&world.first), "test.old").await, 1);
+    assert_eq!(audit_rows(&world, None, "test.old").await, 1);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_lead_deletes_no_history_transcript_or_audit_row() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[
+            (Kind::CallHistory, rule(10, 1, 365, false)),
+            (Kind::Transcripts, rule(10, 1, 365, false)),
+            (Kind::AuditLog, rule(10, 1, 365, false)),
+        ],
+        Limits::default(),
+    )
+    .await;
+    let call = a_call(&world, &world.first, "old", 40).await;
+    a_transcript(&world, &world.first, &call, 40).await;
+    an_audit_row(&world, Some(&world.first), "test.old", 40).await;
+    an_audit_row(&world, None, "test.old", 40).await;
+    let follower = instances::register(
+        &world.test.database,
+        &instances::NodeId::parse("pbx-node-b").unwrap(),
+        &instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+
+    let followed = retention_sweep::run(
+        &world.test.database,
+        &follower,
+        FALLBACKS,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("sweep");
+
+    assert!(followed.is_none());
+    assert_eq!(kept_calls(&world, &world.first).await, ["old"]);
+    assert_eq!(transcribed_calls(&world, &world.first).await, ["old"]);
+    assert_eq!(audit_rows(&world, Some(&world.first), "test.old").await, 1);
+    assert_eq!(audit_rows(&world, None, "test.old").await, 1);
+
+    // The positive control: the leader sweeps the same data away.
+    sweep(&world).await;
+    assert!(kept_calls(&world, &world.first).await.is_empty());
+    assert_eq!(audit_rows(&world, None, "test.old").await, 0);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_batch_limits_leave_nothing_behind_across_several_batches() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::AuditLog, rule(10, 1, 365, false))],
+        Limits::default(),
+    )
+    .await;
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO audit_log (tenant_id, at, actor_kind, actor_id, actor_name, action, subject)
+             SELECT $1::text::uuid, now() - interval '40 days', 'operator', gen_random_uuid(), 'Robin Hale',
+                    'test.bulk', 'subject'
+             FROM generate_series(1, 5200)",
+            &[&world.first.as_str()],
+        )
+        .await
+        .expect("a backlog");
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::AuditLog), 5200);
+    assert_eq!(audit_rows(&world, Some(&world.first), "test.bulk").await, 0);
+    world.test.finish().await.expect("cleanup");
 }

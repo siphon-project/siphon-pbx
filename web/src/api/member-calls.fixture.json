@@ -15,6 +15,7 @@
     "flow_name": null,
     "flow_version": 0,
     "id": "00000000-0000-4000-8000-000000000001",
+    "legal_hold": null,
     "legs": [],
     "missed": false,
     "origin": "sip",
@@ -46,6 +47,7 @@
     "flow_name": null,
     "flow_version": 0,
     "id": "00000000-0000-4000-8000-000000000002",
+    "legal_hold": null,
     "legs": [
       {
         "aor": "sip:201@office.test",
@@ -90,6 +92,7 @@
     "flow_name": null,
     "flow_version": 0,
     "id": "00000000-0000-4000-8000-000000000003",
+    "legal_hold": null,
     "legs": [],
     "missed": null,
     "origin": "sip",
@@ -130,6 +133,7 @@
     "flow_name": null,
     "flow_version": 0,
     "id": "00000000-0000-4000-8000-000000000004",
+    "legal_hold": null,
     "legs": [],
     "missed": null,
     "origin": "siprec",

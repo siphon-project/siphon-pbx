@@ -204,7 +204,7 @@ mod tests {
         let directory = scratch("refused");
         std::fs::write(
             directory.join(FILE),
-            "kinds:\n  recordings:\n    default_days: 500\n    min_days: 30\n    max_days: 365\n  call_history:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  nonsense:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  sip_traces:\n    default_days: 7\n    min_days: 1\n    max_days: 30\n    organisations_may_change: true\nlimits:\n  voicemail_max_messages: 50\n",
+            "kinds:\n  recordings:\n    default_days: 500\n    min_days: 30\n    max_days: 365\n  voicemail_heard:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  nonsense:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  sip_traces:\n    default_days: 7\n    min_days: 1\n    max_days: 30\n    organisations_may_change: true\nlimits:\n  voicemail_max_messages: 50\n",
         )
         .expect("write");
         let refused = refusals(prepare(&directory));
@@ -215,10 +215,10 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "kinds.call_history",
                 "kinds.nonsense",
                 "kinds.recordings",
                 "kinds.sip_traces",
+                "kinds.voicemail_heard",
                 "limits"
             ]
         );

@@ -2452,8 +2452,9 @@ How long data is kept is the operator's policy, with an organisation's own value
   default, a `min_days` and a `max_days` (1 to 3650), and `organisations_may_change`. There is no "for ever"
   choice once the operator sets a rule. SIP traces are never an organisation's to change: one partition holds
   every organisation's packets.
-- **Only a kind a sweep enforces is accepted** (`Kind::is_swept`): recordings, SIP traces and finished recording
-  uploads (`delivery_outboxes`) in this release. The API, `retention apply` and the writes refuse the others,
+- **Only a kind a sweep enforces is accepted** (`Kind::is_swept`): recordings, transcripts, call history, the audit
+  log, SIP traces and finished recording uploads (`delivery_outboxes`) in this release. The API, `retention apply`
+  and the writes refuse the others (voicemail),
   so a setting is never stored that nothing acts on.
 - **What a value means** is one pure function (`retention::effective`). An operator-set value for one
   organisation applies even where organisations may not change the kind; an organisation's own is ignored
@@ -2461,7 +2462,13 @@ How long data is kept is the operator's policy, with an organisation's own value
   are cut short by the call history's window, and an unheard voicemail is kept at least as long as a heard one.
 - **The sweep** (`retention_sweep::run`) runs on the leader every six hours. Each batch is its own short
   transaction under the leader lease, per organisation, and a full batch is followed by a short pause. Recorded
-  audio goes in batches of 50 parts, finished uploads (never one still queued) in batches of 500. SIP traces are
+  audio goes in batches of 50 parts, finished uploads (never one still queued) and transcripts in batches of 500.
+  Call history (migration 0110 adds the audit index) goes last per organisation, 500 calls a batch, by the call's
+  end: only a call that has ended is ever a row, and the legs, transcript and finished upload go with it by
+  cascade. **A call still holding recorded audio, or a queued upload, is skipped** and taken by a later sweep:
+  recordings are capped at the call history's window and run first, so this only waits out a batch limit, and
+  audio is never dropped with a call it was not accounted for. The audit log goes 5000 rows a batch by its
+  organisation's window; rows of no organisation (changes to the system) follow the deployment default. SIP traces are
   dropped a whole day-partition at a time: first those past the window, then, while the rest exceed
   `sip_traces_max_bytes`, the oldest day, never today. Files the media engine wrote and nothing imported (`.opus`
   and `.wav`) are removed per node after a day.

@@ -8,6 +8,7 @@
 import { Fragment, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type {
+  CallHolder,
   CallRecord,
   CallRecordingPart,
   CallTranscript,
@@ -35,6 +36,7 @@ import { toast, toastError } from "../components/Toasts";
 import { type Directory, extensionName, useDirectory } from "../directory";
 import type { Flow } from "../flow/model";
 import { ago, duration, offset } from "../format";
+import { holdControl } from "../callHold";
 import { callPartFileName } from "../recordings";
 import { navigate, useLocation } from "../router";
 import { CallTabs } from "./LiveCalls";
@@ -67,6 +69,8 @@ export function Calls({ member = false }: { member?: boolean }) {
   }, [hours, linkedCall, linkedOpen]);
 
   const open = calls?.find((call) => call.id === selected);
+  const heldBy = (id: string, holder: CallHolder | null) =>
+    setCalls((current) => current && current.map((call) => (call.id === id ? { ...call, legal_hold: holder } : call)));
 
   return (
     <>
@@ -145,6 +149,11 @@ export function Calls({ member = false }: { member?: boolean }) {
                       )}
                       <td>
                         <OutcomePill call={call} />
+                        {call.legal_hold ? (
+                          <span className="pill" style={{ marginLeft: 6 }}>
+                            held
+                          </span>
+                        ) : null}
                       </td>
                       <td className="mono muted">{call.final_code ?? <span className="faint">none</span>}</td>
                       <td className="mono faint">{duration(callLength(call))}</td>
@@ -153,7 +162,7 @@ export function Calls({ member = false }: { member?: boolean }) {
                 </tbody>
               </table>
             </div>
-            {open ? <CallDetail key={open.id} call={open} member={member} /> : null}
+            {open ? <CallDetail key={open.id} call={open} member={member} onHold={heldBy} /> : null}
           </div>
         )}
       </div>
@@ -183,7 +192,15 @@ function FlowName({ call }: { call: CallRecord }) {
   );
 }
 
-function CallDetail({ call, member }: { call: CallRecord; member: boolean }) {
+function CallDetail({
+  call,
+  member,
+  onHold,
+}: {
+  call: CallRecord;
+  member: boolean;
+  onHold: (id: string, holder: CallHolder | null) => void;
+}) {
   const directory = useDirectory();
   return (
     <div className="card panel stack">
@@ -226,6 +243,7 @@ function CallDetail({ call, member }: { call: CallRecord; member: boolean }) {
           </Fragment>
         ))}
       </dl>
+      <LegalHold call={call} member={member} onHold={onHold} />
       {member ? null : <Path call={call} directory={directory} />}
       <Recording call={call} />
       <Transcript call={call} />
@@ -237,6 +255,56 @@ function CallDetail({ call, member }: { call: CallRecord; member: boolean }) {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Whether the call is kept out of the retention sweep, and the button to change that where the viewer may. */
+function LegalHold({
+  call,
+  member,
+  onHold,
+}: {
+  call: CallRecord;
+  member: boolean;
+  onHold: (id: string, holder: CallHolder | null) => void;
+}) {
+  const viewing = useViewing();
+  const [busy, setBusy] = useState(false);
+  const control = holdControl(call.legal_hold, { member, viewing: Boolean(viewing) });
+  if (control.badge === null && control.action === null && control.note === null) return null;
+
+  const change = async () => {
+    setBusy(true);
+    try {
+      if (control.action === "hold") {
+        onHold(call.id, (await api.calls.hold(call.id)).legal_hold);
+        toast("The call is under legal hold: its record, recording and transcript are kept.");
+      } else {
+        await api.calls.release(call.id);
+        onHold(call.id, null);
+        toast("The hold is lifted: the retention window applies to the call again.");
+      }
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="stack-tight">
+      <span className="section-title">
+        Legal hold {control.badge ? <span className="pill">{control.badge}</span> : null}
+      </span>
+      {control.note ? <span className="faint">{control.note}</span> : null}
+      {control.action ? (
+        <div>
+          <button className="btn" disabled={busy} onClick={() => void change()}>
+            {control.action === "hold" ? "Hold this call" : "Lift the hold"}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
