@@ -176,6 +176,7 @@ class Layers(unittest.TestCase):
             self.assertIn("voice-bot-apply", clients, label)
             self.assertIn("recording-delivery-apply", clients, label)
             self.assertIn("announcement-endpoint-apply", clients, label)
+            self.assertIn("retention-apply", clients, label)
             self.assertIn("operator-token", clients, label)
             for name in clients:
                 service = project["services"][name]
