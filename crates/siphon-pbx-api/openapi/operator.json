@@ -1,0 +1,7148 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "siphon-pbx operator API",
+    "version": "1",
+    "description": "How a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every route here is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+  },
+  "servers": [
+    {
+      "url": "/api/v1",
+      "description": "The operator address of the deployment, for example https://pbx.example.com/api/v1"
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/operator/dialling-plans": {
+      "get": {
+        "summary": "The dialling conventions of each country",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_dialling_plans",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Country"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations": {
+      "get": {
+        "summary": "List organisations",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_organisations",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_ref",
+            "in": "query",
+            "required": false,
+            "description": "Only the organisation with this external reference.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every organisation; with `external_ref`, the one that has it, or an empty array.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Organisation"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create an organisation",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "post_operator_organisations",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "description": "All of it or none of it is created. Not idempotent: each request makes another organisation; use PUT by-ref for that.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewOrganisation"
+              },
+              "example": {
+                "name": "Example Office",
+                "time_zone": "Europe/Amsterdam",
+                "dialling_plan": {
+                  "country_code": "31",
+                  "national_prefix": "0",
+                  "international_prefix": "00",
+                  "emergency_numbers": [
+                    "112"
+                  ],
+                  "premium_prefixes": [],
+                  "extension_digits": 4
+                },
+                "hostname": "office.example.com",
+                "sip_domain": "sip.office.example.com",
+                "invite": {
+                  "email": "admin@example.com",
+                  "locale": "en"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created, with the invite's link when one was asked for (shown only here). Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedOrganisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/by-ref/{external_ref}": {
+      "put": {
+        "summary": "Provision an organisation by external reference",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_by_ref_external_ref",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "external_ref",
+            "in": "path",
+            "required": true,
+            "description": "The operator's own identifier for the organisation.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewOrganisation"
+              },
+              "example": {
+                "name": "Example Office",
+                "time_zone": "Europe/Amsterdam",
+                "dialling_plan": {
+                  "country_code": "31",
+                  "international_prefix": "00"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An organisation already has this reference: returned unchanged, never updated, and never with an invitation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created, with the invite's link when one was asked for. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedOrganisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}": {
+      "get": {
+        "summary": "Read an organisation",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Rename an organisation or change its time zone",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganisationSettings"
+              },
+              "example": {
+                "name": "Example Office",
+                "time_zone": "Europe/Amsterdam"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a disabled organisation and everything it has",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/access": {
+      "get": {
+        "summary": "Read the organisation's access rules",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_access",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AccessRule"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Clear every access rule",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_access",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Cleared: the organisation is open to every address."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/default-flow": {
+      "post": {
+        "summary": "Give the organisation the default voice bot flow",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_default_flow",
+        "security": [
+          {
+            "operatorToken": [
+              "flows:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created and published. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlow"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/dialling-plan": {
+      "get": {
+        "summary": "Read the dialling plan",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_dialling_plan",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`plan` is null for an organisation created before one was required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiallingPlanState"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set the dialling plan",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_dialling_plan",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiallingPlanWrite"
+              },
+              "example": {
+                "plan": {
+                  "country_code": "31",
+                  "national_prefix": "0",
+                  "international_prefix": "00",
+                  "emergency_numbers": [
+                    "112"
+                  ],
+                  "extension_digits": 4
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiallingPlanState"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/disable": {
+      "post": {
+        "summary": "Disable an organisation",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_disable",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The organisation, whether it was enabled or already disabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/enable": {
+      "post": {
+        "summary": "Enable a disabled organisation",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_enable",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The organisation, whether it was disabled or not.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions": {
+      "get": {
+        "summary": "List the organisation's extensions",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_extensions",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Extension"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions/{number}": {
+      "get": {
+        "summary": "Read an extension",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_extensions_number",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Extension"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set the extension of this number to this name",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_extensions_number",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtensionWrite"
+              },
+              "example": {
+                "name": "Front desk"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Renamed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Extension"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created, with a mailbox of its own unless `voicemail` is false.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Extension"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete an extension, its credential and its mailbox",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_extensions_number",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions/{number}/credential": {
+      "post": {
+        "summary": "Issue the extension's SIP credential, or rotate it",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_extensions_number_credential",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:credentials"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The credential; the password is in this answer only. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Revoke the extension's SIP credential",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_extensions_number_credential",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:credentials"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked. Cache-Control: no-store."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions/{number}/mailbox": {
+      "post": {
+        "summary": "Give the extension a mailbox of its own",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_extensions_number_mailbox",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The mailbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Mailbox"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions/{number}/outbound-caller-id": {
+      "put": {
+        "summary": "Set the number its calls show",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_extensions_number_outbound_caller_id",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "outbound_caller_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "outbound_caller_id": "+15550100"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Extension"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions/{number}/outbound-flow": {
+      "put": {
+        "summary": "Set the outbound flow its calls run",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_extensions_number_outbound_flow",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "outbound_flow_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "outbound_flow_id": null
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Extension"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/extensions/{number}/registration": {
+      "put": {
+        "summary": "Allow or refuse the extension's phone to register",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_extensions_number_registration",
+        "security": [
+          {
+            "operatorToken": [
+              "extensions:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "allowed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "allowed"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "allowed": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Extension"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/external-ref": {
+      "put": {
+        "summary": "Set or clear the operator's own identifier",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_external_ref",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "external_ref": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "external_ref": "customer-0001"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/hostnames": {
+      "post": {
+        "summary": "Give an organisation a hostname",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_hostnames",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "hostname": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "hostname"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "hostname": "office.example.com"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The organisation with its new hostname.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/hostnames/{hostname}": {
+      "delete": {
+        "summary": "Take a hostname away",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_hostnames_hostname",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "hostname",
+            "in": "path",
+            "required": true,
+            "description": "A hostname the organisation answers on.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/ims-domain": {
+      "put": {
+        "summary": "Set or clear the IMS home domain",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_ims_domain",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ims_domain": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "ims_domain": "ims.example.com"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/ims-lines": {
+      "get": {
+        "summary": "The organisation's IMS lines",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_ims_lines",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ImsLine"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/ims-lines/{extension}": {
+      "put": {
+        "summary": "Bind an extension to an IMS public identity",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_ims_lines_extension",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "extension",
+            "in": "path",
+            "required": true,
+            "description": "An extension number inside the organisation.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewImsLine"
+              },
+              "example": {
+                "impu": "sip:+15550123@ims.example.com",
+                "msisdn": "+15550123"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImsLine"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Take an extension's IMS line away",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_ims_lines_extension",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "extension",
+            "in": "path",
+            "required": true,
+            "description": "An extension number inside the organisation.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/ims-pcscf": {
+      "put": {
+        "summary": "Set or clear the internet-facing P-CSCF",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_ims_pcscf",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ims_pcscf": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "ims_pcscf": "pcscf.example.com"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/ims-registrations": {
+      "get": {
+        "summary": "Which devices of each IMS line are registered",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_ims_registrations",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LineRegistrations"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/invite": {
+      "post": {
+        "summary": "Invite the organisation's first administrator",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_invite",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganisationInvite"
+              },
+              "example": {
+                "email": "admin@example.com",
+                "locale": "en"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The invite's link, shown only here. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Invitation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/number-ranges/{range}": {
+      "put": {
+        "summary": "Lead a block of numbers to a flow",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_number_ranges_range",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "range",
+            "in": "path",
+            "required": true,
+            "description": "A block of numbers written from-to, such as 15550140-15550149.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FlowTarget"
+              },
+              "example": {
+                "flow": "default"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The live version already named it; nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedRange"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "A new published version of the flow names the block.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedRange"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Take a block of numbers away from the flow that claims it",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_number_ranges_range",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "range",
+            "in": "path",
+            "required": true,
+            "description": "A block of numbers written from-to, such as 15550140-15550149.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/numbers": {
+      "get": {
+        "summary": "Every number, block and catch-all its live flows claim",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_numbers",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimedNumbers"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/numbers/{number}": {
+      "put": {
+        "summary": "Lead a number to a flow",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_numbers_number",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "A dialled number: digits with an optional leading + (a + may be sent as %2B).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FlowTarget"
+              },
+              "example": {
+                "flow": "default"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The live version already named it; nothing was written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedNumber"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "A new published version of the flow names the number.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedNumber"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Take a number away from the flow that names it",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_numbers_number",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "A dialled number: digits with an optional leading + (a + may be sent as %2B).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/owned-numbers": {
+      "get": {
+        "summary": "The numbers the organisation owns",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_owned_numbers",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OwnedNumber"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "summary": "Make the organisation the owner of a number or block",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_owned_numbers",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnedNumberWrite"
+              },
+              "example": {
+                "from": "+15550140",
+                "to": "+15550149",
+                "label": "Reception"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnedNumber"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/owned-numbers/{entry}": {
+      "delete": {
+        "summary": "Take an entry out of the organisation's own numbers",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_owned_numbers_entry",
+        "security": [
+          {
+            "operatorToken": [
+              "numbers:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "entry",
+            "in": "path",
+            "required": true,
+            "description": "The id of an entry of the organisation's own numbers.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/retention/{kind}": {
+      "put": {
+        "summary": "Set the organisation's retention for one kind",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_retention_kind",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "description": "A kind of stored data.",
+            "schema": {
+              "$ref": "#/components/schemas/RetentionKind"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "days"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "days": 90
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionOrganisationView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove the organisation's retention value for one kind",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_retention_kind",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "description": "A kind of stored data.",
+            "schema": {
+              "$ref": "#/components/schemas/RetentionKind"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/sign-in-methods": {
+      "get": {
+        "summary": "Which ways in the organisation allows",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_sign_in_methods",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInMethods"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/sign-in-methods/reset": {
+      "post": {
+        "summary": "Allow every way in again",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_sign_in_methods_reset",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "description": "404 for an organisation without an identity provider.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`changed` is false when the organisation did not allow its identity provider only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "changed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "changed"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/sip-domain": {
+      "put": {
+        "summary": "Set or clear the SIP domain its phones register in",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_sip_domain",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "sip_domain": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "example": {
+                "sip_domain": "sip.office.example.com"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/siprec": {
+      "get": {
+        "summary": "Read the SIPREC settings",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_siprec",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiprecView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace the SIPREC settings",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_siprec",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SiprecSettings"
+              },
+              "example": {
+                "enabled": true,
+                "sources": [
+                  {
+                    "network": "198.51.100.0/24",
+                    "note": "Recorder"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiprecView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/teams-label": {
+      "put": {
+        "summary": "Give the organisation its Teams subdomain label",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_teams_label",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "teams_label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "teams_label"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "teams_label": "office"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Take the Teams subdomain label away",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_teams_label",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Organisation"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/transfer-destinations": {
+      "get": {
+        "summary": "Read the voice bot's transfer destinations",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_transfer_destinations",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferSettingsView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace the voice bot's transfer destinations",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_transfer_destinations",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferSettings"
+              },
+              "example": {
+                "destinations": [
+                  {
+                    "name": "front-desk",
+                    "description": "The front desk",
+                    "target": {
+                      "extension": "201"
+                    },
+                    "modes": [
+                      "cold",
+                      "warm"
+                    ]
+                  }
+                ],
+                "allow_any_number": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/trunks": {
+      "get": {
+        "summary": "List the organisation's trunks",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_trunks",
+        "security": [
+          {
+            "operatorToken": [
+              "trunks:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "By name. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Trunk"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/trunks/by-name/{name}": {
+      "put": {
+        "summary": "Set the trunk of this name to exactly the body",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_trunks_by_name_name",
+        "security": [
+          {
+            "operatorToken": [
+              "trunks:write"
+            ]
+          }
+        ],
+        "description": "`name` must equal the name in the path. Setting, replacing or clearing a password, or moving a trunk that holds one, also needs `trunks:secrets` (403 `missing_scope`).",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "A trunk's name, percent-encoded.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrunkSettings"
+              },
+              "example": {
+                "name": "Main carrier",
+                "direction": "both",
+                "host": "carrier.example.com",
+                "port": 5060,
+                "transport": "udp",
+                "authentication": "ip",
+                "source_networks": [
+                  "198.51.100.0/24"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "It existed and was set to the body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trunk"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "It did not exist and was created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trunk"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/trunks/{trunk_id}": {
+      "get": {
+        "summary": "Read a trunk",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_trunks_trunk_id",
+        "security": [
+          {
+            "operatorToken": [
+              "trunks:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trunk_id",
+            "in": "path",
+            "required": true,
+            "description": "A trunk's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trunk"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a trunk",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_trunks_trunk_id",
+        "security": [
+          {
+            "operatorToken": [
+              "trunks:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trunk_id",
+            "in": "path",
+            "required": true,
+            "description": "A trunk's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/retention": {
+      "get": {
+        "summary": "The deployment's retention policy",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_retention",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionPolicyView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/retention/organisations": {
+      "get": {
+        "summary": "Every organisation's retention",
+        "tags": [
+          "retention"
+        ],
+        "operationId": "get_operator_retention_organisations",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RetentionOrganisationEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/storage": {
+      "get": {
+        "summary": "What each organisation stores",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_storage",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The last measurement the leader took; `measured_at` is null before the first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/teams": {
+      "get": {
+        "summary": "Whether this deployment is a Teams SBC",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_teams",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TeamsDeployment"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/voice-bot": {
+      "get": {
+        "summary": "The voice bot the deployment provides",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_voice_bot",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bot, or `null` while none is set. Never its secret. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VoiceBot"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set the voice bot the deployment provides, or change it",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "put_operator_voice_bot",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoiceBotSettings"
+              },
+              "example": {
+                "name": "Reception bot",
+                "endpoint": "wss://bot.example.com/media",
+                "secret": "a-long-shared-secret",
+                "context": "organisation",
+                "media": "engine_turns",
+                "audio": {
+                  "echo_cancellation": true
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceBot"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove the voice bot the deployment provides",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "delete_operator_voice_bot",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/voice-bot-audio": {
+      "get": {
+        "summary": "The audio settings a bot may change",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_voice_bot_audio",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VoiceBotAudioSetting"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/voice-bot-contexts": {
+      "get": {
+        "summary": "How much of a call a bot's brief can carry",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_voice_bot_contexts",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VoiceBotContext"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/voice-bot-media": {
+      "get": {
+        "summary": "The media treatments a bot's leg can get",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_voice_bot_media",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VoiceBotMediaTreatment"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "operatorToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write."
+      }
+    },
+    "schemas": {
+      "AccessRule": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          "network": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "action",
+          "created_at",
+          "id",
+          "network",
+          "note"
+        ],
+        "additionalProperties": false
+      },
+      "AttachedNumber": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "type": "string"
+          },
+          "flow_id": {
+            "type": "string"
+          },
+          "flow_name": {
+            "type": "string"
+          },
+          "live_version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "flow_id",
+          "flow_name",
+          "live_version",
+          "number"
+        ],
+        "additionalProperties": false
+      },
+      "AttachedRange": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "flow_id": {
+            "type": "string"
+          },
+          "flow_name": {
+            "type": "string"
+          },
+          "live_version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "flow_id",
+          "flow_name",
+          "from",
+          "live_version",
+          "to"
+        ],
+        "additionalProperties": false
+      },
+      "ClaimedNumbers": {
+        "type": "object",
+        "properties": {
+          "numbers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "string"
+                },
+                "flow_id": {
+                  "type": "string"
+                },
+                "flow_name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "flow_id",
+                "flow_name",
+                "number"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "flow_id": {
+                  "type": "string"
+                },
+                "flow_name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "flow_id",
+                "flow_name",
+                "from",
+                "to"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "catch_all": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "flow_id": {
+                    "type": "string"
+                  },
+                  "flow_name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "flow_id",
+                  "flow_name"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "catch_all",
+          "numbers",
+          "ranges"
+        ],
+        "additionalProperties": false
+      },
+      "Country": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/NumberPlan"
+          },
+          "time_zones": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "plan",
+          "time_zones"
+        ],
+        "additionalProperties": false
+      },
+      "CreatedOrganisation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "An IANA zone name."
+          },
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sip_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ims_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ims_pcscf": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "teams_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dialling_plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NumberPlan"
+              }
+            ]
+          },
+          "has_administrator": {
+            "type": "boolean"
+          },
+          "open_invite": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string"
+                  },
+                  "expires_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                },
+                "required": [
+                  "email",
+                  "expires_at"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "disabled_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "invitation": {
+            "$ref": "#/components/schemas/Invitation"
+          }
+        },
+        "required": [
+          "dialling_plan",
+          "disabled_at",
+          "external_ref",
+          "has_administrator",
+          "hostnames",
+          "id",
+          "ims_domain",
+          "ims_pcscf",
+          "name",
+          "open_invite",
+          "sip_domain",
+          "teams_label",
+          "time_zone"
+        ],
+        "additionalProperties": false
+      },
+      "DefaultFlow": {
+        "type": "object",
+        "properties": {
+          "flow_id": {
+            "type": "string"
+          },
+          "flow_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "flow_id",
+          "flow_name"
+        ],
+        "additionalProperties": false
+      },
+      "DiallingPlanState": {
+        "type": "object",
+        "properties": {
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NumberPlan"
+              }
+            ]
+          }
+        },
+        "required": [
+          "plan"
+        ],
+        "additionalProperties": false
+      },
+      "DiallingPlanWrite": {
+        "type": "object",
+        "properties": {
+          "plan": {
+            "$ref": "#/components/schemas/NumberPlanInput"
+          }
+        },
+        "required": [
+          "plan"
+        ],
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "What a client branches on. Stable; the message is not."
+              },
+              "message": {
+                "type": "string"
+              },
+              "field": {
+                "type": "string"
+              },
+              "allowed": {
+                "type": "string"
+              },
+              "flow_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "Extension": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "mailbox": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holder": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outbound_caller_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outbound_flow_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "registration_allowed": {
+            "type": "boolean"
+          },
+          "do_not_disturb": {
+            "type": "boolean"
+          },
+          "forwarding": {
+            "type": "object",
+            "properties": {
+              "always": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "busy": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "no_answer": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "no_answer_seconds": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "always",
+              "busy",
+              "no_answer",
+              "no_answer_seconds"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "do_not_disturb",
+          "forwarding",
+          "holder",
+          "mailbox",
+          "name",
+          "number",
+          "outbound_caller_id",
+          "outbound_flow_id",
+          "registration_allowed"
+        ],
+        "additionalProperties": false
+      },
+      "ExtensionWrite": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "voicemail": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Takes effect at creation only."
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "FlowTarget": {
+        "type": "object",
+        "properties": {
+          "flow_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "default",
+              null
+            ]
+          }
+        },
+        "required": [],
+        "additionalProperties": false,
+        "description": "Exactly one of the two."
+      },
+      "ImsLine": {
+        "type": "object",
+        "properties": {
+          "extension": {
+            "type": "string"
+          },
+          "impu": {
+            "type": "string"
+          },
+          "msisdn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "desk_impi": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "desk_impi_derived": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "desk_impi",
+          "desk_impi_derived",
+          "extension",
+          "impu",
+          "msisdn"
+        ],
+        "additionalProperties": false
+      },
+      "Invitation": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "link": {
+            "type": "string",
+            "description": "Carries the invite's token, shown only here."
+          },
+          "emailed": {
+            "type": "string",
+            "enum": [
+              "sent",
+              "not_configured",
+              "failed"
+            ]
+          },
+          "email_error": {
+            "type": "string",
+            "description": "Present only when `emailed` is `failed`."
+          }
+        },
+        "required": [
+          "email",
+          "expires_at",
+          "link",
+          "emailed"
+        ],
+        "additionalProperties": false
+      },
+      "IssuedCredential": {
+        "type": "object",
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "realm": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string",
+            "description": "Shown in this answer only."
+          }
+        },
+        "required": [
+          "password",
+          "realm",
+          "username"
+        ],
+        "additionalProperties": false
+      },
+      "LineRegistrations": {
+        "type": "object",
+        "properties": {
+          "extension": {
+            "type": "string"
+          },
+          "impu": {
+            "type": "string"
+          },
+          "registered": {
+            "type": "boolean"
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "device": {
+                  "type": "string"
+                },
+                "contact": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "desk",
+                    "mobile",
+                    null
+                  ]
+                },
+                "access": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "registered",
+                    "deregistered",
+                    "expired"
+                  ]
+                },
+                "expires_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "updated_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "access",
+                "contact",
+                "device",
+                "expires_at",
+                "kind",
+                "state",
+                "updated_at"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "devices",
+          "extension",
+          "impu",
+          "registered"
+        ],
+        "additionalProperties": false
+      },
+      "Locale": {
+        "type": "string",
+        "enum": [
+          "en",
+          "nl"
+        ]
+      },
+      "Mailbox": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "greeting": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_message_secs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "extension": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "email_delivery": {
+            "type": "string",
+            "enum": [
+              "off",
+              "notify",
+              "attach"
+            ]
+          }
+        },
+        "required": [
+          "email_delivery",
+          "extension",
+          "greeting",
+          "id",
+          "max_message_secs",
+          "members",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "NewImsLine": {
+        "type": "object",
+        "properties": {
+          "impu": {
+            "type": "string"
+          },
+          "msisdn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "desk_impi": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "impu"
+        ],
+        "additionalProperties": false
+      },
+      "NewOrganisation": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "An IANA zone name."
+          },
+          "dialling_plan": {
+            "$ref": "#/components/schemas/NumberPlanInput"
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sip_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ims_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invite": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "locale": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Locale"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "email"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "name",
+          "time_zone",
+          "dialling_plan"
+        ],
+        "additionalProperties": false
+      },
+      "NumberPlan": {
+        "type": "object",
+        "properties": {
+          "country_code": {
+            "type": "string",
+            "description": "Calling code without a +, 1 to 3 digits."
+          },
+          "national_prefix": {
+            "type": "string"
+          },
+          "international_prefix": {
+            "type": "string"
+          },
+          "emergency_numbers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "premium_prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "extension_digits": {
+            "type": "integer",
+            "description": "Digits in the longest extension number."
+          }
+        },
+        "required": [
+          "country_code",
+          "emergency_numbers",
+          "extension_digits",
+          "international_prefix",
+          "national_prefix",
+          "premium_prefixes"
+        ],
+        "additionalProperties": false
+      },
+      "NumberPlanInput": {
+        "type": "object",
+        "properties": {
+          "country_code": {
+            "type": "string"
+          },
+          "national_prefix": {
+            "type": "string"
+          },
+          "international_prefix": {
+            "type": "string"
+          },
+          "emergency_numbers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "premium_prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "extension_digits": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "country_code",
+          "international_prefix"
+        ],
+        "additionalProperties": false
+      },
+      "Organisation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "An IANA zone name."
+          },
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sip_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ims_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ims_pcscf": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "teams_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dialling_plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NumberPlan"
+              }
+            ]
+          },
+          "has_administrator": {
+            "type": "boolean"
+          },
+          "open_invite": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string"
+                  },
+                  "expires_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  }
+                },
+                "required": [
+                  "email",
+                  "expires_at"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "disabled_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "dialling_plan",
+          "disabled_at",
+          "external_ref",
+          "has_administrator",
+          "hostnames",
+          "id",
+          "ims_domain",
+          "ims_pcscf",
+          "name",
+          "open_invite",
+          "sip_domain",
+          "teams_label",
+          "time_zone"
+        ],
+        "additionalProperties": false
+      },
+      "OrganisationInvite": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "locale": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Locale"
+              }
+            ]
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "additionalProperties": false
+      },
+      "OrganisationSettings": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "time_zone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "time_zone"
+        ],
+        "additionalProperties": false
+      },
+      "OwnedNumber": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trunk": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "created_at",
+          "from",
+          "id",
+          "label",
+          "to",
+          "trunk"
+        ],
+        "additionalProperties": false
+      },
+      "OwnedNumberWrite": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trunk": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "from"
+        ],
+        "additionalProperties": false
+      },
+      "Retention": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "forever"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "days"
+                ]
+              },
+              "days": {
+                "type": "integer"
+              },
+              "clamped": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "clamped",
+              "days",
+              "state"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "held"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "RetentionKind": {
+        "type": "string",
+        "enum": [
+          "call_history",
+          "recordings",
+          "transcripts",
+          "voicemail_heard",
+          "voicemail_unheard",
+          "sip_traces",
+          "audit_log",
+          "delivery_outboxes"
+        ]
+      },
+      "RetentionOrganisationEntry": {
+        "type": "object",
+        "properties": {
+          "held": {
+            "type": "boolean"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "$ref": "#/components/schemas/RetentionKind"
+                },
+                "default_days": {
+                  "type": "integer"
+                },
+                "min_days": {
+                  "type": "integer"
+                },
+                "max_days": {
+                  "type": "integer"
+                },
+                "may_change": {
+                  "type": "boolean"
+                },
+                "choice": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "days": {
+                          "type": "integer"
+                        },
+                        "set_by": {
+                          "type": "string",
+                          "enum": [
+                            "organisation",
+                            "operator"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "days",
+                        "set_by"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "effective": {
+                  "$ref": "#/components/schemas/Retention"
+                }
+              },
+              "required": [
+                "choice",
+                "default_days",
+                "effective",
+                "kind",
+                "max_days",
+                "may_change",
+                "min_days"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "held",
+          "id",
+          "kinds",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "RetentionOrganisationView": {
+        "type": "object",
+        "properties": {
+          "held": {
+            "type": "boolean"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "$ref": "#/components/schemas/RetentionKind"
+                },
+                "default_days": {
+                  "type": "integer"
+                },
+                "min_days": {
+                  "type": "integer"
+                },
+                "max_days": {
+                  "type": "integer"
+                },
+                "may_change": {
+                  "type": "boolean"
+                },
+                "choice": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "days": {
+                          "type": "integer"
+                        },
+                        "set_by": {
+                          "type": "string",
+                          "enum": [
+                            "organisation",
+                            "operator"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "days",
+                        "set_by"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "effective": {
+                  "$ref": "#/components/schemas/Retention"
+                }
+              },
+              "required": [
+                "choice",
+                "default_days",
+                "effective",
+                "kind",
+                "max_days",
+                "may_change",
+                "min_days"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "held",
+          "kinds"
+        ],
+        "additionalProperties": false
+      },
+      "RetentionPolicyView": {
+        "type": "object",
+        "properties": {
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "$ref": "#/components/schemas/RetentionKind"
+                },
+                "swept": {
+                  "type": "boolean"
+                },
+                "rule": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "default_days": {
+                          "type": "integer"
+                        },
+                        "min_days": {
+                          "type": "integer"
+                        },
+                        "max_days": {
+                          "type": "integer"
+                        },
+                        "organisations_may_change": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "default_days",
+                        "max_days",
+                        "min_days",
+                        "organisations_may_change"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "fallback_days": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "fallback_days",
+                "kind",
+                "rule",
+                "swept"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "limits": {
+            "type": "object",
+            "properties": {
+              "voicemail_max_messages": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "sip_traces_max_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "sip_traces_max_bytes",
+              "voicemail_max_messages"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "kinds",
+          "limits"
+        ],
+        "additionalProperties": false
+      },
+      "SignInMethods": {
+        "type": "object",
+        "properties": {
+          "password": {
+            "type": "boolean"
+          },
+          "passkey": {
+            "type": "boolean"
+          },
+          "oidc": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "oidc",
+          "passkey",
+          "password"
+        ],
+        "additionalProperties": false
+      },
+      "SiprecSettings": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "network": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "network"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "additionalProperties": false
+      },
+      "SiprecView": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "network": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": [
+                "created_at",
+                "network",
+                "note"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "organisations_may_manage_their_own": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "organisations_may_manage_their_own",
+          "sources"
+        ],
+        "additionalProperties": false
+      },
+      "StorageView": {
+        "type": "object",
+        "properties": {
+          "measured_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "totals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "recordings",
+                    "voicemail",
+                    "transcripts",
+                    "call_history",
+                    "audit_log",
+                    "sip_traces"
+                  ]
+                },
+                "bytes": {
+                  "type": "integer"
+                },
+                "rows": {
+                  "type": "integer"
+                },
+                "oldest_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "retention": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "$ref": "#/components/schemas/RetentionKind"
+                      },
+                      "effective": {
+                        "$ref": "#/components/schemas/Retention"
+                      }
+                    },
+                    "required": [
+                      "effective",
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "bytes",
+                "kind",
+                "oldest_at",
+                "retention",
+                "rows"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "organisations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "held": {
+                  "type": "boolean"
+                },
+                "total_bytes": {
+                  "type": "integer"
+                },
+                "kinds": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "recordings",
+                          "voicemail",
+                          "transcripts",
+                          "call_history",
+                          "audit_log",
+                          "sip_traces"
+                        ]
+                      },
+                      "bytes": {
+                        "type": "integer"
+                      },
+                      "rows": {
+                        "type": "integer"
+                      },
+                      "oldest_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "date-time"
+                      },
+                      "retention": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "$ref": "#/components/schemas/RetentionKind"
+                            },
+                            "effective": {
+                              "$ref": "#/components/schemas/Retention"
+                            }
+                          },
+                          "required": [
+                            "effective",
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        }
+                      }
+                    },
+                    "required": [
+                      "bytes",
+                      "kind",
+                      "oldest_at",
+                      "retention",
+                      "rows"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "held",
+                "id",
+                "kinds",
+                "name",
+                "total_bytes"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "measured_at",
+          "organisations",
+          "totals"
+        ],
+        "additionalProperties": false
+      },
+      "TeamsDeployment": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "sbc_fqdn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "port",
+          "sbc_fqdn"
+        ],
+        "additionalProperties": false
+      },
+      "TransferDestination": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Lowercase letters, digits, - and _; unique in the organisation."
+          },
+          "description": {
+            "type": "string"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "extension": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "extension"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "number": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "number"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ring_group": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "ring_group"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "queue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "queue"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "modes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "cold",
+                "warm",
+                "refer"
+              ]
+            }
+          }
+        },
+        "required": [
+          "description",
+          "modes",
+          "name",
+          "target"
+        ],
+        "additionalProperties": false
+      },
+      "TransferSettings": {
+        "type": "object",
+        "properties": {
+          "destinations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TransferDestination"
+            }
+          },
+          "allow_any_number": {
+            "type": "boolean"
+          },
+          "hold_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "destinations"
+        ],
+        "additionalProperties": false
+      },
+      "TransferSettingsView": {
+        "type": "object",
+        "properties": {
+          "destinations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TransferDestination"
+            }
+          },
+          "allow_any_number": {
+            "type": "boolean"
+          },
+          "any_number_permitted": {
+            "type": "boolean"
+          },
+          "hold_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "allow_any_number",
+          "any_number_permitted",
+          "destinations",
+          "hold_prompt"
+        ],
+        "additionalProperties": false
+      },
+      "Trunk": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "inbound",
+              "outbound",
+              "both"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "udp",
+              "tcp",
+              "tls"
+            ]
+          },
+          "authentication": {
+            "type": "string",
+            "enum": [
+              "ip",
+              "digest"
+            ]
+          },
+          "carrier_identifies_us_by": {
+            "type": "string",
+            "enum": [
+              "number",
+              "account"
+            ]
+          },
+          "diversion_headers": {
+            "type": "string",
+            "enum": [
+              "both",
+              "history_info",
+              "diversion",
+              "none"
+            ]
+          },
+          "media": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "plain",
+              "srtp"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "has_password": {
+            "type": "boolean",
+            "description": "Whether one is stored. The password is never in an answer."
+          },
+          "realm": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "registers": {
+            "type": "boolean"
+          },
+          "registration_interval_secs": {
+            "type": "integer"
+          },
+          "contact_user": {
+            "type": "string"
+          },
+          "source_networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "owner_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handoff_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preferred_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outbound_via_owner": {
+            "type": "boolean"
+          },
+          "carries_extensions": {
+            "type": "boolean"
+          },
+          "presented_number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "authentication",
+          "carrier_identifies_us_by",
+          "carries_extensions",
+          "contact_user",
+          "created_at",
+          "direction",
+          "diversion_headers",
+          "handoff_node",
+          "has_password",
+          "host",
+          "id",
+          "media",
+          "name",
+          "outbound_via_owner",
+          "owner_node",
+          "port",
+          "preferred_node",
+          "presented_number",
+          "realm",
+          "registers",
+          "registration_interval_secs",
+          "source_networks",
+          "transport",
+          "updated_at",
+          "username"
+        ],
+        "additionalProperties": false
+      },
+      "TrunkSettings": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "inbound",
+              "outbound",
+              "both"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "udp",
+              "tcp",
+              "tls"
+            ]
+          },
+          "authentication": {
+            "type": "string",
+            "enum": [
+              "ip",
+              "digest"
+            ]
+          },
+          "carrier_identifies_us_by": {
+            "type": "string",
+            "enum": [
+              "number",
+              "account"
+            ]
+          },
+          "diversion_headers": {
+            "type": "string",
+            "enum": [
+              "both",
+              "history_info",
+              "diversion",
+              "none"
+            ]
+          },
+          "media": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "plain",
+              "srtp"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Write-only. Setting, replacing or clearing one, or moving a trunk that holds one, also needs trunks:secrets."
+          },
+          "realm": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "registers": {
+            "type": "boolean"
+          },
+          "registration_interval_secs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source_networks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "preferred_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outbound_via_owner": {
+            "type": "boolean"
+          },
+          "carries_extensions": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "direction",
+          "host",
+          "transport",
+          "authentication"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceBot": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "endpoint_host": {
+            "type": "string"
+          },
+          "has_secret": {
+            "type": "boolean"
+          },
+          "default_flow_for_new_organisations": {
+            "type": "boolean"
+          },
+          "organisations_may_add_bots": {
+            "type": "boolean"
+          },
+          "context": {
+            "type": "string",
+            "enum": [
+              "none",
+              "organisation",
+              "full"
+            ]
+          },
+          "context_sends": {
+            "type": "string"
+          },
+          "media": {
+            "type": "string",
+            "enum": [
+              "engine_turns",
+              "bot_turns",
+              "raw"
+            ]
+          },
+          "media_describes": {
+            "type": "string"
+          },
+          "audio": {
+            "$ref": "#/components/schemas/VoiceBotAudioSettings"
+          },
+          "prepare_url": {
+            "type": "string"
+          },
+          "instance_domain": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "endpoint",
+          "endpoint_host",
+          "has_secret",
+          "default_flow_for_new_organisations",
+          "organisations_may_add_bots",
+          "context",
+          "context_sends",
+          "media",
+          "media_describes",
+          "audio",
+          "created_at",
+          "updated_at"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceBotAudioSetting": {
+        "type": "object",
+        "properties": {
+          "setting": {
+            "type": "string",
+            "enum": [
+              "echo_cancellation",
+              "echo_delay_search_ms",
+              "echo_long_tail",
+              "echo_residual_suppression",
+              "noise_suppression",
+              "ws_vad",
+              "ws_vad_engine",
+              "ws_vad_min_speech_ms",
+              "ws_vad_threshold",
+              "ws_vad_hangover_ms",
+              "ws_barge_in",
+              "ws_sample_rate"
+            ]
+          },
+          "group": {
+            "type": "string",
+            "enum": [
+              "echo",
+              "noise",
+              "speech_detection",
+              "wire"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "switch",
+              "number",
+              "choice"
+            ]
+          },
+          "minimum": {
+            "type": "integer"
+          },
+          "maximum": {
+            "type": "integer"
+          },
+          "step": {
+            "type": "integer"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unit": {
+            "type": "string"
+          },
+          "requires": {
+            "type": "string",
+            "enum": [
+              "echo_cancellation",
+              "speech_detection",
+              "energy_detector"
+            ]
+          },
+          "allowed": {
+            "type": "string"
+          },
+          "engine_default": {
+            "description": "Whatever the engine runs it at; null for the wire rate."
+          },
+          "presets": {
+            "type": "object",
+            "properties": {
+              "engine_turns": {},
+              "bot_turns": {},
+              "raw": {}
+            },
+            "required": [
+              "bot_turns",
+              "engine_turns",
+              "raw"
+            ],
+            "additionalProperties": false
+          },
+          "describes": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "setting",
+          "group",
+          "kind",
+          "allowed",
+          "engine_default",
+          "presets",
+          "describes"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceBotAudioSettings": {
+        "type": "object",
+        "properties": {
+          "echo_cancellation": {
+            "type": "boolean"
+          },
+          "echo_delay_search_ms": {
+            "type": "integer"
+          },
+          "echo_long_tail": {
+            "type": "boolean"
+          },
+          "echo_residual_suppression": {
+            "type": "boolean"
+          },
+          "noise_suppression": {
+            "type": "boolean"
+          },
+          "ws_vad": {
+            "type": "boolean"
+          },
+          "ws_vad_engine": {
+            "type": "string",
+            "enum": [
+              "energy",
+              "neural"
+            ]
+          },
+          "ws_vad_min_speech_ms": {
+            "type": "integer"
+          },
+          "ws_vad_threshold": {
+            "type": "integer"
+          },
+          "ws_vad_hangover_ms": {
+            "type": "integer"
+          },
+          "ws_barge_in": {
+            "type": "boolean"
+          },
+          "ws_sample_rate": {
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "VoiceBotContext": {
+        "type": "object",
+        "properties": {
+          "context": {
+            "type": "string",
+            "enum": [
+              "none",
+              "organisation",
+              "full"
+            ]
+          },
+          "sends": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "context",
+          "sends"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceBotMediaTreatment": {
+        "type": "object",
+        "properties": {
+          "media": {
+            "type": "string",
+            "enum": [
+              "engine_turns",
+              "bot_turns",
+              "raw"
+            ]
+          },
+          "describes": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "describes",
+          "media"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceBotSettings": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Required the first time; none or empty keeps the stored one."
+          },
+          "default_flow_for_new_organisations": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "organisation",
+                  "full"
+                ]
+              }
+            ]
+          },
+          "organisations_may_add_bots": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "media": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "engine_turns",
+                  "bot_turns",
+                  "raw"
+                ]
+              }
+            ]
+          },
+          "audio": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VoiceBotAudioSettings"
+              }
+            ]
+          },
+          "prepare_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instance_domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "endpoint"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The body is not JSON (`bad_request`), or a setting it names is refused (`invalid_audio_setting`, with `field` and `allowed`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "bad_request",
+                        "invalid_audio_setting"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The request clashes with what exists.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "conflict",
+                        "draft_pending",
+                        "flow_exists",
+                        "no_deployment_voice_bot",
+                        "teams_not_enabled",
+                        "organisation_bots_not_allowed",
+                        "any_number_not_allowed",
+                        "geo_database_missing"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The token lacks the scope the route (or the body) needs, or was sent by a browser (an `Origin` header).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "missing_scope",
+                        "token_from_a_browser",
+                        "session_only"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Invalid": {
+        "description": "The body was read and a value is refused (`invalid`), or it is JSON of the wrong shape: an unknown field, a missing field, a wrong type (`bad_request`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "invalid",
+                        "bad_request"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "No such organisation or item. An id that is not an id is not found either.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "not_found"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "The token is unknown, revoked or expired: one answer for all three.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "invalid_token"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "The database could not complete the request, or the deployment lacks its master key.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "database",
+                        "master_key"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "A body was sent without `Content-Type: application/json`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "error"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": [
+                    "code",
+                    "message"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "bad_request"
+                      ]
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "allowed": {
+                      "type": "string"
+                    },
+                    "flow_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

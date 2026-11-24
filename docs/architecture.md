@@ -2147,6 +2147,11 @@ same handlers through the same extractor (`CurrentOperator`) and gets the same a
 Removing an operator removes their tokens. Revoking one keeps it listed, marked, so a later use of it is
 still recorded as that token's.
 
+The machine-readable description of every route a token may use, with its parameters, bodies, errors and
+scope, is `GET /api/v1/openapi.json` (OpenAPI 3.1, no token needed, kept in
+`crates/siphon-pbx-api/openapi/operator.json`). A test holds it to `ROUTES` both ways, to the request types
+and to real answers; the table below is the summary.
+
 Which route a token may use is one table, `ROUTES` in `crates/siphon-pbx-api/src/operator_access.rs`, looked
 up by the route the request matched. A test reads the router's own source and fails on any `/operator` route
 the table does not name, and a route missing from it is closed to tokens.

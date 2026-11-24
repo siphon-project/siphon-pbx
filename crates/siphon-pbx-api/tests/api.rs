@@ -32,6 +32,8 @@ use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::totp;
 use tower::ServiceExt;
 
+mod openapi_support;
+
 const CODE: &str = "0123456789abcdef";
 const PASSWORD: &str = "correct horse battery staple";
 /// The operator address of the servers in these tests.
@@ -14969,9 +14971,17 @@ fn organisation_routes() -> Vec<(&'static str, String)> {
 /// member has as much as an administrator does.
 fn about_signing_in(path: &str) -> bool {
     // The brand's mark is shown on the sign-in page, so it answers without a session like the status.
-    ["/status", "/brand", "/setup", "/session", "/view", "/join"]
-        .iter()
-        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
+    [
+        "/status",
+        "/brand",
+        "/setup",
+        "/session",
+        "/view",
+        "/join",
+        "/openapi.json",
+    ]
+    .iter()
+    .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
 /// The routes an organisation's members are let into, and no others.
@@ -35410,5 +35420,1042 @@ async fn only_the_leader_reports_what_is_stored() {
         following.contains("siphon_pbx_retention_deleted_total{kind=\"recordings\"} 0"),
         "{following}"
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── the OpenAPI document of the operator API ─────────────────────────────────────────────────────────────
+
+/// Calls the operator routes with a token and holds every answer to the document: the status must be one the
+/// operation lists, and the body must fit the schema of that status. What was checked is recorded, so a test
+/// can say which operations and statuses it covered rather than assume.
+struct Documented {
+    document: Value,
+    token: String,
+    checked: std::collections::BTreeSet<(String, String, u16)>,
+}
+
+impl Documented {
+    fn new(token: String) -> Self {
+        Self {
+            document: openapi_support::document(),
+            token,
+            checked: Default::default(),
+        }
+    }
+
+    /// Call `method` on the documented `template`, with each `{name}` in `values` filled in, and require
+    /// `expected`. Returns the answer, already validated.
+    async fn call(
+        &mut self,
+        operator: &mut App,
+        method: &str,
+        template: &str,
+        values: &[(&str, &str)],
+        body: Option<Value>,
+        expected: u16,
+    ) -> Reply {
+        let token = self.token.clone();
+        self.call_with(operator, &token, method, template, values, body, expected)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with(
+        &mut self,
+        operator: &mut App,
+        token: &str,
+        method: &str,
+        template: &str,
+        values: &[(&str, &str)],
+        body: Option<Value>,
+        expected: u16,
+    ) -> Reply {
+        let mut path = format!("/api/v1{template}");
+        for (name, value) in values {
+            path = path.replace(&format!("{{{name}}}"), value);
+        }
+        assert!(!path.contains('{'), "an unfilled parameter in {path}");
+        let reply = operator.as_a_program(method, &path, token, body).await;
+        self.hold(method, template, expected, &reply);
+        reply
+    }
+
+    fn hold(&mut self, method: &str, template: &str, expected: u16, reply: &Reply) {
+        assert_eq!(
+            reply.status.as_u16(),
+            expected,
+            "{method} {template}: {}",
+            reply.body
+        );
+        let operations = openapi_support::operations(&self.document);
+        let (_, _, operation) = operations
+            .iter()
+            .find(|(candidate, path, _)| candidate == method && path == template)
+            .unwrap_or_else(|| panic!("{method} {template} is not in the document"));
+        match openapi_support::response_schema(&self.document, operation, expected) {
+            Err(error) => panic!("{method} {template}: {error}"),
+            Ok(Some(schema)) => {
+                openapi_support::validate(&self.document, schema, &reply.body).unwrap_or_else(
+                    |error| panic!("{method} {template} {expected}: {error}\n{}", reply.body),
+                );
+            }
+            Ok(None) => assert!(
+                reply.body.is_null(),
+                "{method} {template} {expected} documents no body but answered {}",
+                reply.body
+            ),
+        }
+        self.checked
+            .insert((method.to_owned(), template.to_owned(), expected));
+    }
+}
+
+#[tokio::test]
+async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_its_status() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let mut office = office.signing_in_through_a_local_provider();
+    let double =
+        IdentityProviderDouble::start(Arc::new(Signer::rsa()), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) = operator_token(&mut operator, "Every scope", &EVERY_OPERATOR_SCOPE).await;
+    let mut api = Documented::new(token);
+    let o = "/operator/organisations";
+    let by_id = "/operator/organisations/{id}";
+    let me = [("id", id.as_str())];
+    let plan = json!({ "country_code": "31", "national_prefix": "0", "international_prefix": "00",
+                       "emergency_numbers": ["112"], "premium_prefixes": [], "extension_digits": 4 });
+
+    // Organisations.
+    api.call(&mut operator, "GET", o, &[], None, 200).await;
+    let created = api
+        .call(
+            &mut operator,
+            "POST",
+            o,
+            &[],
+            Some(json!({ "name": "Second Office", "time_zone": "Europe/Amsterdam", "dialling_plan": plan,
+                         "hostname": "second.test", "sip_domain": "sip.second.test", "ims_domain": "ims.example.com",
+                         "invite": { "email": "boss@example.com", "locale": "nl" } })),
+            201,
+        )
+        .await;
+    assert!(created.body["invitation"].is_object(), "{}", created.body);
+    let second = created.body["id"].as_str().expect("id").to_owned();
+    let by_ref =
+        json!({ "name": "Third Office", "time_zone": "Europe/Amsterdam", "dialling_plan": plan });
+    let first = api
+        .call(
+            &mut operator,
+            "PUT",
+            "/operator/organisations/by-ref/{external_ref}",
+            &[("external_ref", "customer-3")],
+            Some(by_ref.clone()),
+            201,
+        )
+        .await;
+    let third = first.body["id"].as_str().expect("id").to_owned();
+    api.call(
+        &mut operator,
+        "PUT",
+        "/operator/organisations/by-ref/{external_ref}",
+        &[("external_ref", "customer-3")],
+        Some(by_ref),
+        200,
+    )
+    .await;
+    api.call(&mut operator, "GET", o, &[], None, 200).await;
+    api.call(
+        &mut operator,
+        "GET",
+        "/operator/dialling-plans",
+        &[],
+        None,
+        200,
+    )
+    .await;
+    api.call(&mut operator, "GET", by_id, &me, None, 200).await;
+    api.call(
+        &mut operator,
+        "PUT",
+        by_id,
+        &me,
+        Some(json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/external-ref"),
+        &me,
+        Some(json!({ "external_ref": "customer-1" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/hostnames"),
+        &me,
+        Some(json!({ "hostname": "extra.test" })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/hostnames"),
+        &me,
+        Some(json!({ "hostname": "extra.test" })),
+        409,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/hostnames/{{hostname}}"),
+        &[("id", &id), ("hostname", "extra.test")],
+        None,
+        204,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/sip-domain"),
+        &me,
+        Some(json!({ "sip_domain": "sip.office.test" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/dialling-plan"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/dialling-plan"),
+        &me,
+        Some(json!({ "plan": plan })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/access"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/access"),
+        &me,
+        None,
+        204,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/sign-in-methods"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/sign-in-methods/reset"),
+        &me,
+        None,
+        404,
+    )
+    .await;
+    let mut provider = provider_json(&double, "password_and_passkey", false);
+    provider["group_mappings"] = json!([]);
+    provider["admin_groups"] = json!(["Staff"]);
+    provider["groups_claim"] = json!("roles");
+    assert_eq!(
+        office
+            .json("PUT", "/api/v1/identity-provider", provider)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/sign-in-methods/reset"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/ims-domain"),
+        &me,
+        Some(json!({ "ims_domain": "ims.example.com" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/ims-pcscf"),
+        &me,
+        Some(json!({ "ims_pcscf": "pcscf.example.com" })),
+        200,
+    )
+    .await;
+    api.call(&mut operator, "GET", "/operator/teams", &[], None, 200)
+        .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/teams-label"),
+        &me,
+        Some(json!({ "teams_label": "office" })),
+        409,
+    )
+    .await;
+    let mut sbc = operator.as_a_teams_sbc("sbc.example.com");
+    api.call(&mut sbc, "GET", "/operator/teams", &[], None, 200)
+        .await;
+    api.call(
+        &mut sbc,
+        "PUT",
+        &format!("{by_id}/teams-label"),
+        &me,
+        Some(json!({ "teams_label": "office" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/teams-label"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/invite"),
+        &[("id", &second)],
+        Some(json!({ "email": "admin2@example.com", "locale": "en" })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/invite"),
+        &me,
+        Some(json!({ "email": "admin2@example.com" })),
+        409,
+    )
+    .await;
+    api.call(&mut operator, "GET", "/operator/retention", &[], None, 200)
+        .await;
+    let policy = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": { "recordings": a_rule(30, 7, 90, true) }, "limits": {} }),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{}", policy.body);
+    api.call(&mut operator, "GET", "/operator/retention", &[], None, 200)
+        .await;
+    api.call(
+        &mut operator,
+        "GET",
+        "/operator/retention/organisations",
+        &[],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/retention/{{kind}}"),
+        &[("id", &id), ("kind", "recordings")],
+        Some(json!({ "days": 60 })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/retention/{{kind}}"),
+        &[("id", &id), ("kind", "recordings")],
+        None,
+        204,
+    )
+    .await;
+    api.call(&mut operator, "GET", "/operator/storage", &[], None, 200)
+        .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/disable"),
+        &[("id", &third)],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/enable"),
+        &[("id", &third)],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/disable"),
+        &[("id", &third)],
+        None,
+        200,
+    )
+    .await;
+    api.call(&mut operator, "DELETE", by_id, &[("id", &third)], None, 204)
+        .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        by_id,
+        &[("id", &second)],
+        None,
+        409,
+    )
+    .await;
+
+    // Trunks.
+    let trunks = "/operator/organisations/{id}/trunks";
+    let trunk = json!({ "name": "Main carrier", "direction": "both", "host": "carrier.example.com", "port": 5060,
+                        "transport": "udp", "authentication": "ip", "source_networks": ["198.51.100.0/24"] });
+    api.call(&mut operator, "GET", trunks, &me, None, 200).await;
+    let made = api
+        .call(
+            &mut operator,
+            "PUT",
+            &format!("{trunks}/by-name/{{name}}"),
+            &[("id", &id), ("name", "Main%20carrier")],
+            Some(trunk.clone()),
+            201,
+        )
+        .await;
+    let trunk_id = made.body["id"].as_str().expect("id").to_owned();
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{trunks}/by-name/{{name}}"),
+        &[("id", &id), ("name", "Main%20carrier")],
+        Some(trunk),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{trunks}/{{trunk_id}}"),
+        &[("id", &id), ("trunk_id", &trunk_id)],
+        None,
+        200,
+    )
+    .await;
+    api.call(&mut operator, "PUT", &format!("{trunks}/by-name/{{name}}"), &[("id", &id), ("name", "Digest")], Some(json!({ "name": "Digest", "direction": "outbound", "host": "digest.example.com", "transport": "tls", "authentication": "digest", "username": "office", "password": "a-carrier-password", "registers": true, "realm": "digest.example.com", "diversion_headers": "none", "media": "srtp" })), 201).await;
+
+    // Extensions, their IMS lines, mailbox and credential.
+    let extensions = "/operator/organisations/{id}/extensions";
+    let number = |digits: &'static str| [("id", id.as_str()), ("number", digits)];
+    api.call(&mut operator, "GET", extensions, &me, None, 200)
+        .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{extensions}/{{number}}"),
+        &number("301"),
+        Some(json!({ "name": "Front desk" })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{extensions}/{{number}}"),
+        &number("301"),
+        Some(json!({ "name": "Front desk" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{extensions}/{{number}}"),
+        &number("302"),
+        Some(json!({ "name": "Back office", "voicemail": false })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{extensions}/{{number}}"),
+        &number("301"),
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{extensions}/{{number}}/registration"),
+        &number("301"),
+        Some(json!({ "allowed": true })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{extensions}/{{number}}/outbound-caller-id"),
+        &number("301"),
+        Some(json!({ "outbound_caller_id": "+15550100" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{extensions}/{{number}}/outbound-flow"),
+        &number("301"),
+        Some(json!({ "outbound_flow_id": null })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{extensions}/{{number}}/mailbox"),
+        &number("302"),
+        None,
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{extensions}/{{number}}/credential"),
+        &number("301"),
+        None,
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{extensions}/{{number}}/credential"),
+        &number("301"),
+        None,
+        204,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/ims-lines/{{extension}}"),
+        &[("id", &id), ("extension", "301")],
+        Some(json!({ "impu": "sip:+15550123@ims.example.com", "msisdn": "+15550123" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/ims-lines"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/ims-registrations"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/ims-lines/{{extension}}"),
+        &[("id", &id), ("extension", "301")],
+        None,
+        204,
+    )
+    .await;
+    api.call(&mut operator, "PUT", &format!("{by_id}/transfer-destinations"), &me, Some(json!({ "destinations": [{ "name": "front-desk", "description": "The front desk", "target": { "extension": "301" }, "modes": ["cold", "warm"] }, { "name": "everyone", "description": "Both phones", "target": { "ring_group": ["301", "302"] }, "modes": ["cold"] }, { "name": "mobile", "description": "A mobile", "target": { "number": "+15550199" }, "modes": ["refer"] }] })), 200).await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/transfer-destinations"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(&mut operator, "PUT", &format!("{by_id}/siprec"), &me, Some(json!({ "enabled": true, "sources": [{ "network": "198.51.100.0/24", "note": "Recorder" }] })), 200).await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/siprec"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+
+    // Numbers and the default flow, with the voice bot.
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/default-flow"),
+        &me,
+        None,
+        409,
+    )
+    .await;
+    let bot = json!({ "name": "Reception bot", "endpoint": "wss://bot.example.com/media", "secret": "a-long-shared-secret", "context": "organisation", "media": "engine_turns", "audio": { "echo_cancellation": true, "ws_vad_engine": "energy" } });
+    api.call(&mut operator, "GET", "/operator/voice-bot", &[], None, 200)
+        .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        "/operator/voice-bot",
+        &[],
+        Some(bot),
+        200,
+    )
+    .await;
+    api.call(&mut operator, "GET", "/operator/voice-bot", &[], None, 200)
+        .await;
+    api.call(
+        &mut operator,
+        "GET",
+        "/operator/voice-bot-contexts",
+        &[],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        "/operator/voice-bot-media",
+        &[],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        "/operator/voice-bot-audio",
+        &[],
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/default-flow"),
+        &me,
+        None,
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/owned-numbers"),
+        &me,
+        Some(json!({ "from": "+15570100", "to": "+15570199", "label": "Reception" })),
+        201,
+    )
+    .await;
+    let owned = api
+        .call(
+            &mut operator,
+            "GET",
+            &format!("{by_id}/owned-numbers"),
+            &me,
+            None,
+            200,
+        )
+        .await;
+    assert!(
+        owned
+            .body
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty()),
+        "{}",
+        owned.body
+    );
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/numbers/{{number}}"),
+        &[("id", &id), ("number", "+15550123")],
+        Some(json!({ "flow": "default" })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/numbers/{{number}}"),
+        &[("id", &id), ("number", "+15550123")],
+        Some(json!({ "flow": "default" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/number-ranges/{{range}}"),
+        &[("id", &id), ("range", "15550140-15550149")],
+        Some(json!({ "flow": "default" })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/number-ranges/{{range}}"),
+        &[("id", &id), ("range", "15550140-15550149")],
+        Some(json!({ "flow": "default" })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "GET",
+        &format!("{by_id}/numbers"),
+        &me,
+        None,
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/number-ranges/{{range}}"),
+        &[("id", &id), ("range", "15550140-15550149")],
+        None,
+        204,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/numbers/{{number}}"),
+        &[("id", &id), ("number", "+15550123")],
+        None,
+        204,
+    )
+    .await;
+    let entries = owned.body.as_array().expect("entries");
+    let held = entries[0]["id"].as_str().expect("entry").to_owned();
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/owned-numbers/{{entry}}"),
+        &[("id", &id), ("entry", &held)],
+        None,
+        409,
+    )
+    .await;
+    let entry = entries
+        .iter()
+        .find(|entry| entry["from"] == "+15570100")
+        .expect("the entry just made")["id"]
+        .as_str()
+        .expect("entry")
+        .to_owned();
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/owned-numbers/{{entry}}"),
+        &[("id", &id), ("entry", &entry)],
+        None,
+        204,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/extensions/{{number}}"),
+        &number("302"),
+        None,
+        409,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/transfer-destinations"),
+        &me,
+        Some(json!({ "destinations": [] })),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/extensions/{{number}}"),
+        &number("302"),
+        None,
+        204,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{by_id}/trunks/{{trunk_id}}"),
+        &[("id", &id), ("trunk_id", &trunk_id)],
+        None,
+        204,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        "/operator/voice-bot",
+        &[],
+        None,
+        204,
+    )
+    .await;
+
+    // The refusals the document lists, each with its own status and code.
+    let reader = operator_token(&mut operator, "Reader", &["organisations:read"])
+        .await
+        .0;
+    let refused = api
+        .call_with(
+            &mut operator,
+            &reader,
+            "PUT",
+            by_id,
+            &me,
+            Some(json!({ "name": "X", "time_zone": "Europe/Amsterdam" })),
+            403,
+        )
+        .await;
+    assert_eq!(error_code(&refused), "missing_scope");
+    let unknown = api
+        .call_with(&mut operator, "spbx_op_00ff", "GET", by_id, &me, None, 401)
+        .await;
+    assert_eq!(error_code(&unknown), "invalid_token");
+    let missing = [("id", "00000000-0000-4000-8000-000000000000")];
+    let none = api
+        .call(&mut operator, "GET", by_id, &missing, None, 404)
+        .await;
+    assert_eq!(error_code(&none), "not_found");
+    let empty = api
+        .call(
+            &mut operator,
+            "PUT",
+            by_id,
+            &me,
+            Some(json!({ "name": " ", "time_zone": "Europe/Amsterdam" })),
+            422,
+        )
+        .await;
+    assert_eq!(error_code(&empty), "invalid");
+    let stray = api
+        .call(
+            &mut operator,
+            "PUT",
+            by_id,
+            &me,
+            Some(json!({ "name": "X", "time_zone": "Europe/Amsterdam", "walked": 1 })),
+            422,
+        )
+        .await;
+    assert_eq!(error_code(&stray), "bad_request");
+    let path = format!("/api/v1/operator/organisations/{id}");
+    for (content_type, body, status) in [
+        (Some("application/json"), "{ not json", 400),
+        (None, "{}", 415),
+    ] {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri(&path)
+            .header(header::HOST, &operator.host)
+            .header(header::AUTHORIZATION, format!("Bearer {}", api.token));
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let reply = operator.send(builder.body(Body::from(body)).unwrap()).await;
+        api.hold("PUT", by_id, status, &reply);
+        assert_eq!(error_code(&reply), "bad_request");
+    }
+
+    // The checks hold something: a body that is not what the schema says is refused by the validator.
+    let read = api.call(&mut operator, "GET", by_id, &me, None, 200).await;
+    let schema = openapi_support::response_schema(
+        &api.document,
+        openapi_support::operations(&api.document)
+            .iter()
+            .find(|(m, p, _)| m == "GET" && p == by_id)
+            .expect("operation")
+            .2,
+        200,
+    )
+    .expect("status")
+    .expect("schema");
+    assert!(openapi_support::validate(&api.document, schema, &read.body).is_ok());
+    let mut extra = read.body.clone();
+    extra["surprise"] = json!(1);
+    assert!(openapi_support::validate(&api.document, schema, &extra).is_err());
+    let mut without = read.body.clone();
+    without.as_object_mut().expect("object").remove("name");
+    assert!(openapi_support::validate(&api.document, schema, &without).is_err());
+    let mut mistyped = read.body.clone();
+    mistyped["has_administrator"] = json!("yes");
+    assert!(openapi_support::validate(&api.document, schema, &mistyped).is_err());
+
+    // What was not walked is said, so a route added to the document cannot go unchecked.
+    let mut unchecked = Vec::new();
+    for (method, path, operation) in openapi_support::operations(&api.document) {
+        let succeeded = operation["responses"]
+            .as_object()
+            .expect("responses")
+            .keys()
+            .filter_map(|status| status.parse::<u16>().ok())
+            .filter(|status| *status < 300)
+            .any(|status| {
+                api.checked
+                    .contains(&(method.clone(), path.clone(), status))
+            });
+        if !succeeded {
+            unchecked.push(format!("{method} {path}"));
+        }
+    }
+    assert!(
+        unchecked.is_empty(),
+        "operations with no checked success answer: {unchecked:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_method() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let (token, _) = operator_token(&mut operator, "Every scope", &EVERY_OPERATOR_SCOPE).await;
+    let document = openapi_support::document();
+    let mut walked = 0;
+    for (method, template, operation) in openapi_support::operations(&document) {
+        let mut path = format!("/api/v1{template}");
+        for parameter in operation["parameters"].as_array().into_iter().flatten() {
+            if parameter["in"] == "path" {
+                let name = parameter["name"].as_str().expect("name");
+                let value = match name {
+                    "id" | "trunk_id" => "00000000-0000-4000-8000-000000000000",
+                    "range" => "15550140-15550149",
+                    "kind" => "recordings",
+                    _ => "999",
+                };
+                path = path.replace(&format!("{{{name}}}"), value);
+            }
+        }
+        let body = (!matches!(method.as_str(), "GET" | "DELETE"))
+            .then(|| json!({ "walked_by_a_test": true }));
+        let reply = operator.as_a_program(&method, &path, &token, body).await;
+        assert_ne!(
+            reply.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {template}"
+        );
+        assert_ne!(
+            reply.body["error"]["message"], "no such endpoint",
+            "{method} {template} is not a route of the router"
+        );
+        walked += 1;
+    }
+    assert!(walked >= 67, "walked {walked}");
+    // The positive control: a method the router does not serve on a documented path is not a route.
+    let absent = operator
+        .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
+        .await;
+    assert!(
+        absent.status == StatusCode::METHOD_NOT_ALLOWED
+            || absent.body["error"]["message"] == "no such endpoint",
+        "{} {}",
+        absent.status,
+        absent.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_openapi_document_is_served_to_anybody_on_any_hostname_as_json() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    for app in [&mut operator, &mut office] {
+        let signed_in = app.cookie.clone();
+        // No cookie, no token: what an integrator has before it has either.
+        app.cookie = None;
+        let reply = app.get("/api/v1/openapi.json").await;
+        app.cookie = signed_in;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(
+            reply
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        assert!(
+            reply.body["openapi"]
+                .as_str()
+                .is_some_and(|version| version.starts_with("3.1")),
+            "{}",
+            reply.body["openapi"]
+        );
+        assert_eq!(reply.body, openapi_support::document());
+    }
+    // Static and read-only: nothing else is accepted there.
+    let post = operator
+        .json("POST", "/api/v1/openapi.json", json!({}))
+        .await;
+    assert_ne!(post.status, StatusCode::OK, "{}", post.body);
     test.finish().await.expect("cleanup");
 }

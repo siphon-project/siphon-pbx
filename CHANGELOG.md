@@ -8,6 +8,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An OpenAPI 3.1 document for the operator API.** `GET /api/v1/openapi.json` describes every route an operator
+  token can reach (67 operations): parameters, request and response bodies, the error envelope and the scope each
+  route needs. It needs no token, so an integrator can read it before it has one. Tests hold it to the route
+  table, to the types the handlers read and to real answers.
 - **The operator sees what each organisation stores.** A Storage page in the console shows bytes, items and the
   oldest item per organisation and per kind (recorded audio, voicemail, transcripts, call history, audit log, SIP
   traces), with the deployment's totals and what each kind is kept for beside it, and says when the oldest item is

@@ -13,6 +13,10 @@ Each section says which scope a route needs. The scopes are listed in [Scopes](#
 [numbers and the default flow](#numbers-and-the-default-flow). Nothing else of an organisation has a route here: a
 request for any other path under an organisation is refused to a token.
 
+The machine-readable description of this API is the OpenAPI 3.1 document at `GET /api/v1/openapi.json` on the
+operator address. It needs no token. It also describes the organisation and voice bot routes that are not in
+this document.
+
 ## Authentication
 
 Send the token as a bearer credential:

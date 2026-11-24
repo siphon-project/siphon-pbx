@@ -18,6 +18,7 @@ mod error;
 mod internal;
 mod mcp;
 mod metrics;
+mod openapi;
 mod operator_access;
 mod rate_limit;
 mod routes;
@@ -46,6 +47,7 @@ use siphon_pbx_core::seal::MasterKey;
 pub use client_address::{ClientAddress, FORWARDED_FOR, client_address};
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
+pub use openapi::DOCUMENT as OPENAPI_DOCUMENT;
 pub use operator_access::{Access as OperatorAccess, ROUTES as OPERATOR_ROUTES};
 pub use rate_limit::{TOKEN_REQUESTS_PER_MINUTE, TokenLimits};
 pub use session::{OPERATOR_COOKIE, SESSION_COOKIE};
@@ -292,6 +294,9 @@ pub fn cluster_router(state: AppState) -> Router {
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(routes::system::status))
+        // The OpenAPI document of the operator API. Public, static and read-only: it holds no secrets, and an
+        // integrator needs it before they have a token.
+        .route("/openapi.json", get(openapi::serve))
         // The deployment's files (its mark, logos, favicons and fonts), for the sign-in page as much as the
         // app, so they need no session. `/brand/mark` is one of them.
         .route("/brand/{kind}", get(routes::branding::asset))
