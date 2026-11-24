@@ -1,4 +1,4 @@
-//! Expiring data past its retention (recorded audio, finished uploads, captured SIP; see
+//! Expiring data past its retention (recorded audio, finished uploads, captured SIP, voicemail; see
 //! `siphon_pbx_core::retention_sweep`), and clearing the engine files nothing ever claimed.
 //!
 //! Two jobs, in one worker, because they are two halves of the same promise. A recording lives in two
@@ -15,13 +15,14 @@
 //! ceiling rather than being free text.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use siphon_pbx_control::recordings::SIPREC_DIRECTORY_PREFIX;
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::retention::Fallbacks;
-use siphon_pbx_core::{instances, leader, retention_sweep};
+use siphon_pbx_core::{instances, leader, message_waiting, retention_sweep};
 
 /// How often recordings past their window are deleted.
 ///
@@ -55,6 +56,7 @@ pub fn sweep(
     fallbacks: Fallbacks,
     directory: PathBuf,
     registration: instances::Registration,
+    notifier: Option<Arc<message_waiting::Notifier>>,
 ) -> [tokio::task::JoinHandle<()>; 2] {
     let rows = tokio::spawn(async move {
         loop {
@@ -62,6 +64,7 @@ pub fn sweep(
                 &database,
                 &registration,
                 fallbacks,
+                notifier.as_deref(),
                 jiff::Timestamp::now(),
             )
             .await

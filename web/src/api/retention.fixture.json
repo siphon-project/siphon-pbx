@@ -58,13 +58,13 @@
         "fallback_days": null,
         "kind": "voicemail_heard",
         "rule": null,
-        "swept": false
+        "swept": true
       },
       {
         "fallback_days": null,
         "kind": "voicemail_unheard",
         "rule": null,
-        "swept": false
+        "swept": true
       },
       {
         "fallback_days": 7,

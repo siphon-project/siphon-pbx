@@ -204,7 +204,7 @@ mod tests {
         let directory = scratch("refused");
         std::fs::write(
             directory.join(FILE),
-            "kinds:\n  recordings:\n    default_days: 500\n    min_days: 30\n    max_days: 365\n  voicemail_heard:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  nonsense:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  sip_traces:\n    default_days: 7\n    min_days: 1\n    max_days: 30\n    organisations_may_change: true\nlimits:\n  voicemail_max_messages: 50\n",
+            "kinds:\n  recordings:\n    default_days: 500\n    min_days: 30\n    max_days: 365\n  voicemail_heard:\n    default_days: 100\n    min_days: 1\n    max_days: 90\n  nonsense:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  sip_traces:\n    default_days: 7\n    min_days: 1\n    max_days: 30\n    organisations_may_change: true\nlimits:\n  voicemail_max_messages: 0\n",
         )
         .expect("write");
         let refused = refusals(prepare(&directory));
@@ -221,6 +221,25 @@ mod tests {
                 "kinds.voicemail_heard",
                 "limits"
             ]
+        );
+    }
+
+    #[test]
+    fn voicemail_windows_and_a_mailbox_cap_are_accepted() {
+        let directory = scratch("voicemail");
+        std::fs::write(
+            directory.join(FILE),
+            "kinds:\n  voicemail_heard:\n    default_days: 30\n    min_days: 1\n    max_days: 90\n  voicemail_unheard:\n    default_days: 60\n    min_days: 1\n    max_days: 90\n    organisations_may_change: true\nlimits:\n  voicemail_max_messages: 50\n",
+        )
+        .expect("write");
+        let prepared = prepare(&directory).expect("prepared");
+        assert_eq!(prepared.policy().limits.voicemail_max_messages, Some(50));
+        assert!(prepared.policy().rules.contains_key(&Kind::VoicemailHeard));
+        assert!(
+            prepared
+                .policy()
+                .rules
+                .contains_key(&Kind::VoicemailUnheard)
         );
     }
 

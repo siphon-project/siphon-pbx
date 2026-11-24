@@ -1297,7 +1297,7 @@ async fn serve(
         master_key,
         invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
         registration_token,
-        sip_notifier,
+        sip_notifier: sip_notifier.clone(),
         trunk_hosts,
         voice_sessions,
         live_call_registry,
@@ -1359,6 +1359,7 @@ async fn serve(
         },
         recordings_directory(),
         registration.clone(),
+        sip_notifier.clone(),
     );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await

@@ -1010,6 +1010,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0110_audit_log_retention_index.sql"),
     },
+    // Expanding: `voicemail_messages.heard_at`, nullable, which the retention sweep ages a heard message from.
+    // `compatible_from` stays at 106.
+    Migration {
+        version: 111,
+        name: "voicemail heard at",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0111_voicemail_heard_at.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

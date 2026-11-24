@@ -25,6 +25,7 @@ export function RetentionPage() {
   const [view, setView] = useState<RetentionPolicyView | null>(null);
   const [drafts, setDrafts] = useState<Partial<Record<RetentionKind, RuleDraft>>>({});
   const [gigabytes, setGigabytes] = useState<number | null>(null);
+  const [mailboxCap, setMailboxCap] = useState<number | null>(null);
   const [organisations, setOrganisations] = useState<OperatorOrganisationRetention[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -32,6 +33,7 @@ export function RetentionPage() {
     setView(loaded);
     setDrafts(draftsOf(loaded));
     setGigabytes(gigabytesOf(loaded.limits.sip_traces_max_bytes));
+    setMailboxCap(loaded.limits.voicemail_max_messages);
   }, []);
 
   useEffect(() => {
@@ -62,7 +64,10 @@ export function RetentionPage() {
     if (!view) return;
     setBusy(true);
     try {
-      show(await api.operator.retention.set(policyOf(drafts, { ...view.limits, sip_traces_max_bytes: bytesOfGigabytes(gigabytes) })));
+      show(await api.operator.retention.set(policyOf(drafts, {
+          voicemail_max_messages: mailboxCap,
+          sip_traces_max_bytes: bytesOfGigabytes(gigabytes),
+        })));
       setOrganisations(await api.operator.retention.organisations());
       toast("Retention saved");
     } catch (error) {
@@ -143,6 +148,12 @@ export function RetentionPage() {
                         />
                       )}
                     </div>
+                  ) : null}
+                  {entry.kind === "voicemail_heard" ? (
+                    <label className="row" style={{ gap: 6 }}>
+                      Messages per mailbox
+                      <NumberInput value={mailboxCap} onChange={setMailboxCap} min={1} suffix="(empty is no limit; the oldest heard messages go first, never an unheard one)" />
+                    </label>
                   ) : null}
                   {entry.kind === "sip_traces" ? (
                     <label className="row" style={{ gap: 6 }}>

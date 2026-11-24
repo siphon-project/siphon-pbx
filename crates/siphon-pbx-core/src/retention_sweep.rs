@@ -8,10 +8,10 @@
 //! **Per organisation**, because the window is one: each organisation's rows are deleted by its own window,
 //! and an organisation under legal hold is not visited at all. A call under hold keeps its recording whatever
 //! the window says. The kinds this release sweeps are recorded audio, finished recording uploads, SIP
-//! traces, transcripts, the call history itself and the audit log; [`crate::retention::Kind::is_swept`] is the list, and each step answers [`Swept`] so the sweep can
+//! traces, transcripts, voicemail, the call history itself and the audit log; [`crate::retention::Kind::is_swept`] is the list, and each step answers [`Swept`] so the sweep can
 //! say what it did.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::TenantId;
@@ -19,9 +19,12 @@ use crate::capture::{self, TracePolicy};
 use crate::db::Database;
 use crate::error::Result;
 use crate::instances::Registration;
+use crate::message_waiting::{self, Notifier};
 use crate::recording_upload::DELIVERED_KEPT_DAYS;
 use crate::retention::{self, Fallbacks, Kind, Policy, Retention};
 use crate::time;
+use crate::voicemail;
+use siphon_pbx_flow::ids::MailboxId;
 
 /// How many recording parts one batch deletes. Audio rows are large, so this is the small one.
 const RECORDING_BATCH: i64 = 50;
@@ -33,6 +36,8 @@ const TRANSCRIPT_BATCH: i64 = 500;
 const CALL_BATCH: i64 = 500;
 /// How many audit rows one batch deletes. A row is small.
 const AUDIT_BATCH: i64 = 5000;
+/// How many voicemail messages one batch deletes. Each carries its audio.
+const VOICEMAIL_BATCH: i64 = 100;
 /// The pause after a batch that was full, so what is left does not starve the calls the database answers.
 const PAUSE: Duration = Duration::from_millis(100);
 
@@ -83,6 +88,27 @@ async fn in_batches(
     parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     batch: i64,
 ) -> Result<Option<(u64, u64)>> {
+    batches(
+        database,
+        registration,
+        statement,
+        parameters,
+        batch,
+        &mut |_| {},
+    )
+    .await
+}
+
+/// [`in_batches`], handing each batch's statement answer to `each` as well, for a statement that answers more
+/// than the two counts (the voicemail steps answer which mailboxes lost messages).
+async fn batches(
+    database: &Database,
+    registration: &Registration,
+    statement: &str,
+    parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    batch: i64,
+    each: &mut (dyn FnMut(&tokio_postgres::Row) + Send),
+) -> Result<Option<(u64, u64)>> {
     let (mut rows, mut bytes) = (0u64, 0u64);
     let mut first = true;
     loop {
@@ -93,6 +119,7 @@ async fn in_batches(
         let removed = transaction.query_one(statement, parameters).await?;
         transaction.commit().await?;
         first = false;
+        each(&removed);
         let count = u64::try_from(removed.get::<_, i64>(0)).unwrap_or(0);
         rows += count;
         bytes += u64::try_from(removed.get::<_, i64>(1)).unwrap_or(0);
@@ -270,6 +297,162 @@ pub async fn audit_log(
     .await
 }
 
+/// What one organisation's voicemail sweep removed, and what it told the phones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VoicemailSwept {
+    /// Heard messages deleted: past their window, and over a mailbox's cap.
+    pub heard: (u64, u64),
+    /// Unheard messages deleted: past their window.
+    pub unheard: (u64, u64),
+}
+
+/// Where a voicemail step's statement answers the mailboxes it removed messages from, as its third column.
+fn collect_mailboxes(into: &mut BTreeSet<String>) -> impl FnMut(&tokio_postgres::Row) + Send + '_ {
+    move |row| {
+        if let Ok(mailboxes) = row.try_get::<_, Vec<String>>(2) {
+            into.extend(mailboxes);
+        }
+    }
+}
+
+/// Delete `tenant`'s voicemail, then tell the phones of the mailboxes that lost messages.
+///
+/// In this order, each its own run of batches: heard messages whose hearing (or, for one heard before the
+/// column existed, arrival) is before `heard_before`; unheard ones that arrived before `unheard_before`; and,
+/// when `max_messages` is set, the oldest **heard** messages of every mailbox holding more than that many.
+/// The cap never deletes an unheard message: a mailbox of nothing but unheard ones stays over it. A message
+/// that came in on a call under legal hold is never deleted, and the cap leaves it counted.
+///
+/// A message's audio is the row's own column and its pending email follows the row (`ON DELETE CASCADE`), so
+/// nothing is left behind. Each mailbox that lost a message is then told once through
+/// [`message_waiting::mailbox_changed`], so the light on its extension's phone follows. `None` when this
+/// process did not lead for the first batch.
+pub async fn voicemail(
+    database: &Database,
+    registration: &Registration,
+    notifier: Option<&Notifier>,
+    tenant: &TenantId,
+    heard_before: Option<jiff::Timestamp>,
+    unheard_before: Option<jiff::Timestamp>,
+    max_messages: Option<i32>,
+) -> Result<Option<VoicemailSwept>> {
+    let mut changed = BTreeSet::new();
+    let mut swept = VoicemailSwept::default();
+    let mut ran = false;
+    let held = voicemail::HELD;
+    let by_age = |heard: bool| {
+        format!(
+            "WITH doomed AS (
+                 SELECT id FROM voicemail_messages
+                 WHERE tenant_id = $1::text::uuid AND heard = {heard}
+                   AND COALESCE({when}) < $2
+                   AND NOT {held}
+                   AND NOT EXISTS (SELECT 1 FROM tenants
+                                   WHERE tenants.id = voicemail_messages.tenant_id
+                                     AND tenants.legal_hold_at IS NOT NULL)
+                 ORDER BY received_at
+                 LIMIT $3
+             ), gone AS (
+                 DELETE FROM voicemail_messages USING doomed WHERE voicemail_messages.id = doomed.id
+                 RETURNING voicemail_messages.mailbox_id, length(voicemail_messages.audio) AS bytes
+             )
+             SELECT count(*)::bigint, coalesce(sum(bytes), 0)::bigint,
+                    coalesce(array_agg(DISTINCT mailbox_id::text), '{{}}')
+             FROM gone",
+            when = if heard {
+                "heard_at, received_at"
+            } else {
+                "received_at"
+            },
+        )
+    };
+    let mut lost = false;
+    for (heard, before) in [(true, heard_before), (false, unheard_before)] {
+        let Some(before) = before else { continue };
+        let result = batches(
+            database,
+            registration,
+            &by_age(heard),
+            &[
+                &tenant.as_str(),
+                &time::system_time(before),
+                &VOICEMAIL_BATCH,
+            ],
+            VOICEMAIL_BATCH,
+            &mut collect_mailboxes(&mut changed),
+        )
+        .await?;
+        match result {
+            Some(counts) => {
+                ran = true;
+                if heard {
+                    swept.heard = counts;
+                } else {
+                    swept.unheard = counts;
+                }
+            }
+            None => {
+                lost = true;
+                break;
+            }
+        }
+    }
+    if let (false, Some(cap)) = (lost, max_messages) {
+        // `excess` is how many messages a mailbox holds beyond the cap; the oldest heard ones, by arrival, are
+        // taken up to that many. Recomputed every batch, so a mailbox that reaches the cap stops losing.
+        let statement = format!(
+            "WITH excess AS (
+                 SELECT mailbox_id, count(*) - $2::bigint AS surplus FROM voicemail_messages
+                 WHERE tenant_id = $1::text::uuid
+                 GROUP BY mailbox_id HAVING count(*) > $2::bigint
+             ), ranked AS (
+                 SELECT voicemail_messages.id, voicemail_messages.mailbox_id, excess.surplus,
+                        row_number() OVER (PARTITION BY voicemail_messages.mailbox_id
+                                           ORDER BY voicemail_messages.received_at, voicemail_messages.id) AS place
+                 FROM voicemail_messages JOIN excess ON excess.mailbox_id = voicemail_messages.mailbox_id
+                 WHERE voicemail_messages.tenant_id = $1::text::uuid AND voicemail_messages.heard
+                   AND NOT {held}
+                   AND NOT EXISTS (SELECT 1 FROM tenants
+                                   WHERE tenants.id = voicemail_messages.tenant_id
+                                     AND tenants.legal_hold_at IS NOT NULL)
+             ), doomed AS (
+                 SELECT id FROM ranked WHERE place <= surplus ORDER BY mailbox_id, place LIMIT $3
+             ), gone AS (
+                 DELETE FROM voicemail_messages USING doomed WHERE voicemail_messages.id = doomed.id
+                 RETURNING voicemail_messages.mailbox_id, length(voicemail_messages.audio) AS bytes
+             )
+             SELECT count(*)::bigint, coalesce(sum(bytes), 0)::bigint,
+                    coalesce(array_agg(DISTINCT mailbox_id::text), '{{}}')
+             FROM gone"
+        );
+        if let Some((rows, bytes)) = batches(
+            database,
+            registration,
+            &statement,
+            &[&tenant.as_str(), &i64::from(cap), &VOICEMAIL_BATCH],
+            VOICEMAIL_BATCH,
+            &mut collect_mailboxes(&mut changed),
+        )
+        .await?
+        {
+            ran = true;
+            swept.heard.0 += rows;
+            swept.heard.1 += bytes;
+        }
+    }
+    // After the deletes are committed, so what a phone is told is what the mailbox holds.
+    for mailbox in &changed {
+        message_waiting::mailbox_changed(
+            database,
+            notifier,
+            tenant,
+            &MailboxId::from(mailbox.as_str()),
+        )
+        .await;
+    }
+    Ok(ran.then_some(swept))
+}
+
 fn before(now: jiff::Timestamp, days: i32) -> jiff::Timestamp {
     now - jiff::SignedDuration::from_hours(24 * i64::from(days))
 }
@@ -284,6 +467,7 @@ pub async fn run(
     database: &Database,
     registration: &Registration,
     fallbacks: Fallbacks,
+    notifier: Option<&Notifier>,
     now: jiff::Timestamp,
 ) -> Result<Option<Vec<Swept>>> {
     if !leads(database, registration).await? {
@@ -320,6 +504,44 @@ pub async fn run(
                     rows,
                     bytes,
                 }),
+                None => return Ok(Some(swept)),
+            }
+        }
+        let heard_before = match resolved[&Kind::VoicemailHeard] {
+            Retention::Days { days, .. } => Some(before(now, days)),
+            _ => None,
+        };
+        let unheard_before = match resolved[&Kind::VoicemailUnheard] {
+            Retention::Days { days, .. } => Some(before(now, days)),
+            _ => None,
+        };
+        if heard_before.is_some()
+            || unheard_before.is_some()
+            || policy.limits.voicemail_max_messages.is_some()
+        {
+            match voicemail(
+                database,
+                registration,
+                notifier,
+                &organisation.id,
+                heard_before,
+                unheard_before,
+                policy.limits.voicemail_max_messages,
+            )
+            .await?
+            {
+                Some(removed) => {
+                    swept.push(Swept {
+                        kind: Kind::VoicemailHeard,
+                        rows: removed.heard.0,
+                        bytes: removed.heard.1,
+                    });
+                    swept.push(Swept {
+                        kind: Kind::VoicemailUnheard,
+                        rows: removed.unheard.0,
+                        bytes: removed.unheard.1,
+                    });
+                }
                 None => return Ok(Some(swept)),
             }
         }

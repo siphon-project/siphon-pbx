@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import fixture from "./api/retention.fixture.json";
-import type { OperatorOrganisationRetention, OrganisationRetention, RetentionPolicyView } from "./api/types";
+import expiry from "./api/voicemail-expiry.fixture.json";
+import type { OperatorOrganisationRetention, OrganisationRetention, RetentionPolicyView, VoicemailMessage } from "./api/types";
 import {
   bytesOfGigabytes,
   daysProblem,
   describeEffective,
   draftProblem,
   draftsOf,
+  expiryNote,
   gigabytesOf,
   policyOf,
 } from "./retention";
@@ -57,9 +59,17 @@ describe("the operator's policy form", () => {
       "recordings",
       "sip_traces",
       "transcripts",
+      "voicemail_heard",
+      "voicemail_unheard",
     ]);
-    // The control: the voicemail kinds have no sweep yet, so the form has no row for them.
-    expect(Object.keys(drafts).some((kind) => kind.startsWith("voicemail"))).toBe(false);
+    // The control: a kind the server says no sweep enforces has no row in the form.
+    const unswept = {
+      ...policy,
+      kinds: policy.kinds.map((entry) => (entry.kind === "voicemail_heard" ? { ...entry, swept: false } : entry)),
+    };
+    const without = Object.keys(draftsOf(unswept));
+    expect(without).not.toContain("voicemail_heard");
+    expect(without).toContain("voicemail_unheard");
     expect(drafts.recordings).toEqual({
       enabled: true,
       default_days: 20,
@@ -103,5 +113,27 @@ describe("the operator's policy form", () => {
     expect(gigabytesOf(policy.limits.sip_traces_max_bytes)).toBe(1);
     expect(bytesOfGigabytes(1)).toBe(policy.limits.sip_traces_max_bytes);
     expect(gigabytesOf(null)).toBeNull();
+  });
+});
+
+describe("expiryNote", () => {
+  // Written by the API's own test: newest first, the last one on a held call.
+  const messages = expiry.messages as VoicemailMessage[];
+  const note = (message: VoicemailMessage) => expiryNote(message.expires_at, { locale: "en-GB", timeZone: "UTC", now: new Date("2026-09-20T10:00:00Z") });
+
+  it("names the day a message the API gave a date will be deleted", () => {
+    expect(messages.map(note)).toEqual(["expires 15 Nov 2026", "expires 16 Oct 2026", "expires 1 Oct 2026", null]);
+  });
+
+  it("says nothing for a message nothing will delete", () => {
+    expect(messages[3]!.expires_at).toBeNull();
+    expect(expiryNote(null)).toBeNull();
+  });
+
+  it("shows a message expiring today or already past due as soon, not as a date in the past", () => {
+    const now = new Date("2026-11-15T20:00:00Z");
+    expect(expiryNote("2026-11-15T15:28:00.000Z", { locale: "en-GB", timeZone: "UTC", now })).toBe("expires today");
+    expect(expiryNote("2026-11-14T15:28:00.000Z", { locale: "en-GB", timeZone: "UTC", now })).toBe("expires today");
+    expect(expiryNote("2026-11-16T15:28:00.000Z", { locale: "en-GB", timeZone: "UTC", now })).toBe("expires 16 Nov 2026");
   });
 });

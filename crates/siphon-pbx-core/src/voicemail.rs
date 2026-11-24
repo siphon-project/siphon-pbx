@@ -2,6 +2,7 @@
 
 use crate::access::{Viewer, visible_mailbox};
 use crate::message_waiting::{self, Notifier};
+use crate::retention;
 use crate::{Error, TenantId, db::Database, error::Result, is_uuid, wav};
 use serde::Serialize;
 use siphon_pbx_flow::ids::MailboxId;
@@ -16,7 +17,18 @@ pub struct Message {
     /// Whether the message has been played back. An unheard message is what keeps the mailbox's
     /// extension's message-waiting light on (RFC 3842, [`crate::message_waiting`]).
     pub heard: bool,
+    /// When retention will delete the message, as a UTC timestamp, or `None` when nothing will: the
+    /// deployment keeps voicemail for ever, the organisation or the call it came in on is under legal hold.
+    /// A heard message counts from when it was heard, an unheard one from its arrival.
+    pub expires_at: Option<String>,
 }
+
+/// SQL true when a message came in on a call under legal hold: the call recorded under the Call-ID the message
+/// was left on. `voicemail_messages` is the table in scope. Shared by the expiry shown and the sweep.
+pub(crate) const HELD: &str = "EXISTS (SELECT 1 FROM calls
+                                    WHERE calls.tenant_id = voicemail_messages.tenant_id
+                                      AND calls.sip_call_id = voicemail_messages.sip_call_id
+                                      AND calls.legal_hold_at IS NOT NULL)";
 
 pub struct Recording<'a> {
     pub tenant: &'a TenantId,
@@ -120,13 +132,23 @@ pub async fn list(
     {
         return Err(Error::NotFound("mailbox"));
     }
+    let (heard_days, unheard_days) = retention::voicemail_days(&*connection, tenant).await?;
+    // The same hold the sweep honours: a message that came in on a call under legal hold does not expire.
     let rows = connection
         .query(
-            "SELECT id::text, caller_number, caller_name,
-         to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), duration_ms, heard
+            &format!(
+                "SELECT id::text, caller_number, caller_name,
+         to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), duration_ms, heard,
+         CASE WHEN {HELD} THEN NULL
+              WHEN heard THEN to_char((COALESCE(heard_at, received_at) + $3::int * interval '1 day') AT TIME ZONE 'UTC',
+                                      'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+              ELSE to_char((received_at + $4::int * interval '1 day') AT TIME ZONE 'UTC',
+                           'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+         END
          FROM voicemail_messages WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid
-         ORDER BY received_at DESC, id DESC LIMIT 200",
-            &[&tenant.as_str(), &mailbox.as_str()],
+         ORDER BY received_at DESC, id DESC LIMIT 200"
+            ),
+            &[&tenant.as_str(), &mailbox.as_str(), &heard_days, &unheard_days],
         )
         .await?;
     Ok(rows
@@ -138,6 +160,7 @@ pub async fn list(
             received_at: row.get(3),
             duration_ms: row.get(4),
             heard: row.get(5),
+            expires_at: row.get(6),
         })
         .collect())
 }
@@ -162,7 +185,8 @@ pub async fn audio(
     let row = connection
         .query_opt(
             &format!(
-                "UPDATE voicemail_messages SET heard = true
+                "UPDATE voicemail_messages SET heard = true,
+                     heard_at = CASE WHEN heard THEN heard_at ELSE now() END
                  WHERE tenant_id = $1::text::uuid AND mailbox_id = $3::text::uuid AND id = $4::text::uuid
                    AND mailbox_id IN (SELECT mailboxes.id FROM mailboxes WHERE {})
                  RETURNING audio",

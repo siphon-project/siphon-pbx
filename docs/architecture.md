@@ -2452,10 +2452,9 @@ How long data is kept is the operator's policy, with an organisation's own value
   default, a `min_days` and a `max_days` (1 to 3650), and `organisations_may_change`. There is no "for ever"
   choice once the operator sets a rule. SIP traces are never an organisation's to change: one partition holds
   every organisation's packets.
-- **Only a kind a sweep enforces is accepted** (`Kind::is_swept`): recordings, transcripts, call history, the audit
-  log, SIP traces and finished recording uploads (`delivery_outboxes`) in this release. The API, `retention apply`
-  and the writes refuse the others (voicemail),
-  so a setting is never stored that nothing acts on.
+- **Only a kind a sweep enforces is accepted** (`Kind::is_swept`): every kind is swept in this release. The API,
+  `retention apply` and the writes refuse any kind that is not (and a mailbox cap below one message), so a setting
+  is never stored that nothing acts on.
 - **What a value means** is one pure function (`retention::effective`). An operator-set value for one
   organisation applies even where organisations may not change the kind; an organisation's own is ignored
   unless they may. Either is clamped into the range when read and never rewritten. Recordings and transcripts
@@ -2467,7 +2466,17 @@ How long data is kept is the operator's policy, with an organisation's own value
   end: only a call that has ended is ever a row, and the legs, transcript and finished upload go with it by
   cascade. **A call still holding recorded audio, or a queued upload, is skipped** and taken by a later sweep:
   recordings are capped at the call history's window and run first, so this only waits out a batch limit, and
-  audio is never dropped with a call it was not accounted for. The audit log goes 5000 rows a batch by its
+  audio is never dropped with a call it was not accounted for. **Voicemail** (migration 0111 adds
+  `voicemail_messages.heard_at`) goes after transcripts, 100 messages a batch: heard messages age from when they were
+  first heard (`heard_at` is set once, on the first playback, and a second one does not move it; a message heard
+  before the column existed ages from its arrival), unheard ones from their arrival. Then the mailbox cap
+  (`voicemail_max_messages`): while a mailbox holds more messages than that, its oldest **heard** messages go. An
+  unheard message is never deleted for the cap, so a mailbox of nothing but unheard messages stays over it until they
+  are heard or their own window ends. The audio is the row's own column and the pending email follows the row, so
+  nothing is left behind. A message that came in on a call under legal hold (same Call-ID) is kept, and the cap
+  still counts it. Every mailbox that lost a message is then told once through `message_waiting::mailbox_changed`, so
+  the extension's waiting light follows. The mailbox's message list says when each message expires
+  (`expires_at`, null where nothing will delete it). The audit log goes 5000 rows a batch by its
   organisation's window; rows of no organisation (changes to the system) follow the deployment default. SIP traces are
   dropped a whole day-partition at a time: first those past the window, then, while the rest exceed
   `sip_traces_max_bytes`, the oldest day, never today. Files the media engine wrote and nothing imported (`.opus`
@@ -2494,6 +2503,7 @@ How long data is kept is the operator's policy, with an organisation's own value
       max_days: 30
   limits:
     sip_traces_max_bytes: 10737418240  # optional
+    voicemail_max_messages: 200        # optional, at least 1
   ```
 
   The last line is `retention: unchanged` or `retention: changed (<kinds>)`.

@@ -34486,12 +34486,12 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
     let (mut operator, mut office) = onboard(&test).await;
     for (rules, why) in [
         (
-            json!({ "voicemail_heard": a_rule(30, 1, 90, false) }),
-            "heard voicemail is not swept yet",
+            json!({ "voicemail_heard": a_rule(100, 1, 90, false) }),
+            "heard voicemail with a default above its maximum",
         ),
         (
-            json!({ "voicemail_unheard": a_rule(30, 1, 90, false) }),
-            "unheard voicemail is not swept yet",
+            json!({ "voicemail_unheard": a_rule(30, 0, 90, false) }),
+            "unheard voicemail with a minimum of nothing",
         ),
         (
             json!({ "recordings": a_rule(100, 7, 90, false) }),
@@ -34528,13 +34528,13 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
         .json(
             "PUT",
             "/api/v1/operator/retention",
-            json!({ "rules": {}, "limits": { "voicemail_max_messages": 10 } }),
+            json!({ "rules": {}, "limits": { "voicemail_max_messages": 0 } }),
         )
         .await;
     assert_eq!(
         limit.status,
         StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
+        "a cap of no messages: {}",
         limit.body
     );
     let accepted = operator
@@ -34546,11 +34546,18 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
                 "call_history": a_rule(30, 1, 90, true),
                 "transcripts": a_rule(30, 1, 90, true),
                 "audit_log": a_rule(30, 1, 90, true),
-            } }),
+                "voicemail_heard": a_rule(30, 1, 90, true),
+                "voicemail_unheard": a_rule(60, 30, 90, false),
+            }, "limits": { "voicemail_max_messages": 10 } }),
         )
         .await;
     assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
-    for kind in ["voicemail_heard", "sip_traces", "nonsense"] {
+    assert_eq!(
+        operator.get("/api/v1/operator/retention").await.body["limits"]["voicemail_max_messages"],
+        10,
+        "the cap is stored"
+    );
+    for kind in ["sip_traces", "nonsense"] {
         let refused = office
             .json(
                 "PUT",
@@ -34573,7 +34580,12 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
         .await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
     // The kinds swept since are accepted for an organisation too.
-    for kind in ["call_history", "transcripts", "audit_log"] {
+    for kind in [
+        "call_history",
+        "transcripts",
+        "audit_log",
+        "voicemail_heard",
+    ] {
         let accepted = office
             .json(
                 "PUT",
@@ -34583,6 +34595,29 @@ async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside
             .await;
         assert_eq!(accepted.status, StatusCode::OK, "{kind}: {}", accepted.body);
     }
+    // Voicemail keeps both guards: outside the operator's range is 422, and a kind the operator did not let
+    // organisations change is 409, beside the heard kind they did.
+    let outside = office
+        .json(
+            "PUT",
+            "/api/v1/retention/voicemail_heard",
+            json!({ "days": 400 }),
+        )
+        .await;
+    assert_eq!(
+        outside.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        outside.body
+    );
+    let may_not = office
+        .json(
+            "PUT",
+            "/api/v1/retention/voicemail_unheard",
+            json!({ "days": 40 }),
+        )
+        .await;
+    assert_eq!(may_not.status, StatusCode::CONFLICT, "{}", may_not.body);
     test.finish().await.expect("cleanup");
 }
 
@@ -34948,6 +34983,170 @@ async fn a_call_says_whether_it_is_held_and_by_whom_and_the_organisation_cannot_
     assert!(
         actual == expected,
         "web/src/api/call-holds.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A voicemail message says when retention will delete it, pinned to `web/src/api/voicemail-expiry.fixture.json`:
+/// a heard message counts from its hearing, one heard before the column existed from its arrival, an unheard
+/// one from its arrival, and none has a date while nothing will delete it (no policy, a held call, a held
+/// organisation).
+#[tokio::test]
+async fn a_voicemail_message_says_when_it_expires_and_none_while_nothing_will_delete_it() {
+    use siphon_pbx_core::calls::{CallDetails, CallRecord};
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mailbox = office
+        .json("POST", "/api/v1/mailboxes", json!({"name":"Inbox"}))
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED);
+    let mailbox = mailbox.body["id"].as_str().expect("id").to_owned();
+    let connection = test.database.get().await.expect("connection");
+    for (position, (name, received, heard, heard_at)) in [
+        ("unheard", "2026-09-16T15:28:00Z", false, None),
+        (
+            "heard",
+            "2026-09-10T08:00:00Z",
+            true,
+            Some("2026-09-16T16:00:00Z"),
+        ),
+        ("old-heard", "2026-09-01T09:00:00Z", true, None),
+        ("held-call", "2026-08-20T12:00:00Z", false, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let received: jiff::Timestamp = received.parse().expect("timestamp");
+        let heard_at: Option<jiff::Timestamp> = heard_at.map(|at| at.parse().expect("timestamp"));
+        connection
+            .execute(
+                "INSERT INTO voicemail_messages
+                   (id, tenant_id, mailbox_id, recording_key, sip_call_id, caller_number, duration_ms, audio,
+                    received_at, heard, heard_at)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, $5, '+15550142', 1500, '\\x01'::bytea,
+                         $6, $7, $8)",
+                &[
+                    &format!("00000000-0000-4000-8000-00000000020{position}"),
+                    &tenant.as_str(),
+                    &mailbox,
+                    &name,
+                    &format!("{name}@example.invalid"),
+                    &siphon_pbx_core::time::system_time(received),
+                    &heard,
+                    &heard_at.map(siphon_pbx_core::time::system_time),
+                ],
+            )
+            .await
+            .expect("a message");
+    }
+    drop(connection);
+    let path = format!("/api/v1/mailboxes/{mailbox}/messages");
+    let expiries = |reply: &Reply| -> Vec<Value> {
+        reply
+            .body
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|message| message["expires_at"].clone())
+            .collect()
+    };
+
+    // No policy: nothing deletes a message, so none has a date.
+    let before = office.get(&path).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(expiries(&before), vec![Value::Null; 4]);
+
+    let set = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": {
+                "voicemail_heard": a_rule(30, 1, 90, false),
+                "voicemail_unheard": a_rule(60, 1, 90, false),
+            } }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    // A message that came in on a call under legal hold does not expire.
+    let at: jiff::Timestamp = "2026-08-20T12:00:00Z".parse().expect("timestamp");
+    let call = siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &CallRecord {
+            details: CallDetails::default(),
+            tenant: tenant.clone(),
+            sip_call_id: "held-call@example.invalid".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+    let held = office
+        .json(
+            "PUT",
+            &format!("/api/v1/calls/{call}/legal-hold"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+
+    let after = office.get(&path).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert_eq!(
+        expiries(&after),
+        vec![
+            json!("2026-11-15T15:28:00.000Z"),
+            json!("2026-10-16T16:00:00.000Z"),
+            json!("2026-10-01T09:00:00.000Z"),
+            Value::Null,
+        ],
+        "newest first: unheard from arrival plus 60 days, heard from hearing plus 30, a message heard before \
+         the column existed from arrival plus 30, and none for the message of a held call"
+    );
+
+    // An organisation under hold keeps every message.
+    let id = organisation_id(&mut operator, "office.test").await;
+    let held = bare(
+        &mut operator,
+        "PUT",
+        &format!("/api/v1/operator/organisations/{id}/legal-hold"),
+    )
+    .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    assert_eq!(
+        expiries(&office.get(&path).await),
+        vec![Value::Null; 4],
+        "a held organisation's messages have no date"
+    );
+
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({ "messages": after.body })).expect("json")
+    );
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/voicemail-expiry.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&fixture, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&fixture).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/voicemail-expiry.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
     );
     test.finish().await.expect("cleanup");
 }

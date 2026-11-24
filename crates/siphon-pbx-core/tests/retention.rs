@@ -9,20 +9,24 @@
 
 use std::collections::BTreeMap;
 
+use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::call_recordings::{self, Format, NewPart};
 use siphon_pbx_core::calls::{self, CallDetails, CallRecord, LegRecord};
 use siphon_pbx_core::capture::{self, TracePolicy};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::error::Error;
+use siphon_pbx_core::extensions::{self, NewExtension};
+use siphon_pbx_core::message_waiting::{self, Notifier};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::Organisation;
 use siphon_pbx_core::retention::{self, Fallbacks, Kind, Limits, Policy, Retention, Rule};
 use siphon_pbx_core::retention_sweep::{self, Swept};
 use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::voicemail;
 use siphon_pbx_core::{TenantId, instances, leader, tenants};
 use siphon_pbx_flow::executor::Outcome;
-use siphon_pbx_flow::ids::NodeId;
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, NodeId};
 use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::schedule::ZoneName;
 
@@ -201,10 +205,15 @@ async fn parts_of(world: &World, tenant: &TenantId) -> Vec<String> {
 }
 
 async fn sweep(world: &World) -> Vec<Swept> {
+    sweep_telling(world, None).await
+}
+
+async fn sweep_telling(world: &World, notifier: Option<&Notifier>) -> Vec<Swept> {
     retention_sweep::run(
         &world.test.database,
         &world.node,
         FALLBACKS,
+        notifier,
         jiff::Timestamp::now(),
     )
     .await
@@ -369,6 +378,7 @@ async fn a_node_that_does_not_lead_sweeps_nothing() {
         &world.test.database,
         &follower,
         FALLBACKS,
+        None,
         jiff::Timestamp::now(),
     )
     .await
@@ -700,24 +710,9 @@ async fn an_organisation_may_change_only_what_the_operator_lets_it_and_only_with
 }
 
 #[tokio::test]
-async fn kinds_without_a_sweep_and_traces_for_an_organisation_are_refused() {
+async fn traces_for_an_organisation_are_refused_and_every_swept_kind_is_accepted() {
     let world = set_up().await;
     let database = &world.test.database;
-    let policy = Policy {
-        rules: [(Kind::VoicemailHeard, rule(30, 1, 90, false))].into(),
-        limits: Limits::default(),
-    };
-    let refused = retention::apply_policy(database, &world.operator, &policy, true).await;
-    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
-    let refused = retention::set_choice(
-        database,
-        Actor::Operator(&world.operator),
-        &world.first,
-        Kind::VoicemailUnheard,
-        30,
-    )
-    .await;
-    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
     let traces = retention::set_choice(
         database,
         Actor::Operator(&world.operator),
@@ -734,9 +729,14 @@ async fn kinds_without_a_sweep_and_traces_for_an_organisation_are_refused() {
             (Kind::CallHistory, rule(30, 1, 90, false)),
             (Kind::Transcripts, rule(30, 1, 90, false)),
             (Kind::AuditLog, rule(30, 1, 90, false)),
+            (Kind::VoicemailHeard, rule(30, 1, 90, false)),
+            (Kind::VoicemailUnheard, rule(30, 1, 90, false)),
         ]
         .into(),
-        limits: Limits::default(),
+        limits: Limits {
+            voicemail_max_messages: Some(50),
+            sip_traces_max_bytes: None,
+        },
     };
     retention::apply_policy(database, &world.operator, &accepted, true)
         .await
@@ -1468,6 +1468,7 @@ async fn a_node_that_does_not_lead_deletes_no_history_transcript_or_audit_row() 
         &world.test.database,
         &follower,
         FALLBACKS,
+        None,
         jiff::Timestamp::now(),
     )
     .await
@@ -1515,5 +1516,878 @@ async fn the_batch_limits_leave_nothing_behind_across_several_batches() {
 
     assert_eq!(rows_of(&swept, Kind::AuditLog), 5200);
     assert_eq!(audit_rows(&world, Some(&world.first), "test.bulk").await, 0);
+    world.test.finish().await.expect("cleanup");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Voicemail
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A mailbox of an extension's own, which is the one its phone's light follows.
+async fn a_mailbox(world: &World, tenant: &TenantId, extension: &str) -> MailboxId {
+    extensions::create(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        tenant,
+        &NewExtension {
+            number: ExtensionId::from(extension),
+            name: format!("Extension {extension}"),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension")
+    .mailbox
+    .expect("a mailbox of its own")
+}
+
+/// How a stored message stands: heard `heard_days_ago` days ago, heard before heard_at existed, or not.
+#[derive(Clone, Copy)]
+enum Standing {
+    Unheard,
+    Heard(i32),
+    HeardBeforeUpgrade,
+}
+
+/// A message received `age_days` ago. Its key is the Call-ID's local part, so a call recorded under the same
+/// name is the call it came in on.
+async fn a_message(
+    world: &World,
+    tenant: &TenantId,
+    mailbox: &MailboxId,
+    name: &str,
+    age_days: i32,
+    standing: Standing,
+) {
+    let (heard, heard_days_ago) = match standing {
+        Standing::Unheard => (false, None),
+        Standing::Heard(days) => (true, Some(days)),
+        Standing::HeardBeforeUpgrade => (true, None),
+    };
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO voicemail_messages
+               (tenant_id, mailbox_id, recording_key, sip_call_id, duration_ms, audio, received_at, heard, heard_at)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, 1500, '\\x0102030405'::bytea,
+                     now() - make_interval(days => $5), $6,
+                     CASE WHEN $7::int IS NULL THEN NULL ELSE now() - make_interval(days => $7::int) END)",
+            &[
+                &tenant.as_str(),
+                &mailbox.as_str(),
+                &name,
+                &format!("{name}@example.invalid"),
+                &age_days,
+                &heard,
+                &heard_days_ago,
+            ],
+        )
+        .await
+        .expect("a message");
+}
+
+async fn messages_of(world: &World, mailbox: &MailboxId) -> Vec<String> {
+    let rows = world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query(
+            "SELECT recording_key FROM voicemail_messages WHERE mailbox_id = $1::text::uuid ORDER BY recording_key",
+            &[&mailbox.as_str()],
+        )
+        .await
+        .expect("messages");
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+#[tokio::test]
+async fn with_no_voicemail_policy_nothing_is_deleted_however_old() {
+    let world = set_up().await;
+    let mailbox = a_mailbox(&world, &world.first, "2001").await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "ancient-heard",
+        3000,
+        Standing::Heard(2990),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "ancient-unheard",
+        3000,
+        Standing::Unheard,
+    )
+    .await;
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::VoicemailHeard), 0);
+    assert_eq!(rows_of(&swept, Kind::VoicemailUnheard), 0);
+    assert_eq!(
+        messages_of(&world, &mailbox).await,
+        ["ancient-heard", "ancient-unheard"]
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_heard_message_ages_from_when_it_was_heard_and_an_old_one_from_when_it_arrived() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::VoicemailHeard, rule(10, 1, 365, true))],
+        Limits::default(),
+    )
+    .await;
+    // The second organisation chose a longer window, so the same ages leave its messages alone.
+    retention::set_choice(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.second,
+        Kind::VoicemailHeard,
+        100,
+    )
+    .await
+    .expect("a longer window");
+    let mailbox = a_mailbox(&world, &world.first, "2001").await;
+    let other = a_mailbox(&world, &world.second, "2001").await;
+    // Heard 15 days ago, received long before: goes. Heard 5 days ago, received 30 days ago: stays, because
+    // it is the hearing that starts the clock.
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "heard-15-days-ago",
+        20,
+        Standing::Heard(15),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "heard-5-days-ago",
+        30,
+        Standing::Heard(5),
+    )
+    .await;
+    // Heard before heard_at existed: it ages from its arrival.
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "old-heard-arrived-15-days-ago",
+        15,
+        Standing::HeardBeforeUpgrade,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "old-heard-arrived-5-days-ago",
+        5,
+        Standing::HeardBeforeUpgrade,
+    )
+    .await;
+    // No policy for unheard: kept for ever, however old.
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "unheard-ancient",
+        400,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.second,
+        &other,
+        "other-heard-15-days-ago",
+        20,
+        Standing::Heard(15),
+    )
+    .await;
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::VoicemailHeard), 2);
+    assert_eq!(
+        messages_of(&world, &mailbox).await,
+        [
+            "heard-5-days-ago",
+            "old-heard-arrived-5-days-ago",
+            "unheard-ancient"
+        ]
+    );
+    assert_eq!(
+        messages_of(&world, &other).await,
+        ["other-heard-15-days-ago"]
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_unheard_message_goes_by_its_own_window_and_never_before_a_heard_one() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[
+            (Kind::VoicemailHeard, rule(30, 1, 365, false)),
+            (Kind::VoicemailUnheard, rule(60, 1, 365, false)),
+        ],
+        Limits::default(),
+    )
+    .await;
+    let mailbox = a_mailbox(&world, &world.first, "2001").await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "unheard-70-days",
+        70,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "unheard-50-days",
+        50,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "heard-40-days",
+        45,
+        Standing::Heard(40),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "heard-20-days",
+        45,
+        Standing::Heard(20),
+    )
+    .await;
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::VoicemailUnheard), 1);
+    assert_eq!(rows_of(&swept, Kind::VoicemailHeard), 1);
+    assert_eq!(
+        messages_of(&world, &mailbox).await,
+        ["heard-20-days", "unheard-50-days"]
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_held_organisation_and_a_message_of_a_held_call_keep_their_voicemail() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[
+            (Kind::VoicemailHeard, rule(10, 1, 365, false)),
+            (Kind::VoicemailUnheard, rule(10, 1, 365, false)),
+        ],
+        Limits::default(),
+    )
+    .await;
+    let mailbox = a_mailbox(&world, &world.first, "2001").await;
+    let held_mailbox = a_mailbox(&world, &world.second, "2001").await;
+    let call = a_call(&world, &world.first, "held-caller", 40).await;
+    retention::hold_call(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        &call,
+    )
+    .await
+    .expect("hold the call");
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "held-caller",
+        40,
+        Standing::Heard(30),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "held-caller-unheard-sibling",
+        40,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "not-held",
+        40,
+        Standing::Heard(30),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.second,
+        &held_mailbox,
+        "in-held-organisation",
+        40,
+        Standing::Heard(30),
+    )
+    .await;
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.second, true)
+        .await
+        .expect("hold the organisation");
+
+    sweep(&world).await;
+
+    // The message that came in on the held call stays; the one beside it, on another call, goes. The
+    // unheard message names a call that was never recorded, so it is not held either.
+    assert_eq!(messages_of(&world, &mailbox).await, ["held-caller"]);
+    assert_eq!(
+        messages_of(&world, &held_mailbox).await,
+        ["in-held-organisation"]
+    );
+    // The positive control: lifting the organisation's hold lets the same row go.
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.second, false)
+        .await
+        .expect("lift");
+    sweep(&world).await;
+    assert!(messages_of(&world, &held_mailbox).await.is_empty());
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_mailbox_over_its_cap_loses_its_oldest_heard_messages_first_and_never_an_unheard_one() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[],
+        Limits {
+            voicemail_max_messages: Some(3),
+            sip_traces_max_bytes: None,
+        },
+    )
+    .await;
+    let over = a_mailbox(&world, &world.first, "2001").await;
+    let under = a_mailbox(&world, &world.first, "2002").await;
+    let unheard_only = a_mailbox(&world, &world.first, "2003").await;
+    let held_organisation = a_mailbox(&world, &world.second, "2001").await;
+    // Five messages, a cap of three: the two oldest heard ones go. Arrival order, not hearing order.
+    a_message(
+        &world,
+        &world.first,
+        &over,
+        "heard-oldest",
+        50,
+        Standing::Heard(1),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &over,
+        "heard-second-oldest",
+        40,
+        Standing::HeardBeforeUpgrade,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &over,
+        "heard-newest",
+        30,
+        Standing::Heard(25),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &over,
+        "unheard-old",
+        45,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &over,
+        "unheard-new",
+        5,
+        Standing::Unheard,
+    )
+    .await;
+    // At or under the cap: untouched, however old.
+    a_message(
+        &world,
+        &world.first,
+        &under,
+        "under-a",
+        900,
+        Standing::Heard(800),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &under,
+        "under-b",
+        800,
+        Standing::Heard(700),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &under,
+        "under-c",
+        700,
+        Standing::Unheard,
+    )
+    .await;
+    // Over the cap with nothing heard: an unheard message is never deleted to make room.
+    for name in ["u1", "u2", "u3", "u4", "u5"] {
+        a_message(
+            &world,
+            &world.first,
+            &unheard_only,
+            name,
+            10,
+            Standing::Unheard,
+        )
+        .await;
+    }
+    for name in ["h1", "h2", "h3", "h4"] {
+        a_message(
+            &world,
+            &world.second,
+            &held_organisation,
+            name,
+            10,
+            Standing::Heard(5),
+        )
+        .await;
+    }
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.second, true)
+        .await
+        .expect("hold");
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::VoicemailHeard), 2);
+    assert_eq!(
+        messages_of(&world, &over).await,
+        ["heard-newest", "unheard-new", "unheard-old"]
+    );
+    assert_eq!(
+        messages_of(&world, &under).await,
+        ["under-a", "under-b", "under-c"]
+    );
+    assert_eq!(messages_of(&world, &unheard_only).await.len(), 5);
+    assert_eq!(messages_of(&world, &held_organisation).await.len(), 4);
+    // The positive control: with the hold lifted the same cap trims that mailbox to three.
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.second, false)
+        .await
+        .expect("lift");
+    sweep(&world).await;
+    assert_eq!(
+        messages_of(&world, &held_organisation).await,
+        ["h2", "h3", "h4"]
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+/// A stand-in for siphon-sip's script: answers every push 204 and reports each, head and body together.
+async fn a_script() -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a test listener");
+    let address = listener.local_addr().expect("its address");
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            while let Ok(count) = stream.read(&mut chunk).await {
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+        }
+    });
+    (address, receiver)
+}
+
+#[tokio::test]
+async fn the_phones_of_exactly_the_mailboxes_that_lost_messages_are_told() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::VoicemailHeard, rule(10, 1, 365, false))],
+        Limits {
+            voicemail_max_messages: Some(4),
+            sip_traces_max_bytes: None,
+        },
+    )
+    .await;
+    let changed = a_mailbox(&world, &world.first, "2001").await;
+    let untouched = a_mailbox(&world, &world.first, "2002").await;
+    // Three of the first mailbox's messages go by age and one more by the cap: one push, not four.
+    for name in ["old-a", "old-b", "old-c"] {
+        a_message(
+            &world,
+            &world.first,
+            &changed,
+            name,
+            30,
+            Standing::Heard(20),
+        )
+        .await;
+    }
+    for name in ["recent-a", "recent-b", "recent-c", "recent-d", "recent-e"] {
+        a_message(&world, &world.first, &changed, name, 3, Standing::Heard(1)).await;
+    }
+    a_message(
+        &world,
+        &world.first,
+        &changed,
+        "waiting",
+        3,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &untouched,
+        "fresh",
+        3,
+        Standing::Unheard,
+    )
+    .await;
+    for (number, dialog) in [("2001", "phone-2001"), ("2002", "phone-2002")] {
+        assert!(
+            message_waiting::subscribed(
+                &world.test.database,
+                &world.first,
+                number,
+                "office.test",
+                dialog,
+                300
+            )
+            .await
+            .expect("subscribed")
+        );
+    }
+    let (address, mut pushed) = a_script().await;
+    let notifier = Notifier::new(&format!("http://{address}"), "t0ken").expect("a notifier");
+
+    sweep_telling(&world, Some(&notifier)).await;
+
+    // Three go by age, which leaves six against a cap of four: the two oldest heard go too.
+    assert_eq!(messages_of(&world, &changed).await.len(), 4);
+    let request = tokio::time::timeout(std::time::Duration::from_secs(5), pushed.recv())
+        .await
+        .expect("a push in time")
+        .expect("a push");
+    assert!(
+        request.starts_with("POST /message-waiting/phone-2001 HTTP/1.1"),
+        "{request}"
+    );
+    assert!(
+        request.contains("Voice-Message: 1/3 (0/0)"),
+        "the push carries what the mailbox holds now: {request}"
+    );
+    let nothing_more =
+        tokio::time::timeout(std::time::Duration::from_millis(300), pushed.recv()).await;
+    assert!(
+        nothing_more.is_err(),
+        "one push for the mailbox that changed and none for the one that did not: {nothing_more:?}"
+    );
+    assert_eq!(messages_of(&world, &untouched).await, ["fresh"]);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_message_deleted_by_retention_takes_its_audio_and_its_pending_email_with_it() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[
+            (Kind::VoicemailHeard, rule(10, 1, 365, false)),
+            (Kind::VoicemailUnheard, rule(10, 1, 365, false)),
+        ],
+        Limits::default(),
+    )
+    .await;
+    let mailbox = a_mailbox(&world, &world.first, "2001").await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "doomed",
+        30,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(&world, &world.first, &mailbox, "kept", 3, Standing::Unheard).await;
+    let connection = world.test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "INSERT INTO voicemail_email_outbox (message_id, tenant_id)
+             SELECT id, tenant_id FROM voicemail_messages",
+            &[],
+        )
+        .await
+        .expect("pending emails");
+    drop(connection);
+
+    sweep(&world).await;
+
+    let connection = world.test.database.get().await.expect("connection");
+    let remaining: Vec<String> = connection
+        .query(
+            "SELECT m.recording_key FROM voicemail_email_outbox o JOIN voicemail_messages m ON m.id = o.message_id",
+            &[],
+        )
+        .await
+        .expect("outbox")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(remaining, ["kept"]);
+    let rows: i64 = connection
+        .query_one("SELECT count(*) FROM voicemail_email_outbox", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(rows, 1, "no outbox row is left naming a deleted message");
+    drop(connection);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_lead_deletes_no_voicemail() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[
+            (Kind::VoicemailHeard, rule(10, 1, 365, false)),
+            (Kind::VoicemailUnheard, rule(10, 1, 365, false)),
+        ],
+        Limits {
+            voicemail_max_messages: Some(1),
+            sip_traces_max_bytes: None,
+        },
+    )
+    .await;
+    let mailbox = a_mailbox(&world, &world.first, "2001").await;
+    a_message(&world, &world.first, &mailbox, "old", 30, Standing::Unheard).await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "heard-a",
+        3,
+        Standing::Heard(2),
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "heard-b",
+        2,
+        Standing::Heard(1),
+    )
+    .await;
+    let follower = instances::register(
+        &world.test.database,
+        &instances::NodeId::parse("pbx-node-b").unwrap(),
+        &instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+
+    let followed = retention_sweep::run(
+        &world.test.database,
+        &follower,
+        FALLBACKS,
+        None,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("sweep");
+
+    assert!(followed.is_none());
+    assert_eq!(messages_of(&world, &mailbox).await.len(), 3);
+    // The positive control: the leader deletes the aged message and, to reach the cap, the oldest heard one.
+    sweep(&world).await;
+    assert_eq!(messages_of(&world, &mailbox).await, ["heard-b"]);
+    world.test.finish().await.expect("cleanup");
+}
+
+async fn heard_at_of(world: &World, mailbox: &MailboxId, name: &str) -> Option<jiff::Timestamp> {
+    let row = world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT heard_at FROM voicemail_messages WHERE mailbox_id = $1::text::uuid AND recording_key = $2",
+            &[&mailbox.as_str(), &name],
+        )
+        .await
+        .expect("message");
+    row.get::<_, Option<std::time::SystemTime>>(0)
+        .map(|time| jiff::Timestamp::try_from(time).expect("a timestamp"))
+}
+
+#[tokio::test]
+async fn hearing_a_message_records_when_once_and_a_second_playback_does_not_move_it() {
+    let world = set_up().await;
+    let mailbox = a_mailbox(&world, &world.first, "2001").await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "fresh",
+        3,
+        Standing::Unheard,
+    )
+    .await;
+    a_message(
+        &world,
+        &world.first,
+        &mailbox,
+        "from-before",
+        30,
+        Standing::HeardBeforeUpgrade,
+    )
+    .await;
+    let viewer = Viewer::Everything(world.first.clone());
+    let id_of = |name: &'static str| {
+        let database = world.test.database.clone();
+        let mailbox = mailbox.clone();
+        async move {
+            let row = database
+                .get()
+                .await
+                .expect("connection")
+                .query_one(
+                    "SELECT id::text FROM voicemail_messages WHERE mailbox_id = $1::text::uuid AND recording_key = $2",
+                    &[&mailbox.as_str(), &name],
+                )
+                .await
+                .expect("id");
+            row.get::<_, String>(0)
+        }
+    };
+    assert_eq!(heard_at_of(&world, &mailbox, "fresh").await, None);
+
+    voicemail::audio(
+        &world.test.database,
+        None,
+        &viewer,
+        &mailbox,
+        &id_of("fresh").await,
+    )
+    .await
+    .expect("first playback");
+    let first = heard_at_of(&world, &mailbox, "fresh")
+        .await
+        .expect("heard_at is set when the message is first heard");
+    assert!(
+        jiff::Timestamp::now().duration_since(first).as_secs() < 60,
+        "{first}"
+    );
+    // Move it back, so a reset would be visible, then play it again.
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE voicemail_messages SET heard_at = now() - interval '5 days' WHERE recording_key = 'fresh'",
+            &[],
+        )
+        .await
+        .expect("age the hearing");
+    let aged = heard_at_of(&world, &mailbox, "fresh").await;
+    voicemail::audio(
+        &world.test.database,
+        None,
+        &viewer,
+        &mailbox,
+        &id_of("fresh").await,
+    )
+    .await
+    .expect("second playback");
+    assert_eq!(heard_at_of(&world, &mailbox, "fresh").await, aged);
+
+    // A message heard before the column existed keeps falling back to its arrival: hearing it again does not
+    // start its clock afresh.
+    voicemail::audio(
+        &world.test.database,
+        None,
+        &viewer,
+        &mailbox,
+        &id_of("from-before").await,
+    )
+    .await
+    .expect("playback of an old heard message");
+    assert_eq!(heard_at_of(&world, &mailbox, "from-before").await, None);
     world.test.finish().await.expect("cleanup");
 }

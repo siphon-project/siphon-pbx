@@ -2001,6 +2001,8 @@ export interface VoicemailMessage {
   duration_ms: number;
   /** Played back at least once. An unheard message is what keeps the waiting light on. */
   heard: boolean;
+  /** When retention will delete it; null while nothing will (no policy, or a legal hold). */
+  expires_at: string | null;
 }
 
 export interface Mailbox {

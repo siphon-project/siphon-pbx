@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Retention now covers voicemail.** The operator can set a window for heard and for unheard messages (an
+  organisation its own, where allowed) and a most-messages-per-mailbox cap. A heard message ages from when it was
+  first heard, one heard before this release from its arrival, an unheard one from its arrival. Over the cap the
+  oldest heard messages go; an unheard message is never deleted for it. A message that came in on a call under legal
+  hold is kept, and so is every message of a held organisation. A mailbox that loses messages tells its extension's
+  phone, so the waiting light follows, and each message in the Mailboxes page says when it expires. Migration 0111
+  (expanding) adds `voicemail_messages.heard_at`.
 - **Retention now covers call history, transcripts and the audit log.** The operator can set a window for each (and an
   organisation its own, where allowed); the sweep deletes calls with their legs, transcripts and finished uploads,
   transcripts alone, and audit rows, never a held call or organisation, never a call still holding recorded audio or a

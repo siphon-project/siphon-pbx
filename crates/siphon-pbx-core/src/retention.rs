@@ -89,6 +89,8 @@ impl Kind {
                 | Self::AuditLog
                 | Self::SipTraces
                 | Self::DeliveryOutboxes
+                | Self::VoicemailHeard
+                | Self::VoicemailUnheard
         )
     }
 
@@ -216,7 +218,8 @@ pub fn effective(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    /// Most messages a mailbox keeps, oldest heard first. Accepted once the voicemail sweep is built.
+    /// Most messages a mailbox keeps: past it the oldest heard messages go, never an unheard one, so a mailbox
+    /// holding nothing but unheard messages stays over it until they are heard or their own window ends.
     #[serde(default)]
     pub voicemail_max_messages: Option<i32>,
     /// The most bytes the SIP trace partitions may hold together: the oldest whole day goes first.
@@ -226,10 +229,12 @@ pub struct Limits {
 
 impl Limits {
     pub fn check(&self) -> Result<()> {
-        if self.voicemail_max_messages.is_some() {
+        if self
+            .voicemail_max_messages
+            .is_some_and(|messages| messages < 1)
+        {
             return Err(Error::Invalid(
-                "voicemail_max_messages is not swept by this release, so a limit for it would not be enforced and is not accepted"
-                    .to_owned(),
+                "voicemail_max_messages must be at least 1".to_owned(),
             ));
         }
         if self.sip_traces_max_bytes.is_some_and(|bytes| bytes < 1) {
@@ -427,6 +432,35 @@ pub async fn load_choices(
         );
     }
     Ok(choices)
+}
+
+/// How long `tenant` keeps a voicemail message, in days: heard first, then unheard. `None` is for ever, and is
+/// both of them while the organisation is held. Neither kind has a configured fallback, so a deployment with no
+/// rule keeps every message, as before.
+pub async fn voicemail_days(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<(Option<i32>, Option<i32>)> {
+    const NO_FALLBACK: Fallbacks = Fallbacks {
+        recording_days: 0,
+        capture_days: 0,
+    };
+    let held: bool = client
+        .query_opt(
+            "SELECT legal_hold_at IS NOT NULL FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    let policy = load_policy(client).await?;
+    let choices = load_choices(client, tenant).await?;
+    let resolved = resolve(&policy, NO_FALLBACK, &choices, held);
+    let days = |kind: Kind| match resolved[&kind] {
+        Retention::Days { days, .. } => Some(days),
+        Retention::Forever | Retention::Held => None,
+    };
+    Ok((days(Kind::VoicemailHeard), days(Kind::VoicemailUnheard)))
 }
 
 /// Refuse while a node that does not honour holds or retention settings is live. A policy or hold written
@@ -1205,23 +1239,24 @@ mod tests {
         policy
             .rules
             .insert(Kind::VoicemailHeard, rule(30, 1, 365, true));
-        let refusal = policy.check().expect_err("voicemail is not swept yet");
-        assert!(refusal.to_string().contains("voicemail_heard"), "{refusal}");
-        // The control: the kinds swept since are accepted.
-        for kind in [Kind::CallHistory, Kind::Transcripts, Kind::AuditLog] {
+        assert!(policy.check().is_ok(), "voicemail is swept now");
+        for kind in Kind::ALL {
             assert!(kind.is_swept(), "{kind:?}");
             assert!(kind.refusal().is_none(), "{kind:?}");
         }
-        assert!(!Kind::VoicemailUnheard.is_swept());
     }
 
     #[test]
-    fn a_voicemail_size_limit_is_refused_until_its_sweep_exists() {
-        let limits = Limits {
-            voicemail_max_messages: Some(50),
+    fn a_voicemail_size_limit_must_be_at_least_one_message() {
+        let limit = |messages| Limits {
+            voicemail_max_messages: messages,
             sip_traces_max_bytes: None,
         };
-        assert!(limits.check().is_err());
+        assert!(limit(Some(50)).check().is_ok());
+        assert!(limit(Some(1)).check().is_ok());
+        assert!(limit(Some(0)).check().is_err());
+        assert!(limit(Some(-3)).check().is_err());
+        assert!(limit(None).check().is_ok());
         assert!(
             Limits {
                 voicemail_max_messages: None,

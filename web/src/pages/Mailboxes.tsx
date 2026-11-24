@@ -8,6 +8,7 @@ import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { duration } from "../format";
+import { expiryNote } from "../retention";
 import { holds, useAccess } from "../sections";
 import { unavailable, useViewing, whyUnavailable } from "../view";
 
@@ -221,7 +222,8 @@ function Messages({ mailbox }: { mailbox: Mailbox }) {
           <div><strong>{message.caller_name || message.caller_number || "Unknown caller"}</strong>
             {message.caller_name && message.caller_number ? <span className="muted"> · {message.caller_number}</span> : null}
             {message.heard ? null : <span className="pill ok" style={{ marginLeft: 8 }}>New</span>}</div>
-          <div className="muted">{new Date(message.received_at).toLocaleString()} · {duration(message.duration_ms)}</div>
+          <div className="muted">{new Date(message.received_at).toLocaleString()} · {duration(message.duration_ms)}
+            {expiryNote(message.expires_at) ? ` · ${expiryNote(message.expires_at)}` : ""}</div>
           {/* Who left a message, when, and how long it is, are read by anybody who may read the mailbox.
               What was said is not: an operator acting as the organisation gets no player, no download and
               no delete, and the API refuses all three however this renders. */}

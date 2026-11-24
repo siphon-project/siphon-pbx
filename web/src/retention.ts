@@ -116,3 +116,23 @@ export function gigabytesOf(bytes: number | null): number | null {
 export function bytesOfGigabytes(gigabytes: number | null): number | null {
   return gigabytes === null ? null : gigabytes * GIGABYTE;
 }
+
+export interface ExpiryDisplay {
+  locale?: string;
+  timeZone?: string;
+  /** Now, for a test; the clock otherwise. */
+  now?: Date;
+}
+
+/**
+ * When retention will delete a voicemail message, as a note under it, or null when nothing will. The sweep runs
+ * a few times a day, so a message due today or already past due says "today" rather than a date in the past.
+ */
+export function expiryNote(expiresAt: string | null, display: ExpiryDisplay = {}): string | null {
+  if (expiresAt === null) return null;
+  const day = (date: Date) =>
+    date.toLocaleDateString(display.locale, { day: "numeric", month: "short", year: "numeric", timeZone: display.timeZone });
+  const due = new Date(expiresAt);
+  const now = display.now ?? new Date();
+  return due.getTime() <= now.getTime() || day(due) === day(now) ? "expires today" : `expires ${day(due)}`;
+}
