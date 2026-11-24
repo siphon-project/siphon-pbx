@@ -15106,10 +15106,17 @@ fn refusal_code(section: &str) -> &'static str {
 
 /// The routes a program holding an API token uses, which take no session at all.
 fn token_route(method: &str, path: &str) -> bool {
-    matches!(
-        (method, path),
-        ("POST", "/api/v1/calls") | ("GET", "/api/v1/calls/00000000-0000-4000-8000-000000000000")
-    )
+    siphon_pbx_api::ORGANISATION_TOKEN_ROUTES
+        .iter()
+        .any(|route| {
+            route.method == method
+                && format!(
+                    "/api/v1{}",
+                    route
+                        .path
+                        .replace("{id}", "00000000-0000-4000-8000-000000000000")
+                ) == path
+        })
 }
 
 /// Send `method` to `path` with no body, as a probe: what matters is who is let past the extractor.
@@ -36354,6 +36361,10 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     // What was not walked is said, so a route added to the document cannot go unchecked.
     let mut unchecked = Vec::new();
     for (method, path, operation) in openapi_support::operations(&api.document) {
+        // The organisation's route has its own walk, with an organisation's token.
+        if operation["security"][0].get("operatorToken").is_none() {
+            continue;
+        }
         let succeeded = operation["responses"]
             .as_object()
             .expect("responses")
@@ -36383,6 +36394,10 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
     let document = openapi_support::document();
     let mut walked = 0;
     for (method, template, operation) in openapi_support::operations(&document) {
+        // The organisation's route is walked at an organisation's hostname, below.
+        if operation["security"][0].get("operatorToken").is_none() {
+            continue;
+        }
         let mut path = format!("/api/v1{template}");
         for parameter in operation["parameters"].as_array().into_iter().flatten() {
             if parameter["in"] == "path" {
@@ -36411,6 +36426,29 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         walked += 1;
     }
     assert!(walked >= 67, "walked {walked}");
+    // The organisation's route, at an organisation's hostname: the router serves it with its method.
+    let mut office = _office;
+    let mut organisation_walked = 0;
+    for (method, template, operation) in openapi_support::operations(&document) {
+        if operation["security"][0].get("apiToken").is_none() {
+            continue;
+        }
+        let path = format!("/api/v1{template}");
+        let reply = office
+            .as_a_backend(&method, &path, Some("spbx_0000000000000000"), None)
+            .await;
+        assert_ne!(
+            reply.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {template}"
+        );
+        assert_ne!(
+            reply.body["error"]["message"], "no such endpoint",
+            "{method} {template} is not a route of the router"
+        );
+        organisation_walked += 1;
+    }
+    assert_eq!(organisation_walked, 1);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -36422,6 +36460,306 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         absent.status,
         absent.body
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_status() {
+    use siphon_pbx_core::originate::Refusal;
+    use std::collections::BTreeSet;
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let placer = Arc::new(RecordingPlacer::default());
+    let mut office = office.placing_calls(Arc::clone(&placer));
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let reader = token_with(&mut office, "Reader", json!(["flows:read"])).await;
+    let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
+    let template = "/calls";
+    let path = "/api/v1/calls";
+    let mut api = Documented::new(token.clone());
+    let mut codes: BTreeSet<(u16, String)> = BTreeSet::new();
+    let good = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
+
+    // Every request example of the document is a call this server places: the examples are not only the
+    // right shape, they are accepted.
+    let document = openapi_support::document();
+    let operation = openapi_support::operations(&document)
+        .into_iter()
+        .find(|(method, found, _)| method == "POST" && found == template)
+        .expect("the operation")
+        .2
+        .clone();
+    let body = &operation["requestBody"]["content"]["application/json"];
+    assert_eq!(
+        operation["security"],
+        json!([{ "apiToken": ["calls:originate"] }])
+    );
+    let examples: Vec<Value> = body["examples"]
+        .as_object()
+        .expect("named examples")
+        .values()
+        .map(|named| named["value"].clone())
+        .collect();
+    for example in examples {
+        // The examples name a bot and an extension that are the reader's to replace: fill in this
+        // organisation's own, keeping every other field as the document gives it.
+        let mut filled = example.clone();
+        if filled["destination"].get("voice_bot").is_some() {
+            filled["destination"]["voice_bot"] = json!(bot);
+        }
+        let reply = office
+            .as_a_backend("POST", path, Some(&token), Some(filled))
+            .await;
+        api.hold("POST", template, 202, &reply);
+    }
+    assert_eq!(placer.asked().len(), 3, "each example was placed");
+
+    // 202, with the id the record will be written under.
+    let placed = office
+        .as_a_backend("POST", path, Some(&token), Some(good.clone()))
+        .await;
+    api.hold("POST", template, 202, &placed);
+    assert!(siphon_pbx_core::is_uuid(
+        placed.body["id"].as_str().expect("id")
+    ));
+    // The validator holds something: a body that is not what the 202 says is refused.
+    let schema = openapi_support::response_schema(&document, &operation, 202)
+        .expect("status")
+        .expect("schema");
+    let mut extra = placed.body.clone();
+    extra["surprise"] = json!(1);
+    let mut wrong_state = placed.body.clone();
+    wrong_state["state"] = json!("ended");
+    let mut without = placed.body.clone();
+    without.as_object_mut().expect("object").remove("id");
+    for broken in [extra, wrong_state, without] {
+        assert!(openapi_support::validate(&document, schema, &broken).is_err());
+    }
+
+    let record = |reply: &Reply, codes: &mut BTreeSet<(u16, String)>| {
+        codes.insert((reply.status.as_u16(), error_code(reply).to_owned()));
+    };
+
+    // 401: no token of this organisation, and a session, which this route does not take.
+    let unknown = office
+        .as_a_backend(
+            "POST",
+            path,
+            Some("spbx_0000000000000000"),
+            Some(good.clone()),
+        )
+        .await;
+    api.hold("POST", template, 401, &unknown);
+    record(&unknown, &mut codes);
+    let by_session = office.json("POST", path, good.clone()).await;
+    api.hold("POST", template, 401, &by_session);
+    record(&by_session, &mut codes);
+
+    // 403: no credential at all, a token without the scope, and a browser.
+    let missing = office
+        .as_a_backend("POST", path, None, Some(good.clone()))
+        .await;
+    api.hold("POST", template, 403, &missing);
+    record(&missing, &mut codes);
+    let read_only = office
+        .as_a_backend("POST", path, Some(&reader), Some(good.clone()))
+        .await;
+    api.hold("POST", template, 403, &read_only);
+    record(&read_only, &mut codes);
+    let from_a_page = office
+        .builder("POST", path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::ORIGIN, "http://office.test")
+        .header(header::CONTENT_TYPE, "application/json");
+    let page = office
+        .send(from_a_page.body(Body::from(good.to_string())).unwrap())
+        .await;
+    api.hold("POST", template, 403, &page);
+    record(&page, &mut codes);
+
+    // 404: a bot or an extension that is not this organisation's.
+    for destination in [
+        json!({ "voice_bot": "00000000-0000-4000-8000-000000000000" }),
+        json!({ "extension": "998" }),
+    ] {
+        let refused = office
+            .as_a_backend(
+                "POST",
+                path,
+                Some(&token),
+                Some(json!({ "to": "+15550100", "destination": destination })),
+            )
+            .await;
+        api.hold("POST", template, 404, &refused);
+        record(&refused, &mut codes);
+    }
+
+    // 422: the body is refused, in each way the handler has.
+    for body in [
+        json!({ "to": "+15550100", "from": "+15550199", "destination": { "voice_bot": bot } }),
+        json!({ "to": "sip:someone@example.com", "destination": { "voice_bot": bot } }),
+        json!({ "to": "+15550100", "destination": {} }),
+        json!({ "to": "+15550100", "destination": { "voice_bot": bot, "extension": "201" } }),
+        json!({ "to": "+15550100", "destination": { "extension": "201", "instructions": "hi" } }),
+        json!({ "destination": { "extension": "201" } }),
+        json!({ "to": "+15550100", "destination": { "voice_bot": bot, "instructions": "x".repeat(5000) } }),
+    ] {
+        let refused = office
+            .as_a_backend("POST", path, Some(&token), Some(body))
+            .await;
+        api.hold("POST", template, 422, &refused);
+        record(&refused, &mut codes);
+    }
+
+    // 429: the placer is full, or the organisation has asked for too many; both with Retry-After.
+    for refusal in [
+        Refusal::AtCapacity { limit: 5 },
+        Refusal::TooManyRequests {
+            limit: 20,
+            retry_after: std::time::Duration::from_millis(41_500),
+        },
+    ] {
+        *placer.refusal.lock().unwrap() = Some(refusal);
+        let refused = office
+            .as_a_backend("POST", path, Some(&token), Some(good.clone()))
+            .await;
+        api.hold("POST", template, 429, &refused);
+        record(&refused, &mut codes);
+        assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    }
+    assert!(
+        operation["responses"]["429"]["headers"]["Retry-After"].is_object(),
+        "the document says a 429 carries Retry-After"
+    );
+
+    // 503: the control plane is not connected, in both ways it can be said.
+    *placer.refusal.lock().unwrap() = Some(Refusal::NotConnected);
+    let not_connected = office
+        .as_a_backend("POST", path, Some(&token), Some(good.clone()))
+        .await;
+    api.hold("POST", template, 503, &not_connected);
+    record(&not_connected, &mut codes);
+    *placer.refusal.lock().unwrap() = None;
+    let mut without_a_placer = office.not_placing_calls();
+    let unavailable = without_a_placer
+        .as_a_backend("POST", path, Some(&token), Some(good.clone()))
+        .await;
+    api.hold("POST", template, 503, &unavailable);
+
+    // The positive control for every refusal above: the same token and body is placed.
+    let control = office
+        .as_a_backend("POST", path, Some(&token), Some(good))
+        .await;
+    api.hold("POST", template, 202, &control);
+
+    // Nothing documented goes unwalked: every status is checked live, and every code the document lists is
+    // one that was seen, but for the one that needs a database that fails.
+    let statuses: BTreeSet<u16> = operation["responses"]
+        .as_object()
+        .expect("responses")
+        .keys()
+        .map(|status| status.parse().expect("a status"))
+        .collect();
+    let walked: BTreeSet<u16> = api
+        .checked
+        .iter()
+        .filter(|(method, found, _)| method == "POST" && found == template)
+        .map(|(_, _, status)| *status)
+        .collect();
+    assert_eq!(
+        statuses, walked,
+        "documented statuses and walked ones differ"
+    );
+    let mut documented_codes = BTreeSet::new();
+    for status in statuses.iter().filter(|status| **status >= 400) {
+        let response = &operation["responses"][status.to_string()];
+        let response = match response.get("$ref").and_then(Value::as_str) {
+            Some(reference) => openapi_support::resolve(&document, reference),
+            None => response,
+        };
+        for code in response
+            .pointer("/content/application~1json/schema/properties/error/properties/code/enum")
+            .and_then(Value::as_array)
+            .expect("an enumerated code")
+        {
+            documented_codes.insert((*status, code.as_str().expect("a code").to_owned()));
+        }
+    }
+    let unwalked: Vec<_> = documented_codes.difference(&codes).cloned().collect();
+    assert_eq!(unwalked, [(503, "database".to_owned())], "{codes:?}");
+    let undocumented: Vec<_> = codes.difference(&documented_codes).collect();
+    assert!(
+        undocumented.is_empty(),
+        "answered, not documented: {undocumented:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let mut office = office.placing_calls(Arc::new(RecordingPlacer::default()));
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let scopes = ["flows:read", "calls:originate", "recordings:read"];
+    let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
+
+    // The table is read from the router's own source too: every row is a route it mounts with that method.
+    let mounted = organisation_routes();
+    let mut tokens = Vec::new();
+    for scope in scopes {
+        tokens.push((scope, token_with(&mut office, scope, json!([scope])).await));
+    }
+    let mut walked = 0;
+    for route in siphon_pbx_api::ORGANISATION_TOKEN_ROUTES {
+        let filled = route
+            .path
+            .replace("{id}", "00000000-0000-4000-8000-000000000000");
+        assert!(
+            mounted
+                .iter()
+                .any(|(method, path)| *method == route.method && *path == filled),
+            "{} {} is not a route of the router",
+            route.method,
+            route.path
+        );
+        let needed = serde_json::to_value(route.scope).unwrap();
+        for (scope, token) in &tokens {
+            let reply = office
+                .as_a_backend(
+                    route.method,
+                    &format!("/api/v1{filled}"),
+                    Some(token),
+                    (route.method == "POST").then(|| body.clone()),
+                )
+                .await;
+            if needed == *scope {
+                assert!(
+                    reply.status != StatusCode::FORBIDDEN
+                        && reply.status != StatusCode::UNAUTHORIZED,
+                    "{} {filled} with {scope}: {} {}",
+                    route.method,
+                    reply.status,
+                    reply.body
+                );
+            } else {
+                assert_eq!(
+                    (reply.status, error_code(&reply)),
+                    (StatusCode::FORBIDDEN, "insufficient_scope"),
+                    "{} {filled} with {scope}: {}",
+                    route.method,
+                    reply.body
+                );
+            }
+            walked += 1;
+        }
+    }
+    assert_eq!(
+        walked,
+        siphon_pbx_api::ORGANISATION_TOKEN_ROUTES.len() * scopes.len()
+    );
+    assert!(walked >= 6, "walked {walked}");
     test.finish().await.expect("cleanup");
 }
 

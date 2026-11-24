@@ -1,4 +1,4 @@
-//! A small JSON Schema validator for exactly the subset `openapi/operator.json` uses, and the readers a test
+//! A small JSON Schema validator for exactly the subset `openapi/api.json` uses, and the readers a test
 //! needs to look an operation's response up in that document.
 //!
 //! There is no JSON Schema crate in the tree and none may be added, so this is written against the document.
@@ -30,7 +30,7 @@ const CHECKED: [&str; 9] = [
 /// Keywords that say something to a reader and nothing to a validator.
 const ANNOTATIONS: [&str; 5] = ["description", "title", "example", "examples", "deprecated"];
 
-/// The OpenAPI document `openapi/operator.json`, as the server serves it.
+/// The OpenAPI document `openapi/api.json`, as the server serves it.
 pub fn document() -> Value {
     serde_json::from_str(siphon_pbx_api::OPENAPI_DOCUMENT).expect("the document is JSON")
 }

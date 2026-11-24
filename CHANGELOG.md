@@ -8,6 +8,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **`POST /api/v1/calls` is in the OpenAPI document.** The document now also describes placing a call with an
+  organisation API token (`calls:originate`): the body, every status the route answers and its error codes, under
+  a second `apiToken` security scheme. Tests hold it to the route table, to the request type and to real answers.
 - **An OpenAPI 3.1 document for the operator API.** `GET /api/v1/openapi.json` describes every route an operator
   token can reach (67 operations): parameters, request and response bodies, the error envelope and the scope each
   route needs. It needs no token, so an integrator can read it before it has one. Tests hold it to the route

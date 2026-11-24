@@ -2149,7 +2149,8 @@ still recorded as that token's.
 
 The machine-readable description of every route a token may use, with its parameters, bodies, errors and
 scope, is `GET /api/v1/openapi.json` (OpenAPI 3.1, no token needed, kept in
-`crates/siphon-pbx-api/openapi/operator.json`). A test holds it to `ROUTES` both ways, to the request types
+`crates/siphon-pbx-api/openapi/api.json`). It also describes `POST /api/v1/calls`, which takes an organisation API
+token (`ORGANISATION_TOKEN_ROUTES` holds that route and its scope). A test holds it to `ROUTES` both ways, to that table, to the request types
 and to real answers; the table below is the summary.
 
 Which route a token may use is one table, `ROUTES` in `crates/siphon-pbx-api/src/operator_access.rs`, looked

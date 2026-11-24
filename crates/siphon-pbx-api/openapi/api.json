@@ -1,18 +1,314 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "siphon-pbx operator API",
+    "title": "siphon-pbx API",
     "version": "1",
-    "description": "How a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every route here is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And one organisation route, `POST /calls`, with which an organisation's own backend asks its PBX to place a call. It is on the organisation's own hostname and takes an organisation API token with the `calls:originate` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
       "url": "/api/v1",
-      "description": "The operator address of the deployment, for example https://pbx.example.com/api/v1"
+      "description": "The operator address of the deployment, for example https://pbx.example.com/api/v1. The one organisation route is on the organisation's own hostname instead, and says so."
     }
   ],
   "security": [],
   "paths": {
+    "/calls": {
+      "post": {
+        "summary": "Place a call",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "post_calls",
+        "description": "Asks the PBX to call `to` and, once answered, hand the call to a voice bot or an extension of the organisation. The request is answered `202` as soon as the call is accepted; the call is placed in a task of its own, and `GET /calls/{id}` reads what became of it (that route is not described here). Each call is audited with the token that placed it. What may be asked for is the number and who takes it, nothing about how it is placed. It costs the organisation money, so `calls:originate` is a scope of its own that no other scope implies.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:originate"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaceCall"
+              },
+              "examples": {
+                "voice_bot": {
+                  "summary": "To a voice bot, with instructions",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "voice_bot": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+                      "instructions": "Confirm the delivery window."
+                    }
+                  }
+                },
+                "voice_bot_plain": {
+                  "summary": "To a voice bot, no instructions",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "voice_bot": "5b0c3f7e-2a4d-4e0f-9a4b-1c2d3e4f5a6b"
+                    }
+                  }
+                },
+                "extension": {
+                  "summary": "To an extension",
+                  "value": {
+                    "to": "+15550100",
+                    "destination": {
+                      "extension": "201"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: the call is being placed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlacedCall"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No token, or not a token of this organisation (unknown, revoked, expired, or another organisation's), or a session: this route takes no session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "unauthorized"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`forbidden`: no credential at all on a changing request, or a request from a browser (an `Origin` header, or a cookie without `X-Requested-With`). `insufficient_scope`: the token lacks `calls:originate`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "forbidden",
+                            "insufficient_scope"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The voice bot or the extension is not one of this organisation's.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_found"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is refused: not JSON of this shape (an unknown field such as `from`, a missing one, a wrong type), a `to` that is not a number, no destination or two, instructions beside an extension, or instructions over 4000 characters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "invalid"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The organisation has as many calls up as it may place at once (`at_capacity`), or the token or the organisation has asked for too many in a minute (`rate_limited`). Nothing was placed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "at_capacity",
+                            "rate_limited"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Whole seconds to wait before asking again.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "This PBX takes no calls, or its control plane is not connected (`not_connected`), or the database could not complete the request (`database`). Nothing was placed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "enum": [
+                            "not_connected",
+                            "database"
+                          ]
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/operator/dialling-plans": {
       "get": {
         "summary": "The dialling conventions of each country",
@@ -4267,6 +4563,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write."
+      },
+      "apiToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An organisation's API token (`spbx_...`), issued by an administrator of the organisation at the console's API tokens page, with the scopes it is given: calls:originate (place calls, and read back a call the token placed), flows:read, recordings:read. It is sent as `Authorization: Bearer` from a program: no cookie, no `Origin` and no `X-Requested-With`. It is checked against the organisation whose hostname the request was sent to, so one organisation's token is no token at another's hostname. An operator token is not accepted here."
       }
     },
     "schemas": {
@@ -6776,6 +7077,64 @@
           "endpoint"
         ],
         "additionalProperties": false
+      },
+      "PlaceCallDestination": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Who takes the call once it is answered: exactly one of `voice_bot` and `extension`.",
+        "properties": {
+          "voice_bot": {
+            "type": "string",
+            "description": "The id of one of the organisation's voice bots, or of the one the operator provides to every organisation."
+          },
+          "instructions": {
+            "type": "string",
+            "description": "What the bot is for on this call, at most 4000 characters. Only beside `voice_bot`."
+          },
+          "extension": {
+            "type": "string",
+            "description": "The number of one of the organisation's extensions."
+          }
+        }
+      },
+      "PlaceCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "to",
+          "destination"
+        ],
+        "description": "A call to place. There is no `from`: the organisation's own outbound flow decides the trunk, the number form and the number shown, exactly as for a number one of its phones dials, and a body naming one is refused.",
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "The number to call: an optional `+` and one to 32 digits."
+          },
+          "destination": {
+            "$ref": "#/components/schemas/PlaceCallDestination"
+          }
+        }
+      },
+      "PlacedCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "What the call's record will be written under, once it is over."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "in_progress"
+            ]
+          }
+        }
       }
     },
     "responses": {

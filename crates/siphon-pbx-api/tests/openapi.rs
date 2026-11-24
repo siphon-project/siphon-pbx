@@ -71,7 +71,8 @@ fn every_operation_answers_the_refusals_every_token_route_can_give() {
         );
         counted += 1;
     }
-    assert_eq!(counted, 67);
+    // 67 an operator token reaches, and the one organisation route a program places a call with.
+    assert_eq!(counted, 68);
 }
 
 #[test]

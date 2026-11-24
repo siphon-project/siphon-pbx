@@ -33,10 +33,37 @@ use crate::AppState;
 use crate::error::ApiError;
 use crate::site::TenantSite;
 
+/// One route an organisation's API token reaches, and the scope it needs: the whole access rule of those
+/// routes, read by `originating_token` and held to the OpenAPI document by a test.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenRoute {
+    pub method: &'static str,
+    /// The path as the router writes it, under `/api/v1`.
+    pub path: &'static str,
+    pub scope: Scope,
+}
+
+/// The scope placing a call, and reading back a call a token placed, needs.
+const REQUIRED_SCOPE: Scope = Scope::CallsOriginate;
+
+/// Every route at an organisation's hostname that takes an API token and no session at all.
+pub const ROUTES: &[TokenRoute] = &[
+    TokenRoute {
+        method: "POST",
+        path: "/calls",
+        scope: REQUIRED_SCOPE,
+    },
+    TokenRoute {
+        method: "GET",
+        path: "/calls/{id}",
+        scope: REQUIRED_SCOPE,
+    },
+];
+
 /// A call to place, as a program asks for it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewCall {
+pub(crate) struct NewCall {
     /// The number to call.
     to: String,
     destination: NewDestination,
@@ -45,7 +72,7 @@ struct NewCall {
 /// Who takes the call: exactly one of a voice bot and an extension.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewDestination {
+pub(crate) struct NewDestination {
     #[serde(default)]
     voice_bot: Option<String>,
     /// What the bot is for on this call. Only beside `voice_bot`.
@@ -84,7 +111,7 @@ async fn originating_token(
                 "that is not an API token of this organisation, or it has expired",
             )
         })?;
-    if !grant.scopes.contains(&Scope::CallsOriginate) {
+    if !grant.scopes.contains(&REQUIRED_SCOPE) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "insufficient_scope",

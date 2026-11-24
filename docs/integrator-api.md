@@ -15,7 +15,7 @@ request for any other path under an organisation is refused to a token.
 
 The machine-readable description of this API is the OpenAPI 3.1 document at `GET /api/v1/openapi.json` on the
 operator address. It needs no token. It also describes the organisation and voice bot routes that are not in
-this document.
+this document, and `POST /api/v1/calls` (placing a call with an organisation API token).
 
 ## Authentication
 

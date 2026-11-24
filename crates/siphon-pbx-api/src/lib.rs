@@ -50,6 +50,7 @@ pub use metrics::{Metrics, router as metrics_router};
 pub use openapi::DOCUMENT as OPENAPI_DOCUMENT;
 pub use operator_access::{Access as OperatorAccess, ROUTES as OPERATOR_ROUTES};
 pub use rate_limit::{TOKEN_REQUESTS_PER_MINUTE, TokenLimits};
+pub use routes::placed_calls::{ROUTES as ORGANISATION_TOKEN_ROUTES, TokenRoute};
 pub use session::{OPERATOR_COOKIE, SESSION_COOKIE};
 pub use sign_in_throttle::{SIGN_IN_FAILURES, SIGN_IN_WINDOW, SignInThrottle, TRACKED_ADDRESSES};
 pub use ui::ui_is_built;
