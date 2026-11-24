@@ -104,6 +104,7 @@ pub mod siphon_sip_reload;
 pub mod siprec;
 #[cfg(any(test, feature = "postgres-tests"))]
 pub mod smtp_sink;
+pub mod storage;
 pub mod system;
 pub mod teams;
 pub mod tenants;

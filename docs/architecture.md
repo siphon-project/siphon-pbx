@@ -2508,6 +2508,23 @@ How long data is kept is the operator's policy, with an organisation's own value
 
   The last line is `retention: unchanged` or `retention: changed (<kinds>)`.
 
+- **What is stored** (`siphon_pbx_core::storage`, migration 0112 adds `storage_measurements`). The leader measures
+  at the end of every retention sweep, one grouped pass per table, and replaces the stored snapshot in one
+  transaction; a follower measures and stores nothing. The cost is the rows of each table and never the bytes (an
+  audio value's size is read from its header), once every six hours, outside any lock the sweep holds. Kinds:
+  recorded audio, voicemail, transcripts, call history (the call's trace, outcome and identifying text, legs not
+  counted), audit log and SIP traces. Captured SIP is the partitions' total size with the planner's row estimate
+  (exact for a partition never analysed). It belongs to no organisation, and neither do the audit rows of changes
+  to the system, so both are the deployment's. The operator's Storage page (`GET /operator/storage`, readable with
+  an `organisations:read` token) serves that snapshot with when it was measured, per organisation and per kind:
+  bytes, items, the age of the oldest item and the effective window beside it (voicemail names both), and says when
+  the oldest item is already past the window. It never scans; before the first measurement it says so.
+- **Metrics.** `siphon_pbx_retention_deleted_total{kind}` counts the rows each sweep step deleted, on the node that
+  ran the sweep (the leader), every kind rendered from zero. `siphon_pbx_stored_bytes{kind,organisation}` is the
+  snapshot as a gauge, **reported only by the node that holds the leader lease**, so several nodes scraped together
+  report each figure once. `organisation` is the organisation's id; captured SIP and system audit rows carry the
+  fixed value `deployment`. Labels are bounded by the number of organisations and the six kinds.
+
 ## Recording calls another PBX sends (SIPREC)
 
 siphon-pbx is a session recording server (RFC 7866) for each organisation that asks to be one: a PBX or SBC that

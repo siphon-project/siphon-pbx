@@ -1018,6 +1018,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0111_voicemail_heard_at.sql"),
     },
+    // Expanding: `storage_measurements`, the leader's last measurement of what is stored, which the Storage page
+    // and the stored-bytes gauge read. `compatible_from` stays at 106.
+    Migration {
+        version: 112,
+        name: "storage measurements",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0112_storage_measurements.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

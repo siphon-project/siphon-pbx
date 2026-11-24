@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator sees what each organisation stores.** A Storage page in the console shows bytes, items and the
+  oldest item per organisation and per kind (recorded audio, voicemail, transcripts, call history, audit log, SIP
+  traces), with the deployment's totals and what each kind is kept for beside it, and says when the oldest item is
+  already past its window. It reads the leader's last measurement, taken after each retention sweep, so it costs
+  nothing on a large database (`GET /operator/storage`, `organisations:read`). Metrics:
+  `siphon_pbx_stored_bytes{kind,organisation}` (leader only; SIP traces and system audit rows are
+  `organisation="deployment"`) and `siphon_pbx_retention_deleted_total{kind}`. Migration 0112 (expanding) adds
+  `storage_measurements`.
 - **Retention now covers voicemail.** The operator can set a window for heard and for unheard messages (an
   organisation its own, where allowed) and a most-messages-per-mailbox cap. A heard message ages from when it was
   first heard, one heard before this release from its arrival, an unheard one from its arrival. Over the cap the

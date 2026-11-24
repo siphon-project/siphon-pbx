@@ -1,0 +1,305 @@
+{
+  "before": {
+    "measured_at": null,
+    "organisations": [
+      {
+        "held": false,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kinds": [],
+        "name": "Example Office",
+        "total_bytes": 0
+      }
+    ],
+    "totals": [
+      {
+        "bytes": 0,
+        "kind": "recordings",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "clamped": false,
+              "days": 30,
+              "state": "days"
+            },
+            "kind": "recordings"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "voicemail",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "voicemail_heard"
+          },
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "voicemail_unheard"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "transcripts",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "transcripts"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "call_history",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "call_history"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "audit_log",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "audit_log"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "sip_traces",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "clamped": false,
+              "days": 7,
+              "state": "days"
+            },
+            "kind": "sip_traces"
+          }
+        ],
+        "rows": 0
+      }
+    ]
+  },
+  "measured": {
+    "measured_at": "2026-09-17T06:00:00Z",
+    "organisations": [
+      {
+        "held": false,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kinds": [
+          {
+            "bytes": 0,
+            "kind": "recordings",
+            "oldest_at": null,
+            "retention": [
+              {
+                "effective": {
+                  "clamped": false,
+                  "days": 30,
+                  "state": "days"
+                },
+                "kind": "recordings"
+              }
+            ],
+            "rows": 0
+          },
+          {
+            "bytes": 5,
+            "kind": "voicemail",
+            "oldest_at": "2026-09-16T15:28:00Z",
+            "retention": [
+              {
+                "effective": {
+                  "clamped": false,
+                  "days": 30,
+                  "state": "days"
+                },
+                "kind": "voicemail_heard"
+              },
+              {
+                "effective": {
+                  "clamped": false,
+                  "days": 60,
+                  "state": "days"
+                },
+                "kind": "voicemail_unheard"
+              }
+            ],
+            "rows": 1
+          },
+          {
+            "bytes": 0,
+            "kind": "transcripts",
+            "oldest_at": null,
+            "retention": [
+              {
+                "effective": {
+                  "state": "forever"
+                },
+                "kind": "transcripts"
+              }
+            ],
+            "rows": 0
+          },
+          {
+            "bytes": 0,
+            "kind": "call_history",
+            "oldest_at": null,
+            "retention": [
+              {
+                "effective": {
+                  "state": "forever"
+                },
+                "kind": "call_history"
+              }
+            ],
+            "rows": 0
+          },
+          {
+            "bytes": 0,
+            "kind": "audit_log",
+            "oldest_at": null,
+            "retention": [
+              {
+                "effective": {
+                  "state": "forever"
+                },
+                "kind": "audit_log"
+              }
+            ],
+            "rows": 0
+          }
+        ],
+        "name": "Example Office",
+        "total_bytes": 5
+      }
+    ],
+    "totals": [
+      {
+        "bytes": 0,
+        "kind": "recordings",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "clamped": false,
+              "days": 30,
+              "state": "days"
+            },
+            "kind": "recordings"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 5,
+        "kind": "voicemail",
+        "oldest_at": "2026-09-16T15:28:00Z",
+        "retention": [
+          {
+            "effective": {
+              "clamped": false,
+              "days": 30,
+              "state": "days"
+            },
+            "kind": "voicemail_heard"
+          },
+          {
+            "effective": {
+              "clamped": false,
+              "days": 60,
+              "state": "days"
+            },
+            "kind": "voicemail_unheard"
+          }
+        ],
+        "rows": 1
+      },
+      {
+        "bytes": 0,
+        "kind": "transcripts",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "transcripts"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "call_history",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "call_history"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "audit_log",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "state": "forever"
+            },
+            "kind": "audit_log"
+          }
+        ],
+        "rows": 0
+      },
+      {
+        "bytes": 0,
+        "kind": "sip_traces",
+        "oldest_at": null,
+        "retention": [
+          {
+            "effective": {
+              "clamped": false,
+              "days": 7,
+              "state": "days"
+            },
+            "kind": "sip_traces"
+          }
+        ],
+        "rows": 0
+      }
+    ]
+  }
+}

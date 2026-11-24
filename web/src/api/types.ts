@@ -2983,3 +2983,41 @@ export interface OperatorOrganisationRetention extends OrganisationRetention {
   id: string;
   name: string;
 }
+
+/** One kind of stored data, as the operator's Storage page counts it. */
+export type StorageKind = "recordings" | "voicemail" | "transcripts" | "call_history" | "audit_log" | "sip_traces";
+
+/** One retention window that bounds a kind (voicemail has two: heard and not yet heard). */
+export interface StorageWindow {
+  kind: RetentionKind;
+  effective: RetentionEffective;
+}
+
+/** What one kind holds and what it is kept for. */
+export interface StorageKindEntry {
+  kind: StorageKind;
+  bytes: number;
+  rows: number;
+  /** When the oldest item was made; null when there is none. */
+  oldest_at: string | null;
+  retention: StorageWindow[];
+}
+
+export interface OrganisationStorage {
+  id: string;
+  name: string;
+  /** The operator holds the organisation: nothing of it is deleted by age. */
+  held: boolean;
+  total_bytes: number;
+  /** Empty before the first measurement. */
+  kinds: StorageKindEntry[];
+}
+
+/** `GET /operator/storage`: the leader's last measurement, never a live scan. */
+export interface StorageView {
+  /** Null before the first measurement. */
+  measured_at: string | null;
+  /** The deployment's totals, captured SIP and system audit rows included. */
+  totals: StorageKindEntry[];
+  organisations: OrganisationStorage[];
+}

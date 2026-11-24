@@ -10,6 +10,7 @@ import type {
   RetentionKind,
   RetentionPolicy,
   RetentionPolicyView,
+  StorageView,
   SiprecPolicy,
   SiprecSettings,
   SiprecView,
@@ -620,6 +621,10 @@ export const api = {
       get: () => get<RetentionPolicyView>("/operator/retention"),
       set: (policy: RetentionPolicy) => put<RetentionPolicyView>("/operator/retention", policy),
       organisations: () => get<OperatorOrganisationRetention[]>("/operator/retention/organisations"),
+    },
+    /** What each organisation stores, from the leader's last measurement. */
+    storage: {
+      get: () => get<StorageView>("/operator/storage"),
     },
     /** Whether organisations may manage their own SIPREC settings: one setting for all of them. */
     siprecPolicy: {

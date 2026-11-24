@@ -1360,6 +1360,7 @@ async fn serve(
         recordings_directory(),
         registration.clone(),
         sip_notifier.clone(),
+        Arc::clone(&state.metrics),
     );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await

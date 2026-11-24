@@ -19,7 +19,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use siphon_pbx_core::{counts, instances};
+use siphon_pbx_core::retention::Kind;
+use siphon_pbx_core::retention_sweep::Swept;
+use siphon_pbx_core::storage::{self, Measured as StorageMeasured};
+use siphon_pbx_core::{TenantId, counts, instances};
 
 use crate::AppState;
 
@@ -43,6 +46,8 @@ pub struct Metrics {
     capture_dropped: AtomicU64,
     capture_stored: AtomicU64,
     capture_store_failures: AtomicU64,
+    /// Rows deleted by the retention sweep, one counter per [`Kind::ALL`] entry in that order.
+    retention_deleted: [AtomicU64; Kind::ALL.len()],
 }
 
 impl Metrics {
@@ -105,6 +110,16 @@ impl Metrics {
     /// Captured packets were written.
     pub fn capture_stored(&self, packets: u64) {
         self.capture_stored.fetch_add(packets, Ordering::Relaxed);
+    }
+
+    /// A retention sweep this process ran as the leader finished; each step adds the rows it deleted to its
+    /// kind. A step that deleted nothing adds nothing.
+    pub fn retention_deleted(&self, steps: &[Swept]) {
+        for step in steps {
+            if let Some(index) = Kind::ALL.iter().position(|kind| *kind == step.kind) {
+                self.retention_deleted[index].fetch_add(step.rows, Ordering::Relaxed);
+            }
+        }
     }
 
     /// A batch of captured packets could not be written.
@@ -336,8 +351,12 @@ pub async fn render(state: &AppState) -> String {
         }
     }
 
+    let mut leads = false;
     match instances::live(&state.database).await {
         Ok(running) => {
+            leads = running
+                .iter()
+                .any(|instance| instance.leader && instance.node_id == state.node.as_str());
             metric(
                 &mut out,
                 "siphon_pbx_instances_running",
@@ -385,8 +404,62 @@ pub async fn render(state: &AppState) -> String {
         }
     }
 
+    retention_deleted_metrics(&mut out, metrics);
+    // Only the leader reports what is stored, so a deployment of several nodes reports it once: every node
+    // answers a scrape, and the snapshot is the deployment's, not the node's.
+    if leads {
+        match stored_snapshot(state).await {
+            Ok(Some(snapshot)) => stored_bytes_metrics(&mut out, &snapshot.entries),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "metrics could not read the storage snapshot"),
+        }
+    }
+
     live_call_metrics(&mut out, &state.live_calls.snapshot());
     out
+}
+
+async fn stored_snapshot(
+    state: &AppState,
+) -> siphon_pbx_core::error::Result<Option<storage::Snapshot>> {
+    let connection = state.database.get().await?;
+    storage::load(&*connection).await
+}
+
+/// The rows the retention sweep has deleted since this process started, per kind. Rendered whether or not
+/// this process is the leader, so a graph shows zero rather than a gap; only the leader's moves.
+fn retention_deleted_metrics(out: &mut String, metrics: &Metrics) {
+    labelled(
+        out,
+        "siphon_pbx_retention_deleted_total",
+        "counter",
+        "Rows deleted by the retention sweep since this process started, by kind. Only the leader sweeps.",
+        "kind",
+        Kind::ALL
+            .iter()
+            .zip(&metrics.retention_deleted)
+            .map(|(kind, counter)| (kind.as_str(), counter.load(Ordering::Relaxed))),
+    );
+}
+
+/// Bytes stored per kind and organisation, from the leader's last measurement. Captured SIP, and the audit
+/// rows of changes to the system itself, belong to no organisation and carry `organisation="deployment"`: a
+/// fixed word, which an organisation's id (a UUID) can never be.
+fn stored_bytes_metrics(out: &mut String, entries: &[StorageMeasured]) {
+    let _ = writeln!(
+        out,
+        "# HELP siphon_pbx_stored_bytes Bytes stored, by kind and organisation, as the leader last measured them. Captured SIP and system audit rows are the organisation \"deployment\"."
+    );
+    let _ = writeln!(out, "# TYPE siphon_pbx_stored_bytes gauge");
+    for entry in entries {
+        let organisation = entry.tenant.as_ref().map_or("deployment", TenantId::as_str);
+        let _ = writeln!(
+            out,
+            "siphon_pbx_stored_bytes{{kind=\"{}\",organisation=\"{organisation}\"}} {}",
+            entry.kind.as_str(),
+            entry.bytes
+        );
+    }
 }
 
 /// A metric with one label, one line per label value.
@@ -515,6 +588,8 @@ pub(crate) async fn count_request(
 
 #[cfg(test)]
 mod tests {
+    use siphon_pbx_core::storage::Kind as StorageKind;
+
     use super::*;
 
     #[test]
@@ -540,6 +615,89 @@ mod tests {
         metrics.mcp_rate_limited();
         metrics.mcp_rate_limited();
         assert_eq!(metrics.mcp_rate_limited.load(Ordering::Relaxed), 2);
+    }
+
+    fn swept(kind: Kind, rows: u64) -> Swept {
+        Swept {
+            kind,
+            rows,
+            bytes: rows * 1_000,
+        }
+    }
+
+    fn deleted_lines(metrics: &Metrics) -> Vec<String> {
+        let mut out = String::new();
+        retention_deleted_metrics(&mut out, metrics);
+        out.lines()
+            .filter(|line| line.starts_with("siphon_pbx_retention_deleted_total{"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_sweep_adds_exactly_the_rows_it_deleted_to_each_kind() {
+        let metrics = Metrics::default();
+        // The positive control: every kind is rendered, at zero, before anything was deleted.
+        let before = deleted_lines(&metrics);
+        assert_eq!(before.len(), Kind::ALL.len(), "{before:?}");
+        assert!(before.iter().all(|line| line.ends_with(" 0")), "{before:?}");
+
+        metrics.retention_deleted(&[
+            swept(Kind::Recordings, 3),
+            swept(Kind::CallHistory, 40),
+            swept(Kind::Recordings, 2),
+        ]);
+        let after = deleted_lines(&metrics);
+        assert!(
+            after.contains(&"siphon_pbx_retention_deleted_total{kind=\"recordings\"} 5".to_owned()),
+            "{after:?}"
+        );
+        assert!(
+            after.contains(
+                &"siphon_pbx_retention_deleted_total{kind=\"call_history\"} 40".to_owned()
+            ),
+            "{after:?}"
+        );
+        assert!(
+            after.contains(&"siphon_pbx_retention_deleted_total{kind=\"audit_log\"} 0".to_owned()),
+            "{after:?}"
+        );
+
+        // A sweep that deleted nothing leaves every counter where it was.
+        metrics.retention_deleted(&[swept(Kind::Recordings, 0), swept(Kind::AuditLog, 0)]);
+        metrics.retention_deleted(&[]);
+        assert_eq!(deleted_lines(&metrics), after);
+    }
+
+    #[test]
+    fn stored_bytes_are_labelled_by_kind_and_organisation_and_the_traces_by_the_deployment() {
+        let entry = |tenant: Option<&str>, kind, bytes| StorageMeasured {
+            tenant: tenant.map(|tenant| TenantId::new(tenant.to_owned())),
+            kind,
+            bytes,
+            rows: 1,
+            oldest_at: None,
+        };
+        let mut out = String::new();
+        stored_bytes_metrics(
+            &mut out,
+            &[
+                entry(Some("tenant-a"), StorageKind::Recordings, 111),
+                entry(Some("tenant-b"), StorageKind::Recordings, 222),
+                entry(None, StorageKind::SipTraces, 333),
+            ],
+        );
+        for line in [
+            "# TYPE siphon_pbx_stored_bytes gauge",
+            "siphon_pbx_stored_bytes{kind=\"recordings\",organisation=\"tenant-a\"} 111",
+            "siphon_pbx_stored_bytes{kind=\"recordings\",organisation=\"tenant-b\"} 222",
+            "siphon_pbx_stored_bytes{kind=\"sip_traces\",organisation=\"deployment\"} 333",
+        ] {
+            assert!(
+                out.lines().any(|candidate| candidate == line),
+                "missing {line:?} in\n{out}"
+            );
+        }
     }
 
     #[test]

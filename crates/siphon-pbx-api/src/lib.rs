@@ -639,6 +639,8 @@ pub fn router(state: AppState) -> Router {
             "/operator/retention/organisations",
             get(routes::retention::operator_organisations),
         )
+        // What is stored, per organisation and kind, from the leader's last measurement.
+        .route("/operator/storage", get(routes::storage::operator_get))
         .route(
             "/operator/organisations/{id}/retention/{kind}",
             put(routes::retention::operator_put_value)

@@ -35150,3 +35150,265 @@ async fn a_voicemail_message_says_when_it_expires_and_none_while_nothing_will_de
     );
     test.finish().await.expect("cleanup");
 }
+
+/// Register `node` and make it the leader, which is what lets it measure and what makes a scrape of it report.
+async fn lead_as(
+    test: &TestDatabase,
+    node: &siphon_pbx_core::instances::NodeId,
+) -> siphon_pbx_core::instances::Registration {
+    let registration = siphon_pbx_core::instances::register(
+        &test.database,
+        node,
+        &siphon_pbx_core::instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+    assert_eq!(
+        siphon_pbx_core::leader::claim(
+            &test.database,
+            &registration,
+            siphon_pbx_core::leader::LEASE
+        )
+        .await
+        .expect("claim"),
+        siphon_pbx_core::leader::Lease::Held
+    );
+    registration
+}
+
+/// The Storage view as the web app reads it, pinned to `web/src/api/storage.fixture.json`: before the first
+/// measurement (organisations listed, nothing measured), and after one, with a voicemail message, each value
+/// beside its window. An `organisations:read` token reads it; an organisation's own session does not.
+#[tokio::test]
+async fn the_storage_view_is_the_shape_the_web_app_reads_and_only_an_operator_reads_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let before = operator.get("/api/v1/operator/storage").await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body["measured_at"], Value::Null);
+
+    let mailbox = office
+        .json("POST", "/api/v1/mailboxes", json!({"name":"Inbox"}))
+        .await;
+    let mailbox = mailbox.body["id"].as_str().expect("id").to_owned();
+    let received: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    // The audit log of a freshly onboarded organisation varies run to run; the fixture is about the shape.
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .execute(
+            "INSERT INTO voicemail_messages
+               (tenant_id, mailbox_id, recording_key, sip_call_id, caller_number, duration_ms, audio, received_at)
+             VALUES ($1::text::uuid, $2::text::uuid, 'stored', 'stored@example.invalid', '+15550142', 1500,
+                     '\\x0102030405'::bytea, $3)",
+            &[
+                &tenant.as_str(),
+                &mailbox,
+                &siphon_pbx_core::time::system_time(received),
+            ],
+        )
+        .await
+        .expect("a message");
+    // The size of a partition depends on the Postgres version that made it; the fixture is not about that.
+    for partition in connection
+        .query(
+            "SELECT child.relname::text FROM pg_inherits
+             JOIN pg_class child ON child.oid = pg_inherits.inhrelid
+             WHERE pg_inherits.inhparent = 'capture_packets'::regclass",
+            &[],
+        )
+        .await
+        .expect("partitions")
+    {
+        let name: String = partition.get(0);
+        connection
+            .batch_execute(&format!("DROP TABLE {name}"))
+            .await
+            .expect("drop a partition");
+    }
+    drop(connection);
+    let policy = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": {
+                "voicemail_heard": a_rule(30, 1, 90, false),
+                "voicemail_unheard": a_rule(60, 1, 90, false),
+                "sip_traces": a_rule(7, 1, 30, false),
+            } }),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{}", policy.body);
+    // After the policy, which is itself audited.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute("DELETE FROM audit_log", &[])
+        .await
+        .expect("clear the audit log");
+    let registration = lead_as(&test, &office.state.node).await;
+    let measured_at: jiff::Timestamp = "2026-09-17T06:00:00Z".parse().expect("timestamp");
+    siphon_pbx_core::storage::refresh(&test.database, &registration, measured_at)
+        .await
+        .expect("measure")
+        .expect("the leader measures");
+    let after = operator.get("/api/v1/operator/storage").await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert_eq!(after.body["measured_at"], "2026-09-17T06:00:00Z");
+    let voicemail = after.body["organisations"][0]["kinds"]
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .find(|kind| kind["kind"] == "voicemail")
+        .expect("voicemail")
+        .clone();
+    assert_eq!(
+        (voicemail["rows"].clone(), voicemail["bytes"].clone()),
+        (json!(1), json!(5))
+    );
+    assert_eq!(voicemail["oldest_at"], "2026-09-16T15:28:00Z");
+    assert_eq!(voicemail["retention"][0]["effective"]["days"], 30);
+    assert_eq!(voicemail["retention"][1]["effective"]["days"], 60);
+
+    // A token with organisations:read passes; one without it, and an organisation's own session, do not.
+    let (read, _) = operator_token(&mut operator, "Reads", &["organisations:read"]).await;
+    let (write_only, _) = operator_token(&mut operator, "Writes", &["organisations:write"]).await;
+    let by_token = operator
+        .as_a_program("GET", "/api/v1/operator/storage", &read, None)
+        .await;
+    assert_eq!(by_token.status, StatusCode::OK, "{}", by_token.body);
+    assert_eq!(by_token.body, after.body);
+    let refused = operator
+        .as_a_program("GET", "/api/v1/operator/storage", &write_only, None)
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "missing_scope"),
+        "{}",
+        refused.body
+    );
+    let by_organisation = office.get("/api/v1/operator/storage").await;
+    // An organisation's own host does not serve the operator's routes at all.
+    assert!(
+        by_organisation.status == StatusCode::NOT_FOUND
+            || by_organisation.status == StatusCode::UNAUTHORIZED
+            || by_organisation.status == StatusCode::FORBIDDEN,
+        "{} {}",
+        by_organisation.status,
+        by_organisation.body
+    );
+    assert_ne!(by_organisation.body, after.body);
+
+    let mut fixture = json!({ "before": before.body, "measured": after.body });
+    // The organisation's id is random per run, and not what the fixture is about.
+    for key in ["before", "measured"] {
+        fixture[key]["organisations"][0]["id"] = json!("00000000-0000-4000-8000-000000000001");
+    }
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/storage.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/storage.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+async fn scrape(state: &siphon_pbx_api::AppState) -> String {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let response = siphon_pbx_api::metrics_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("response");
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    String::from_utf8(bytes.to_vec()).expect("utf-8")
+}
+
+/// The stored-bytes gauge is the leader's alone: it reports each organisation's figures and the deployment's,
+/// and a follower scraped beside it reports none, so a deployment of several nodes is counted once.
+#[tokio::test]
+async fn only_the_leader_reports_what_is_stored() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let leader_node = office.state.node.clone();
+    let registration = lead_as(&test, &leader_node).await;
+    let follower_node = siphon_pbx_core::instances::NodeId::parse("pbx-follower").expect("node");
+    siphon_pbx_core::instances::register(
+        &test.database,
+        &follower_node,
+        &siphon_pbx_core::instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register the follower");
+
+    // Before the first measurement even the leader has nothing to report.
+    assert!(
+        !scrape(&office.state)
+            .await
+            .contains("siphon_pbx_stored_bytes")
+    );
+    siphon_pbx_core::storage::refresh(&test.database, &registration, jiff::Timestamp::now())
+        .await
+        .expect("measure")
+        .expect("the leader measures");
+
+    let leading = scrape(&office.state).await;
+    let line = format!("siphon_pbx_stored_bytes{{kind=\"recordings\",organisation=\"{id}\"}} 0");
+    assert!(
+        leading.lines().any(|candidate| candidate == line),
+        "{leading}"
+    );
+    // Captured SIP is no organisation's: it is the deployment's, even when its empty partitions have a size.
+    assert!(
+        leading.lines().any(|candidate| candidate.starts_with(
+            "siphon_pbx_stored_bytes{kind=\"sip_traces\",organisation=\"deployment\"} "
+        )),
+        "{leading}"
+    );
+    let audit = leading
+        .lines()
+        .find(|candidate| {
+            candidate.starts_with(&format!(
+                "siphon_pbx_stored_bytes{{kind=\"audit_log\",organisation=\"{id}\"}} "
+            ))
+        })
+        .expect("the organisation's audit rows");
+    assert!(!audit.ends_with(" 0"), "{audit}");
+
+    let mut follower = office.state.clone();
+    follower.node = follower_node;
+    let following = scrape(&follower).await;
+    assert!(
+        !following.contains("siphon_pbx_stored_bytes"),
+        "{following}"
+    );
+    // The follower still answers the rest of the scrape, and says it has deleted nothing.
+    assert!(
+        following.contains("siphon_pbx_database_up 1"),
+        "{following}"
+    );
+    assert!(
+        following.contains("siphon_pbx_retention_deleted_total{kind=\"recordings\"} 0"),
+        "{following}"
+    );
+    test.finish().await.expect("cleanup");
+}

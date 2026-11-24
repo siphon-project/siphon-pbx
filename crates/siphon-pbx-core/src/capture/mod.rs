@@ -533,7 +533,7 @@ async fn sweep(
 /// `capture_packets_2026_09` is a whole month, as partitions were made before the grain became a day.
 /// A month left behind by an older release is dropped by the same rule, once the whole month is out of
 /// the window.
-fn partition_range(name: &str) -> Option<(Date, Date)> {
+pub(crate) fn partition_range(name: &str) -> Option<(Date, Date)> {
     let rest = name.strip_prefix("capture_packets_")?;
     let mut parts = rest.split('_');
     let year = parts.next()?.parse().ok()?;

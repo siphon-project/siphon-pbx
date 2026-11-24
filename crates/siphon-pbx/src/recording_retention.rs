@@ -18,11 +18,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use siphon_pbx_api::Metrics;
 use siphon_pbx_control::recordings::SIPREC_DIRECTORY_PREFIX;
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::retention::Fallbacks;
-use siphon_pbx_core::{instances, leader, message_waiting, retention_sweep};
+use siphon_pbx_core::{instances, leader, message_waiting, retention_sweep, storage};
 
 /// How often recordings past their window are deleted.
 ///
@@ -57,6 +58,7 @@ pub fn sweep(
     directory: PathBuf,
     registration: instances::Registration,
     notifier: Option<Arc<message_waiting::Notifier>>,
+    metrics: Arc<Metrics>,
 ) -> [tokio::task::JoinHandle<()>; 2] {
     let rows = tokio::spawn(async move {
         loop {
@@ -70,6 +72,7 @@ pub fn sweep(
             .await
             {
                 Ok(Some(steps)) => {
+                    metrics.retention_deleted(&steps);
                     for step in steps.iter().filter(|step| step.rows > 0) {
                         tracing::info!(
                             kind = step.kind.as_str(),
@@ -89,6 +92,13 @@ pub fn sweep(
                         Err(error) => {
                             tracing::debug!(%error, "could not measure the recorded audio held");
                         }
+                    }
+                    // After the delete, for the same reason: the snapshot the Storage page and the gauge read is
+                    // what the deployment holds once the sweep has run. A failed measurement keeps the last one.
+                    if let Err(error) =
+                        storage::refresh(&database, &registration, jiff::Timestamp::now()).await
+                    {
+                        tracing::warn!(%error, "what the deployment stores could not be measured");
                     }
                     leader::Turn::Ran
                 }

@@ -33,6 +33,7 @@ pub mod schedules;
 pub mod second_factor;
 pub mod security;
 pub mod siprec;
+pub mod storage;
 pub mod system;
 pub mod teams;
 pub mod toggles;

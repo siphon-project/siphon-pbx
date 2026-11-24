@@ -2391,3 +2391,380 @@ async fn hearing_a_message_records_when_once_and_a_second_playback_does_not_move
     assert_eq!(heard_at_of(&world, &mailbox, "from-before").await, None);
     world.test.finish().await.expect("cleanup");
 }
+
+// ── what is stored ───────────────────────────────────────────────────────────────────────────────────
+
+use siphon_pbx_core::storage::{self, Measured};
+
+fn measured(
+    snapshot: &storage::Snapshot,
+    tenant: Option<&TenantId>,
+    kind: storage::Kind,
+) -> Measured {
+    snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.tenant.as_ref() == tenant && entry.kind == kind)
+        .cloned()
+        .unwrap_or_else(|| panic!("no measurement of {kind:?} for {tenant:?}"))
+}
+
+async fn refreshed(world: &World) -> storage::Snapshot {
+    storage::refresh(&world.test.database, &world.node, jiff::Timestamp::now())
+        .await
+        .expect("measure")
+        .expect("the leader measures")
+}
+
+/// Fill both organisations with known, different amounts of every kind.
+async fn fill_both(world: &World) {
+    // First: two recordings, one old; one voicemail message (5 bytes of audio); a call with a transcript; two
+    // audit rows.
+    recorded(world, &world.first, "first-old", 40).await;
+    recorded(world, &world.first, "first-new", 5).await;
+    let mailbox = a_mailbox(world, &world.first, "201").await;
+    a_message(
+        world,
+        &world.first,
+        &mailbox,
+        "first-message",
+        3,
+        Standing::Unheard,
+    )
+    .await;
+    let call = a_call(world, &world.first, "first-call", 2).await;
+    a_transcript(world, &world.first, &call, 2).await;
+    an_audit_row(world, Some(&world.first), "first.one", 9).await;
+    an_audit_row(world, Some(&world.first), "first.two", 1).await;
+    // Second: one recording and nothing else.
+    recorded(world, &world.second, "second-only", 10).await;
+}
+
+#[tokio::test]
+async fn each_organisation_is_measured_for_its_own_data_and_never_for_a_neighbours() {
+    let world = set_up().await;
+    fill_both(&world).await;
+    let snapshot = refreshed(&world).await;
+
+    let first_recordings = measured(&snapshot, Some(&world.first), storage::Kind::Recordings);
+    assert_eq!(first_recordings.rows, 2);
+    assert_eq!(first_recordings.bytes, 2 * STEREO.len() as u64);
+    let oldest = first_recordings.oldest_at.expect("the oldest part");
+    let age = jiff::Timestamp::now().duration_since(oldest);
+    assert!(
+        age > jiff::SignedDuration::from_hours(24 * 39)
+            && age < jiff::SignedDuration::from_hours(24 * 41),
+        "{age:?}"
+    );
+
+    let second_recordings = measured(&snapshot, Some(&world.second), storage::Kind::Recordings);
+    assert_eq!(second_recordings.rows, 1);
+    assert_eq!(second_recordings.bytes, STEREO.len() as u64);
+
+    // The voicemail, transcript, call and audit rows are the first's alone: the second reports zero of them,
+    // with nothing oldest, rather than nothing at all.
+    let voicemail = measured(&snapshot, Some(&world.first), storage::Kind::Voicemail);
+    assert_eq!((voicemail.rows, voicemail.bytes), (1, 5));
+    assert_eq!(
+        measured(&snapshot, Some(&world.first), storage::Kind::Transcripts).rows,
+        1
+    );
+    assert!(measured(&snapshot, Some(&world.first), storage::Kind::Transcripts).bytes > 0);
+    assert!(measured(&snapshot, Some(&world.first), storage::Kind::CallHistory).rows >= 3);
+    let first_audit = measured(&snapshot, Some(&world.first), storage::Kind::AuditLog);
+    assert!(
+        first_audit.rows >= 2 && first_audit.bytes > 0,
+        "{first_audit:?}"
+    );
+    for kind in [storage::Kind::Voicemail, storage::Kind::Transcripts] {
+        let none = measured(&snapshot, Some(&world.second), kind);
+        assert_eq!(
+            (none.rows, none.bytes, none.oldest_at),
+            (0, 0, None),
+            "{kind:?}"
+        );
+    }
+    // Every organisation has an entry for every per-organisation kind, and the deployment has the traces.
+    for tenant in [&world.first, &world.second] {
+        for kind in storage::Kind::PER_ORGANISATION {
+            measured(&snapshot, Some(tenant), kind);
+        }
+    }
+    measured(&snapshot, None, storage::Kind::SipTraces);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_new_measurement_replaces_the_last_instead_of_adding_to_it() {
+    let world = set_up().await;
+    fill_both(&world).await;
+    assert_eq!(
+        measured(
+            &refreshed(&world).await,
+            Some(&world.first),
+            storage::Kind::Recordings
+        )
+        .rows,
+        2
+    );
+    // The window deletes the old part; the next measurement says so.
+    apply(
+        &world,
+        &[(Kind::Recordings, rule(30, 7, 60, false))],
+        Limits::default(),
+    )
+    .await;
+    sweep(&world).await;
+    let after = refreshed(&world).await;
+    assert_eq!(
+        measured(&after, Some(&world.first), storage::Kind::Recordings).rows,
+        1
+    );
+    assert_eq!(
+        after
+            .entries
+            .iter()
+            .filter(|entry| entry.tenant.as_ref() == Some(&world.first)
+                && entry.kind == storage::Kind::Recordings)
+            .count(),
+        1,
+        "one row per organisation and kind"
+    );
+    // What was read back from the database is what was returned.
+    let loaded = storage::load(&*world.test.database.get().await.expect("connection"))
+        .await
+        .expect("load")
+        .expect("a snapshot");
+    assert_eq!(loaded.entries.len(), after.entries.len());
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_lead_measures_and_stores_nothing() {
+    let world = set_up().await;
+    fill_both(&world).await;
+    let follower = instances::register(
+        &world.test.database,
+        &instances::NodeId::parse("pbx-node-b").unwrap(),
+        &instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+    let followed = storage::refresh(&world.test.database, &follower, jiff::Timestamp::now())
+        .await
+        .expect("measure");
+    assert!(followed.is_none());
+    assert!(
+        storage::load(&*world.test.database.get().await.expect("connection"))
+            .await
+            .expect("load")
+            .is_none(),
+        "a follower wrote a snapshot"
+    );
+    // The positive control: the leader measures the same data.
+    assert!(
+        measured(
+            &refreshed(&world).await,
+            Some(&world.first),
+            storage::Kind::Recordings
+        )
+        .rows
+            > 0
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn captured_sip_belongs_to_no_organisation_and_is_measured_by_its_partitions() {
+    let world = set_up().await;
+    let day = packet_partition(&world.test.database, "2026-03-04", "2026-03-05", 3).await;
+    packet_partition(&world.test.database, "2026-03-05", "2026-03-06", 2).await;
+    let snapshot = refreshed(&world).await;
+    let traces = measured(&snapshot, None, storage::Kind::SipTraces);
+    assert_eq!(traces.rows, 5);
+    let size: i64 = world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT sum(pg_total_relation_size(child.oid))::bigint FROM pg_inherits
+             JOIN pg_class child ON child.oid = pg_inherits.inhrelid
+             WHERE pg_inherits.inhparent = 'capture_packets'::regclass",
+            &[],
+        )
+        .await
+        .expect("size")
+        .get(0);
+    assert_eq!(traces.bytes, u64::try_from(size).unwrap());
+    assert_eq!(
+        traces.oldest_at.expect("oldest").to_string(),
+        "2026-03-04T12:00:00Z",
+        "{day}"
+    );
+    // No organisation reports any of it.
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == storage::Kind::SipTraces)
+            .all(|entry| entry.tenant.is_none())
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_view_sets_each_value_beside_what_the_policy_keeps_it_for() {
+    let world = set_up().await;
+    fill_both(&world).await;
+    // Before the first measurement there is no snapshot, and the view says so rather than showing zeros.
+    let empty = storage::view(
+        &*world.test.database.get().await.expect("connection"),
+        FALLBACKS,
+    )
+    .await
+    .expect("view");
+    assert!(empty.measured_at.is_none());
+    assert_eq!(empty.organisations.len(), 2);
+    assert!(
+        empty
+            .organisations
+            .iter()
+            .all(|entry| entry.kinds.is_empty())
+    );
+
+    apply(
+        &world,
+        &[
+            (Kind::Recordings, rule(30, 7, 60, false)),
+            (Kind::VoicemailHeard, rule(14, 7, 60, false)),
+            (Kind::VoicemailUnheard, rule(60, 7, 90, false)),
+        ],
+        Limits::default(),
+    )
+    .await;
+    retention::set_choice(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.second,
+        Kind::Recordings,
+        10,
+    )
+    .await
+    .expect("the operator sets one organisation");
+    refreshed(&world).await;
+    let view = storage::view(
+        &*world.test.database.get().await.expect("connection"),
+        FALLBACKS,
+    )
+    .await
+    .expect("view");
+    assert!(view.measured_at.is_some());
+    let entry = |name: &str| {
+        view.organisations
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("organisation")
+    };
+    let kind_of = |entry: &storage::OrganisationStorage, kind: storage::Kind| {
+        entry
+            .kinds
+            .iter()
+            .find(|candidate| candidate.kind == kind)
+            .expect("kind")
+            .clone()
+    };
+    let office = entry("Example Office");
+    let workshop = entry("Example Workshop");
+    let office_recordings = kind_of(office, storage::Kind::Recordings);
+    assert_eq!(office_recordings.rows, 2);
+    assert_eq!(
+        office_recordings.retention[0].effective,
+        Retention::Days {
+            days: 30,
+            clamped: false
+        }
+    );
+    let workshop_recordings = kind_of(workshop, storage::Kind::Recordings);
+    assert_eq!(workshop_recordings.rows, 1);
+    assert_eq!(
+        workshop_recordings.retention[0].effective,
+        Retention::Days {
+            days: 10,
+            clamped: false
+        }
+    );
+    // Voicemail has two windows, heard and unheard, and shows both.
+    let voicemail = kind_of(office, storage::Kind::Voicemail);
+    let windows: Vec<_> = voicemail
+        .retention
+        .iter()
+        .map(|window| (window.kind, window.effective))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            (
+                Kind::VoicemailHeard,
+                Retention::Days {
+                    days: 14,
+                    clamped: false
+                }
+            ),
+            (
+                Kind::VoicemailUnheard,
+                Retention::Days {
+                    days: 60,
+                    clamped: false
+                }
+            ),
+        ]
+    );
+    // No policy for call history: kept for ever, and it says so.
+    assert_eq!(
+        kind_of(office, storage::Kind::CallHistory).retention[0].effective,
+        Retention::Forever
+    );
+    // The totals are the organisations' sum, and the traces are the deployment's.
+    let total = |kind: storage::Kind| {
+        view.totals
+            .iter()
+            .find(|candidate| candidate.kind == kind)
+            .expect("total")
+            .clone()
+    };
+    assert_eq!(total(storage::Kind::Recordings).rows, 3);
+    assert_eq!(
+        total(storage::Kind::Recordings).bytes,
+        office_recordings.bytes + workshop_recordings.bytes
+    );
+    assert_eq!(total(storage::Kind::SipTraces).rows, 0);
+    assert_eq!(
+        office.total_bytes,
+        office.kinds.iter().map(|kind| kind.bytes).sum::<u64>()
+    );
+    // An organisation under hold shows that nothing is deleted by age.
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.second, true)
+        .await
+        .expect("hold");
+    let held = storage::view(
+        &*world.test.database.get().await.expect("connection"),
+        FALLBACKS,
+    )
+    .await
+    .expect("view");
+    let workshop = held
+        .organisations
+        .iter()
+        .find(|entry| entry.name == "Example Workshop")
+        .expect("organisation");
+    assert!(workshop.held);
+    assert_eq!(
+        kind_of(workshop, storage::Kind::Recordings).retention[0].effective,
+        Retention::Held
+    );
+    world.test.finish().await.expect("cleanup");
+}

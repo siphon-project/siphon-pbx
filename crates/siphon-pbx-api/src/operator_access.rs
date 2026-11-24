@@ -201,6 +201,9 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/retention", READ),
     route("PUT", "/operator/retention", SESSION),
     route("GET", "/operator/retention/organisations", READ),
+    // What each organisation stores, read from the leader's last measurement: a provisioning system reads it
+    // beside the policy.
+    route("GET", "/operator/storage", READ),
     route(
         "PUT",
         "/operator/organisations/{id}/retention/{kind}",
