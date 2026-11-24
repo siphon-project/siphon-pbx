@@ -2755,6 +2755,8 @@ endpoint: wss://bot.example.com/stream
 secret_file: secret
 context: organisation    # optional: none, organisation or full
 organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
+record_new_organisations: true     # optional: new organisations play the notice and record before the bot
+recording_notice_file: notice.wav  # optional: the notice, a WAV file held to a prompt's rules
 media: bot_turns         # optional: engine_turns, bot_turns or raw
 audio:                   # optional: the media engine's settings this bot changes from its preset
   echo_cancellation: false
@@ -2767,8 +2769,8 @@ instance_domain: bots.example.com   # optional: where the bot may ask the media 
   refused; the file must lie inside the directory, as a brand file must.
 - **Every key is required but these**, every refusal is named at once, and the checks are the console's own.
   One transaction, under an operator who already exists, recorded as the console records it. The optional
-  keys are `default_flow_for_new_organisations: true|false` and `organisations_may_add_bots: true|false`
-  (both below), `context: none|organisation|full` (see What a voice bot is told about a call) and
+  keys are `default_flow_for_new_organisations: true|false`, `organisations_may_add_bots: true|false`
+  and `record_new_organisations: true|false` with `recording_notice_file` (all below), `context: none|organisation|full` (see What a voice bot is told about a call) and
   `media: engine_turns|bot_turns|raw` (see Who runs the turns on a bot's call) and `audio:` (see A bot's own
   audio settings), a map that replaces the stored settings as a whole, `audio: {}` clearing them; each left
   out keeps the stored value.
@@ -2841,6 +2843,35 @@ created while it is off.
 - **It lives on the bot's row.** It cannot be on with no bot, and removing the bot removes it; set again, the
   bot starts with it off. A change is recorded in the machine's audit log as
   `deployment_voice_bot.default_flow_for_new_organisations`.
+
+### A new organisation can record the calls its bot takes
+
+`record_new_organisations`, off by default, on the console's Voice bot page, in the operator API's settings body
+(`PUT /api/v1/operator/voice-bot`) and in `voice-bot.yaml`, next to the one recording notice the operator uploads.
+It changes only the flow `default_flow_for_new_organisations` creates, and only for organisations created from
+then on: the flow becomes `inbound`, an announcement playing the notice, `record_call`, the voice block, and the
+same two hang-ups. With it off the flow is exactly the one above. Organisations that already exist are never
+touched, and "Apply the default flow" to an existing organisation still makes the plain flow.
+
+- **The notice is the operator's one WAV file**, stored in 16-bit PCM on the bot's row (migration 0113), checked
+  and converted by the same code as a prompt upload (the same size limit and WAV rules; refused with `422`).
+  Uploaded at the console (`PUT /api/v1/operator/voice-bot/notice`, the raw WAV body; `GET` plays it back, `DELETE`
+  removes it) or carried by `voice-bot apply` as `recording_notice_file`, a path inside the directory. The three
+  notice routes are an operator session's, as the brand's mark is, and not an operator token's.
+- **It is copied, not shared.** In the transaction that creates the organisation the notice becomes a prompt
+  named "Recording notice" in the organisation's own `prompts`, and the flow names that prompt. From then on it
+  is an ordinary prompt: the organisation can rename or replace it, and the operator replacing the notice never
+  changes a copy. While the flow plays it the organisation cannot delete it, as for any prompt a flow uses.
+- **The setting cannot be on without a notice.** Turning it on with none uploaded is `422`
+  (`recording_notice_missing`) from the API and a refusal naming `record_new_organisations` from `voice-bot apply`;
+  the table refuses the same combination. Removing the notice while the setting is on is refused (`409`) rather
+  than switching the setting off, so nobody stops recording by removing a file. Removing the bot removes both.
+- **A call the engine cannot record is still served.** The record step's `failed` port leads to the bot, so the
+  caller is not turned away; the call's path shows it left the step by `failed`. The recording is capped at
+  fifteen minutes a part: the conversation itself is held to ten, and the cap only has to stop a call nobody
+  ends.
+- **It has an effect only while the default flow is on.** Changes are recorded as
+  `deployment_voice_bot.record_new_organisations`, `.recording_notice_set` and `.recording_notice_removed`.
 
 ### Organisations may add their own voice bot, or not
 

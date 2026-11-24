@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **New organisations can start with a recording notice and a record step.** With the new operator setting
+  `record_new_organisations` on (off by default), the flow a new organisation starts with plays the operator's
+  notice, records the call and then hands it to the voice bot; a call that cannot be recorded is still served.
+  The notice is one WAV file the operator uploads on the Voice bot page (or names as `recording_notice_file` in
+  `voice-bot.yaml`), checked as a prompt is and copied into each new organisation as a prompt of its own. The
+  setting cannot be on without a notice and the notice cannot be removed while it is on. Organisations that
+  already exist are not touched. Migration 0113 (expanding) adds the columns.
+
 - **`POST /api/v1/calls` is in the OpenAPI document.** The document now also describes placing a call with an
   organisation API token (`calls:originate`): the body, every status the route answers and its error codes, under
   a second `apiToken` security scheme. Tests hold it to the route table, to the request type and to real answers.

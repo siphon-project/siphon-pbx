@@ -6743,6 +6743,40 @@
           "default_flow_for_new_organisations": {
             "type": "boolean"
           },
+          "record_new_organisations": {
+            "type": "boolean",
+            "description": "Whether the flow a new organisation starts with plays the recording notice and records the call before the bot takes it. Only has an effect while default_flow_for_new_organisations is on, and can only be on while a notice is uploaded (a console upload; configuration management carries it as recording_notice_file of voice-bot.yaml)."
+          },
+          "recording_notice": {
+            "type": "object",
+            "description": "The uploaded notice, without its audio. Absent while none is uploaded.",
+            "properties": {
+              "duration_ms": {
+                "type": "integer"
+              },
+              "sample_rate": {
+                "type": "integer"
+              },
+              "channels": {
+                "type": "integer"
+              },
+              "size_bytes": {
+                "type": "integer"
+              },
+              "updated_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "duration_ms",
+              "sample_rate",
+              "channels",
+              "size_bytes",
+              "updated_at"
+            ],
+            "additionalProperties": false
+          },
           "organisations_may_add_bots": {
             "type": "boolean"
           },
@@ -6793,6 +6827,7 @@
           "endpoint_host",
           "has_secret",
           "default_flow_for_new_organisations",
+          "record_new_organisations",
           "organisations_may_add_bots",
           "context",
           "context_sends",
@@ -7012,6 +7047,13 @@
               "boolean",
               "null"
             ]
+          },
+          "record_new_organisations": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Refused (422, recording_notice_missing) while no recording notice is uploaded. Left out keeps the stored value."
           },
           "context": {
             "oneOf": [

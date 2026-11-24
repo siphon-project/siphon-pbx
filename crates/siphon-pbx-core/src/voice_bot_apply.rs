@@ -10,6 +10,8 @@
 //! secret_file: secret
 //! context: organisation    # optional: none, organisation or full
 //! organisations_may_add_bots: true   # optional: false makes this the only bot any organisation uses
+//! record_new_organisations: true     # optional: new organisations play the notice and record the call
+//! recording_notice_file: notice.wav  # optional: the notice, a WAV file checked as a prompt upload is
 //! media: bot_turns         # optional: engine_turns, bot_turns or raw
 //! audio:                   # optional: the media engine's settings this bot changes from its preset
 //!   echo_cancellation: false
@@ -52,6 +54,7 @@ use crate::db::Database;
 use crate::deployment_voice_bot::{self, Checked, DeploymentVoiceBotSettings, Field};
 use crate::error::Error;
 use crate::operators::SessionOperator;
+use crate::prompts::{self, StoredAudio};
 use crate::seal::MasterKey;
 use crate::voice_bot_media::BotMedia;
 use crate::voice_bots::{BotSecret, PrivateNetworks};
@@ -62,12 +65,18 @@ pub const VOICE_BOT_FILE: &str = "voice-bot.yaml";
 pub const MAX_VOICE_BOT_FILE_BYTES: usize = 16 * 1024;
 /// The largest secret file, in bytes. A secret is at most 512 characters; anything far past that is not one.
 pub const MAX_SECRET_FILE_BYTES: usize = 4 * 1024;
+/// The largest recording notice file, in bytes: the largest prompt, since it is checked as one.
+pub const MAX_NOTICE_FILE_BYTES: usize = crate::prompts::MAX_PROMPT_BYTES;
 /// What a refusal calls the directory a file must lie inside.
 const DIRECTORY: &str = "voice-bot directory";
 /// The optional key saying whether a new organisation starts with a flow to the bot, as `changed` names it.
 const DEFAULT_FLOW_KEY: &str = "default_flow_for_new_organisations";
 /// The optional key saying whether organisations may use bots of their own, as `changed` names it.
 const ORGANISATION_BOTS_KEY: &str = "organisations_may_add_bots";
+/// The optional key saying whether a new organisation's flow plays the notice and records, as `changed` names it.
+const RECORD_KEY: &str = "record_new_organisations";
+/// The optional key naming the recording notice's WAV file, as `changed` names it.
+const NOTICE_KEY: &str = "recording_notice_file";
 
 /// `voice-bot.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -82,6 +91,15 @@ pub struct VoiceBotFile {
     /// written before the setting existed applies exactly as it did.
     #[serde(default)]
     pub default_flow_for_new_organisations: Option<bool>,
+    /// Whether a new organisation's flow plays the recording notice and records the call before the bot takes
+    /// it. Left out, the stored value is kept (off for a bot set for the first time). Refused when no notice
+    /// is stored and the directory brings none.
+    #[serde(default)]
+    pub record_new_organisations: Option<bool>,
+    /// The recording notice, a WAV file named by a path relative to the directory, checked as a prompt upload
+    /// is. Left out keeps the stored notice; a notice is removed in the console, never by leaving the key out.
+    #[serde(default)]
+    pub recording_notice_file: Option<String>,
     /// How much of each call the bot's brief carries. Left out keeps the stored setting.
     #[serde(default)]
     pub context: Option<BotContext>,
@@ -165,6 +183,8 @@ pub(crate) fn without_values(message: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
     checked: Checked,
+    /// The notice the directory brings, converted for storage.
+    notice: Option<StoredAudio>,
 }
 
 /// The key of `voice-bot.yaml` a refused field is about.
@@ -246,11 +266,30 @@ pub fn prepare(
             None
         }
     };
+    // The notice, read and checked as a prompt upload is, and never repeated: a refusal names the file and why.
+    let notice = file.recording_notice_file.as_deref().and_then(|name| {
+        match read_inside(&directory, DIRECTORY, name, MAX_NOTICE_FILE_BYTES).and_then(|bytes| {
+            prompts::checked_upload(&bytes).map_err(|error| match error {
+                Error::Invalid(reason) => format!("{name:?}: {reason}"),
+                other => other.to_string(),
+            })
+        }) {
+            Ok(audio) => Some(audio),
+            Err(reason) => {
+                refusals.push(Refusal {
+                    what: NOTICE_KEY.to_owned(),
+                    reason,
+                });
+                None
+            }
+        }
+    });
     let settings = DeploymentVoiceBotSettings {
         name: file.name,
         endpoint: file.endpoint,
         secret,
         default_flow_for_new_organisations: file.default_flow_for_new_organisations,
+        record_new_organisations: file.record_new_organisations,
         context: file.context,
         organisations_may_add_bots: file.organisations_may_add_bots,
         media: file.media,
@@ -259,7 +298,7 @@ pub fn prepare(
         instance_domain: file.instance_domain,
     };
     match deployment_voice_bot::check_each(&settings, private_networks) {
-        Ok(checked) if refusals.is_empty() => Ok(Prepared { checked }),
+        Ok(checked) if refusals.is_empty() => Ok(Prepared { checked, notice }),
         Ok(_) => Err(ApplyError::Refused(refusals)),
         Err(refused) => {
             refusals.extend(refused.into_iter().map(|(field, error)| Refusal {
@@ -320,6 +359,31 @@ pub async fn apply(
     let flow_differs = wanted
         .default_flow_for_new_organisations
         .is_some_and(|wanted| wanted != flow_before);
+    // The recording setting and the notice: only a value that moves what is stored differs. The notice is
+    // compared by its audio as converted for storage, so the same file applied twice is one change.
+    let record_before = current
+        .as_ref()
+        .is_some_and(|current| current.record_new_organisations);
+    let record_differs = wanted
+        .record_new_organisations
+        .is_some_and(|wanted| wanted != record_before);
+    let notice_differs = match &prepared.notice {
+        Some(notice) => {
+            current.is_none()
+                || !deployment_voice_bot::recording_notice_is(&transaction, notice).await?
+        }
+        None => false,
+    };
+    // Refused here, with `--check` as with a write: the setting needs a notice, the stored one or this one.
+    deployment_voice_bot::check_recording(current.as_ref(), wanted, prepared.notice.as_ref())
+        .map_err(|_| {
+            ApplyError::Refused(vec![Refusal {
+                what: RECORD_KEY.to_owned(),
+                reason: format!(
+                    "the notice every new organisation hears first is missing: name a WAV file with {NOTICE_KEY}, or upload one in the console, before turning this on"
+                ),
+            }])
+        })?;
     // The same for the context, which for a bot not yet set is `none`.
     let stored_context = current
         .as_ref()
@@ -371,6 +435,8 @@ pub async fn apply(
             ("endpoint", true),
             ("secret", true),
             (DEFAULT_FLOW_KEY, flow_differs),
+            (RECORD_KEY, record_differs),
+            (NOTICE_KEY, notice_differs),
             ("context", context_differs),
             (ORGANISATION_BOTS_KEY, allowed_differs),
             ("media", media_differs),
@@ -387,6 +453,8 @@ pub async fn apply(
             ("endpoint", current.endpoint != wanted.endpoint.as_str()),
             ("secret", secret_differs),
             (DEFAULT_FLOW_KEY, flow_differs),
+            (RECORD_KEY, record_differs),
+            (NOTICE_KEY, notice_differs),
             ("context", context_differs),
             (ORGANISATION_BOTS_KEY, allowed_differs),
             ("media", media_differs),
@@ -415,7 +483,13 @@ pub async fn apply(
         },
         ..wanted.clone()
     };
-    deployment_voice_bot::store(&transaction, by, key, &writing).await?;
+    // An unchanged notice is not written again, so the stored one's time only moves when it changes.
+    let notice = if notice_differs {
+        prepared.notice.as_ref()
+    } else {
+        None
+    };
+    deployment_voice_bot::store(&transaction, by, key, &writing, notice).await?;
     transaction.commit().await.map_err(Error::from)?;
     Ok(Applied {
         changed,
@@ -781,6 +855,7 @@ mod tests {
                     endpoint: endpoint.to_owned(),
                     secret: Some(BotSecret::new("a-long-enough-secret-for-the-bot")),
                     default_flow_for_new_organisations: None,
+                    record_new_organisations: None,
                     context: None,
                     organisations_may_add_bots: None,
                     media: None,

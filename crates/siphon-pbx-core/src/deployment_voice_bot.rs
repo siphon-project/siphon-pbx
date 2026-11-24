@@ -31,6 +31,8 @@ use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::SessionOperator;
+use crate::password;
+use crate::prompts::{self, PromptAudio, StoredAudio};
 use crate::seal::{self, Context, MasterKey, SealError};
 use crate::voice_bot_audio::{self, AudioSettings};
 use crate::voice_bot_media::BotMedia;
@@ -43,6 +45,21 @@ use crate::{VoiceBotId, clean_name};
 /// Where the secret is sealed: the table and the column, with the row's id as the row.
 const SEALED_TABLE: &str = "deployment_voice_bot";
 const SEALED_COLUMN: &str = "secret";
+
+/// The one recording notice the operator uploads, as the operator reads it back: what it measured as when it
+/// was converted, never its audio (that is [`recording_notice_audio`]).
+///
+/// It is copied into each organisation created while `record_new_organisations` is on, as an ordinary prompt
+/// of the organisation's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecordingNotice {
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// As stored, which is 16-bit PCM whatever it was uploaded as.
+    pub size_bytes: u64,
+    pub updated_at: jiff::Timestamp,
+}
 
 /// The bot as the operator reads it back: whether it has a secret, never the secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -59,6 +76,14 @@ pub struct DeploymentVoiceBot {
     /// Whether an organisation created from now on starts with an inbound flow handing every call to this
     /// bot (`crate::new_organisation_flow`). Organisations that already exist are never touched by it.
     pub default_flow_for_new_organisations: bool,
+    /// Whether the flow a new organisation starts with plays [`Self::recording_notice`] and records the call
+    /// before it reaches this bot (`crate::new_organisation_flow::recording_document`). It only has an
+    /// effect while `default_flow_for_new_organisations` is on, and it can only be on while a notice is
+    /// stored. Organisations that already exist are never touched by it.
+    pub record_new_organisations: bool,
+    /// The notice that is played first, while there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_notice: Option<RecordingNotice>,
     /// Whether organisations may use voice bots of their own. Off, this bot is the only one any organisation
     /// uses: every voice block resolves to it, whatever bot it names, and an organisation cannot add one.
     pub organisations_may_add_bots: bool,
@@ -113,6 +138,11 @@ pub struct DeploymentVoiceBotSettings {
     /// value is kept; the first time, left out is off.
     #[serde(default)]
     pub default_flow_for_new_organisations: Option<bool>,
+    /// Whether a new organisation's flow plays the operator's recording notice and records the call before
+    /// the bot takes it. Left out, the stored value is kept; the first time, left out is off. Refused while
+    /// no notice is stored: the notice is uploaded on its own (`set_recording_notice`).
+    #[serde(default)]
+    pub record_new_organisations: Option<bool>,
     /// How much of each call its brief carries. Absent keeps the stored setting, and is `none` the first
     /// time.
     #[serde(default)]
@@ -150,6 +180,8 @@ pub(crate) struct Checked {
     pub(crate) secret: Option<BotSecret>,
     /// `None` keeps what is stored.
     pub(crate) default_flow_for_new_organisations: Option<bool>,
+    /// `None` keeps what is stored.
+    pub(crate) record_new_organisations: Option<bool>,
     /// `None` keeps the stored setting.
     pub(crate) context: Option<BotContext>,
     /// `None` keeps what is stored, which is on for a bot set for the first time.
@@ -264,6 +296,7 @@ pub(crate) fn check_each(
             endpoint,
             secret,
             default_flow_for_new_organisations: settings.default_flow_for_new_organisations,
+            record_new_organisations: settings.record_new_organisations,
             context: settings.context,
             organisations_may_add_bots: settings.organisations_may_add_bots,
             media: settings.media,
@@ -290,13 +323,15 @@ pub(crate) fn check(
 
 const COLUMNS: &str = "id::text, name, endpoint, created_at, updated_at, \
      default_flow_for_new_organisations, context, organisations_may_add_bots, media, audio::text, \
-     prepare_url, instance_domain";
+     prepare_url, instance_domain, record_new_organisations, notice_duration_ms, notice_sample_rate, \
+     notice_channels, octet_length(notice_audio), notice_updated_at";
 
 fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
     let context = BotContext::from_stored(row.get(6))?;
     let media = BotMedia::from_stored(row.get(8))?;
     let audio = voice_bot_audio::from_stored(row.get(9))?;
     let endpoint: String = row.get(2);
+    let recording_notice = recording_notice_from_row(row)?;
     Ok(DeploymentVoiceBot {
         id: VoiceBotId::new(row.get::<_, String>(0)),
         name: row.get(1),
@@ -306,6 +341,8 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
         endpoint,
         has_secret: true,
         default_flow_for_new_organisations: row.get(5),
+        record_new_organisations: row.get(12),
+        recording_notice,
         organisations_may_add_bots: row.get(7),
         context,
         context_sends: context.sends(),
@@ -317,6 +354,36 @@ fn from_row(row: &Row) -> Result<DeploymentVoiceBot> {
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
     })
+}
+
+/// The notice's columns, which are all there or all null (the table says so).
+fn recording_notice_from_row(row: &Row) -> Result<Option<RecordingNotice>> {
+    let Some(duration) = row.get::<_, Option<i64>>(13) else {
+        return Ok(None);
+    };
+    let corrupt = |field: &str| Error::Corrupt {
+        what: "recording notice",
+        reason: format!("{field} out of range"),
+    };
+    let sample_rate: i32 = row
+        .get::<_, Option<i32>>(14)
+        .ok_or_else(|| corrupt("sample rate"))?;
+    let channels: i16 = row
+        .get::<_, Option<i16>>(15)
+        .ok_or_else(|| corrupt("channels"))?;
+    let size: i32 = row
+        .get::<_, Option<i32>>(16)
+        .ok_or_else(|| corrupt("size"))?;
+    let updated: SystemTime = row
+        .get::<_, Option<SystemTime>>(17)
+        .ok_or_else(|| corrupt("time"))?;
+    Ok(Some(RecordingNotice {
+        duration_ms: u64::try_from(duration).map_err(|_| corrupt("duration"))?,
+        sample_rate: u32::try_from(sample_rate).map_err(|_| corrupt("sample rate"))?,
+        channels: u16::try_from(channels).map_err(|_| corrupt("channels"))?,
+        size_bytes: u64::try_from(size).map_err(|_| corrupt("size"))?,
+        updated_at: crate::time::timestamp(updated)?,
+    }))
 }
 
 pub(crate) async fn fetch(client: &impl GenericClient) -> Result<Option<DeploymentVoiceBot>> {
@@ -488,9 +555,11 @@ pub(crate) async fn store(
     by: &SessionOperator,
     key: Option<&MasterKey>,
     checked: &Checked,
+    notice: Option<&StoredAudio>,
 ) -> Result<DeploymentVoiceBot> {
     let current = fetch(client).await?;
     check_audio(current.as_ref(), checked)?;
+    check_recording(current.as_ref(), checked, notice)?;
     let prepare_url = checked
         .prepare_url
         .applied(current.as_ref().and_then(|bot| bot.prepare_url.as_deref()));
@@ -507,6 +576,16 @@ pub(crate) async fn store(
         )
         .await?
         .map(|row| (row.get(0), row.get(1), row.get(2)));
+    let record_before = current
+        .as_ref()
+        .is_some_and(|bot| bot.record_new_organisations);
+    // The notice's columns, which an upload sets and nothing else touches: all null when none is given.
+    let notice_columns = notice.map(|audio| NoticeColumns {
+        duration_ms: audio.duration_ms,
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        audio: audio.audio.as_slice(),
+    });
     // What the setting was before this write: off while there was no bot, since a new row starts off.
     let flow_before = stored.as_ref().is_some_and(|(_, flow, _)| *flow);
     // And whether organisations could add bots: yes while there was no bot, as a new row starts.
@@ -530,6 +609,14 @@ pub(crate) async fn store(
                          media = COALESCE($7, media),
                          audio = COALESCE($8::text::jsonb, audio),
                          prepare_url = $9, instance_domain = $10,
+                         record_new_organisations =
+                             COALESCE($11::boolean, record_new_organisations),
+                         notice_audio = COALESCE($12::bytea, notice_audio),
+                         notice_duration_ms = COALESCE($13::bigint, notice_duration_ms),
+                         notice_sample_rate = COALESCE($14::integer, notice_sample_rate),
+                         notice_channels = COALESCE($15::smallint, notice_channels),
+                         notice_updated_at = CASE WHEN $12::bytea IS NULL THEN notice_updated_at
+                                                  ELSE now() END,
                          updated_at = now()",
                     &[
                         &checked.name,
@@ -542,6 +629,11 @@ pub(crate) async fn store(
                         &checked.audio.map(|audio| audio.to_json().to_string()),
                         &prepare_url,
                         &instance_domain,
+                        &checked.record_new_organisations,
+                        &notice_columns.as_ref().map(|columns| columns.audio),
+                        &notice_columns.as_ref().map(|columns| columns.duration_ms),
+                        &notice_columns.as_ref().map(|columns| columns.sample_rate),
+                        &notice_columns.as_ref().map(|columns| columns.channels),
                     ],
                 )
                 .await?;
@@ -562,8 +654,12 @@ pub(crate) async fn store(
                 .execute(
                     "INSERT INTO deployment_voice_bot
                          (id, name, endpoint, secret, default_flow_for_new_organisations, context,
-                          organisations_may_add_bots, media, audio, prepare_url, instance_domain)
-                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10, $11)",
+                          organisations_may_add_bots, media, audio, prepare_url, instance_domain,
+                          record_new_organisations, notice_audio, notice_duration_ms,
+                          notice_sample_rate, notice_channels, notice_updated_at)
+                     VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10, $11,
+                             $12, $13::bytea, $14::bigint, $15::integer, $16::smallint,
+                             CASE WHEN $13::bytea IS NULL THEN NULL ELSE now() END)",
                     &[
                         &id,
                         &checked.name,
@@ -576,6 +672,11 @@ pub(crate) async fn store(
                         &checked.audio.unwrap_or_default().to_json().to_string(),
                         &prepare_url,
                         &instance_domain,
+                        &checked.record_new_organisations.unwrap_or(false),
+                        &notice_columns.as_ref().map(|columns| columns.audio),
+                        &notice_columns.as_ref().map(|columns| columns.duration_ms),
+                        &notice_columns.as_ref().map(|columns| columns.sample_rate),
+                        &notice_columns.as_ref().map(|columns| columns.channels),
                     ],
                 )
                 .await?;
@@ -608,6 +709,32 @@ pub(crate) async fn store(
         )
         .await?;
     }
+    // Its own entry: it changes what every organisation created from now on starts with, and what its
+    // callers are told and recorded under.
+    if bot.record_new_organisations != record_before {
+        audit::record(
+            client,
+            None,
+            Actor::Operator(by),
+            "deployment_voice_bot.record_new_organisations",
+            if bot.record_new_organisations {
+                "on"
+            } else {
+                "off"
+            },
+        )
+        .await?;
+    }
+    if notice.is_some() {
+        audit::record(
+            client,
+            None,
+            Actor::Operator(by),
+            "deployment_voice_bot.recording_notice_set",
+            &bot.name,
+        )
+        .await?;
+    }
     // Its own entry too: it decides which bot every organisation's calls reach.
     if bot.organisations_may_add_bots != allowed_before {
         audit::record(
@@ -626,6 +753,172 @@ pub(crate) async fn store(
     Ok(bot)
 }
 
+/// The notice's columns as an upload writes them.
+struct NoticeColumns<'a> {
+    duration_ms: i64,
+    sample_rate: i32,
+    channels: i16,
+    audio: &'a [u8],
+}
+
+/// Refuse the setting being on with no notice to play, with what was said and what is stored together: the
+/// notice an upload brings with it counts, the stored one counts, and nothing else does. The table refuses
+/// the same combination (migration 0113), so this is only what says it by name.
+pub(crate) fn check_recording(
+    current: Option<&DeploymentVoiceBot>,
+    checked: &Checked,
+    notice: Option<&StoredAudio>,
+) -> Result<()> {
+    let on = checked
+        .record_new_organisations
+        .or(current.map(|bot| bot.record_new_organisations))
+        .unwrap_or(false);
+    let has_notice = notice.is_some() || current.is_some_and(|bot| bot.recording_notice.is_some());
+    if on && !has_notice {
+        Err(Error::RecordingNoticeMissing)
+    } else {
+        Ok(())
+    }
+}
+
+/// Store the operator's recording notice, or replace it, in one transaction.
+///
+/// **Checked exactly as a prompt's upload is** (`prompts::checked_upload`): the same size limit, the same
+/// WAV rules, the same conversion to 16-bit PCM, so a notice the operator can store is one every
+/// organisation can play. An upload that is refused changes nothing. Refused (`Error::Conflict`) while no bot
+/// is set, since the notice is a column of the bot's row and has nowhere to go without it.
+pub async fn set_recording_notice(
+    database: &Database,
+    by: &SessionOperator,
+    upload: &[u8],
+) -> Result<DeploymentVoiceBot> {
+    let audio = prompts::checked_upload(upload)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    lock(&transaction).await?;
+    let name: String = transaction
+        .query_opt(
+            "UPDATE deployment_voice_bot
+             SET notice_audio = $1, notice_duration_ms = $2, notice_sample_rate = $3,
+                 notice_channels = $4, notice_updated_at = now(), updated_at = now()
+             RETURNING name",
+            &[
+                &audio.audio,
+                &audio.duration_ms,
+                &audio.sample_rate,
+                &audio.channels,
+            ],
+        )
+        .await?
+        .ok_or_else(|| {
+            Error::Conflict(
+                "this deployment has no voice bot, so there is nothing to attach a recording notice to: set the voice bot first"
+                    .to_owned(),
+            )
+        })?
+        .get(0);
+    audit::record(
+        &transaction,
+        None,
+        Actor::Operator(by),
+        "deployment_voice_bot.recording_notice_set",
+        &name,
+    )
+    .await?;
+    let bot = fetch(&transaction)
+        .await?
+        .ok_or(Error::NotFound("deployment voice bot"))?;
+    transaction.commit().await?;
+    Ok(bot)
+}
+
+/// Remove the recording notice.
+///
+/// **Refused (`Error::Conflict`, with the way out) while `record_new_organisations` is on**, rather than
+/// quietly switching it off: the operator who removes the notice may not have meant to stop recording, and the
+/// one who did can turn the setting off in the same breath. `Error::NotFound` when there is none.
+pub async fn clear_recording_notice(
+    database: &Database,
+    by: &SessionOperator,
+) -> Result<DeploymentVoiceBot> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    lock(&transaction).await?;
+    let Some(current) = fetch(&transaction).await? else {
+        return Err(Error::NotFound("recording notice"));
+    };
+    if current.recording_notice.is_none() {
+        return Err(Error::NotFound("recording notice"));
+    }
+    if current.record_new_organisations {
+        return Err(Error::Conflict(
+            "new organisations are set to be recorded, which needs the notice: turn \u{201c}record calls of new organisations\u{201d} off before removing it"
+                .to_owned(),
+        ));
+    }
+    transaction
+        .execute(
+            "UPDATE deployment_voice_bot
+             SET notice_audio = NULL, notice_duration_ms = NULL, notice_sample_rate = NULL,
+                 notice_channels = NULL, notice_updated_at = NULL, updated_at = now()",
+            &[],
+        )
+        .await?;
+    audit::record(
+        &transaction,
+        None,
+        Actor::Operator(by),
+        "deployment_voice_bot.recording_notice_removed",
+        &current.name,
+    )
+    .await?;
+    let bot = fetch(&transaction)
+        .await?
+        .ok_or(Error::NotFound("deployment voice bot"))?;
+    transaction.commit().await?;
+    Ok(bot)
+}
+
+/// The recording notice's WAV file (16-bit PCM) with the digest of those bytes, or `None` while there is none.
+pub async fn recording_notice_audio(database: &Database) -> Result<Option<PromptAudio>> {
+    let connection = database.get().await?;
+    Ok(connection
+        .query_opt(
+            "SELECT notice_audio_sha256, notice_audio FROM deployment_voice_bot
+             WHERE notice_audio IS NOT NULL",
+            &[],
+        )
+        .await?
+        .map(|row| PromptAudio {
+            digest: password::to_hex(row.get(0)),
+            wav: row.get(1),
+        }))
+}
+
+/// Whether the stored recording notice is exactly this audio (as converted for storage), for
+/// `voice-bot apply`, which writes nothing when the directory's notice is the one already stored.
+pub(crate) async fn recording_notice_is(
+    client: &impl GenericClient,
+    audio: &StoredAudio,
+) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM deployment_voice_bot WHERE notice_audio = $1::bytea",
+            &[&audio.audio],
+        )
+        .await?
+        .is_some())
+}
+
+/// What a new organisation starts with, when the operator has set a bot and the setting is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewOrganisationStart {
+    /// The operator's bot.
+    pub(crate) bot: VoiceBotId,
+    /// The recording notice to copy into the organisation's prompts, when `record_new_organisations` is on.
+    pub(crate) notice: Option<StoredAudio>,
+}
+
 /// The operator's bot, when a new organisation is to start with a flow handing every call to it: `None`
 /// when no bot is set or the setting is off.
 ///
@@ -633,15 +926,51 @@ pub(crate) async fn store(
 /// removed or the setting turned off between this answer and the organisation being committed with its flow.
 pub(crate) async fn for_new_organisation(
     client: &impl GenericClient,
-) -> Result<Option<VoiceBotId>> {
-    Ok(client
+) -> Result<Option<NewOrganisationStart>> {
+    let Some(row) = client
         .query_opt(
             "SELECT id::text FROM deployment_voice_bot
              WHERE default_flow_for_new_organisations FOR SHARE",
             &[],
         )
         .await?
-        .map(|row| VoiceBotId::new(row.get::<_, String>(0))))
+    else {
+        return Ok(None);
+    };
+    let bot = VoiceBotId::new(row.get::<_, String>(0));
+    // Read once a bot is known to hand new organisations a flow, and under the lock above: a deployment that
+    // sets no bot never asks for the recording columns.
+    let row = client
+        .query_one(
+            "SELECT record_new_organisations, notice_audio, notice_duration_ms,
+                    notice_sample_rate, notice_channels
+             FROM deployment_voice_bot",
+            &[],
+        )
+        .await?;
+    let record: bool = row.get(0);
+    let notice = if record {
+        // The table refuses the setting without a notice; read as absent rather than assumed.
+        let Some(audio) = row.get::<_, Option<Vec<u8>>>(1) else {
+            tracing::error!(
+                "new organisations are set to be recorded but the deployment holds no recording notice"
+            );
+            return Err(Error::RecordingNoticeMissing);
+        };
+        let corrupt = || Error::Corrupt {
+            what: "recording notice",
+            reason: "its measurements are missing".to_owned(),
+        };
+        Some(StoredAudio {
+            audio,
+            duration_ms: row.get::<_, Option<i64>>(2).ok_or_else(corrupt)?,
+            sample_rate: row.get::<_, Option<i32>>(3).ok_or_else(corrupt)?,
+            channels: row.get::<_, Option<i16>>(4).ok_or_else(corrupt)?,
+        })
+    } else {
+        None
+    };
+    Ok(Some(NewOrganisationStart { bot, notice }))
 }
 
 /// Set the bot, or change it. Given no secret it keeps the stored one; the first time, one is required.
@@ -656,7 +985,7 @@ pub async fn set(
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     lock(&transaction).await?;
-    let bot = store(&transaction, by, key, &checked).await?;
+    let bot = store(&transaction, by, key, &checked, None).await?;
     transaction.commit().await?;
     Ok(bot)
 }
@@ -793,6 +1122,7 @@ mod tests {
             endpoint: endpoint.to_owned(),
             secret: secret.map(BotSecret::new),
             default_flow_for_new_organisations: None,
+            record_new_organisations: None,
             context: None,
             organisations_may_add_bots: None,
             media: None,

@@ -313,6 +313,13 @@ impl From<Error> for ApiError {
                 "no_deployment_voice_bot",
                 error.to_string(),
             ),
+            // A request that cannot be taken as it stands: the notice has to be uploaded before the setting that
+            // plays it is turned on. Its own code, so a console can point at the upload.
+            error @ Error::RecordingNoticeMissing => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "recording_notice_missing",
+                error.to_string(),
+            ),
             // How this siphon-pbx is set up, not who is asking.
             error @ Error::ProxyNotConfigured => Self::new(
                 StatusCode::CONFLICT,

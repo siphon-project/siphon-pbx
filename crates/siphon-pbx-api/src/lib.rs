@@ -719,6 +719,15 @@ pub fn router(state: AppState) -> Router {
                 .put(routes::voice::operator_set)
                 .delete(routes::voice::operator_delete),
         )
+        // The recording notice every new organisation's flow plays first while the operator has asked for its
+        // calls to be recorded: an upload at the console, as the brand's mark is, so a session and not a token.
+        .route(
+            "/operator/voice-bot/notice",
+            get(routes::voice::operator_notice_audio)
+                .put(routes::voice::operator_notice_set)
+                .delete(routes::voice::operator_notice_delete)
+                .layer(DefaultBodyLimit::max(MAX_PROMPT_UPLOAD_BYTES)),
+        )
         // Where every organisation's recorded calls are sent, and whether an organisation may name its own.
         // The token goes in and never comes back out; the signing secret comes back once, when it is made.
         .route(

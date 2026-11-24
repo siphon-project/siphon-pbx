@@ -41,17 +41,19 @@ export function SwitchRow({
   hint,
   on,
   onChange,
+  disabled,
 }: {
   label: string;
   hint?: string;
   on: boolean;
   onChange: (on: boolean) => void;
+  disabled?: boolean;
 }) {
   return (
     <div className="stack-tight" style={{ gap: 2 }}>
       <div className="switch-row">
         <span>{label}</span>
-        <Switch on={on} onChange={onChange} label={label} />
+        <Switch on={on} onChange={onChange} label={label} disabled={disabled} />
       </div>
       {hint ? <span className="hint">{hint}</span> : null}
     </div>

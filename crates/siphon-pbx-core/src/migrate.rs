@@ -1026,6 +1026,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0112_storage_measurements.sql"),
     },
+    // Expanding: whether a new organisation starts with a recording notice and a record step, and the operator's
+    // notice, as columns of the operator's voice bot. `compatible_from` stays at 106.
+    Migration {
+        version: 113,
+        name: "record new organisations",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0113_record_new_organisations.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

@@ -1712,6 +1712,17 @@ export interface ProvidedVoiceBot {
   organisations_may_add_bots: boolean;
 }
 
+/** The one recording notice the operator uploads: copied into each new organisation's prompts when
+ *  `record_new_organisations` is on. */
+export interface RecordingNotice {
+  duration_ms: number;
+  sample_rate: number;
+  channels: number;
+  /** As stored: 16-bit PCM whatever it was uploaded as. */
+  size_bytes: number;
+  updated_at: string;
+}
+
 /** The voice bot the deployment provides, as the operator reads it back: whether it has a secret, never
  *  the secret. Reached at an endpoint only: a bot this PBX runs names one organisation's own providers. */
 export interface DeploymentVoiceBot {
@@ -1724,6 +1735,12 @@ export interface DeploymentVoiceBot {
   /** Whether an organisation created from now on starts with an inbound flow handing every call to this
    *  bot. Organisations that already exist are never touched by it. */
   default_flow_for_new_organisations: boolean;
+  /** Whether the flow a new organisation starts with plays the recording notice and records the call before
+   *  the bot takes it. Only has an effect while the new-organisation flow is on, and can only be on while a
+   *  notice is uploaded. */
+  record_new_organisations: boolean;
+  /** The uploaded notice, without its audio. Absent while none is uploaded. */
+  recording_notice?: RecordingNotice;
   /** Whether organisations may use voice bots of their own. False makes this the only bot any organisation
    *  uses, and removing it is refused until it is true again. */
   organisations_may_add_bots: boolean;
@@ -1754,6 +1771,8 @@ export interface DeploymentVoiceBotSettings {
   endpoint: string;
   secret: string | null;
   default_flow_for_new_organisations?: boolean;
+  /** Left out keeps the stored value. Refused (422, `recording_notice_missing`) while no notice is uploaded. */
+  record_new_organisations?: boolean;
   /** Left out keeps the stored setting; `none` the first time. */
   context?: VoiceBotContext;
   /** Left out keeps the stored value; true the first time. */

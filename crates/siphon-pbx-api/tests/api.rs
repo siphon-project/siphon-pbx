@@ -36797,3 +36797,273 @@ async fn the_openapi_document_is_served_to_anybody_on_any_hostname_as_json() {
     assert_ne!(post.status, StatusCode::OK, "{}", post.body);
     test.finish().await.expect("cleanup");
 }
+
+// ── the recording notice of new organisations ────────────────────────────────────────────────────────
+
+/// A GET of binary audio, read raw: the status, the headers and the bytes.
+async fn audio_of(
+    app: &mut App,
+    path: &str,
+    if_none_match: Option<&str>,
+) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+    let mut builder = app.builder("GET", path);
+    if let Some(tag) = if_none_match {
+        builder = builder.header(header::IF_NONE_MATCH, tag);
+    }
+    let response = app
+        .router
+        .clone()
+        .oneshot(connected(builder.body(Body::empty()).unwrap()))
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("body");
+    (status, headers, bytes.to_vec())
+}
+
+/// Every way to change the recording notice, by someone who may not: each answer, in order.
+async fn notice_writes(app: &mut App) -> Vec<StatusCode> {
+    let path = "/api/v1/operator/voice-bot/notice";
+    vec![
+        audio_of(app, path, None).await.0,
+        app.raw("PUT", path, "audio/wav", silent_wav(1000))
+            .await
+            .status,
+        app.delete(path).await.status,
+    ]
+}
+
+#[tokio::test]
+async fn only_an_operator_session_manages_the_recording_notice_and_each_step_is_answered_by_name() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_cookie = office.cookie.clone().expect("office session");
+    let path = "/api/v1/operator/voice-bot/notice";
+    let bot = |extra: Value| {
+        let mut body = json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+                               "secret": "the-operators-bot-secret" });
+        for (key, value) in extra.as_object().expect("an object") {
+            body[key] = value.clone();
+        }
+        body
+    };
+
+    // Nobody, a user of an organisation, and an organisation's session at the operator address: refused.
+    let mut nobody = operator.at("pbx.test");
+    let mut office_at_operator = office.at("pbx.test");
+    office_at_operator.cookie =
+        Some(office_cookie.replacen("siphon_pbx_session=", "siphon_pbx_operator=", 1));
+    let unauthorised = vec![StatusCode::UNAUTHORIZED; 3];
+    assert_eq!(notice_writes(&mut nobody).await, unauthorised);
+    assert_eq!(notice_writes(&mut office_at_operator).await, unauthorised);
+    assert_eq!(
+        notice_writes(&mut office).await,
+        vec![StatusCode::NOT_FOUND; 3]
+    );
+
+    // An operator token, whatever its scopes, does not reach a console upload.
+    let (token, _) = operator_token(&mut operator, "Every scope", &EVERY_OPERATOR_SCOPE).await;
+    for method in ["GET", "DELETE"] {
+        let reply = operator.as_a_program(method, path, &token, None).await;
+        assert!(
+            reply.status == StatusCode::FORBIDDEN || reply.status == StatusCode::UNAUTHORIZED,
+            "{method} {} {}",
+            reply.status,
+            reply.body
+        );
+    }
+
+    // The operator, with no bot yet: nothing to read (404), nothing to attach it to (409).
+    assert_eq!(
+        audio_of(&mut operator, path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let early = operator
+        .raw("PUT", path, "audio/wav", silent_wav(1000))
+        .await;
+    assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
+    let set = operator
+        .json("PUT", "/api/v1/operator/voice-bot", bot(json!({})))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["record_new_organisations"], false);
+    assert!(set.body.get("recording_notice").is_none(), "{}", set.body);
+    // Still nothing uploaded: 404, which is not the same as an empty file.
+    assert_eq!(
+        audio_of(&mut operator, path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // The setting cannot be turned on yet: 422 with a code of its own.
+    let refused = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            bot(json!({ "record_new_organisations": true })),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert_eq!(refused.body["error"]["code"], "recording_notice_missing");
+    assert_eq!(
+        operator.get("/api/v1/operator/voice-bot").await.body["record_new_organisations"],
+        false
+    );
+
+    // An upload is held to the prompt rules: not audio is 422, a body that says it is not a WAV file 415.
+    let bad = operator
+        .raw("PUT", path, "audio/wav", b"not audio".to_vec())
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.body);
+    assert_eq!(bad.body["error"]["code"], "invalid");
+    let wrong_type = operator
+        .raw("PUT", path, "text/plain", silent_wav(1000))
+        .await;
+    assert_eq!(
+        wrong_type.status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "{}",
+        wrong_type.body
+    );
+    assert_eq!(
+        audio_of(&mut operator, path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // The control: a good one is stored, and read back as 16-bit PCM WAV with an entity tag.
+    let uploaded = operator
+        .raw("PUT", path, "audio/wav", silent_wav(1000))
+        .await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.body);
+    assert_eq!(uploaded.body["recording_notice"]["duration_ms"], 1000);
+    let (status, headers, served) = audio_of(&mut operator, path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/wav");
+    assert_eq!(&served[..4], b"RIFF");
+    let tag = headers[header::ETAG].to_str().expect("tag").to_owned();
+    assert_eq!(
+        audio_of(&mut operator, path, Some(&tag)).await.0,
+        StatusCode::NOT_MODIFIED
+    );
+    // Replaced: another tag.
+    let replaced = operator
+        .raw("PUT", path, "audio/wav", silent_wav(2000))
+        .await;
+    assert_eq!(replaced.body["recording_notice"]["duration_ms"], 2000);
+    let (_, replaced_headers, _) = audio_of(&mut operator, path, None).await;
+    assert_ne!(replaced_headers[header::ETAG].to_str().expect("tag"), tag);
+
+    // On, now that there is a notice; and the notice cannot be removed while it is.
+    let on = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            bot(json!({ "record_new_organisations": true, "default_flow_for_new_organisations": true })),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert_eq!(on.body["record_new_organisations"], true);
+    let blocked = operator.delete(path).await;
+    assert_eq!(blocked.status, StatusCode::CONFLICT, "{}", blocked.body);
+    assert_eq!(audio_of(&mut operator, path, None).await.0, StatusCode::OK);
+
+    // A new organisation hears it: its own prompt with the operator's audio, and the recording flow.
+    let (mut fresh, _) = onboard_other(&mut operator, "fresh.test", "fresh@example.com").await;
+    let prompts = fresh.get("/api/v1/prompts").await;
+    let listed = prompts.body.as_array().expect("a list");
+    assert_eq!(listed.len(), 1, "{}", prompts.body);
+    assert_eq!(listed[0]["name"], "Recording notice");
+    assert_eq!(listed[0]["duration_ms"], 2000);
+    let prompt_id = listed[0]["id"].as_str().expect("id").to_owned();
+    let (_, _, operators_audio) = audio_of(&mut operator, path, None).await;
+    let (_, _, its_audio) = audio_of(
+        &mut fresh,
+        &format!("/api/v1/prompts/{prompt_id}/audio"),
+        None,
+    )
+    .await;
+    assert_eq!(its_audio, operators_audio);
+    let flows = fresh.get("/api/v1/flows").await;
+    let flow_id = flows.body[0]["id"].as_str().expect("id").to_owned();
+    let record = fresh.get(&format!("/api/v1/flows/{flow_id}")).await;
+    let kinds: Vec<String> = record.body["draft"]["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .map(|node| {
+            node["block"]["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "inbound",
+            "announcement",
+            "record_call",
+            "voice_bot",
+            "hang_up",
+            "hang_up"
+        ]
+    );
+    // The organisation that already existed is untouched.
+    assert_eq!(office.get("/api/v1/prompts").await.body, json!([]));
+
+    // Off, it can go; and then the setting cannot come back on without a new one.
+    let off = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            bot(json!({ "record_new_organisations": false })),
+        )
+        .await;
+    assert_eq!(off.body["record_new_organisations"], false);
+    let removed = operator.delete(path).await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert!(
+        removed.body.get("recording_notice").is_none(),
+        "{}",
+        removed.body
+    );
+    assert_eq!(
+        audio_of(&mut operator, path, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(operator.delete(path).await.status, StatusCode::NOT_FOUND);
+    let again = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            bot(json!({ "record_new_organisations": true })),
+        )
+        .await;
+    assert_eq!(
+        again.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        again.body
+    );
+
+    let audit = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    for action in [
+        "deployment_voice_bot.record_new_organisations",
+        "deployment_voice_bot.recording_notice_set",
+        "deployment_voice_bot.recording_notice_removed",
+    ] {
+        assert!(audit.contains(action), "{action} missing from {audit}");
+    }
+    test.finish().await.expect("cleanup");
+}

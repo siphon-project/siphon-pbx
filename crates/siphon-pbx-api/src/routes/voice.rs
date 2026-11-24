@@ -313,6 +313,60 @@ pub async fn operator_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ── the recording notice ─────────────────────────────────────────────────────────────────────────────
+
+/// The recording notice a new organisation's flow plays before the call is recorded, as WAV (16-bit PCM). `404`
+/// while none is uploaded. Its entity tag is the digest of the audio, so a console keeps a copy it can check.
+pub async fn operator_notice_audio(
+    State(state): State<AppState>,
+    _operator: CurrentOperator,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let stored = deployment_voice_bot::recording_notice_audio(&state.database)
+        .await?
+        .ok_or(siphon_pbx_core::error::Error::NotFound("recording notice"))?;
+    let entity_tag = stored.entity_tag();
+    if super::prompts::client_has(&headers, &entity_tag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            super::prompts::caching(&entity_tag)?,
+        )
+            .into_response());
+    }
+    Ok((
+        super::prompts::caching(&entity_tag)?,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("audio/wav"),
+        )],
+        stored.wav,
+    )
+        .into_response())
+}
+
+/// Upload the recording notice as the raw WAV body, or replace it. Held to the rules of a prompt upload; one
+/// that is refused changes nothing (`422`). `409` while no voice bot is set. Answers with the bot.
+pub async fn operator_notice_set(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<impl IntoResponse> {
+    super::prompts::require_wav(&headers)?;
+    let bot = deployment_voice_bot::set_recording_notice(&state.database, &operator, &body).await?;
+    Ok((no_store(), Json(bot)))
+}
+
+/// Remove the recording notice. `409` while new organisations are set to be recorded, which needs it; `404`
+/// when there is none. Answers with the bot.
+pub async fn operator_notice_delete(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<impl IntoResponse> {
+    let bot = deployment_voice_bot::clear_recording_notice(&state.database, &operator).await?;
+    Ok((no_store(), Json(bot)))
+}
+
 // ── the bot's own routes ─────────────────────────────────────────────────────────────────────────────
 
 /// What a bot says it made of the conversation.

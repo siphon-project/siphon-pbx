@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112,
+            108, 109, 110, 111, 112, 113,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112,
+                108, 109, 110, 111, 112, 113,
             ]
         );
     }
@@ -25404,6 +25404,7 @@ fn deployment_bot(
         endpoint: endpoint.to_owned(),
         secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
         default_flow_for_new_organisations: None,
+        record_new_organisations: None,
         context: None,
         organisations_may_add_bots: None,
         media: None,
@@ -40867,7 +40868,10 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
 
     let mut connection = database.get().await.expect("connection");
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![105, 106, 107, 108, 109, 110, 111, 112]);
+    assert_eq!(
+        report.applied,
+        vec![105, 106, 107, 108, 109, 110, 111, 112, 113]
+    );
     drop(connection);
 
     for (flow, canonical) in [
@@ -41263,7 +41267,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         let mut connection = test.database.get().await.expect("connection");
         migrate(&mut connection, MIGRATIONS).await.expect("upgrade")
     };
-    assert_eq!(report.applied, vec![106, 107, 108, 109, 110, 111, 112]);
+    assert_eq!(report.applied, vec![106, 107, 108, 109, 110, 111, 112, 113]);
     assert_eq!(report.schema_version, latest_version());
 
     let connection = test.database.get().await.expect("connection");
@@ -41583,4 +41587,638 @@ async fn a_server_shared_with_another_application_keeps_its_own_tables_in_public
         drop(neighbour);
         test.finish().await.expect("cleanup");
     }
+}
+
+// ── recording the calls a new organisation's bot takes ───────────────────────────────────────────────
+
+/// The operator's bot with the default flow on and `record` as given, `None` keeping what is stored.
+async fn set_recording_setting(
+    database: &siphon_pbx_core::db::Database,
+    operator: &SessionOperator,
+    key: &MasterKey,
+    record: Option<bool>,
+) -> Result<siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBot, Error> {
+    siphon_pbx_core::deployment_voice_bot::set(
+        database,
+        operator,
+        Some(key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        &siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
+            default_flow_for_new_organisations: Some(true),
+            record_new_organisations: record,
+            ..deployment_bot(
+                "ws://127.0.0.1:9001/stream",
+                Some("the-operators-bot-secret"),
+            )
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_recording_notice_is_checked_like_a_prompt_and_stored_as_16_bit_pcm() {
+    use siphon_pbx_core::deployment_voice_bot;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    // No bot yet: there is nothing for the notice to be a column of, and it says so.
+    assert!(matches!(
+        deployment_voice_bot::set_recording_notice(database, &operator, &wav(1000)).await,
+        Err(Error::Conflict(_))
+    ));
+    set_operator_bot(database, &operator, &key, None).await;
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .recording_notice
+            .is_none()
+    );
+
+    // Refused the way a prompt upload is refused, and nothing is stored.
+    for (what, upload) in [
+        ("not a WAV file", b"not audio at all".to_vec()),
+        ("empty", Vec::new()),
+        (
+            "over the prompt size limit",
+            vec![0u8; siphon_pbx_core::prompts::MAX_PROMPT_BYTES + 1],
+        ),
+    ] {
+        assert!(
+            matches!(
+                deployment_voice_bot::set_recording_notice(database, &operator, &upload).await,
+                Err(Error::Invalid(_))
+            ),
+            "{what} was accepted"
+        );
+    }
+    assert!(
+        deployment_voice_bot::recording_notice_audio(database)
+            .await
+            .expect("read")
+            .is_none()
+    );
+
+    // The control: an A-law upload is converted exactly as a prompt's would be, to 16-bit PCM.
+    let bot = deployment_voice_bot::set_recording_notice(database, &operator, &a_law_wav(2000))
+        .await
+        .expect("stored");
+    let notice = bot.recording_notice.expect("the notice");
+    assert_eq!(notice.duration_ms, 2000);
+    assert_eq!((notice.sample_rate, notice.channels), (8000, 1));
+    let audio = deployment_voice_bot::recording_notice_audio(database)
+        .await
+        .expect("read")
+        .expect("audio");
+    let (expected, _) = siphon_pbx_core::wav::normalise(&a_law_wav(2000)).expect("normalised");
+    assert_eq!(audio.wav, expected);
+    assert_eq!(notice.size_bytes, expected.len() as u64);
+
+    // Replaced by another upload; a refused replacement leaves the first.
+    let before = audio.digest.clone();
+    assert!(
+        deployment_voice_bot::set_recording_notice(database, &operator, b"nope")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        deployment_voice_bot::recording_notice_audio(database)
+            .await
+            .expect("read")
+            .expect("audio")
+            .digest,
+        before
+    );
+    let replaced = deployment_voice_bot::set_recording_notice(database, &operator, &wav(3000))
+        .await
+        .expect("replaced");
+    assert_eq!(replaced.recording_notice.expect("notice").duration_ms, 3000);
+    assert_ne!(
+        deployment_voice_bot::recording_notice_audio(database)
+            .await
+            .expect("read")
+            .expect("audio")
+            .digest,
+        before
+    );
+
+    // Recorded as the operator's own act, never carrying the audio.
+    let log = audit::list(database, AuditScope::Everything, None, 100)
+        .await
+        .expect("audit");
+    let notices = log
+        .iter()
+        .filter(|entry| entry.action == "deployment_voice_bot.recording_notice_set")
+        .count();
+    assert_eq!(notices, 2, "{log:#?}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_setting_cannot_be_on_without_a_notice_and_the_notice_cannot_go_while_it_is_on() {
+    use siphon_pbx_core::deployment_voice_bot;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    // Off by default.
+    let bot = set_recording_setting(database, &operator, &key, None)
+        .await
+        .expect("set");
+    assert!(!bot.record_new_organisations);
+    // On with nothing uploaded: refused by name, and nothing moved.
+    assert!(matches!(
+        set_recording_setting(database, &operator, &key, Some(true)).await,
+        Err(Error::RecordingNoticeMissing)
+    ));
+    assert!(
+        !deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .record_new_organisations
+    );
+    // The control: with the notice uploaded the same request is taken.
+    deployment_voice_bot::set_recording_notice(database, &operator, &wav(1500))
+        .await
+        .expect("uploaded");
+    let on = set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    assert!(on.record_new_organisations && on.recording_notice.is_some());
+    // Left out keeps it on: a client that predates the setting must not turn it off.
+    assert!(
+        set_recording_setting(database, &operator, &key, None)
+            .await
+            .expect("kept")
+            .record_new_organisations
+    );
+    // Removing the notice while the setting is on is refused, and the notice stays.
+    assert!(matches!(
+        deployment_voice_bot::clear_recording_notice(database, &operator).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .recording_notice
+            .is_some()
+    );
+    // Off, it can go, and then it is gone.
+    let off = set_recording_setting(database, &operator, &key, Some(false))
+        .await
+        .expect("off");
+    assert!(!off.record_new_organisations);
+    let cleared = deployment_voice_bot::clear_recording_notice(database, &operator)
+        .await
+        .expect("removed");
+    assert!(cleared.recording_notice.is_none());
+    assert!(
+        deployment_voice_bot::recording_notice_audio(database)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    // Removing what is not there is not found.
+    assert!(matches!(
+        deployment_voice_bot::clear_recording_notice(database, &operator).await,
+        Err(Error::NotFound(_))
+    ));
+    // And the database itself refuses the combination, whatever wrote it.
+    let direct = database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE deployment_voice_bot SET record_new_organisations = true",
+            &[],
+        )
+        .await;
+    assert!(
+        direct.is_err(),
+        "the column took the setting with no notice"
+    );
+
+    let log = audit::list(database, AuditScope::Everything, None, 100)
+        .await
+        .expect("audit");
+    let actions: Vec<&str> = log.iter().map(|entry| entry.action.as_str()).collect();
+    for expected in [
+        "deployment_voice_bot.record_new_organisations",
+        "deployment_voice_bot.recording_notice_set",
+        "deployment_voice_bot.recording_notice_removed",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "{expected} missing from {actions:?}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_new_organisation_gets_its_own_copy_of_the_notice_and_a_flow_that_plays_it_then_records()
+{
+    use siphon_pbx_core::new_organisation_flow;
+    use siphon_pbx_flow::model::Block;
+
+    let (test, existing, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    let earlier = tenants::create(database, &operator, &amsterdam("Earlier Office"), &a_plan())
+        .await
+        .expect("created");
+    set_recording_setting(database, &operator, &key, None)
+        .await
+        .expect("bot");
+    deployment_voice_bot_notice(database, &operator, 2500).await;
+
+    // The control, with the setting off: today's flow, and no prompt.
+    let off = tenants::create(database, &operator, &amsterdam("Off Office"), &a_plan())
+        .await
+        .expect("created");
+    assert_eq!(
+        flows::live_catch_all(database, &off)
+            .await
+            .expect("read")
+            .expect("the flow")
+            .document,
+        new_organisation_flow::document("Off Office")
+    );
+    assert!(
+        siphon_pbx_core::prompts::list(database, &off)
+            .await
+            .expect("prompts")
+            .is_empty()
+    );
+
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let on = tenants::create(database, &operator, &amsterdam("On Office"), &a_plan())
+        .await
+        .expect("created");
+    // The copy is a prompt of the organisation's own, with the operator's audio.
+    let prompts = siphon_pbx_core::prompts::list(database, &on)
+        .await
+        .expect("prompts");
+    assert_eq!(prompts.len(), 1, "{prompts:#?}");
+    let copy = &prompts[0];
+    assert_eq!(copy.name, new_organisation_flow::NOTICE_PROMPT_NAME);
+    assert_eq!(copy.duration_ms, 2500);
+    let held = siphon_pbx_core::deployment_voice_bot::recording_notice_audio(database)
+        .await
+        .expect("read")
+        .expect("audio");
+    let own = siphon_pbx_core::prompts::audio(database, &on, &copy.id)
+        .await
+        .expect("audio");
+    assert_eq!(own.wav, held.wav);
+    // The flow is the recording one, naming that prompt, live, and it validates against the organisation.
+    let live = flows::live_catch_all(database, &on)
+        .await
+        .expect("read")
+        .expect("the flow");
+    assert_eq!(
+        live.document,
+        new_organisation_flow::recording_document("On Office", &copy.id)
+    );
+    let record = live
+        .document
+        .nodes
+        .iter()
+        .find_map(|node| match &node.block {
+            Block::RecordCall(record) => Some(record.clone()),
+            _ => None,
+        })
+        .expect("a record step");
+    assert_eq!(record.announcement, None);
+    let directory = siphon_pbx_core::directory::load(database, &on, jiff::Timestamp::now())
+        .await
+        .expect("directory");
+    let validation = siphon_pbx_flow::validate::validate(&live.document, &directory);
+    assert!(validation.issues.is_empty(), "{:#?}", validation.issues);
+    // Made the way everything else is, so the log says so, under the operator.
+    assert_eq!(
+        actions_of(database, &on).await,
+        [
+            "organisation.created",
+            "organisation.dialling_plan_updated",
+            "prompt.created",
+            "flow.created",
+            "flow.published"
+        ]
+    );
+
+    // The copy is the organisation's: replacing the operator's notice does not touch it, and the
+    // organisation's own replacement does not touch the operator's.
+    siphon_pbx_core::deployment_voice_bot::set_recording_notice(database, &operator, &wav(4000))
+        .await
+        .expect("replaced");
+    assert_eq!(
+        siphon_pbx_core::prompts::list(database, &on)
+            .await
+            .expect("prompts")[0]
+            .duration_ms,
+        2500
+    );
+    siphon_pbx_core::prompts::replace_audio(
+        database,
+        Actor::Operator(&operator),
+        &on,
+        &copy.id,
+        &wav(1000),
+    )
+    .await
+    .expect("the organisation replaced its copy");
+    assert_eq!(
+        siphon_pbx_core::deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .recording_notice
+            .expect("notice")
+            .duration_ms,
+        4000
+    );
+    // The flow plays the prompt, so the organisation cannot delete it from under the flow.
+    assert!(
+        siphon_pbx_core::prompts::delete(database, Actor::Operator(&operator), &on, &copy.id)
+            .await
+            .is_err()
+    );
+
+    // Nobody who existed before was touched, on or off.
+    for tenant in [&existing, &earlier] {
+        assert!(
+            flows::live_catch_all(database, tenant)
+                .await
+                .expect("read")
+                .is_none()
+        );
+        assert!(
+            siphon_pbx_core::prompts::list(database, tenant)
+                .await
+                .expect("prompts")
+                .iter()
+                .all(|prompt| prompt.name != new_organisation_flow::NOTICE_PROMPT_NAME)
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// The operator's notice, `milliseconds` long.
+async fn deployment_voice_bot_notice(
+    database: &siphon_pbx_core::db::Database,
+    operator: &SessionOperator,
+    milliseconds: u32,
+) {
+    siphon_pbx_core::deployment_voice_bot::set_recording_notice(
+        database,
+        operator,
+        &wav(milliseconds),
+    )
+    .await
+    .expect("the notice");
+}
+
+#[tokio::test]
+async fn the_recording_setting_without_the_default_flow_changes_nothing_for_a_new_organisation() {
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    set_operator_bot(database, &operator, &key, None).await;
+    deployment_voice_bot_notice(database, &operator, 1000).await;
+    siphon_pbx_core::deployment_voice_bot::set(
+        database,
+        &operator,
+        Some(&key),
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        &siphon_pbx_core::deployment_voice_bot::DeploymentVoiceBotSettings {
+            record_new_organisations: Some(true),
+            ..deployment_bot("ws://127.0.0.1:9001/stream", None)
+        },
+    )
+    .await
+    .expect("on");
+    let created = tenants::create(database, &operator, &amsterdam("No Flow Office"), &a_plan())
+        .await
+        .expect("created");
+    assert!(
+        flows::list(database, &created)
+            .await
+            .expect("flows")
+            .is_empty()
+    );
+    assert!(
+        siphon_pbx_core::prompts::list(database, &created)
+            .await
+            .expect("prompts")
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn applying_the_default_flow_to_an_existing_organisation_never_adds_the_record_step() {
+    use siphon_pbx_core::new_organisation_flow;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    set_recording_setting(database, &operator, &key, None)
+        .await
+        .expect("bot");
+    deployment_voice_bot_notice(database, &operator, 1000).await;
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant)
+        .await
+        .expect("applied");
+    let name = tenants::get(database, &tenant)
+        .await
+        .expect("organisation")
+        .organisation
+        .name;
+    assert_eq!(
+        flows::live_catch_all(database, &tenant)
+            .await
+            .expect("read")
+            .expect("the flow")
+            .document,
+        new_organisation_flow::document(&name)
+    );
+    assert!(
+        siphon_pbx_core::prompts::list(database, &tenant)
+            .await
+            .expect("prompts")
+            .iter()
+            .all(|prompt| prompt.name != new_organisation_flow::NOTICE_PROMPT_NAME)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn removing_the_bot_takes_the_notice_and_the_setting_with_it() {
+    use siphon_pbx_core::deployment_voice_bot;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    set_recording_setting(database, &operator, &key, None)
+        .await
+        .expect("bot");
+    deployment_voice_bot_notice(database, &operator, 1000).await;
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    deployment_voice_bot::delete(database, &operator)
+        .await
+        .expect("removed");
+    let again = set_recording_setting(database, &operator, &key, None)
+        .await
+        .expect("set again");
+    assert!(!again.record_new_organisations && again.recording_notice.is_none());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_recording_setting_and_notice_applied_from_a_directory_follow_the_console_rules() {
+    use siphon_pbx_core::deployment_voice_bot;
+    use siphon_pbx_core::voice_bot_apply::{self, ApplyError, Mode};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let directory = voice_bot_directory(
+        "record-new-organisations",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    let yaml = directory.join(voice_bot_apply::VOICE_BOT_FILE);
+    let base = "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\n";
+    let prepare = || {
+        voice_bot_apply::prepare(
+            &directory,
+            &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+        )
+    };
+    // On with no notice anywhere: refused when the directory is read, naming the key.
+    std::fs::write(&yaml, format!("{base}record_new_organisations: true\n")).expect("yaml");
+    // Read fine (the stored state is not known yet); applying is what refuses, with nothing written.
+    let prepared = prepare().expect("prepared");
+    let refused =
+        voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write).await;
+    assert!(
+        matches!(&refused, Err(ApplyError::Refused(refusals)) if refusals.iter().any(|r| r.what == "record_new_organisations")),
+        "{refused:?}"
+    );
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    // A notice file that is not a WAV file is refused when the directory is read, by its key.
+    std::fs::write(directory.join("notice.wav"), b"not audio").expect("notice");
+    std::fs::write(
+        &yaml,
+        format!("{base}recording_notice_file: notice.wav\nrecord_new_organisations: true\n"),
+    )
+    .expect("yaml");
+    match prepare() {
+        Err(ApplyError::Refused(refusals)) => {
+            assert!(
+                refusals.iter().any(|r| r.what == "recording_notice_file"),
+                "{refusals:?}"
+            )
+        }
+        other => panic!("a bad notice was read: {other:?}"),
+    }
+    // The control: a real one, with the setting on, is applied in one write.
+    std::fs::write(directory.join("notice.wav"), wav(1200)).expect("notice");
+    let check = voice_bot_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &prepare().expect("prepared"),
+        Mode::Check,
+    )
+    .await
+    .expect("checked");
+    assert!(
+        check.changed.contains(&"recording_notice_file"),
+        "{:?}",
+        check.changed
+    );
+    assert!(check.changed.contains(&"record_new_organisations"));
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    let written = voice_bot_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &prepare().expect("prepared"),
+        Mode::Write,
+    )
+    .await
+    .expect("applied");
+    assert!(written.written);
+    let bot = deployment_voice_bot::get(database)
+        .await
+        .expect("read")
+        .expect("set");
+    assert!(bot.record_new_organisations);
+    assert_eq!(bot.recording_notice.expect("notice").duration_ms, 1200);
+    // Unchanged the second time, with nothing recorded.
+    let again = voice_bot_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &prepare().expect("prepared"),
+        Mode::Write,
+    )
+    .await
+    .expect("applied");
+    assert!(again.changed.is_empty(), "{:?}", again.changed);
+    // Left out, both keep what is stored.
+    std::fs::write(&yaml, base).expect("yaml");
+    let kept = voice_bot_apply::apply(
+        database,
+        &operator,
+        Some(&key),
+        &prepare().expect("prepared"),
+        Mode::Write,
+    )
+    .await
+    .expect("applied");
+    assert!(kept.changed.is_empty(), "{:?}", kept.changed);
+    assert!(
+        deployment_voice_bot::get(database)
+            .await
+            .expect("read")
+            .expect("set")
+            .record_new_organisations
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
 }

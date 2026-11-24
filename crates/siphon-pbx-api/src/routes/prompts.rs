@@ -32,7 +32,7 @@ use crate::session::{Acting, ApiJson, Destroying};
 const WAV_TYPES: [&str; 4] = ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"];
 
 /// Refuse an upload that does not say it is a WAV file.
-fn require_wav(headers: &HeaderMap) -> ApiResult<()> {
+pub(crate) fn require_wav(headers: &HeaderMap) -> ApiResult<()> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -160,7 +160,7 @@ pub async fn replace_audio_from_text(
 
 /// Whether the request's `If-None-Match` lists `entity_tag`, or is `*`: the client already has the
 /// audio. RFC 9110 section 13.1.2 compares weakly for this header, so the tag also matches marked `W/`.
-fn client_has(headers: &HeaderMap, entity_tag: &str) -> bool {
+pub(crate) fn client_has(headers: &HeaderMap, entity_tag: &str) -> bool {
     headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
@@ -174,7 +174,7 @@ fn client_has(headers: &HeaderMap, entity_tag: &str) -> bool {
 
 /// The headers that let a browser keep a prompt's audio: its entity tag, and that a kept copy is
 /// checked before it is played.
-fn caching(entity_tag: &str) -> ApiResult<[(HeaderName, HeaderValue); 2]> {
+pub(crate) fn caching(entity_tag: &str) -> ApiResult<[(HeaderName, HeaderValue); 2]> {
     let tag = HeaderValue::from_str(entity_tag).map_err(|error| {
         tracing::error!(%error, entity_tag, "a prompt's entity tag is not a header value");
         ApiError::new(

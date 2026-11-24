@@ -355,6 +355,11 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/voice-bot", VOICE_BOT),
     route("PUT", "/operator/voice-bot", VOICE_BOT),
     route("DELETE", "/operator/voice-bot", VOICE_BOT),
+    // The recording notice new organisations hear: an audio upload at the console, as the brand's mark is, so a
+    // session and not a token. A configuration-management run carries it as a file (`voice-bot apply`).
+    route("GET", "/operator/voice-bot/notice", SESSION),
+    route("PUT", "/operator/voice-bot/notice", SESSION),
+    route("DELETE", "/operator/voice-bot/notice", SESSION),
     // Where recorded calls are sent, and its secrets: an operator at the console only. A token with a scope
     // of its own would be a credential that could redirect every organisation's recordings.
     route("GET", "/operator/recording-delivery", SESSION),

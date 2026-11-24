@@ -641,6 +641,13 @@ export const api = {
       audio: () => get<AudioSettingDescription[]>("/operator/voice-bot-audio"),
       set: (settings: DeploymentVoiceBotSettings) => put<DeploymentVoiceBot>("/operator/voice-bot", settings),
       remove: () => remove("/operator/voice-bot"),
+      /** Where the recording notice is played from: a WAV the console puts in an audio element. */
+      noticeUrl: "/api/v1/operator/voice-bot/notice",
+      /** Upload the recording notice, or replace it, held to the rules of a prompt. Answers with the bot. */
+      setNotice: (file: Blob) =>
+        request<DeploymentVoiceBot>("PUT", "/operator/voice-bot/notice", { raw: file, contentType: "audio/wav" }),
+      /** Remove it. Refused (409) while new organisations are set to be recorded. Answers with the bot. */
+      removeNotice: () => request<DeploymentVoiceBot>("DELETE", "/operator/voice-bot/notice"),
     },
     /** The announcement endpoint the deployment provides for every organisation. Its signing secret is
      *  shown once, when it is made or rotated, and never comes back. Removing it is refused (409) while a

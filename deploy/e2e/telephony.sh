@@ -3803,6 +3803,187 @@ printf '   (a new organisation with only a trunk: its catch-all reached the oper
 fresh_call DELETE "/trunks/$fresh_trunk" >/dev/null || fail "the new organisation's trunk could not be removed"
 
 fi
+if step 2 "an organisation created with recording on plays the operator's notice, records the call, and still reaches the operator's bot"; then
+# The operator asks for new organisations' calls to be recorded: `voice-bot apply` carries the notice (a WAV
+# file the YAML names, held to the rules of a prompt upload) and turns the setting on, in one write. An
+# organisation created after that starts with its own copy of the notice as a prompt and a flow that plays it,
+# records the call and only then hands it to the bot. Nothing is drawn; the organisation's administrator adds a
+# trunk and nothing else.
+#
+# What is proven: the apply says what changed and nothing else; the organisation that existed before, and the
+# one created before the setting, keep the flow they had and no notice prompt; the new organisation has the
+# prompt and a flow whose path is inbound, notice, record, bot; a call from its trunk is answered once, the
+# notice is played to its end (the executor leaves the announcement by `next` only when the engine reports the
+# playback finished), the bot hears the caller, and the stored recording is ONE stereo Ogg Opus part with sound
+# on both channels, listed by GET /recordings with the call it belongs to.
+cp "$here/prompt.wav" "$voice_bot_dir/notice.wav"
+printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\ndefault_flow_for_new_organisations: true\nrecord_new_organisations: true\nrecording_notice_file: notice.wav\n' \
+  "$stack_address" "$BOT_PORT" >"$voice_bot_dir/voice-bot.yaml"
+export SIPHON_PBX_VOICE_BOT_DIR="$voice_bot_dir" SIPHON_PBX_VOICE_BOT_OPERATOR="operator@example.com"
+applied="$(compose run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" || {
+  cat "$work/voice-bot-apply.log" >&2
+  fail "voice-bot apply refused the recording notice and setting: $applied"
+}
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: changed (record_new_organisations, recording_notice_file)" ] ||
+  fail "voice-bot apply did not say it set the notice and turned recording on, and nothing else: $applied"
+# Applied again with nothing different: unchanged, so the notice is not written twice.
+applied="$(compose run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" ||
+  fail "voice-bot apply refused the same recording notice a second time: $applied"
+unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: unchanged" ] ||
+  fail "applying the same notice again was not reported unchanged: $applied"
+operator_call GET /operator/voice-bot | jq -e '.record_new_organisations == true
+  and .default_flow_for_new_organisations == true and .recording_notice.duration_ms > 0
+  and .recording_notice.channels == 1' >/dev/null ||
+  fail "the recording setting and notice do not read back: $(operator_call GET /operator/voice-bot)"
+# The console's own read of the notice: served as a WAV file, 16-bit PCM.
+notice_type="$(curl --silent --show-error --output "$work/operator-notice.wav" --write-out '%{content_type}' \
+  --cookie "$operator_cookies" --resolve "pbx.test:$port:$stack_address" \
+  "http://pbx.test:$port/api/v1/operator/voice-bot/notice" || true)"
+[ "$notice_type" = "audio/wav" ] || fail "the recording notice was served as '$notice_type', not audio/wav"
+[ "$(head -c 4 "$work/operator-notice.wav")" = RIFF ] || fail "the recording notice served is not a WAV file"
+# Organisations that existed before the setting are untouched: the first has the flows it had, and the one
+# created under the setting off (the step above) still has its single plain flow and no prompt.
+[ "$(api_call GET /flows)" = "$office_flows_before" ] ||
+  fail "turning recording on changed an organisation that already existed: $(api_call GET /flows)"
+fresh_call GET /prompts | jq -e 'length == 0' >/dev/null ||
+  fail "an organisation created before recording was turned on was given the notice: $(fresh_call GET /prompts)"
+
+recorded_cookies="$work/recorded-cookies"
+recorded_org_call() { request recorded.test "$recorded_cookies" "$@"; }
+recorded_org="$(operator_call POST /operator/organisations \
+  '{"name": "Recorded Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
+[ -n "$recorded_org" ] && [ "$recorded_org" != null ] || fail "the recorded organisation was not created"
+operator_call POST "/operator/organisations/$recorded_org/hostnames" '{"hostname": "recorded.test"}' >/dev/null
+link="$(operator_call POST "/operator/organisations/$recorded_org/invite" '{"email": "recorded@example.com"}' |
+  jq -r .link)"
+recorded_org_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Recorded Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Jo Recorded", password: "correct horse battery staple"}, extensions: null}}')" \
+  >/dev/null || fail "the recorded organisation's administrator could not be set up"
+# Its own copy of the notice, an ordinary prompt with the operator's audio.
+recorded_prompts="$(recorded_org_call GET /prompts)"
+jq -e 'length == 1 and .[0].name == "Recording notice" and .[0].duration_ms > 0' <<<"$recorded_prompts" >/dev/null ||
+  fail "the recorded organisation did not start with its own copy of the notice: $recorded_prompts"
+notice_prompt="$(jq -r '.[0].id' <<<"$recorded_prompts")"
+recorded_org_call GET "/prompts/$notice_prompt/audio" >"$work/organisation-notice.wav"
+cmp -s "$work/operator-notice.wav" "$work/organisation-notice.wav" ||
+  fail "the organisation's copy of the notice is not the operator's audio"
+# The flow: published, on the catch-all, and in the order notice, record, bot.
+recorded_flows="$(recorded_org_call GET /flows)"
+jq -e 'length == 1 and .[0].name == "Every call to the voice bot" and .[0].live_version == 1
+  and .[0].catch_all == true and .[0].draft_changed == false' <<<"$recorded_flows" >/dev/null ||
+  fail "the recorded organisation did not start with one published flow on its catch-all: $recorded_flows"
+recorded_flow="$(jq -r '.[0].id' <<<"$recorded_flows")"
+recorded_org_call GET "/flows/$recorded_flow" | jq -e --arg prompt "$notice_prompt" '
+  [.draft.nodes[] | .block.type] == ["inbound", "announcement", "record_call", "voice_bot", "hang_up", "hang_up"]
+  and (.draft.nodes[] | select(.block.type == "announcement") | .block.prompt) == $prompt
+  and (.draft.nodes[] | select(.block.type == "record_call") | .block.announcement) == null
+  and ([.draft.edges[] | select(.from == "record-call") | .port] | sort) == ["failed", "next"]
+  and ([.draft.edges[] | select(.from == "record-call") | .to] | unique) == ["voice-bot"]' >/dev/null ||
+  fail "the recorded organisation's flow is not notice, record, bot: $(recorded_org_call GET "/flows/$recorded_flow")"
+
+recorded_trunk="$(recorded_org_call POST /trunks "$(jq -cn --arg host "$stranger_address" '{
+  name: "Recorded carrier",
+  direction: "outbound",
+  host: $host,
+  port: 5090,
+  transport: "udp",
+  authentication: "ip",
+  source_networks: [$host]
+}')" | jq -r .id)"
+[ -n "$recorded_trunk" ] && [ "$recorded_trunk" != null ] || fail "the recorded organisation's trunk was not created"
+
+operator_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$operator_bot_secret" --other-secret "$bot_secret" \
+  --finish --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-recorded-new.json)"
+listening=""
+for _ in $(seq 40); do
+  if docker logs "$operator_bot_container" 2>&1 | grep "is listening on" >/dev/null; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the stub standing in for the operator's bot did not start listening for the recorded organisation"
+}
+cp "$here/invite_greeting_then_bot_uac.xml" "$work/scenarios/invite_greeting_then_bot_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+call_id="e2e-recorded-new-organisation-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_greeting_then_bot_uac.xml -i "$stranger_address" -p 5083 -mi "$stranger_address" -mp 6083 \
+  -s +15550199 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$operator_bot_container" 2>&1 | tail -n 20 >&2
+  fail "the call to the recorded organisation's catch-all did not complete through the notice, the recording and the bot"
+}
+timeout 30 docker wait "$operator_bot_container" >/dev/null 2>&1 || true
+docker logs "$operator_bot_container" >"$work/bot-recorded-new.log" 2>&1 || true
+docker rm --force "$operator_bot_container" >/dev/null 2>&1 || true
+operator_bot_container=""
+record=""
+for _ in $(seq 20); do
+  record="$(recorded_org_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')"
+  [ -n "$record" ] && break
+  sleep 0.5
+done
+[ -n "$record" ] || fail "the recorded organisation kept no record of the call $call_id"
+jq -e --arg flow "$recorded_flow" --arg trunk "$recorded_trunk" '.final_code == 200 and .flow_id == $flow
+  and .trunk_id == $trunk and .outcome.outcome == "hung_up" and .outcome.node == "bot-finished"
+  and (.trace | any(.node == "recording-notice" and .step == "left" and .port == "next"))
+  and (.trace | any(.node == "record-call" and .step == "left" and .port == "next"))
+  and (.trace | any(.node == "record-call" and .step == "left" and .port == "failed") | not)
+  and (.trace | any(.node == "voice-bot" and .step == "left" and .port == "completed"))
+  and ([.trace[] | select(.step == "entered") | .node] as $order
+       | ($order | index("recording-notice")) < ($order | index("record-call"))
+         and ($order | index("record-call")) < ($order | index("voice-bot")))' \
+  <<<"$record" >/dev/null || fail "the call did not go notice, record, bot: $record"
+[ -s "$work/bot-recorded-new.json" ] || fail "the stub standing in for the operator's bot wrote no summary"
+jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204
+  and .[0].audio_frames_in > 25' <"$work/bot-recorded-new.json" >/dev/null ||
+  fail "the operator's bot did not serve the recorded call: $(cat "$work/bot-recorded-new.json")"
+# The recording: one part, stereo Ogg Opus, sound on both channels, decoded by ffmpeg, which does not share the
+# code that wrote it. The first organisation never saw the call.
+recorded_call="$(jq -r .id <<<"$record")"
+parts="$(recorded_org_call GET "/calls/$recorded_call/recording")"
+[ "$(jq length <<<"$parts")" = 1 ] ||
+  fail "the recorded call must be kept as one part, not $(jq length <<<"$parts"): $parts"
+jq -e '.[0].position == 1 and .[0].format == "ogg_opus" and .[0].channels == 2 and .[0].duration_ms > 1000' \
+  <<<"$parts" >/dev/null || fail "the part is not stereo Ogg Opus of some length: $parts"
+recorded_org_call GET "/calls/$recorded_call/recording/1" >"$work/recorded-new-part-1.opus"
+assert_recorded_part "$work/recorded-new-part-1.opus" "$(jq -r '.[0].duration_ms' <<<"$parts")" 2 every
+recorded_org_call GET "/recordings?limit=200" | jq -e --arg call "$recorded_call" \
+  'any(.recordings[]; .call.id == $call and .format == "ogg_opus" and .channels == 2)' >/dev/null ||
+  fail "the recorded call is not among the organisation's recordings: $(recorded_org_call GET "/recordings?limit=200")"
+api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -e 'length == 0' >/dev/null ||
+  fail "the recorded organisation's call was recorded against the first organisation as well"
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
+  fail "the recorded organisation's call left engine files on the volume"
+recorded_org_call DELETE "/calls/$recorded_call/recording" >/dev/null
+printf '   (a new organisation with only a trunk: the notice played, the call was recorded as one stereo part of %s ms, and the bot heard %s frames)\n' \
+  "$(jq -r '.[0].duration_ms' <<<"$parts")" "$(jq -r '.[0].audio_frames_in' <"$work/bot-recorded-new.json")"
+recorded_org_call DELETE "/trunks/$recorded_trunk" >/dev/null || fail "the recorded organisation's trunk could not be removed"
+
+# Recording off again with the notice kept, so the steps below create organisations as they always did.
+printf 'name: Operator receptionist\nendpoint: ws://%s:%s/stream\nsecret_file: secret\ndefault_flow_for_new_organisations: true\nrecord_new_organisations: false\n' \
+  "$stack_address" "$BOT_PORT" >"$voice_bot_dir/voice-bot.yaml"
+export SIPHON_PBX_VOICE_BOT_DIR="$voice_bot_dir" SIPHON_PBX_VOICE_BOT_OPERATOR="operator@example.com"
+applied="$(compose run --rm --no-deps -T voice-bot-apply 2>>"$work/voice-bot-apply.log")" ||
+  fail "voice-bot apply could not turn recording off again: $applied"
+unset SIPHON_PBX_VOICE_BOT_DIR SIPHON_PBX_VOICE_BOT_OPERATOR
+[ "$(tail -n 1 <<<"$applied")" = "voice-bot: changed (record_new_organisations)" ] ||
+  fail "voice-bot apply did not say it turned recording off, and nothing else: $applied"
+operator_call GET /operator/voice-bot | jq -e '.record_new_organisations == false and (.recording_notice | type == "object")' >/dev/null ||
+  fail "recording is not off with the notice kept: $(operator_call GET /operator/voice-bot)"
+
+fi
 if step 2 "with organisations kept to the operator's bot, a call to a block its own bot would take reaches the operator's"; then
 # The first organisation adds a bot of its own while it may, so its unnamed voice block (the step above's
 # flow) now resolves to that bot. Then the operator turns "organisations may add their own voice bot" off with

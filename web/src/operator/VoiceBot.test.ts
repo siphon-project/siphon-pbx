@@ -6,6 +6,7 @@ import { ProvidedBot, onlyTheOperatorsBot } from "../pages/VoiceBots";
 import {
   NewOrganisationsSetting,
   OrganisationBotsSetting,
+  RecordingSetting,
   deploymentVoiceBotProblem,
   providedNotice,
 } from "./VoiceBot";
@@ -17,6 +18,7 @@ const STORED: DeploymentVoiceBot = {
   endpoint_host: "bot.example.com",
   has_secret: true,
   default_flow_for_new_organisations: false,
+  record_new_organisations: false,
   organisations_may_add_bots: true,
   context: "none",
   context_sends: "what the server says it sends",
@@ -116,5 +118,80 @@ describe("the operator's prepare settings", () => {
       "https://",
     );
     expect(deploymentVoiceBotProblem({ ...form, instanceDomain: "*.example.com" }, true)).toContain("wildcard");
+  });
+});
+
+describe("the recording of new organisations' calls", () => {
+  const NOTICE = {
+    duration_ms: 2500,
+    sample_rate: 8000,
+    channels: 1,
+    size_bytes: 40_044,
+    updated_at: "2026-11-24T00:00:00Z",
+  };
+  const shown = (props: Partial<Parameters<typeof RecordingSetting>[0]>) =>
+    renderToStaticMarkup(
+      createElement(RecordingSetting, {
+        stored: STORED,
+        record: false,
+        flowOn: true,
+        busy: false,
+        onRecord: () => {},
+        onUpload: () => {},
+        onRemove: () => {},
+        ...props,
+      }),
+    );
+
+  it("asks for the voice bot to be saved first, with nothing to upload to and the switch unavailable", () => {
+    const html = shown({ stored: null });
+    expect(html).toContain("Save the voice bot first");
+    expect(html).toContain("disabled");
+    expect(html).not.toContain("Upload notice");
+  });
+
+  it("offers the upload and keeps the switch off and unavailable while no notice is uploaded", () => {
+    const html = shown({});
+    expect(html).toContain("No notice is uploaded");
+    expect(html).toContain("Upload notice");
+    expect(html).toMatch(/role="switch"[^>]*disabled/);
+    expect(html).toContain('aria-checked="false"');
+    expect(html).not.toContain("<audio");
+  });
+
+  it("plays the uploaded notice and offers to replace or remove it, with the switch available", () => {
+    const html = shown({ stored: { ...STORED, recording_notice: NOTICE } });
+    expect(html).toContain("<audio");
+    expect(html).toContain("/api/v1/operator/voice-bot/notice");
+    expect(html).toContain("Replace");
+    expect(html).toContain("Remove");
+    expect(html).not.toMatch(/role="switch"[^>]*disabled/);
+    expect(html).not.toContain("No notice is uploaded");
+  });
+
+  it("will not remove the notice while the setting is on and says why, and shows the state of the switch", () => {
+    const stored = { ...STORED, record_new_organisations: true, recording_notice: NOTICE };
+    const on = shown({ stored, record: true });
+    expect(on).toContain('aria-checked="true"');
+    expect(on).toContain("Turn recording off before removing");
+    expect(on).toMatch(/<button[^>]*disabled[^>]*>Remove<\/button>/);
+    // The control: with the switch off the same notice can be removed.
+    const off = shown({ stored: { ...STORED, recording_notice: NOTICE }, record: false });
+    expect(off).not.toMatch(/<button[^>]*disabled[^>]*>Remove<\/button>/);
+  });
+
+  it("says it only has an effect while new organisations start with the flow", () => {
+    const stored = { ...STORED, recording_notice: NOTICE };
+    expect(shown({ stored, flowOn: false })).toContain("no effect while");
+    expect(shown({ stored, flowOn: true })).not.toContain("no effect while");
+  });
+
+  it("holds the form back from turning recording on with no notice uploaded, and lets it through with one", () => {
+    const form = { name: "Receptionist", endpoint: "wss://bot.example.com/stream", secret: "" };
+    expect(deploymentVoiceBotProblem({ ...form, record: true }, true, false)).toBe(
+      "Upload the recording notice first.",
+    );
+    expect(deploymentVoiceBotProblem({ ...form, record: true }, true, true)).toBeNull();
+    expect(deploymentVoiceBotProblem({ ...form, record: false }, true, false)).toBeNull();
   });
 });

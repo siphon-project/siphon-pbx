@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::PromptId;
 use siphon_pbx_flow::model::Reference;
+use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
@@ -90,11 +91,12 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Prompt>>
 
 /// An upload converted for storage: the 16-bit PCM WAV file, and what it measured as the columns hold
 /// it.
-struct StoredAudio {
-    audio: Vec<u8>,
-    duration_ms: i64,
-    sample_rate: i32,
-    channels: i16,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredAudio {
+    pub(crate) audio: Vec<u8>,
+    pub(crate) duration_ms: i64,
+    pub(crate) sample_rate: i32,
+    pub(crate) channels: i16,
 }
 
 /// Where a prompt's audio came from, which decides only whether a WAV file it refuses is diagnosed in
@@ -113,6 +115,16 @@ enum Origin {
 /// Check an upload's size and convert it to 16-bit PCM. A new prompt and a replacement both come
 /// through here.
 fn stored_audio(upload: &[u8], origin: Origin) -> Result<StoredAudio> {
+    check_upload(upload, origin)
+}
+
+/// An uploaded WAV file checked and converted exactly as a prompt's is, for audio that is stored somewhere
+/// other than the `prompts` table (the operator's recording notice) and copied into it later.
+pub(crate) fn checked_upload(upload: &[u8]) -> Result<StoredAudio> {
+    check_upload(upload, Origin::Uploaded)
+}
+
+fn check_upload(upload: &[u8], origin: Origin) -> Result<StoredAudio> {
     let megabytes = |bytes: usize| bytes.div_ceil(1024 * 1024);
     if upload.len() > MAX_PROMPT_BYTES {
         return Err(Error::Invalid(format!(
@@ -233,6 +245,41 @@ async fn insert(
     let prompt = from_row(&row)?;
     audit::record(&transaction, Some(tenant), by, action, &prompt.name).await?;
     transaction.commit().await?;
+    Ok(prompt)
+}
+
+/// Add a prompt to `tenant` in `client`'s transaction from audio already checked and converted, which is how
+/// the operator's recording notice becomes an organisation's own prompt at the moment the organisation is
+/// created. An ordinary prompt from here on: the same row, the same audit entry as an upload.
+pub(crate) async fn insert_checked(
+    client: &impl GenericClient,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    name: &str,
+    stored: &StoredAudio,
+) -> Result<Prompt> {
+    let name = clean_name("prompt", name)?;
+    let row = client
+        .query_one(
+            &format!(
+                "INSERT INTO prompts (tenant_id, name, duration_ms, sample_rate, channels, audio)
+                 VALUES ($1::text::uuid, $2, $3, $4, $5, $6) RETURNING {COLUMNS}"
+            ),
+            &[
+                &tenant.as_str(),
+                &name,
+                &stored.duration_ms,
+                &stored.sample_rate,
+                &stored.channels,
+                &stored.audio,
+            ],
+        )
+        .await
+        .map_err(conflict_on_duplicate(|| {
+            format!("a prompt named \u{201c}{name}\u{201d} already exists")
+        }))?;
+    let prompt = from_row(&row)?;
+    audit::record(client, Some(tenant), by, "prompt.created", &prompt.name).await?;
     Ok(prompt)
 }
 

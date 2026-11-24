@@ -5,7 +5,7 @@
 // this PBX runs names one organisation's own AI providers, and a bot every organisation reaches has no
 // organisation whose providers it could name. What an organisation sees of it is its name, nothing else.
 
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
   AudioSettingDescription,
@@ -28,6 +28,9 @@ import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { endpointHost, instanceDomainProblem, prepareUrlProblem } from "../voiceBot";
 import { audioProblems, changedCount } from "../voiceBotAudio";
+import { prepareUpload } from "../audio";
+import { duration } from "../format";
+import { AUDIO_FILES } from "../resources/PromptUpload";
 
 export function VoiceBotPage() {
   const [stored, setStored] = useState<DeploymentVoiceBot | null | undefined>(undefined);
@@ -117,6 +120,8 @@ function VoiceBotForm({
   const [startsNewOrganisations, setStartsNewOrganisations] = useState(
     stored?.default_flow_for_new_organisations ?? false,
   );
+  const [record, setRecord] = useState(stored?.record_new_organisations ?? false);
+  const [noticeBusy, setNoticeBusy] = useState(false);
   const [organisationsMayAddBots, setOrganisationsMayAddBots] = useState(
     stored?.organisations_may_add_bots ?? true,
   );
@@ -157,7 +162,11 @@ function VoiceBotForm({
   const [error, setError] = useState<string | null>(null);
   const host = endpointHost(endpoint);
   const problem =
-    deploymentVoiceBotProblem({ name, endpoint, secret, prepareUrl, instanceDomain }, stored?.has_secret ?? false) ??
+    deploymentVoiceBotProblem(
+      { name, endpoint, secret, prepareUrl, instanceDomain, record },
+      stored?.has_secret ?? false,
+      stored?.recording_notice !== undefined,
+    ) ??
     (audioCatalogue ? (audioProblems(audioCatalogue, audio)[0] ?? null) : null);
 
   const submit = async (event: FormEvent) => {
@@ -170,6 +179,7 @@ function VoiceBotForm({
         endpoint: endpoint.trim(),
         secret: secret.trim() === "" ? null : secret.trim(),
         default_flow_for_new_organisations: startsNewOrganisations,
+        record_new_organisations: record,
         organisations_may_add_bots: organisationsMayAddBots,
         context,
         media,
@@ -188,6 +198,32 @@ function VoiceBotForm({
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setBusy(false);
+    }
+  };
+
+  // The notice is uploaded and removed on its own, as the file it is, not with the rest of the form: the
+  // server answers with the bot, which is what the form's own saved state is read from.
+  const uploadNotice = async (file: File) => {
+    setNoticeBusy(true);
+    try {
+      const bot = await api.operator.voiceBot.setNotice(await prepareUpload(file));
+      onSaved(bot);
+      toast("The recording notice is uploaded");
+    } catch (failure) {
+      toastError(failure);
+    } finally {
+      setNoticeBusy(false);
+    }
+  };
+  const removeNotice = async () => {
+    setNoticeBusy(true);
+    try {
+      onSaved(await api.operator.voiceBot.removeNotice());
+      toast("The recording notice is removed");
+    } catch (failure) {
+      toastError(failure);
+    } finally {
+      setNoticeBusy(false);
     }
   };
 
@@ -243,6 +279,15 @@ function VoiceBotForm({
         onInstanceDomain={setInstanceDomain}
       />
       <NewOrganisationsSetting checked={startsNewOrganisations} onChange={setStartsNewOrganisations} />
+      <RecordingSetting
+        stored={stored}
+        record={record}
+        flowOn={startsNewOrganisations}
+        busy={noticeBusy}
+        onRecord={setRecord}
+        onUpload={(file) => void uploadNotice(file)}
+        onRemove={() => void removeNotice()}
+      />
       <OrganisationBotsSetting checked={organisationsMayAddBots} onChange={setOrganisationsMayAddBots} />
       <ContextPicker
         served={contexts}
@@ -295,6 +340,90 @@ export function NewOrganisationsSetting({
       on={checked}
       onChange={onChange}
     />
+  );
+}
+
+/** What the setting does, said beside it: what the flow gains, and what an organisation can do with it. */
+export const RECORD_NEW_ORGANISATIONS_HINT =
+  "The flow a new organisation starts with plays the notice below, records the call, and then hands it to the bot. The notice is copied into the organisation's own prompts, where it can rename, replace or delete it like any prompt. A call the media engine cannot record is still taken by the bot, unrecorded. Organisations that already exist are not touched.";
+
+/** The recording of new organisations' calls: the notice they hear first, and the switch that puts it and a
+ *  record step into the flow they start with. The switch cannot be on without a notice, and the notice cannot
+ *  be removed while it is on: both are said here, as the server enforces them. */
+export function RecordingSetting({
+  stored,
+  record,
+  flowOn,
+  busy,
+  onRecord,
+  onUpload,
+  onRemove,
+}: {
+  /** The bot as the server has it: the notice belongs to its row, so there is nothing to upload to before it. */
+  stored: DeploymentVoiceBot | null;
+  record: boolean;
+  /** Whether new organisations start with the flow at all, which the recording is part of. */
+  flowOn: boolean;
+  busy: boolean;
+  onRecord: (on: boolean) => void;
+  onUpload: (file: File) => void;
+  onRemove: () => void;
+}) {
+  const picker = useRef<HTMLInputElement | null>(null);
+  const notice = stored?.recording_notice;
+  const pick = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) onUpload(file);
+  };
+  // What the server holds, not what the form holds: the server refuses removing the notice while it is on.
+  const serverOn = stored?.record_new_organisations ?? false;
+  const switchHint =
+    notice === undefined
+      ? "Upload the notice first: recording is not turned on without one."
+      : `${RECORD_NEW_ORGANISATIONS_HINT}${flowOn ? "" : " It has no effect while new organisations do not start with that flow."}`;
+  return (
+    <div className="stack">
+      <SwitchRow
+        label="New organisations record the calls their bot takes"
+        hint={switchHint}
+        on={record}
+        onChange={onRecord}
+        disabled={notice === undefined}
+      />
+      <Field label="Recording notice" hint="A WAV file, held to the rules of a prompt. The caller hears it before recording starts.">
+        {stored === null ? (
+          <span className="faint">Save the voice bot first, then upload the notice.</span>
+        ) : (
+          <div className="stack-tight">
+            {notice ? (
+              <>
+                <audio controls preload="none" src={`${api.operator.voiceBot.noticeUrl}?v=${encodeURIComponent(notice.updated_at)}`} style={{ width: "100%" }} aria-label="Recording notice" />
+                <span className="faint" style={{ fontSize: 12.5 }}>
+                  {duration(notice.duration_ms)}, {notice.sample_rate / 1000} kHz, {notice.channels === 1 ? "mono" : `${notice.channels} channels`}
+                </span>
+              </>
+            ) : (
+              <span className="faint">No notice is uploaded.</span>
+            )}
+            <div className="row" style={{ gap: 8 }}>
+              <input ref={picker} type="file" accept={AUDIO_FILES} onChange={pick} className="sr-only" aria-label="Recording notice file" />
+              <button className="btn" type="button" disabled={busy} onClick={() => picker.current?.click()}>
+                {notice ? "Replace" : "Upload notice"}
+              </button>
+              {notice ? (
+                <button className="btn danger" type="button" disabled={busy || serverOn} onClick={onRemove}>
+                  Remove
+                </button>
+              ) : null}
+            </div>
+            {notice && serverOn ? (
+              <span className="hint">Turn recording off before removing the notice, and save.</span>
+            ) : null}
+          </div>
+        )}
+      </Field>
+    </div>
   );
 }
 
@@ -362,11 +491,20 @@ export function OrganisationBotsSetting({
 /** Why the form cannot be sent yet, or null. The server checks everything again; this only saves a round
  *  trip for the three things it can tell from here. */
 export function deploymentVoiceBotProblem(
-  form: { name: string; endpoint: string; secret: string; prepareUrl?: string; instanceDomain?: string },
+  form: {
+    name: string;
+    endpoint: string;
+    secret: string;
+    prepareUrl?: string;
+    instanceDomain?: string;
+    record?: boolean;
+  },
   storedHasSecret: boolean,
+  storedHasNotice = false,
 ): string | null {
   if (form.name.trim() === "") return "Give it a name.";
   if (endpointHost(form.endpoint) === null) return "Give the address it is reached at.";
   if (!storedHasSecret && form.secret.trim() === "") return "Give it a secret.";
+  if (form.record && !storedHasNotice) return "Upload the recording notice first.";
   return prepareUrlProblem(form.prepareUrl ?? "") ?? instanceDomainProblem(form.instanceDomain ?? "");
 }

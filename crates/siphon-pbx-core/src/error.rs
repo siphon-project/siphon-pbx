@@ -58,6 +58,12 @@ pub enum Error {
         "this deployment has no voice bot, so a flow that hands every call to it cannot be applied; the operator sets one first"
     )]
     NoDeploymentVoiceBot,
+    /// The operator asked for new organisations' calls to be recorded and no recording notice is stored, so
+    /// there would be nothing to tell the caller before recording starts.
+    #[error(
+        "new organisations cannot be set to record calls while no recording notice is uploaded: upload the notice first"
+    )]
+    RecordingNoticeMissing,
     /// An operator acting as an organisation tried to change what one of its voice bots is told about the
     /// organisation's callers. Who called and on which number is the organisation's to disclose, so only its
     /// own administrator may widen or narrow it.

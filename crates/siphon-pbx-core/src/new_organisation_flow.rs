@@ -33,8 +33,10 @@
 //! administrator can rewire one without the other.
 
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
-use siphon_pbx_flow::ids::NodeId;
-use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, VoiceBot, port};
+use siphon_pbx_flow::ids::{NodeId, PromptId};
+use siphon_pbx_flow::model::{
+    Announcement, Block, Edge, Flow, Inbound, Node, Position, RecordCall, VoiceBot, port,
+};
 use siphon_pbx_flow::validate::MAX_VOICE_SECS;
 use tokio_postgres::GenericClient;
 
@@ -43,10 +45,14 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::flows::{self, PublishOutcome};
 use crate::operators::SessionOperator;
-use crate::{FlowId, TenantId, deployment_voice_bot, directory, tenants};
+use crate::{FlowId, TenantId, deployment_voice_bot, directory, prompts, tenants};
 
 /// What the flow is called. The administrator can rename it like any flow.
 pub const FLOW_NAME: &str = "Every call to the voice bot";
+
+/// What the organisation's copy of the operator's recording notice is called. It is an ordinary prompt: the
+/// organisation can rename it, replace its audio or (once no flow plays it) delete it.
+pub const NOTICE_PROMPT_NAME: &str = "Recording notice";
 
 /// The entry block, the voice block and the two hang-ups.
 const ENTRY: &str = "inbound";
@@ -60,6 +66,35 @@ const NO_BOT: &str = "no-bot";
 /// The conversation may run as long as the validator allows any: a caller cut off mid-sentence by a limit
 /// nobody chose is worse than a long call.
 pub fn document(organisation_name: &str) -> Flow {
+    build(organisation_name, None)
+}
+
+/// The same flow with the recording notice and a record step in front of the voice block, for an organisation
+/// created while the operator has asked for recorded calls (`deployment_voice_bot`'s
+/// `record_new_organisations`): the catch-all, then the organisation's copy of the notice
+/// (`notice`, a prompt of its own), then the record step, then the voice block.
+///
+/// **The notice is its own announcement step and the record step plays nothing**, so the organisation sees
+/// and can rewire the two separately, and a notice it rewrites is a prompt it owns.
+///
+/// **A call that cannot be recorded is still served**: the record step's `failed` port leads on to the bot, so
+/// the caller is not turned away because the engine could not record, and the call's path in the log shows
+/// that it left the step by `failed`.
+pub fn recording_document(organisation_name: &str, notice: &PromptId) -> Flow {
+    build(organisation_name, Some(notice))
+}
+
+/// The longest one part of a recorded call may run, in seconds: fifteen minutes. The conversation itself is
+/// held to [`MAX_VOICE_SECS`] (ten minutes), so a part this long holds the whole of what the bot says with
+/// five minutes to spare for the notice's tail and the bot's own wrap-up, and a call nobody hangs up still
+/// cannot write until the disk is full. Well under the validator's own ceiling for a part.
+pub const RECORDING_MAX_SECS: u32 = 900;
+
+/// The notice's block, the record block.
+const NOTICE: &str = "recording-notice";
+const RECORD: &str = "record-call";
+
+fn build(organisation_name: &str, notice: Option<&PromptId>) -> Flow {
     let node = |id: &str, x: f64, y: f64, block: Block| Node {
         id: NodeId::from(id),
         position: Position { x, y },
@@ -71,35 +106,75 @@ pub fn document(organisation_name: &str) -> Flow {
         port: port.into(),
         to: NodeId::from(to),
     };
+    let entry = node(
+        ENTRY,
+        40.0,
+        160.0,
+        Block::Inbound(Inbound {
+            numbers: Vec::new(),
+            ranges: Vec::new(),
+            catch_all: true,
+        }),
+    );
+    let bot = |x: f64| {
+        node(
+            BOT,
+            x,
+            160.0,
+            Block::VoiceBot(VoiceBot {
+                bot: None,
+                instructions: instructions(organisation_name),
+                max_secs: MAX_VOICE_SECS,
+                destinations: None,
+            }),
+        )
+    };
+    let Some(notice) = notice else {
+        return Flow {
+            name: FLOW_NAME.to_owned(),
+            nodes: vec![
+                entry,
+                bot(360.0),
+                node(FINISHED, 680.0, 80.0, Block::HangUp),
+                node(NO_BOT, 680.0, 240.0, Block::HangUp),
+            ],
+            edges: vec![
+                edge(ENTRY, port::NEXT, BOT),
+                edge(BOT, port::COMPLETED, FINISHED),
+                edge(BOT, port::UNAVAILABLE, NO_BOT),
+            ],
+        };
+    };
     Flow {
         name: FLOW_NAME.to_owned(),
         nodes: vec![
+            entry,
             node(
-                ENTRY,
-                40.0,
+                NOTICE,
+                320.0,
                 160.0,
-                Block::Inbound(Inbound {
-                    numbers: Vec::new(),
-                    ranges: Vec::new(),
-                    catch_all: true,
+                Block::Announcement(Announcement {
+                    prompt: notice.clone(),
                 }),
             ),
             node(
-                BOT,
-                360.0,
+                RECORD,
+                600.0,
                 160.0,
-                Block::VoiceBot(VoiceBot {
-                    bot: None,
-                    instructions: instructions(organisation_name),
-                    max_secs: MAX_VOICE_SECS,
-                    destinations: None,
+                Block::RecordCall(RecordCall {
+                    announcement: None,
+                    max_secs: RECORDING_MAX_SECS,
                 }),
             ),
-            node(FINISHED, 680.0, 80.0, Block::HangUp),
-            node(NO_BOT, 680.0, 240.0, Block::HangUp),
+            bot(880.0),
+            node(FINISHED, 1200.0, 80.0, Block::HangUp),
+            node(NO_BOT, 1200.0, 240.0, Block::HangUp),
         ],
         edges: vec![
-            edge(ENTRY, port::NEXT, BOT),
+            edge(ENTRY, port::NEXT, NOTICE),
+            edge(NOTICE, port::NEXT, RECORD),
+            edge(RECORD, port::NEXT, BOT),
+            edge(RECORD, port::FAILED, BOT),
             edge(BOT, port::COMPLETED, FINISHED),
             edge(BOT, port::UNAVAILABLE, NO_BOT),
         ],
@@ -130,17 +205,28 @@ pub(crate) async fn provision(
     tenant: &TenantId,
     organisation_name: &str,
 ) -> Result<Option<FlowId>> {
-    let Some(bot) = deployment_voice_bot::for_new_organisation(client).await? else {
+    let Some(start) = deployment_voice_bot::for_new_organisation(client).await? else {
         return Ok(None);
     };
-    let directory = StaticDirectory::new().with_deployment_voice_bot(bot.as_str());
-    let record = flows::insert(
-        client,
-        Actor::Operator(by),
-        tenant,
-        &document(organisation_name),
-    )
-    .await?;
+    let mut directory = StaticDirectory::new().with_deployment_voice_bot(start.bot.as_str());
+    // With recording on, the organisation first gets its own copy of the notice, in the same transaction, so
+    // the flow below names a prompt that is there and neither can be left without the other.
+    let flow = match &start.notice {
+        Some(notice) => {
+            let prompt = prompts::insert_checked(
+                client,
+                Actor::Operator(by),
+                tenant,
+                NOTICE_PROMPT_NAME,
+                notice,
+            )
+            .await?;
+            directory = directory.with_prompt(prompt.id.clone(), prompt.duration_ms);
+            recording_document(organisation_name, &prompt.id)
+        }
+        None => document(organisation_name),
+    };
+    let record = flows::insert(client, Actor::Operator(by), tenant, &flow).await?;
     let id = record.summary.id;
     match flows::publish_in(
         client,
@@ -253,9 +339,9 @@ mod tests {
     use std::sync::Arc;
 
     use siphon_pbx_flow::directory::{Directory, StaticDirectory};
-    use siphon_pbx_flow::executor::{Command, Outcome};
-    use siphon_pbx_flow::ids::VoiceBotId;
-    use siphon_pbx_flow::sim::{BotAnswer, Scenario, Simulation, simulate};
+    use siphon_pbx_flow::executor::{Command, Outcome, Step};
+    use siphon_pbx_flow::ids::{PromptId, VoiceBotId};
+    use siphon_pbx_flow::sim::{AttachmentAnswer, BotAnswer, Scenario, Simulation, simulate};
     use siphon_pbx_flow::validate::{IssueCode, validate};
 
     use super::*;
@@ -365,6 +451,319 @@ mod tests {
             hung_up_at(&run(&provided(), scenario.bot.clone())),
             FINISHED
         );
+    }
+
+    const NOTICE: &str = "00000000-0000-4000-8000-0000000000aa";
+
+    fn recording_provided() -> StaticDirectory {
+        provided().with_prompt(NOTICE, 4_000)
+    }
+
+    fn run_recording(directory: &dyn Directory, scenario: Scenario) -> Simulation {
+        simulate(
+            Arc::new(recording_document(
+                "Example Office",
+                &PromptId::from(NOTICE),
+            )),
+            directory,
+            &scenario,
+        )
+        .expect("simulation")
+    }
+
+    fn left_by(simulation: &Simulation, node: &str, port: &str) -> bool {
+        simulation.trace.iter().any(|entry| {
+            entry.node.as_ref().is_some_and(|id| id.as_str() == node)
+                && matches!(&entry.step, Step::Left { port: left, .. } if left.as_str() == port)
+        })
+    }
+
+    fn commands_of(simulation: &Simulation) -> Vec<String> {
+        simulation
+            .commands
+            .iter()
+            .filter_map(|timed| match &timed.command {
+                Command::Play { prompt } => Some(format!("play {prompt}")),
+                Command::StartCallRecording { max_secs } => Some(format!("record {max_secs}")),
+                Command::StartVoiceBot { .. } => Some("bot".to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn without_a_notice_the_document_is_exactly_the_one_every_organisation_has_always_started_with()
+    {
+        // The positive control for everything below: the plain document has no announcement and no record
+        // step, and `recording_document` is not it.
+        let plain = document("Example Office");
+        let kinds = |flow: &Flow| -> Vec<&'static str> {
+            flow.nodes
+                .iter()
+                .map(|node| match node.block {
+                    Block::Inbound(_) => "inbound",
+                    Block::Announcement(_) => "announcement",
+                    Block::RecordCall(_) => "record_call",
+                    Block::VoiceBot(_) => "voice_bot",
+                    Block::HangUp => "hang_up",
+                    _ => "other",
+                })
+                .collect()
+        };
+        assert_eq!(
+            kinds(&plain),
+            ["inbound", "voice_bot", "hang_up", "hang_up"]
+        );
+        assert_eq!(plain.edges.len(), 3);
+        let recording = recording_document("Example Office", &PromptId::from(NOTICE));
+        assert_eq!(
+            kinds(&recording),
+            [
+                "inbound",
+                "announcement",
+                "record_call",
+                "voice_bot",
+                "hang_up",
+                "hang_up"
+            ]
+        );
+        assert_ne!(plain, recording);
+    }
+
+    #[test]
+    fn the_plain_document_is_byte_for_byte_what_it_was_before_recording_existed() {
+        // Written out by hand from the document as it stood before `recording_document`, so a change to the
+        // shared builder that moved a node, an id or an edge of the plain flow is caught by something that
+        // does not share the builder.
+        let node = |id: &str, x: f64, y: f64, block: Block| Node {
+            id: NodeId::from(id),
+            position: Position { x, y },
+            label: None,
+            block,
+        };
+        let edge = |from: &str, port: &str, to: &str| Edge {
+            from: NodeId::from(from),
+            port: port.into(),
+            to: NodeId::from(to),
+        };
+        let before = Flow {
+            name: "Every call to the voice bot".to_owned(),
+            nodes: vec![
+                node(
+                    "inbound",
+                    40.0,
+                    160.0,
+                    Block::Inbound(Inbound {
+                        numbers: Vec::new(),
+                        ranges: Vec::new(),
+                        catch_all: true,
+                    }),
+                ),
+                node(
+                    "voice-bot",
+                    360.0,
+                    160.0,
+                    Block::VoiceBot(VoiceBot {
+                        bot: None,
+                        instructions: "You answer the telephone for Example Office. Greet the caller, find out what they need and help them as well as you can. When the conversation is over, say goodbye.".to_owned(),
+                        max_secs: 600,
+                        destinations: None,
+                    }),
+                ),
+                node("bot-finished", 680.0, 80.0, Block::HangUp),
+                node("no-bot", 680.0, 240.0, Block::HangUp),
+            ],
+            edges: vec![
+                edge("inbound", "next", "voice-bot"),
+                edge("voice-bot", "completed", "bot-finished"),
+                edge("voice-bot", "unavailable", "no-bot"),
+            ],
+        };
+        assert_eq!(
+            serde_json::to_string(&document("Example Office")).expect("json"),
+            serde_json::to_string(&before).expect("json")
+        );
+    }
+
+    #[test]
+    fn the_recording_flow_is_inbound_then_the_notice_then_the_record_step_then_the_bot() {
+        let flow = recording_document("Example Office", &PromptId::from(NOTICE));
+        let edges: Vec<(String, String, String)> = flow
+            .edges
+            .iter()
+            .map(|edge| {
+                (
+                    edge.from.to_string(),
+                    edge.port.to_string(),
+                    edge.to.to_string(),
+                )
+            })
+            .collect();
+        let expected =
+            |from: &str, port: &str, to: &str| (from.to_owned(), port.to_owned(), to.to_owned());
+        assert_eq!(
+            edges,
+            [
+                expected("inbound", "next", "recording-notice"),
+                expected("recording-notice", "next", "record-call"),
+                expected("record-call", "next", "voice-bot"),
+                // A call the media engine cannot record is still served, unrecorded.
+                expected("record-call", "failed", "voice-bot"),
+                expected("voice-bot", "completed", "bot-finished"),
+                expected("voice-bot", "unavailable", "no-bot"),
+            ]
+        );
+        let record = flow
+            .nodes
+            .iter()
+            .find_map(|node| match &node.block {
+                Block::RecordCall(record) => Some(record.clone()),
+                _ => None,
+            })
+            .expect("a record step");
+        // The notice is its own announcement step, so the record step plays nothing of its own.
+        assert_eq!(record.announcement, None);
+        assert_eq!(record.max_secs, RECORDING_MAX_SECS);
+        assert!(RECORDING_MAX_SECS > u32::from(MAX_VOICE_SECS));
+        let notice = flow
+            .nodes
+            .iter()
+            .find_map(|node| match &node.block {
+                Block::Announcement(announcement) => Some(announcement.prompt.clone()),
+                _ => None,
+            })
+            .expect("an announcement");
+        assert_eq!(notice, PromptId::from(NOTICE));
+    }
+
+    #[test]
+    fn the_recording_flow_validates_with_the_notice_in_the_organisations_prompts() {
+        let flow = recording_document("Example Office", &PromptId::from(NOTICE));
+        let validation = validate(&flow, &recording_provided());
+        assert!(validation.issues.is_empty(), "{:#?}", validation.issues);
+        assert!(validation.is_publishable());
+        let claims = flows::inbound_claims(&flow).expect("claims");
+        assert!(claims.catch_all && claims.numbers.is_empty() && claims.ranges.is_empty());
+    }
+
+    #[test]
+    fn the_flow_validates_with_the_notice_step_removed() {
+        let mut flow = recording_document("Example Office", &PromptId::from(NOTICE));
+        flow.nodes
+            .retain(|node| !matches!(node.block, Block::Announcement(_)));
+        flow.edges.retain(|edge| {
+            edge.from.as_str() != "recording-notice" && edge.to.as_str() != "recording-notice"
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from(ENTRY),
+            port: port::NEXT.into(),
+            to: NodeId::from("record-call"),
+        });
+        // Without the notice nothing names the prompt, so it validates against an organisation without it.
+        let validation = validate(&flow, &provided());
+        assert!(validation.issues.is_empty(), "{:#?}", validation.issues);
+        assert!(validation.is_publishable());
+        // The control: the same flow with the notice step in it needs the prompt.
+        let with_notice = recording_document("Example Office", &PromptId::from(NOTICE));
+        assert_eq!(
+            validate(&with_notice, &provided())
+                .with_code(IssueCode::UnknownPrompt)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_flow_validates_with_the_record_step_removed() {
+        let mut flow = recording_document("Example Office", &PromptId::from(NOTICE));
+        flow.nodes
+            .retain(|node| !matches!(node.block, Block::RecordCall(_)));
+        flow.edges.retain(|edge| {
+            edge.from.as_str() != "record-call" && edge.to.as_str() != "record-call"
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("recording-notice"),
+            port: port::NEXT.into(),
+            to: NodeId::from(BOT),
+        });
+        let validation = validate(&flow, &recording_provided());
+        assert!(validation.issues.is_empty(), "{:#?}", validation.issues);
+        assert!(validation.is_publishable());
+    }
+
+    #[test]
+    fn a_call_hears_the_notice_then_is_recorded_then_reaches_the_bot_and_is_hung_up_when_it_finishes()
+     {
+        let simulation = run_recording(
+            &recording_provided(),
+            scenario(Some(BotAnswer::Finishes { after_ms: 5_000 })),
+        );
+        assert_eq!(
+            commands_of(&simulation),
+            [
+                format!("play {NOTICE}"),
+                format!("record {RECORDING_MAX_SECS}"),
+                "bot".to_owned()
+            ]
+        );
+        assert_eq!(hung_up_at(&simulation), FINISHED);
+    }
+
+    #[test]
+    fn a_bot_that_cannot_serve_a_recorded_call_leaves_by_unavailable_and_the_call_is_hung_up() {
+        let simulation = run_recording(
+            &recording_provided(),
+            scenario(Some(BotAnswer::Unavailable {
+                reason: "the bot's socket would not open".to_owned(),
+            })),
+        );
+        assert_eq!(
+            commands_of(&simulation).last().map(String::as_str),
+            Some("bot")
+        );
+        assert_eq!(hung_up_at(&simulation), NO_BOT);
+    }
+
+    #[test]
+    fn a_call_the_engine_will_not_record_is_still_served_by_the_bot_unrecorded() {
+        for answer in [
+            AttachmentAnswer::Refused {
+                reason: "the engine would not record".to_owned(),
+            },
+            // The engine said nothing: the step's own deadline ends the wait.
+            AttachmentAnswer::Never,
+        ] {
+            let mut refused = scenario(Some(BotAnswer::Finishes { after_ms: 5_000 }));
+            refused.recording = Some(answer.clone());
+            let simulation = run_recording(&recording_provided(), refused);
+            let commands = commands_of(&simulation);
+            assert_eq!(
+                commands.last().map(String::as_str),
+                Some("bot"),
+                "{answer:?}"
+            );
+            assert_eq!(hung_up_at(&simulation), FINISHED, "{answer:?}");
+            // The failure is in the call path, which is what the call log shows.
+            assert!(
+                left_by(&simulation, "record-call", "failed"),
+                "{answer:?}: {:#?}",
+                simulation.trace
+            );
+        }
+        // The control: an engine that records goes by `next`, so the two ports are told apart.
+        let simulation = run_recording(
+            &recording_provided(),
+            scenario(Some(BotAnswer::Finishes { after_ms: 5_000 })),
+        );
+        assert!(left_by(&simulation, "record-call", "next"));
+        assert!(!left_by(&simulation, "record-call", "failed"));
+    }
+
+    #[test]
+    fn once_the_operators_bot_is_removed_a_recorded_call_is_hung_up_by_the_unavailable_port() {
+        let scenario = scenario(Some(BotAnswer::Finishes { after_ms: 5_000 }));
+        let removed = run_recording(&StaticDirectory::new().with_prompt(NOTICE, 4_000), scenario);
+        assert_eq!(hung_up_at(&removed), NO_BOT);
     }
 
     #[test]
