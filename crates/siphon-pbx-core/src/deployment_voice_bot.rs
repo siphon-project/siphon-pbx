@@ -938,8 +938,30 @@ pub(crate) async fn for_new_organisation(
         return Ok(None);
     };
     let bot = VoiceBotId::new(row.get::<_, String>(0));
-    // Read once a bot is known to hand new organisations a flow, and under the lock above: a deployment that
-    // sets no bot never asks for the recording columns.
+    Ok(Some(start_for(client, bot).await?))
+}
+
+/// What the default flow is made from now, for the operator's explicit request to bring organisations that
+/// exist up to it: the same [`NewOrganisationStart`] a new organisation gets, without asking whether new
+/// organisations get a flow at all (`default_flow_for_new_organisations`), since this is the operator asking.
+/// `None` when no bot is set. Held `FOR SHARE`, so the bot and the setting cannot change under the run.
+pub(crate) async fn current_default(
+    client: &impl GenericClient,
+) -> Result<Option<NewOrganisationStart>> {
+    let Some(row) = client
+        .query_opt("SELECT id::text FROM deployment_voice_bot FOR SHARE", &[])
+        .await?
+    else {
+        return Ok(None);
+    };
+    let bot = VoiceBotId::new(row.get::<_, String>(0));
+    Ok(Some(start_for(client, bot).await?))
+}
+
+/// The recording columns, read once a bot is known and held.
+async fn start_for(client: &impl GenericClient, bot: VoiceBotId) -> Result<NewOrganisationStart> {
+    // Read under the lock the caller holds, and only once a bot is known: a deployment that sets no bot
+    // never asks for the recording columns.
     let row = client
         .query_one(
             "SELECT record_new_organisations, notice_audio, notice_duration_ms,
@@ -970,7 +992,7 @@ pub(crate) async fn for_new_organisation(
     } else {
         None
     };
-    Ok(Some(NewOrganisationStart { bot, notice }))
+    Ok(NewOrganisationStart { bot, notice })
 }
 
 /// Set the bot, or change it. Given no secret it keeps the stored one; the first time, one is required.

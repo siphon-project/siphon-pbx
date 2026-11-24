@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113,
+            108, 109, 110, 111, 112, 113, 114,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113,
+                108, 109, 110, 111, 112, 113, 114,
             ]
         );
     }
@@ -40870,7 +40870,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     assert_eq!(
         report.applied,
-        vec![105, 106, 107, 108, 109, 110, 111, 112, 113]
+        vec![105, 106, 107, 108, 109, 110, 111, 112, 113, 114]
     );
     drop(connection);
 
@@ -41267,7 +41267,10 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         let mut connection = test.database.get().await.expect("connection");
         migrate(&mut connection, MIGRATIONS).await.expect("upgrade")
     };
-    assert_eq!(report.applied, vec![106, 107, 108, 109, 110, 111, 112, 113]);
+    assert_eq!(
+        report.applied,
+        vec![106, 107, 108, 109, 110, 111, 112, 113, 114]
+    );
     assert_eq!(report.schema_version, latest_version());
 
     let connection = test.database.get().await.expect("connection");
@@ -42220,5 +42223,901 @@ async fn the_recording_setting_and_notice_applied_from_a_directory_follow_the_co
             .record_new_organisations
     );
     let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+// ── bringing organisations that exist up to the current default flow ─────────────────────────────────
+
+/// The hash the database computes of a flow's live version, in hex: the independent reading the recorded one
+/// is held to.
+async fn live_version_sha256(database: &siphon_pbx_core::db::Database, flow: &FlowId) -> String {
+    let connection = database.get().await.expect("connection");
+    connection
+        .query_one(
+            "SELECT encode(sha256(convert_to(flow_versions.document::text, 'UTF8')), 'hex')
+             FROM flows JOIN flow_versions
+               ON flow_versions.flow_id = flows.id AND flow_versions.version = flows.live_version
+             WHERE flows.id = $1::text::uuid",
+            &[&flow.as_str()],
+        )
+        .await
+        .expect("hash")
+        .get(0)
+}
+
+/// An organisation created while the operator's bot hands new organisations the plain default flow, and the
+/// flow it got.
+async fn organisation_with_default_flow(
+    test: &TestDatabase,
+    operator: &SessionOperator,
+    name: &str,
+) -> (TenantId, FlowId) {
+    let tenant = tenants::create(&test.database, operator, &amsterdam(name), &a_plan())
+        .await
+        .expect("created");
+    let flow = flows::list(&test.database, &tenant)
+        .await
+        .expect("flows")
+        .into_iter()
+        .next()
+        .expect("the default flow")
+        .id;
+    (tenant, flow)
+}
+
+/// The operator's bot with the default flow on and a notice, the plain flow being what new organisations get.
+async fn bot_with_notice(test: &TestDatabase, operator: &SessionOperator, key: &MasterKey) {
+    set_recording_setting(&test.database, operator, key, None)
+        .await
+        .expect("bot");
+    deployment_voice_bot_notice(&test.database, operator, 2000).await;
+}
+
+fn report_for<'a>(
+    update: &'a siphon_pbx_core::new_organisation_flow::DefaultFlowUpdate,
+    tenant: &TenantId,
+) -> &'a siphon_pbx_core::new_organisation_flow::OrganisationDefaultFlow {
+    update
+        .organisations
+        .iter()
+        .find(|entry| &entry.organisation == tenant)
+        .unwrap_or_else(|| panic!("{tenant} is not in {update:#?}"))
+}
+
+#[tokio::test]
+async fn a_provisioned_default_flow_records_which_default_it_is_and_the_hash_of_what_was_published()
+{
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+
+    let (plain, plain_flow) =
+        organisation_with_default_flow(&test, &operator, "Plain Office").await;
+    let recorded = default_flow::provenance(database, &plain)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].flow, plain_flow);
+    assert_eq!(recorded[0].version, default_flow::default_version(false));
+    assert_eq!(
+        recorded[0].sha256,
+        live_version_sha256(database, &plain_flow).await
+    );
+    assert_eq!(recorded[0].sha256.len(), 64);
+
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let (recording, recording_flow) =
+        organisation_with_default_flow(&test, &operator, "Recording Office").await;
+    let recorded = default_flow::provenance(database, &recording)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded[0].version, default_flow::default_version(true));
+    assert_ne!(
+        default_flow::default_version(true),
+        default_flow::default_version(false)
+    );
+    assert_eq!(
+        recorded[0].sha256,
+        live_version_sha256(database, &recording_flow).await
+    );
+    // The two shapes hash differently, so the record tells them apart.
+    assert_ne!(
+        default_flow::provenance(database, &plain)
+            .await
+            .expect("provenance")[0]
+            .sha256,
+        recorded[0].sha256
+    );
+
+    // A flow an administrator draws has no provenance.
+    let drawn = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &plain,
+        "Drawn by hand",
+        siphon_pbx_flow::model::FlowDirection::Inbound,
+    )
+    .await
+    .expect("drawn");
+    let all = default_flow::provenance(database, &plain)
+        .await
+        .expect("provenance");
+    assert!(all.iter().all(|entry| entry.flow != drawn.summary.id));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_unchanged_organisation_is_brought_up_to_the_new_default_as_a_new_version_it_can_roll_back_from()
+ {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (tenant, flow) = organisation_with_default_flow(&test, &operator, "Unchanged Office").await;
+    let before = flows::live_catch_all(database, &tenant)
+        .await
+        .expect("read")
+        .expect("live")
+        .document;
+
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let update = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("updated");
+    let entry = report_for(&update, &tenant);
+    assert_eq!(entry.status, DefaultFlowStatus::Updated, "{entry:#?}");
+    assert_eq!(entry.flow.as_ref(), Some(&flow));
+    assert_eq!(entry.published_version, Some(2));
+    assert!(!update.dry_run);
+
+    // Live is the recording flow, naming the organisation's own copy of the notice.
+    let prompts = siphon_pbx_core::prompts::list(database, &tenant)
+        .await
+        .expect("prompts");
+    assert_eq!(prompts.len(), 1, "{prompts:#?}");
+    let live = flows::live_catch_all(database, &tenant)
+        .await
+        .expect("read")
+        .expect("live")
+        .document;
+    assert_eq!(
+        live,
+        default_flow::recording_document("Unchanged Office", &prompts[0].id)
+    );
+    // Version 1 is still there, not live, and is the one it started with: the normal rollback.
+    let versions = flows::versions(database, &tenant, &flow)
+        .await
+        .expect("versions");
+    assert_eq!(
+        versions
+            .iter()
+            .map(|v| (v.version, v.live))
+            .collect::<Vec<_>>(),
+        [(2, true), (1, false)]
+    );
+    assert_eq!(
+        flows::version(database, &tenant, &flow, 1)
+            .await
+            .expect("v1"),
+        before
+    );
+    // The record follows what was published.
+    let recorded = default_flow::provenance(database, &tenant)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded[0].version, default_flow::default_version(true));
+    assert_eq!(
+        recorded[0].sha256,
+        live_version_sha256(database, &flow).await
+    );
+    // Audited for the organisation updated.
+    assert!(
+        actions_of(database, &tenant)
+            .await
+            .contains(&"flow.default_updated".to_owned()),
+        "{:?}",
+        actions_of(database, &tenant).await
+    );
+    // And it can be rolled back the normal way.
+    let directory = directory::load(database, &tenant, jiff::Timestamp::now())
+        .await
+        .expect("directory");
+    flows::make_live(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &flow,
+        1,
+        &directory,
+    )
+    .await
+    .expect("rolled back")
+    .expect("valid");
+    assert_eq!(
+        flows::live_catch_all(database, &tenant)
+            .await
+            .expect("read")
+            .expect("live")
+            .document,
+        before
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_edited_organisation_is_skipped_and_listed_while_an_unchanged_one_beside_it_is_updated()
+{
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (edited, edited_flow) =
+        organisation_with_default_flow(&test, &operator, "Edited Office").await;
+    let (drafted, drafted_flow) =
+        organisation_with_default_flow(&test, &operator, "Drafted Office").await;
+    let (untouched, _) = organisation_with_default_flow(&test, &operator, "Untouched Office").await;
+
+    // Edited in the console and published again: a new live version the default did not make.
+    let mut record = flows::get(database, &edited, &edited_flow)
+        .await
+        .expect("flow");
+    record.draft.nodes[1].label = Some("Our own greeting".to_owned());
+    let saved = flows::save_draft(
+        database,
+        &edited,
+        &edited_flow,
+        record.summary.revision,
+        &record.draft,
+    )
+    .await
+    .expect("saved");
+    let directory = directory::load(database, &edited, jiff::Timestamp::now())
+        .await
+        .expect("directory");
+    flows::publish(
+        database,
+        Actor::Operator(&operator),
+        &edited,
+        &edited_flow,
+        saved.summary.revision,
+        &directory,
+    )
+    .await
+    .expect("published");
+    // Edited but never published: the live version is still the default, the draft is not.
+    let mut record = flows::get(database, &drafted, &drafted_flow)
+        .await
+        .expect("flow");
+    record.draft.nodes[1].label = Some("Work in progress".to_owned());
+    flows::save_draft(
+        database,
+        &drafted,
+        &drafted_flow,
+        record.summary.revision,
+        &record.draft,
+    )
+    .await
+    .expect("saved");
+    let live_before = flows::live_catch_all(database, &edited)
+        .await
+        .expect("read")
+        .expect("live");
+    let versions_before = flows::versions(database, &edited, &edited_flow)
+        .await
+        .expect("versions")
+        .len();
+
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let update = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("updated");
+    for skipped in [&edited, &drafted] {
+        let entry = report_for(&update, skipped);
+        assert_eq!(entry.status, DefaultFlowStatus::Edited, "{entry:#?}");
+        assert!(
+            entry
+                .reason
+                .as_deref()
+                .is_some_and(|reason| !reason.is_empty())
+        );
+    }
+    // Their flows are exactly as they were: no new version, the same live document, no notice copied.
+    assert_eq!(
+        flows::versions(database, &edited, &edited_flow)
+            .await
+            .expect("versions")
+            .len(),
+        versions_before
+    );
+    assert_eq!(
+        flows::live_catch_all(database, &edited)
+            .await
+            .expect("read")
+            .expect("live")
+            .document,
+        live_before.document
+    );
+    assert_eq!(
+        flows::versions(database, &drafted, &drafted_flow)
+            .await
+            .expect("versions")
+            .len(),
+        1
+    );
+    let kept = flows::get(database, &drafted, &drafted_flow)
+        .await
+        .expect("flow");
+    assert_eq!(
+        kept.draft.nodes[1].label.as_deref(),
+        Some("Work in progress")
+    );
+    for skipped in [&edited, &drafted] {
+        assert!(
+            siphon_pbx_core::prompts::list(database, skipped)
+                .await
+                .expect("prompts")
+                .is_empty()
+        );
+        assert!(
+            !actions_of(database, skipped)
+                .await
+                .contains(&"flow.default_updated".to_owned())
+        );
+    }
+    // The positive control: the same run did update the organisation nobody touched.
+    assert_eq!(
+        report_for(&update, &untouched).status,
+        DefaultFlowStatus::Updated
+    );
+    assert_eq!(
+        flows::live_catch_all(database, &untouched)
+            .await
+            .expect("read")
+            .expect("live")
+            .document
+            .nodes
+            .len(),
+        6
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_whose_provisioned_flow_is_no_longer_the_published_one_is_skipped() {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (rolled_back, rolled_flow) =
+        organisation_with_default_flow(&test, &operator, "Rolled Office").await;
+    let (swapped, swapped_flow) =
+        organisation_with_default_flow(&test, &operator, "Swapped Office").await;
+
+    // Brought up to a first new default, then rolled back to the version before it by hand.
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("updated");
+    let directory = directory::load(database, &rolled_back, jiff::Timestamp::now())
+        .await
+        .expect("directory");
+    flows::make_live(
+        database,
+        Actor::Operator(&operator),
+        &rolled_back,
+        &rolled_flow,
+        1,
+        &directory,
+    )
+    .await
+    .expect("rolled back")
+    .expect("valid");
+    // And another flow now holds the organisation's catch-all instead of the provisioned one.
+    let other = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &swapped,
+        "Another flow",
+        siphon_pbx_flow::model::FlowDirection::Inbound,
+    )
+    .await
+    .expect("other");
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE flow_catch_all SET flow_id = $2::text::uuid WHERE tenant_id = $1::text::uuid",
+            &[&swapped.as_str(), &other.summary.id.as_str()],
+        )
+        .await
+        .expect("swapped");
+    drop(connection);
+    set_recording_setting(database, &operator, &key, Some(false))
+        .await
+        .expect("off again");
+
+    let update = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("updated");
+    for skipped in [&rolled_back, &swapped] {
+        let entry = report_for(&update, skipped);
+        assert_eq!(entry.status, DefaultFlowStatus::Edited, "{entry:#?}");
+    }
+    assert_eq!(
+        flows::versions(database, &swapped, &swapped_flow)
+            .await
+            .expect("versions")
+            .len(),
+        2
+    );
+    assert_eq!(
+        flows::versions(database, &rolled_back, &rolled_flow)
+            .await
+            .expect("versions")
+            .iter()
+            .find(|v| v.live)
+            .expect("live")
+            .version,
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_provisioned_before_provenance_was_recorded_is_listed_and_never_updated() {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (old, old_flow) = organisation_with_default_flow(&test, &operator, "Old Office").await;
+    let (current, _) = organisation_with_default_flow(&test, &operator, "Current Office").await;
+    // As migration 0114 found it: a default flow, nothing recorded about it.
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE flows SET default_flow_version = NULL, default_flow_sha256 = NULL WHERE id = $1::text::uuid",
+            &[&old_flow.as_str()],
+        )
+        .await
+        .expect("forgotten");
+    drop(connection);
+    // An organisation with no default flow at all is not part of the list.
+    let bare = tenants::create(database, &operator, &amsterdam("Bare Office"), &a_plan())
+        .await
+        .expect("created");
+    connection_clear_flows(database, &bare).await;
+
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let update = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("updated");
+    let entry = report_for(&update, &old);
+    assert_eq!(entry.status, DefaultFlowStatus::NoProvenance, "{entry:#?}");
+    assert!(
+        entry
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("provenance"))
+    );
+    assert_eq!(
+        flows::versions(database, &old, &old_flow)
+            .await
+            .expect("versions")
+            .len(),
+        1
+    );
+    assert!(
+        siphon_pbx_core::prompts::list(database, &old)
+            .await
+            .expect("prompts")
+            .is_empty()
+    );
+    assert_eq!(
+        report_for(&update, &current).status,
+        DefaultFlowStatus::Updated
+    );
+    assert!(
+        update
+            .organisations
+            .iter()
+            .all(|entry| entry.organisation != bare)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Take the default flow a new organisation was given away again, leaving an organisation with none.
+async fn connection_clear_flows(database: &siphon_pbx_core::db::Database, tenant: &TenantId) {
+    let operator = operators::by_email(database, "operator@example.com")
+        .await
+        .expect("lookup")
+        .expect("the operator");
+    for flow in flows::list(database, tenant).await.expect("flows") {
+        flows::delete(database, Actor::Operator(&operator), tenant, &flow.id)
+            .await
+            .expect("deleted");
+    }
+    assert!(
+        flows::list(database, tenant)
+            .await
+            .expect("flows")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_lists_what_would_change_and_changes_nothing() {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (tenant, flow) = organisation_with_default_flow(&test, &operator, "Dry Office").await;
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+
+    let snapshot = || async {
+        (
+            flows::versions(database, &tenant, &flow)
+                .await
+                .expect("versions")
+                .len(),
+            flows::get(database, &tenant, &flow).await.expect("flow"),
+            default_flow::provenance(database, &tenant)
+                .await
+                .expect("provenance"),
+            siphon_pbx_core::prompts::list(database, &tenant)
+                .await
+                .expect("prompts")
+                .len(),
+            actions_of(database, &tenant).await,
+        )
+    };
+    let before = snapshot().await;
+    let update = default_flow::update_existing(database, &operator, true)
+        .await
+        .expect("dry run");
+    assert!(update.dry_run);
+    let entry = report_for(&update, &tenant);
+    assert_eq!(entry.status, DefaultFlowStatus::WouldUpdate, "{entry:#?}");
+    assert_eq!(entry.published_version, None);
+    assert!(snapshot().await == before);
+    // The control: the same call without the flag does change it.
+    default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("applied");
+    assert!(snapshot().await != before);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_second_apply_finds_every_updated_organisation_up_to_date_and_writes_nothing() {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (tenant, flow) = organisation_with_default_flow(&test, &operator, "Twice Office").await;
+    // Up to date from the start: nothing to bring it to.
+    let first = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("first");
+    assert_eq!(
+        report_for(&first, &tenant).status,
+        DefaultFlowStatus::UpToDate
+    );
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let second = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("second");
+    assert_eq!(
+        report_for(&second, &tenant).status,
+        DefaultFlowStatus::Updated
+    );
+    let audit_rows = actions_of(database, &tenant).await.len();
+    let third = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("third");
+    assert_eq!(
+        report_for(&third, &tenant).status,
+        DefaultFlowStatus::UpToDate
+    );
+    assert_eq!(
+        flows::versions(database, &tenant, &flow)
+            .await
+            .expect("versions")
+            .len(),
+        2
+    );
+    assert_eq!(actions_of(database, &tenant).await.len(), audit_rows);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_notice_is_copied_when_recording_is_on_once_and_never_when_it_is_off() {
+    use siphon_pbx_core::new_organisation_flow::{
+        self as default_flow, DefaultFlowStatus, NOTICE_PROMPT_NAME,
+    };
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (without, _) = organisation_with_default_flow(&test, &operator, "Without Office").await;
+    let (with, _) = organisation_with_default_flow(&test, &operator, "With Office").await;
+    // This one already has a prompt of that name, its own recording.
+    let own = siphon_pbx_core::prompts::create(
+        database,
+        Actor::Operator(&operator),
+        &with,
+        NOTICE_PROMPT_NAME,
+        &wav(700),
+    )
+    .await
+    .expect("own prompt");
+
+    // Off: the run updates nothing and copies nothing.
+    let off = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("off");
+    assert_eq!(
+        report_for(&off, &without).status,
+        DefaultFlowStatus::UpToDate
+    );
+    assert!(
+        siphon_pbx_core::prompts::list(database, &without)
+            .await
+            .expect("prompts")
+            .is_empty()
+    );
+
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let on = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("on");
+    assert_eq!(report_for(&on, &without).status, DefaultFlowStatus::Updated);
+    assert_eq!(report_for(&on, &with).status, DefaultFlowStatus::Updated);
+    let copied = siphon_pbx_core::prompts::list(database, &without)
+        .await
+        .expect("prompts");
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].duration_ms, 2000);
+    // The prompt it already had is the one the flow plays, and it is still the only one.
+    let kept = siphon_pbx_core::prompts::list(database, &with)
+        .await
+        .expect("prompts");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, own.id);
+    assert_eq!(kept[0].duration_ms, 700);
+    assert_eq!(
+        flows::live_catch_all(database, &with)
+            .await
+            .expect("read")
+            .expect("live")
+            .document,
+        default_flow::recording_document("With Office", &own.id)
+    );
+    // Run again: nothing more is copied.
+    default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("again");
+    assert_eq!(
+        siphon_pbx_core::prompts::list(database, &without)
+            .await
+            .expect("prompts")
+            .len(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn applying_voice_bot_yaml_that_changes_the_default_touches_no_existing_organisation() {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow};
+    use siphon_pbx_core::voice_bot_apply::{self, Mode};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (tenant, flow) = organisation_with_default_flow(&test, &operator, "Yaml Office").await;
+    let before = (
+        flows::versions(database, &tenant, &flow)
+            .await
+            .expect("versions")
+            .len(),
+        default_flow::provenance(database, &tenant)
+            .await
+            .expect("provenance"),
+        actions_of(database, &tenant).await,
+    );
+    let directory = voice_bot_directory(
+        "apply-default",
+        "ws://127.0.0.1:9001/stream",
+        "the-operators-bot-secret",
+    );
+    std::fs::write(
+        directory.join(voice_bot_apply::VOICE_BOT_FILE),
+        "name: Receptionist\nendpoint: ws://127.0.0.1:9001/stream\nsecret_file: secret\ndefault_flow_for_new_organisations: true\nrecord_new_organisations: true\n",
+    )
+    .expect("yaml");
+    let prepared = voice_bot_apply::prepare(
+        &directory,
+        &siphon_pbx_core::voice_bots::PrivateNetworks::none(),
+    )
+    .expect("prepared");
+    let applied = voice_bot_apply::apply(database, &operator, Some(&key), &prepared, Mode::Write)
+        .await
+        .expect("applied");
+    assert!(
+        applied.changed.contains(&"record_new_organisations"),
+        "{:?}",
+        applied.changed
+    );
+    assert!(
+        deployment_voice_bot_record_is_on(database).await,
+        "the apply must have changed the default"
+    );
+    // The organisation that existed is exactly as it was.
+    let after = (
+        flows::versions(database, &tenant, &flow)
+            .await
+            .expect("versions")
+            .len(),
+        default_flow::provenance(database, &tenant)
+            .await
+            .expect("provenance"),
+        actions_of(database, &tenant).await,
+    );
+    assert!(before == after);
+    assert!(
+        siphon_pbx_core::prompts::list(database, &tenant)
+            .await
+            .expect("prompts")
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+async fn deployment_voice_bot_record_is_on(database: &siphon_pbx_core::db::Database) -> bool {
+    siphon_pbx_core::deployment_voice_bot::get(database)
+        .await
+        .expect("read")
+        .expect("set")
+        .record_new_organisations
+}
+
+#[tokio::test]
+async fn the_default_flow_given_to_an_organisation_that_had_none_records_what_it_was() {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    // The explicit per-organisation apply still gives today's plain flow, and now says so.
+    let flow = default_flow::apply_to_existing(database, &operator, &tenant)
+        .await
+        .expect("applied");
+    let recorded = default_flow::provenance(database, &tenant)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded[0].flow, flow);
+    assert_eq!(recorded[0].version, default_flow::default_version(false));
+    assert_eq!(
+        recorded[0].sha256,
+        live_version_sha256(database, &flow).await
+    );
+    // So the bulk action, with recording on, is what brings it to the recording flow.
+    let update = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("updated");
+    assert_eq!(
+        report_for(&update, &tenant).status,
+        DefaultFlowStatus::Updated
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_the_current_default_is_refused_for_is_reported_with_nothing_kept_and_the_run_goes_on()
+ {
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    bot_with_notice(&test, &operator, &key).await;
+    let (ambiguous, flow) =
+        organisation_with_default_flow(&test, &operator, "Ambiguous Office").await;
+    let (fine, _) = organisation_with_default_flow(&test, &operator, "Fine Office").await;
+    // Two bots of its own make the unnamed voice block ambiguous, so the validator refuses the new version.
+    // The product refuses to add them beside the live unnamed block, so they are written as a restored
+    // backup or an older release would have left them.
+    let connection = database.get().await.expect("connection");
+    for name in ["First", "Second"] {
+        connection
+            .execute(
+                "INSERT INTO voice_bots (tenant_id, name, endpoint)
+                 VALUES ($1::text::uuid, $2, 'wss://bot.example.com/stream')",
+                &[&ambiguous.as_str(), &name],
+            )
+            .await
+            .expect("a bot of its own");
+    }
+    drop(connection);
+    set_recording_setting(database, &operator, &key, Some(true))
+        .await
+        .expect("on");
+    let before = flows::get(database, &ambiguous, &flow).await.expect("flow");
+
+    let update = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("run");
+    let entry = report_for(&update, &ambiguous);
+    assert_eq!(entry.status, DefaultFlowStatus::Refused, "{entry:#?}");
+    assert!(entry.reason.is_some());
+    assert_eq!(
+        flows::get(database, &ambiguous, &flow).await.expect("flow"),
+        before
+    );
+    assert_eq!(
+        flows::versions(database, &ambiguous, &flow)
+            .await
+            .expect("versions")
+            .len(),
+        1
+    );
+    assert!(
+        siphon_pbx_core::prompts::list(database, &ambiguous)
+            .await
+            .expect("prompts")
+            .is_empty()
+    );
+    assert_eq!(
+        report_for(&update, &fine).status,
+        DefaultFlowStatus::Updated
+    );
     test.finish().await.expect("cleanup");
 }

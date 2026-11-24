@@ -486,6 +486,30 @@ pub async fn save_draft(
     fetch(&*connection, tenant, id).await
 }
 
+/// Replace a flow's draft in `client`'s transaction and return its new revision, for the operator's request to
+/// bring a provisioned default flow up to the current default: the draft is then published like any other
+/// ([`publish_in`]). Not audited here; the caller's own entry says what was done.
+pub(crate) async fn replace_draft_in(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &FlowId,
+    flow: &Flow,
+) -> Result<i32> {
+    check_id(id)?;
+    let flow = cleaned(flow)?;
+    let draft = to_stored("flow", &flow)?;
+    let row = client
+        .query_opt(
+            "UPDATE flows SET draft = $3::text::jsonb, revision = revision + 1, updated_at = now()
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid RETURNING revision",
+            &[&tenant.as_str(), &id.as_str(), &draft],
+        )
+        .await
+        .map_err(conflict_on_duplicate(duplicate(&flow.name)))?
+        .ok_or(Error::NotFound("flow"))?;
+    Ok(row.get(0))
+}
+
 /// What another flow already claims, when it collides with what this one is claiming: the claim in
 /// words, that flow's name, and whether it belongs to the same organisation.
 fn collision(row: &tokio_postgres::Row, claim: String) -> Error {

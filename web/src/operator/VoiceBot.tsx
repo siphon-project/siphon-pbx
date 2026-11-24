@@ -31,6 +31,7 @@ import { audioProblems, changedCount } from "../voiceBotAudio";
 import { prepareUpload } from "../audio";
 import { duration } from "../format";
 import { AUDIO_FILES } from "../resources/PromptUpload";
+import { DefaultFlowUpdateCard } from "./DefaultFlowUpdate";
 
 export function VoiceBotPage() {
   const [stored, setStored] = useState<DeploymentVoiceBot | null | undefined>(undefined);
@@ -80,6 +81,7 @@ export function VoiceBotPage() {
             />
           </div>
         )}
+        {stored ? <DefaultFlowUpdateCard /> : null}
         <TransferPolicyCard />
       </div>
       {removing ? (

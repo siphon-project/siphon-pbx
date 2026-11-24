@@ -16,6 +16,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   setting cannot be on without a notice and the notice cannot be removed while it is on. Organisations that
   already exist are not touched. Migration 0113 (expanding) adds the columns.
 
+- **The operator can bring organisations up to the current default flow.** `POST /api/v1/operator/voice-bot/default-flow`
+  (`voice-bot:write`, or the console's button with a preview and a confirm step) updates only the organisations whose
+  default flow is still exactly what was provisioned, as a new published version each so the previous one can be made
+  live again, and copies the recording notice into an organisation that has none when recording is on. An organisation
+  whose flow was edited, is no longer the live one, or was provisioned before this was recorded is listed and left
+  alone. `dry_run` lists without writing. Nothing runs it but that request: not a deploy, a start or `voice-bot apply`.
+  Each default flow now records which default produced it and the hash of what was published. Migration 0114
+  (expanding) adds two columns to `flows`.
+
 - **`POST /api/v1/calls` is in the OpenAPI document.** The document now also describes placing a call with an
   organisation API token (`calls:originate`): the body, every status the route answers and its error codes, under
   a second `apiToken` security scheme. Tests hold it to the route table, to the request type and to real answers.

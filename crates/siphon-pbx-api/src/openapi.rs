@@ -335,6 +335,9 @@ mod tests {
             }
             ("POST", "/operator/organisations/{id}/owned-numbers") => reads_as::<NumberEntry>,
             ("PUT", "/operator/voice-bot") => reads_as::<DeploymentVoiceBotSettings>,
+            ("POST", "/operator/voice-bot/default-flow") => {
+                reads_as::<crate::routes::voice::DefaultFlowRequest>
+            }
             ("POST", "/calls") => reads_as::<placed_calls::NewCall>,
             _ => return None,
         };

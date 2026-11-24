@@ -42,6 +42,7 @@ use siphon_pbx_core::deployment_voice_bot::{
 };
 use siphon_pbx_core::https;
 use siphon_pbx_core::instances;
+use siphon_pbx_core::new_organisation_flow::{self, DefaultFlowStatus};
 use siphon_pbx_core::session_forwarding::{FORWARDED_HEADER, NotForwarded};
 use siphon_pbx_core::transfer_destinations::TransferMode;
 use siphon_pbx_core::voice_bot_audio::{self, SettingDescription};
@@ -311,6 +312,39 @@ pub async fn operator_delete(
 ) -> ApiResult<StatusCode> {
     deployment_voice_bot::delete(&state.database, &operator).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ── bringing organisations up to the current default flow ────────────────────────────────────────────
+
+/// What the operator's request to bring organisations up to the current default flow says.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultFlowRequest {
+    /// List what would change and write nothing. Said every time and never assumed, so a script that means to
+    /// write says so.
+    pub dry_run: bool,
+}
+
+/// Bring the organisations whose default flow is still exactly what was provisioned up to the current default
+/// flow, as a new published version each, or list what would be (`dry_run`): 200 with every organisation that
+/// has a default flow and what became of it. Never run by anything but this request: not a deploy, not a start,
+/// not `voice-bot apply`. From the console or with a `voice-bot:write` token.
+///
+/// 409 `no_deployment_voice_bot` while the deployment has no bot, since there is no default to bring anyone to.
+pub async fn operator_update_default_flows(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<DefaultFlowRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let update =
+        new_organisation_flow::update_existing(&state.database, &operator, body.dry_run).await?;
+    for entry in &update.organisations {
+        if entry.status == DefaultFlowStatus::Updated {
+            state.metrics.flow_published();
+            tracing::info!(organisation = %entry.organisation, operator = %operator.operator_id, "an organisation's default flow was brought up to the current default by the operator");
+        }
+    }
+    Ok((no_store(), Json(update)))
 }
 
 // ── the recording notice ─────────────────────────────────────────────────────────────────────────────

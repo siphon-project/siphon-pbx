@@ -36057,6 +36057,16 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     )
     .await;
     let bot = json!({ "name": "Reception bot", "endpoint": "wss://bot.example.com/media", "secret": "a-long-shared-secret", "context": "organisation", "media": "engine_turns", "audio": { "echo_cancellation": true, "ws_vad_engine": "energy" } });
+    // Bringing organisations up to the default needs a bot to bring them to.
+    api.call(
+        &mut operator,
+        "POST",
+        "/operator/voice-bot/default-flow",
+        &[],
+        Some(json!({ "dry_run": true })),
+        409,
+    )
+    .await;
     api.call(&mut operator, "GET", "/operator/voice-bot", &[], None, 200)
         .await;
     api.call(
@@ -36106,6 +36116,32 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         201,
     )
     .await;
+    // The organisation that was just given the default flow is on the current one: listed, up to date, for a
+    // dry run and for the real thing alike.
+    for dry_run in [true, false] {
+        let listed = api
+            .call(
+                &mut operator,
+                "POST",
+                "/operator/voice-bot/default-flow",
+                &[],
+                Some(json!({ "dry_run": dry_run })),
+                200,
+            )
+            .await;
+        assert_eq!(listed.body["dry_run"], dry_run, "{}", listed.body);
+        assert!(
+            listed.body["organisations"]
+                .as_array()
+                .expect("organisations")
+                .iter()
+                .any(
+                    |entry| entry["organisation"] == id.as_str() && entry["status"] == "up_to_date"
+                ),
+            "{}",
+            listed.body
+        );
+    }
     api.call(
         &mut operator,
         "POST",
@@ -37065,5 +37101,103 @@ async fn only_an_operator_session_manages_the_recording_notice_and_each_step_is_
     ] {
         assert!(audit.contains(action), "{action} missing from {audit}");
     }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_brings_unedited_organisations_up_to_the_new_default_with_a_token_or_the_console_and_each_is_audited()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let path = "/api/v1/operator/voice-bot/default-flow";
+    let (writer, _) = operator_token(&mut operator, "Bot writer", &["voice-bot:write"]).await;
+    let (other, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+
+    // No bot: nothing to bring anybody to, for a session and a token alike.
+    let none = operator
+        .json("POST", path, json!({ "dry_run": true }))
+        .await;
+    assert_eq!(none.status, StatusCode::CONFLICT, "{}", none.body);
+    // A body that does not say what it means is refused rather than guessed at, and writes nothing.
+    provide_a_voice_bot(&mut operator).await;
+    let vague = operator.json("POST", path, json!({})).await;
+    assert!(vague.status.is_client_error(), "{}", vague.body);
+
+    // The organisation is given the plain default as an operator's explicit request, then the operator
+    // switches recording on (a notice first), and the update brings it to the recording default.
+    let applied = operator
+        .as_a_program("POST", &default_flow_path(&id), &other, None)
+        .await;
+    assert_eq!(applied.status, StatusCode::CREATED, "{}", applied.body);
+    let notice = operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/voice-bot/notice",
+            "audio/wav",
+            silent_wav(1000),
+        )
+        .await;
+    assert_eq!(notice.status, StatusCode::OK, "{}", notice.body);
+    let on = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+                    "record_new_organisations": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+
+    // Scope: the flows scope does not reach it, the voice-bot scope does; a session does too.
+    let refused = operator
+        .as_a_program("POST", path, &other, Some(json!({ "dry_run": true })))
+        .await;
+    assert_eq!(error_code(&refused), "missing_scope");
+    let dry = operator
+        .as_a_program("POST", path, &writer, Some(json!({ "dry_run": true })))
+        .await;
+    assert_eq!(dry.status, StatusCode::OK, "{}", dry.body);
+    assert_eq!(dry.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(dry.body["version"], "recording/1");
+    let entry = |body: &Value| {
+        body["organisations"]
+            .as_array()
+            .expect("organisations")
+            .iter()
+            .find(|entry| entry["organisation"] == id.as_str())
+            .cloned()
+            .expect("the organisation is listed")
+    };
+    assert_eq!(entry(&dry.body)["status"], "would_update");
+    // A dry run wrote nothing: no audit row for an update.
+    assert!(
+        operator_audit(&mut operator, "flow.default_updated")
+            .await
+            .is_empty()
+    );
+    let done = operator
+        .as_a_program("POST", path, &writer, Some(json!({ "dry_run": false })))
+        .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(entry(&done.body)["status"], "updated");
+    assert_eq!(entry(&done.body)["published_version"], 2);
+    // Audited against the token, in the organisation's own log.
+    let log = office.get("/api/v1/audit?limit=100").await;
+    assert!(
+        log.body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|row| row["action"] == "flow.default_updated" && row["token"] == "Bot writer"),
+        "{}",
+        log.body
+    );
+    // The console's session may ask too, and finds it up to date.
+    let again = operator
+        .json("POST", path, json!({ "dry_run": false }))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(entry(&again.body)["status"], "up_to_date");
     test.finish().await.expect("cleanup");
 }

@@ -1763,6 +1763,30 @@ export interface DeploymentVoiceBot {
   updated_at: string;
 }
 
+/** What the operator's request to bring organisations up to the current default flow did, or with a dry run
+ *  would do, for one organisation. */
+export type DefaultFlowStatus = "updated" | "would_update" | "up_to_date" | "edited" | "no_provenance" | "refused";
+
+export interface OrganisationDefaultFlow {
+  organisation: string;
+  name: string;
+  /** The default flow considered. Null for `no_provenance`. */
+  flow: string | null;
+  status: DefaultFlowStatus;
+  /** Why it was not updated, for `edited`, `no_provenance` and `refused`. */
+  reason: string | null;
+  /** The version published, for `updated`. */
+  published_version: number | null;
+}
+
+export interface DefaultFlowUpdate {
+  /** Nothing was written. */
+  dry_run: boolean;
+  /** The default the organisations were compared with: plain or recording, and its document's revision. */
+  version: string;
+  organisations: OrganisationDefaultFlow[];
+}
+
 /** The voice bot the deployment provides, as the operator sets it. `secret` is write-only: required the
  *  first time, and null (or empty) on a change keeps the stored one. `default_flow_for_new_organisations`
  *  left out keeps the stored value. */

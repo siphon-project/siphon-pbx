@@ -719,6 +719,11 @@ pub fn router(state: AppState) -> Router {
                 .put(routes::voice::operator_set)
                 .delete(routes::voice::operator_delete),
         )
+        // Bringing the organisations that exist up to the current default flow, or listing what that would do.
+        .route(
+            "/operator/voice-bot/default-flow",
+            post(routes::voice::operator_update_default_flows),
+        )
         // The recording notice every new organisation's flow plays first while the operator has asked for its
         // calls to be recorded: an upload at the console, as the brand's mark is, so a session and not a token.
         .route(

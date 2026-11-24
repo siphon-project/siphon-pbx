@@ -4555,6 +4555,69 @@
           }
         }
       }
+    },
+    "/operator/voice-bot/default-flow": {
+      "post": {
+        "summary": "Bring organisations up to the current default flow",
+        "description": "Updates only the organisations whose default flow is still exactly what was provisioned (the live version's hash is the one recorded, it is still the flow that answers, and its draft has no unpublished edits), as a new published version each, so an organisation can make the previous one live again. With recording on it copies the notice into an organisation that has none. Lists every organisation that has a default flow: updated, up to date, edited and not updated (with the reason), and those with no provenance recorded (provisioned before it was kept), which are never updated. `dry_run` lists what would change and writes nothing. Nothing else runs this: not a deploy, not a start, not `voice-bot apply`.",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "post_operator_voice_bot_default_flow",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultFlowRequest"
+              },
+              "example": {
+                "dry_run": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What was done, or with `dry_run` what would be. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlowUpdate"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7177,6 +7240,95 @@
             ]
           }
         }
+      },
+      "DefaultFlowRequest": {
+        "type": "object",
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "description": "List what would change and write nothing."
+          }
+        },
+        "required": [
+          "dry_run"
+        ],
+        "additionalProperties": false
+      },
+      "OrganisationDefaultFlow": {
+        "type": "object",
+        "properties": {
+          "organisation": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "flow": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The default flow considered. Null for no_provenance."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "updated",
+              "would_update",
+              "up_to_date",
+              "edited",
+              "no_provenance",
+              "refused"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was not updated, for edited, no_provenance and refused."
+          },
+          "published_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The version published, for updated."
+          }
+        },
+        "required": [
+          "organisation",
+          "name",
+          "flow",
+          "status",
+          "reason",
+          "published_version"
+        ],
+        "additionalProperties": false
+      },
+      "DefaultFlowUpdate": {
+        "type": "object",
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string",
+            "description": "The default the organisations were compared with: plain or recording, and the revision of its document."
+          },
+          "organisations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OrganisationDefaultFlow"
+            }
+          }
+        },
+        "required": [
+          "dry_run",
+          "version",
+          "organisations"
+        ],
+        "additionalProperties": false
       }
     },
     "responses": {

@@ -165,6 +165,7 @@ import type {
   DeploymentRecordingDelivery,
   DeploymentRecordingDeliverySettings,
   DeploymentVoiceBot,
+  DefaultFlowUpdate,
   RecordingDeliveryRead,
   RecordingDeliverySettings,
   RecordingDeliveryWritten,
@@ -648,6 +649,11 @@ export const api = {
         request<DeploymentVoiceBot>("PUT", "/operator/voice-bot/notice", { raw: file, contentType: "audio/wav" }),
       /** Remove it. Refused (409) while new organisations are set to be recorded. Answers with the bot. */
       removeNotice: () => request<DeploymentVoiceBot>("DELETE", "/operator/voice-bot/notice"),
+      /** Bring the organisations whose default flow is still exactly what was provisioned up to the current
+       *  default, as a new published version each, or with `dryRun` list what would change and write nothing.
+       *  Never run by anything but this request. */
+      updateDefaultFlows: (dryRun: boolean) =>
+        post<DefaultFlowUpdate>("/operator/voice-bot/default-flow", { dry_run: dryRun }),
     },
     /** The announcement endpoint the deployment provides for every organisation. Its signing secret is
      *  shown once, when it is made or rotated, and never comes back. Removing it is refused (409) while a

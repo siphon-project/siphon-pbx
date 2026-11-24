@@ -32,6 +32,7 @@
 //! a bot that is not there. Two hang-ups rather than one, so the call log says which way it left and an
 //! administrator can rewire one without the other.
 
+use serde::Serialize;
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{NodeId, PromptId};
 use siphon_pbx_flow::model::{
@@ -189,6 +190,142 @@ fn instructions(organisation_name: &str) -> String {
     )
 }
 
+/// Which revision of the default flow's *document* this build makes. Bumped by whoever changes [`build`]
+/// (the blocks, the cables, the limits, the wording), so that [`default_version`] differs and an organisation
+/// provisioned from the older document is offered the new one. A test pins the document's shape and fails
+/// until it is bumped.
+const DOCUMENT_REVISION: u32 = 1;
+
+/// The version of the default flow: which shape of flow it is, and which revision of that shape.
+///
+/// **Derived from what the default is made of, never counted.** Its inputs are whether the flow records the
+/// call (`record_new_organisations`, which is also what brings the notice in) and `DOCUMENT_REVISION`; the
+/// bot's other settings are not embedded in the flow (the block names no bot) and the notice's audio is
+/// copied once and then the organisation's own. A counter bumped on a save would be lost when the bot is
+/// removed and set again, and would say nothing about a change to the document made in code; a derived
+/// version cannot drift from what the flow is.
+pub fn default_version(recording: bool) -> String {
+    let shape = if recording { "recording" } else { "plain" };
+    format!("{shape}/{DOCUMENT_REVISION}")
+}
+
+/// SHA-256 of the canonical form of a flow document as the database holds it (`jsonb` rendered as text,
+/// which fixes the key order and the spacing), in hex. Computed by the database for the draft, for each
+/// published version and for the record, so the three are compared like for like and the record is exactly
+/// the hash of what was published.
+const DOCUMENT_HASH: &str = "encode(sha256(convert_to({}::text, 'UTF8')), 'hex')";
+
+fn document_hash(column: &str) -> String {
+    DOCUMENT_HASH.replace("{}", column)
+}
+
+/// Record, against flow `id` whose live version was just published from a default flow, which default it was
+/// and the hash of exactly the version that is live. In the transaction that published it.
+async fn record_provenance(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &FlowId,
+    version: &str,
+) -> Result<()> {
+    let hash = document_hash("flow_versions.document");
+    client
+        .execute(
+            &format!(
+                "UPDATE flows SET default_flow_version = $3,
+                    default_flow_sha256 = decode(
+                        (SELECT {hash} FROM flow_versions
+                         WHERE flow_versions.flow_id = flows.id AND flow_versions.version = flows.live_version),
+                        'hex')
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str(), &version],
+        )
+        .await?;
+    Ok(())
+}
+
+/// What the validator said when it refused the default flow, as the error everything here answers with.
+fn refused(
+    tenant: &TenantId,
+    validation: &siphon_pbx_flow::validate::Validation,
+    why: &str,
+) -> Error {
+    tracing::error!(
+        organisation = %tenant,
+        issues = ?validation.issues,
+        "{why}"
+    );
+    Error::Invalid(flows::refusal_message(validation))
+}
+
+/// The organisation's copy of the operator's notice: the prompt it already has under that name, or a new one
+/// made from the operator's audio. The one path that copies it, for a new organisation and for one brought up
+/// to the default, so the prompt is never made twice. Returns the directory with the prompt in it.
+async fn notice_prompt(
+    client: &impl GenericClient,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    notice: &crate::prompts::StoredAudio,
+    directory: StaticDirectory,
+) -> Result<(PromptId, StaticDirectory)> {
+    if let Some(row) = client
+        .query_opt(
+            "SELECT id::text, duration_ms FROM prompts WHERE tenant_id = $1::text::uuid AND name = $2",
+            &[&tenant.as_str(), &NOTICE_PROMPT_NAME],
+        )
+        .await?
+    {
+        let duration = u64::try_from(row.get::<_, i64>(1)).map_err(|_| Error::Corrupt {
+            what: "prompt",
+            reason: "negative duration".to_owned(),
+        })?;
+        let id = PromptId::from(row.get::<_, String>(0));
+        return Ok((id.clone(), directory.with_prompt(id, duration)));
+    }
+    let prompt = prompts::insert_checked(
+        client,
+        Actor::Operator(by),
+        tenant,
+        NOTICE_PROMPT_NAME,
+        notice,
+    )
+    .await?;
+    Ok((
+        prompt.id.clone(),
+        directory.with_prompt(prompt.id, prompt.duration_ms),
+    ))
+}
+
+/// Make `flow` the organisation's, publish it, and record which default it is: the one place a default flow is
+/// given to an organisation that has none, for a new one and for an explicit request alike.
+async fn insert_and_publish(
+    client: &impl GenericClient,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    flow: &Flow,
+    version: &str,
+    directory: &(dyn Directory + Sync),
+) -> Result<std::result::Result<FlowId, siphon_pbx_flow::validate::Validation>> {
+    let record = flows::insert(client, Actor::Operator(by), tenant, flow).await?;
+    let id = record.summary.id;
+    match flows::publish_in(
+        client,
+        Actor::Operator(by),
+        tenant,
+        &id,
+        record.summary.revision,
+        directory,
+    )
+    .await?
+    {
+        PublishOutcome::Published { .. } => {
+            record_provenance(client, tenant, &id, version).await?;
+            Ok(Ok(id))
+        }
+        PublishOutcome::Refused { validation } => Ok(Err(validation)),
+    }
+}
+
 /// Give the organisation just created in `client`'s transaction its starting flow, when the operator's bot
 /// is set and the setting is on; `None`, writing nothing, otherwise.
 ///
@@ -213,36 +350,20 @@ pub(crate) async fn provision(
     // the flow below names a prompt that is there and neither can be left without the other.
     let flow = match &start.notice {
         Some(notice) => {
-            let prompt = prompts::insert_checked(
-                client,
-                Actor::Operator(by),
-                tenant,
-                NOTICE_PROMPT_NAME,
-                notice,
-            )
-            .await?;
-            directory = directory.with_prompt(prompt.id.clone(), prompt.duration_ms);
-            recording_document(organisation_name, &prompt.id)
+            let (prompt, with_prompt) =
+                notice_prompt(client, by, tenant, notice, directory).await?;
+            directory = with_prompt;
+            recording_document(organisation_name, &prompt)
         }
         None => document(organisation_name),
     };
-    let record = flows::insert(client, Actor::Operator(by), tenant, &flow).await?;
-    let id = record.summary.id;
-    match flows::publish_in(
-        client,
-        Actor::Operator(by),
-        tenant,
-        &id,
-        record.summary.revision,
-        &directory,
-    )
-    .await?
-    {
-        PublishOutcome::Published { .. } => Ok(Some(id)),
+    let version = default_version(start.notice.is_some());
+    match insert_and_publish(client, by, tenant, &flow, &version, &directory).await? {
+        Ok(id) => Ok(Some(id)),
         // Cannot happen with the document above, and a test holds it to that; answered rather than
         // assumed, and the whole organisation goes with it rather than starting without the flow it was
         // promised.
-        PublishOutcome::Refused { validation } => {
+        Err(validation) => {
             tracing::error!(
                 organisation = %tenant,
                 issues = ?validation.issues,
@@ -260,9 +381,11 @@ pub(crate) async fn provision(
 ///
 /// **It needs only that the deployment has a voice bot.** The switch `default_flow_for_new_organisations`
 /// says what an organisation created from now on starts with; this is the operator asking for the flow for
-/// one organisation, so the switch neither allows nor forbids it.
+/// one organisation, so the switch neither allows nor forbids it. **It is always today's plain flow**, never
+/// the recording one, and records itself as the plain default ([`default_version`]): bringing an organisation
+/// to the recording flow is [`update_existing`]'s job, which copies the notice and publishes a new version.
 ///
-/// Made through the same [`document`], `flows::insert` and `flows::publish_in` as a new organisation's own, in one
+/// Made through the same insert and publish as a new organisation's own (`insert_and_publish`), in one
 /// transaction, so the flow is either there and live or not there at all. It is validated against the
 /// organisation's own directory (`directory::load`), the one snapshot its bot, its own bots and everything
 /// else it has are read from; so an organisation with two bots of its own, which makes the unnamed voice
@@ -286,12 +409,7 @@ pub async fn apply_to_existing(
     let transaction = connection.transaction().await?;
     // One request at a time per organisation: the name check and the insert below are then one step, so a
     // second request finds the first one's flow instead of failing on the name.
-    transaction
-        .execute(
-            "SELECT pg_advisory_xact_lock(hashtext($1))",
-            &[&format!("default-flow:{tenant}")],
-        )
-        .await?;
+    lock_organisation(&transaction, tenant).await?;
     if let Some(id) = flows::id_by_name(&transaction, tenant, FLOW_NAME).await? {
         return Err(Error::FlowExists {
             id,
@@ -301,36 +419,399 @@ pub async fn apply_to_existing(
     if directory.deployment_voice_bot().is_none() {
         return Err(Error::NoDeploymentVoiceBot);
     }
-    let record = flows::insert(
+    match insert_and_publish(
         &transaction,
-        Actor::Operator(by),
+        by,
         tenant,
         &document(&organisation.organisation.name),
-    )
-    .await?;
-    let id = record.summary.id;
-    match flows::publish_in(
-        &transaction,
-        Actor::Operator(by),
-        tenant,
-        &id,
-        record.summary.revision,
+        &default_version(false),
         &directory,
     )
     .await?
     {
-        PublishOutcome::Published { .. } => {
+        Ok(id) => {
             transaction.commit().await?;
             Ok(id)
         }
-        PublishOutcome::Refused { validation } => {
-            tracing::warn!(
-                organisation = %tenant,
-                issues = ?validation.issues,
-                "the default flow was refused by the validator against the organisation's directory, so it was not applied"
-            );
-            Err(Error::Invalid(flows::refusal_message(&validation)))
+        Err(validation) => Err(refused(
+            tenant,
+            &validation,
+            "the default flow was refused by the validator against the organisation's directory, so it was not applied",
+        )),
+    }
+}
+
+/// One request at a time per organisation for everything that gives it a default flow or brings one up to date.
+async fn lock_organisation(client: &impl GenericClient, tenant: &TenantId) -> Result<()> {
+    client
+        .execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            &[&format!("default-flow:{tenant}")],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A provisioned default flow's record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Provenance {
+    /// The flow.
+    pub flow: FlowId,
+    /// Which default produced it ([`default_version`]).
+    pub version: String,
+    /// The SHA-256, in hex, of the document that was published.
+    pub sha256: String,
+}
+
+/// The default flows an organisation was given, with what was recorded when each was provisioned.
+pub async fn provenance(database: &Database, tenant: &TenantId) -> Result<Vec<Provenance>> {
+    let connection = database.get().await?;
+    Ok(connection
+        .query(
+            "SELECT id::text, default_flow_version, encode(default_flow_sha256, 'hex') FROM flows
+             WHERE tenant_id = $1::text::uuid AND default_flow_sha256 IS NOT NULL
+             ORDER BY created_at, id",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .iter()
+        .map(|row| Provenance {
+            flow: FlowId::new(row.get::<_, String>(0)),
+            version: row.get(1),
+            sha256: row.get(2),
+        })
+        .collect())
+}
+
+/// What the operator's request did, or would do, for one organisation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultFlowStatus {
+    /// Brought up to the current default, as a new published version.
+    Updated,
+    /// A dry run: it would be brought up to the current default.
+    WouldUpdate,
+    /// Unchanged since it was provisioned, and already the current default.
+    UpToDate,
+    /// Not updated: somebody changed the flow since it was provisioned, or it is no longer the one that is
+    /// published. `reason` says which.
+    Edited,
+    /// Not updated: it has a default flow with no provenance recorded (provisioned before provenance was
+    /// kept), so whether anybody changed it cannot be known and it is never guessed.
+    NoProvenance,
+    /// Not updated: the current default was refused for this organisation (the validator, or another flow
+    /// holding the catch-all). `reason` says what was said; the organisation is as it was.
+    Refused,
+}
+
+/// One organisation in the report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrganisationDefaultFlow {
+    pub organisation: TenantId,
+    pub name: String,
+    /// The default flow considered, when the organisation has one with provenance.
+    pub flow: Option<FlowId>,
+    pub status: DefaultFlowStatus,
+    /// Why it was not updated, for every status but the ones that are fine.
+    pub reason: Option<String>,
+    /// The version published, when the flow was updated.
+    pub published_version: Option<i32>,
+}
+
+/// The whole report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DefaultFlowUpdate {
+    /// Nothing was written.
+    pub dry_run: bool,
+    /// The default the organisations were compared with ([`default_version`]).
+    pub version: String,
+    pub organisations: Vec<OrganisationDefaultFlow>,
+}
+
+/// What was found of one default flow, before anything is decided.
+enum Verdict {
+    Current,
+    Candidate,
+    Edited(&'static str),
+    NoProvenance,
+}
+
+struct Found {
+    flow: FlowId,
+    verdict: Verdict,
+}
+
+/// Look at every default flow of one organisation, under whatever transaction or connection `client` is.
+///
+/// A flow is the organisation's unchanged default only while all of these hold: it is published; it is still
+/// the flow that holds the organisation's catch-all (so it is the one that answers); the live version's hash
+/// is the recorded one (nobody published an edit and nobody made another version live); and its draft is the
+/// recorded document too (an edit that was saved and not yet published would be written over by the new
+/// version).
+async fn inspect(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    current: &str,
+) -> Result<Vec<Found>> {
+    let live = document_hash("flow_versions.document");
+    let draft = document_hash("flows.draft");
+    let rows = client
+        .query(
+            &format!(
+                "SELECT flows.id::text, flows.live_version, flows.default_flow_version,
+                        encode(flows.default_flow_sha256, 'hex'), {draft},
+                        (SELECT {live} FROM flow_versions
+                         WHERE flow_versions.flow_id = flows.id AND flow_versions.version = flows.live_version),
+                        (SELECT flow_catch_all.flow_id::text FROM flow_catch_all
+                         WHERE flow_catch_all.tenant_id = flows.tenant_id)
+                 FROM flows
+                 WHERE flows.tenant_id = $1::text::uuid AND (flows.default_flow_sha256 IS NOT NULL OR flows.name = $2)
+                 ORDER BY flows.created_at, flows.id"
+            ),
+            &[&tenant.as_str(), &FLOW_NAME],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let flow = FlowId::new(row.get::<_, String>(0));
+            let recorded: Option<String> = row.get(3);
+            let verdict = match recorded {
+                None => Verdict::NoProvenance,
+                Some(recorded) => {
+                    let live_version: Option<i32> = row.get(1);
+                    let live_hash: Option<String> = row.get(5);
+                    let holder: Option<String> = row.get(6);
+                    if live_version.is_none() {
+                        Verdict::Edited("the provisioned flow has no published version")
+                    } else if holder.as_deref() != Some(flow.as_str()) {
+                        Verdict::Edited(
+                            "another flow now holds the organisation's catch-all, so the provisioned flow is no longer the one that answers",
+                        )
+                    } else if live_hash.as_deref() != Some(recorded.as_str()) {
+                        Verdict::Edited(
+                            "the live version is not the one the default produced: the flow was edited and published, or an earlier version was made live",
+                        )
+                    } else if row.get::<_, String>(4) != recorded {
+                        Verdict::Edited("the flow has unpublished edits in its draft")
+                    } else if row.get::<_, Option<String>>(2).as_deref() == Some(current) {
+                        Verdict::Current
+                    } else {
+                        Verdict::Candidate
+                    }
+                }
+            };
+            Found { flow, verdict }
+        })
+        .collect())
+}
+
+fn reported(
+    tenant: &tenants::Tenant,
+    found: &Found,
+    status: DefaultFlowStatus,
+    reason: Option<&str>,
+    published_version: Option<i32>,
+) -> OrganisationDefaultFlow {
+    OrganisationDefaultFlow {
+        organisation: tenant.id.clone(),
+        name: tenant.organisation.name.clone(),
+        flow: if matches!(found.verdict, Verdict::NoProvenance) {
+            None
+        } else {
+            Some(found.flow.clone())
+        },
+        status,
+        reason: reason.map(str::to_owned),
+        published_version,
+    }
+}
+
+/// Bring the organisations that exist up to the current default flow, at the operator's explicit request, and
+/// only those whose default flow is still exactly what was provisioned. **Nothing else calls this**: no
+/// deploy, upgrade, start-up or `voice-bot apply` does, and a test holds the last to it.
+///
+/// An organisation is updated only when its default flow passes `inspect` and was provisioned from another
+/// default than the current one ([`default_version`], from whether the deployment now records calls). The
+/// update is the same publish an administrator's is: the draft is replaced with the current document, then
+/// published as a **new version**, so the organisation can make the previous one live again the normal way.
+/// With recording on, the organisation's copy of the notice is made first if it has none, by the same
+/// `notice_prompt` a new organisation's is made by. The record is then moved to the new version and hash,
+/// and the update is audited (`flow.default_updated`) for that organisation. One transaction per
+/// organisation, under the lock [`apply_to_existing`] takes: one that is refused (the validator, another flow
+/// holding the catch-all) is reported `refused` with nothing written for it and the run goes on.
+///
+/// An organisation with a default flow and no provenance (provisioned before it was kept) is reported and
+/// left alone: whether it was edited cannot be known, so nothing is inferred. One with no default flow at all
+/// is not in the report: giving it one is [`apply_to_existing`].
+///
+/// `dry_run` says what would happen and writes nothing.
+///
+/// [`Error::NoDeploymentVoiceBot`] when there is no bot, since there is no default to bring anyone to.
+pub async fn update_existing(
+    database: &Database,
+    by: &SessionOperator,
+    dry_run: bool,
+) -> Result<DefaultFlowUpdate> {
+    let version = {
+        let connection = database.get().await?;
+        let start = deployment_voice_bot::current_default(&*connection)
+            .await?
+            .ok_or(Error::NoDeploymentVoiceBot)?;
+        default_version(start.notice.is_some())
+    };
+    let mut report = Vec::new();
+    for tenant in tenants::list(database).await? {
+        let directory = directory::load(database, &tenant.id, jiff::Timestamp::now()).await?;
+        let mut connection = database.get().await?;
+        let mut transaction = connection.transaction().await?;
+        lock_organisation(&transaction, &tenant.id).await?;
+        // Read inside the transaction, so the bot and the setting cannot change between the comparison and
+        // the write, and the version compared with is the one that is published.
+        let start = deployment_voice_bot::current_default(&transaction)
+            .await?
+            .ok_or(Error::NoDeploymentVoiceBot)?;
+        let current = default_version(start.notice.is_some());
+        let mut staged = Vec::new();
+        for found in inspect(&transaction, &tenant.id, &current).await? {
+            let entry = match found.verdict {
+                Verdict::NoProvenance => reported(
+                    &tenant,
+                    &found,
+                    DefaultFlowStatus::NoProvenance,
+                    Some(
+                        "no provenance was recorded when this flow was provisioned, so it cannot be known whether it was edited",
+                    ),
+                    None,
+                ),
+                Verdict::Edited(reason) => reported(
+                    &tenant,
+                    &found,
+                    DefaultFlowStatus::Edited,
+                    Some(reason),
+                    None,
+                ),
+                Verdict::Current => {
+                    reported(&tenant, &found, DefaultFlowStatus::UpToDate, None, None)
+                }
+                Verdict::Candidate if dry_run => {
+                    reported(&tenant, &found, DefaultFlowStatus::WouldUpdate, None, None)
+                }
+                Verdict::Candidate => {
+                    // A savepoint of its own, so a refusal leaves nothing of this flow behind (not the
+                    // notice copied for it, not the draft replaced) while the others of the organisation
+                    // are kept.
+                    let savepoint = transaction.transaction().await?;
+                    match bring_up_to_date(
+                        &savepoint,
+                        by,
+                        &tenant,
+                        &found.flow,
+                        &start,
+                        &current,
+                        &directory,
+                    )
+                    .await
+                    {
+                        Ok(published) => {
+                            savepoint.commit().await?;
+                            reported(
+                                &tenant,
+                                &found,
+                                DefaultFlowStatus::Updated,
+                                None,
+                                Some(published),
+                            )
+                        }
+                        Err(error @ (Error::Invalid(_) | Error::Conflict(_))) => {
+                            tracing::error!(
+                                organisation = %tenant.id,
+                                flow = %found.flow,
+                                %error,
+                                "the current default flow was refused for this organisation, so its flow was not updated"
+                            );
+                            savepoint.rollback().await?;
+                            reported(
+                                &tenant,
+                                &found,
+                                DefaultFlowStatus::Refused,
+                                Some(&error.to_string()),
+                                None,
+                            )
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            staged.push(entry);
         }
+        if !dry_run
+            && staged
+                .iter()
+                .any(|entry| entry.status == DefaultFlowStatus::Updated)
+        {
+            transaction.commit().await?;
+        }
+        report.append(&mut staged);
+    }
+    Ok(DefaultFlowUpdate {
+        dry_run,
+        version,
+        organisations: report,
+    })
+}
+
+/// Replace the draft of `flow` with the current default and publish it as a new version, in `transaction`,
+/// returning the version. Writes nothing the caller does not commit.
+async fn bring_up_to_date(
+    transaction: &tokio_postgres::Transaction<'_>,
+    by: &SessionOperator,
+    tenant: &tenants::Tenant,
+    flow: &FlowId,
+    start: &deployment_voice_bot::NewOrganisationStart,
+    version: &str,
+    directory: &StaticDirectory,
+) -> Result<i32> {
+    let mut directory = directory.clone();
+    let document = match &start.notice {
+        Some(notice) => {
+            let (prompt, with_prompt) =
+                notice_prompt(transaction, by, &tenant.id, notice, directory).await?;
+            directory = with_prompt;
+            recording_document(&tenant.organisation.name, &prompt)
+        }
+        None => document(&tenant.organisation.name),
+    };
+    let revision = flows::replace_draft_in(transaction, &tenant.id, flow, &document).await?;
+    match flows::publish_in(
+        transaction,
+        Actor::Operator(by),
+        &tenant.id,
+        flow,
+        revision,
+        &directory,
+    )
+    .await?
+    {
+        PublishOutcome::Published {
+            version: published, ..
+        } => {
+            record_provenance(transaction, &tenant.id, flow, version).await?;
+            crate::audit::record(
+                transaction,
+                Some(&tenant.id),
+                Actor::Operator(by),
+                "flow.default_updated",
+                &format!("{FLOW_NAME} version {published}, default {version}"),
+            )
+            .await?;
+            Ok(published)
+        }
+        PublishOutcome::Refused { validation } => Err(refused(
+            &tenant.id,
+            &validation,
+            "the current default flow was refused by the validator against the organisation's directory",
+        )),
     }
 }
 
@@ -387,6 +868,63 @@ mod tests {
                 Command::StartVoiceBot { bot, .. } => Some(bot.clone()),
                 _ => None,
             })
+    }
+
+    /// The document's shape, written out. A change to [`build`] fails this until the expectation is updated,
+    /// and updating it is the moment to bump [`DOCUMENT_REVISION`], which is what makes organisations that
+    /// were given the older document eligible for the new one.
+    #[test]
+    fn the_documents_shape_is_pinned_to_the_revision_that_versions_it() {
+        let shape = |flow: &Flow| -> String {
+            let mut text = format!("{:?}", flow.name);
+            for node in &flow.nodes {
+                text.push_str(&format!(
+                    "\n{} @{},{} {}",
+                    node.id,
+                    node.position.x,
+                    node.position.y,
+                    serde_json::to_string(&node.block).expect("block")
+                ));
+            }
+            for edge in &flow.edges {
+                text.push_str(&format!("\n{}.{} -> {}", edge.from, edge.port, edge.to));
+            }
+            text
+        };
+        let notice = PromptId::from("notice");
+        assert_eq!(
+            DOCUMENT_REVISION, 1,
+            "the revision this shape was pinned at"
+        );
+        assert_eq!(
+            shape(&document("Example Office")),
+            [
+                "\"Every call to the voice bot\"",
+                "inbound @40,160 {\"type\":\"inbound\",\"numbers\":[],\"ranges\":[],\"catch_all\":true}",
+            ]
+            .join("\n")
+            + &format!(
+                "\nvoice-bot @360,160 {}\nbot-finished @680,80 {{\"type\":\"hang_up\"}}\nno-bot @680,240 {{\"type\":\"hang_up\"}}\ninbound.next -> voice-bot\nvoice-bot.completed -> bot-finished\nvoice-bot.unavailable -> no-bot",
+                serde_json::to_string(&Block::VoiceBot(VoiceBot {
+                    bot: None,
+                    instructions: instructions("Example Office"),
+                    max_secs: MAX_VOICE_SECS,
+                    destinations: None,
+                }))
+                .expect("block")
+            )
+        );
+        let recording = shape(&recording_document("Example Office", &notice));
+        assert!(
+            recording.contains("recording-notice @320,160")
+                && recording.contains("record-call @600,160")
+                && recording.contains(&format!("\"max_secs\":{RECORDING_MAX_SECS}"))
+                && recording.contains("record-call.failed -> voice-bot")
+                && recording.contains("inbound.next -> recording-notice"),
+            "{recording}"
+        );
+        assert_eq!(default_version(false), "plain/1");
+        assert_eq!(default_version(true), "recording/1");
     }
 
     #[test]

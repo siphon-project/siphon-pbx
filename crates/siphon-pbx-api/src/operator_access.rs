@@ -355,6 +355,9 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/voice-bot", VOICE_BOT),
     route("PUT", "/operator/voice-bot", VOICE_BOT),
     route("DELETE", "/operator/voice-bot", VOICE_BOT),
+    // Bringing the organisations that exist up to the current default flow (or listing what it would do): the
+    // operator's, beside the bot it is a default of, and a request nothing else makes.
+    route("POST", "/operator/voice-bot/default-flow", VOICE_BOT),
     // The recording notice new organisations hear: an audio upload at the console, as the brand's mark is, so a
     // session and not a token. A configuration-management run carries it as a file (`voice-bot apply`).
     route("GET", "/operator/voice-bot/notice", SESSION),
