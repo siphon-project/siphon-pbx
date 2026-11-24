@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108,
+            108, 109,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108,
+                108, 109,
             ]
         );
     }
@@ -40867,7 +40867,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
 
     let mut connection = database.get().await.expect("connection");
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![105, 106, 107, 108]);
+    assert_eq!(report.applied, vec![105, 106, 107, 108, 109]);
     drop(connection);
 
     for (flow, canonical) in [
@@ -41263,7 +41263,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         let mut connection = test.database.get().await.expect("connection");
         migrate(&mut connection, MIGRATIONS).await.expect("upgrade")
     };
-    assert_eq!(report.applied, vec![106, 107, 108]);
+    assert_eq!(report.applied, vec![106, 107, 108, 109]);
     assert_eq!(report.schema_version, latest_version());
 
     let connection = test.database.get().await.expect("connection");
@@ -41274,6 +41274,9 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_siprec".to_owned(), 1);
     expected.insert("tenant_siprec".to_owned(), 0);
     expected.insert("tenant_siprec_sources".to_owned(), 0);
+    expected.insert("deployment_retention".to_owned(), 0);
+    expected.insert("deployment_retention_limits".to_owned(), 1);
+    expected.insert("tenant_retention".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(

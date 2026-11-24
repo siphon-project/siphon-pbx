@@ -714,6 +714,14 @@ read-only into recording-delivery-apply.
 The email of the operator the recording-delivery change is recorded against. Must already exist.
 - Default: none, required. Layers: base. Read by: recording-delivery-apply.
 
+### `SIPHON_PBX_RETENTION_DIR`
+The host directory holding `retention.yaml`, mounted read-only into retention-apply.
+- Default: `./retention` beside the compose files. Layers: base. Read by: Docker Compose (retention-apply).
+
+### `SIPHON_PBX_RETENTION_OPERATOR`
+The email of the operator the retention change is recorded against. Must already exist.
+- Default: none, required. Layers: base. Read by: retention-apply.
+
 ### `SIPHON_PBX_OPERATOR_TOKEN_OPERATOR`
 The email of the operator an issued token acts as.
 - Default: none, required. Layers: base. Read by: operator-token.

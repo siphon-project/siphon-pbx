@@ -1,0 +1,916 @@
+//! The retention policy and its sweep against a real Postgres: what each window deletes, for which
+//! organisation, what a legal hold keeps, and what the writes refuse. Every deletion has a positive control
+//! beside it: a row that must survive next to one that must go, and a second organisation left alone.
+//!
+//! Needs the `postgres-tests` feature and SIPHON_PBX_TEST_DATABASE_URL.
+
+#![cfg(feature = "postgres-tests")]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+
+use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::call_recordings::{self, Format, NewPart};
+use siphon_pbx_core::calls::{self, CallDetails, CallRecord};
+use siphon_pbx_core::capture::{self, TracePolicy};
+use siphon_pbx_core::db::Database;
+use siphon_pbx_core::error::Error;
+use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
+use siphon_pbx_core::organisation::Organisation;
+use siphon_pbx_core::retention::{self, Fallbacks, Kind, Limits, Policy, Retention, Rule};
+use siphon_pbx_core::retention_sweep::{self, Swept};
+use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::{TenantId, instances, leader, tenants};
+use siphon_pbx_flow::executor::Outcome;
+use siphon_pbx_flow::ids::NodeId;
+use siphon_pbx_flow::numbers::NumberPlan;
+use siphon_pbx_flow::schedule::ZoneName;
+
+const STEREO: &[u8] = include_bytes!("fixtures/ogg_opus/stereo_48k.opus");
+
+const FALLBACKS: Fallbacks = Fallbacks {
+    recording_days: 30,
+    capture_days: 7,
+};
+
+struct World {
+    test: TestDatabase,
+    operator: SessionOperator,
+    first: TenantId,
+    second: TenantId,
+    node: instances::Registration,
+}
+
+async fn organisation(database: &Database, operator: &SessionOperator, name: &str) -> TenantId {
+    tenants::create(
+        database,
+        operator,
+        &Organisation {
+            name: name.to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").unwrap(),
+        },
+        &NumberPlan {
+            country_code: "99".to_owned(),
+            national_prefix: "0".to_owned(),
+            international_prefix: "00".to_owned(),
+            emergency_numbers: Vec::new(),
+            premium_prefixes: Vec::new(),
+            extension_digits: 6,
+        },
+    )
+    .await
+    .expect("organisation")
+}
+
+async fn set_up() -> World {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let operator = SessionOperator {
+        operator_id: operators::create_first(
+            &test.database,
+            &NewOperator {
+                name: "Robin Hale".to_owned(),
+                email: "operator@example.com".to_owned(),
+                password: "correct horse battery staple".to_owned(),
+            },
+        )
+        .await
+        .expect("operator"),
+        name: "Robin Hale".to_owned(),
+        email: "operator@example.com".to_owned(),
+        via_token: None,
+    };
+    let first = organisation(&test.database, &operator, "Example Office").await;
+    let second = organisation(&test.database, &operator, "Example Workshop").await;
+    let node = instances::register(
+        &test.database,
+        &instances::NodeId::parse("pbx-node-a").unwrap(),
+        &instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+    assert_eq!(
+        leader::claim(&test.database, &node, leader::LEASE)
+            .await
+            .expect("claim"),
+        leader::Lease::Held
+    );
+    World {
+        test,
+        operator,
+        first,
+        second,
+        node,
+    }
+}
+
+fn rule(default_days: i32, min_days: i32, max_days: i32, organisations_may_change: bool) -> Rule {
+    Rule {
+        default_days,
+        min_days,
+        max_days,
+        organisations_may_change,
+    }
+}
+
+async fn apply(world: &World, rules: &[(Kind, Rule)], limits: Limits) {
+    let policy = Policy {
+        rules: rules.iter().copied().collect::<BTreeMap<_, _>>(),
+        limits,
+    };
+    retention::apply_policy(&world.test.database, &world.operator, &policy, true)
+        .await
+        .expect("apply the policy");
+}
+
+/// A recorded call of `tenant`'s with one stored part whose row is `age_days` old.
+async fn recorded(world: &World, tenant: &TenantId, name: &str, age_days: i32) -> String {
+    let database = &world.test.database;
+    let call_id = calls::record(
+        database,
+        &instances::NodeId::default(),
+        &CallRecord {
+            details: CallDetails {
+                recorded_parts: 1,
+                ..CallDetails::default()
+            },
+            tenant: tenant.clone(),
+            sip_call_id: format!("{name}@example.invalid"),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: jiff::Timestamp::now(),
+            ended_at: jiff::Timestamp::now(),
+            final_code: Some(200),
+            outcome: Outcome::HungUp {
+                node: NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+    call_recordings::store(
+        database,
+        tenant,
+        &call_id,
+        &NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: &format!("part-{name}"),
+            format: Format::OggOpus,
+            source: call_recordings::Source::Own,
+            audio: STEREO,
+        },
+    )
+    .await
+    .expect("store the part");
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE call_recordings SET created_at = now() - make_interval(days => $2)
+             WHERE call_id = $1::text::uuid",
+            &[&call_id, &age_days],
+        )
+        .await
+        .expect("age the part");
+    call_id
+}
+
+async fn parts_of(world: &World, tenant: &TenantId) -> Vec<String> {
+    let rows = world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query(
+            "SELECT recording_key FROM call_recordings WHERE tenant_id = $1::text::uuid ORDER BY recording_key",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("parts");
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+async fn sweep(world: &World) -> Vec<Swept> {
+    retention_sweep::run(
+        &world.test.database,
+        &world.node,
+        FALLBACKS,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("sweep")
+    .expect("the leader sweeps")
+}
+
+fn rows_of(swept: &[Swept], kind: Kind) -> u64 {
+    swept
+        .iter()
+        .filter(|step| step.kind == kind)
+        .map(|step| step.rows)
+        .sum()
+}
+
+#[tokio::test]
+async fn with_no_policy_the_configured_window_still_decides_for_every_organisation() {
+    let world = set_up().await;
+    recorded(&world, &world.first, "old-a", 40).await;
+    recorded(&world, &world.first, "new-a", 5).await;
+    recorded(&world, &world.second, "old-b", 40).await;
+    recorded(&world, &world.second, "new-b", 5).await;
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::Recordings), 2);
+    assert_eq!(parts_of(&world, &world.first).await, ["part-new-a"]);
+    assert_eq!(parts_of(&world, &world.second).await, ["part-new-b"]);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisations_own_window_applies_to_it_alone() {
+    let world = set_up().await;
+    apply(
+        &world,
+        &[(Kind::Recordings, rule(10, 1, 365, true))],
+        Limits::default(),
+    )
+    .await;
+    retention::set_choice(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        Kind::Recordings,
+        3,
+    )
+    .await
+    .expect("the operator sets one organisation's value");
+    recorded(&world, &world.first, "a-5-days", 5).await;
+    recorded(&world, &world.first, "a-1-day", 1).await;
+    recorded(&world, &world.second, "b-5-days", 5).await;
+    recorded(&world, &world.second, "b-20-days", 20).await;
+
+    let swept = sweep(&world).await;
+
+    assert_eq!(rows_of(&swept, Kind::Recordings), 2);
+    assert_eq!(parts_of(&world, &world.first).await, ["part-a-1-day"]);
+    assert_eq!(
+        parts_of(&world, &world.second).await,
+        ["part-b-5-days"],
+        "the other organisation keeps the operator's default, not its neighbour's value"
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_held_call_keeps_its_recording_and_the_one_beside_it_goes() {
+    let world = set_up().await;
+    let held = recorded(&world, &world.first, "held", 40).await;
+    recorded(&world, &world.first, "not-held", 40).await;
+    recorded(&world, &world.second, "other-organisation", 40).await;
+    retention::hold_call(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        &held,
+    )
+    .await
+    .expect("hold the call");
+
+    sweep(&world).await;
+
+    assert_eq!(parts_of(&world, &world.first).await, ["part-held"]);
+    assert!(parts_of(&world, &world.second).await.is_empty());
+
+    retention::release_call(
+        &world.test.database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        &held,
+    )
+    .await
+    .expect("lift it");
+    sweep(&world).await;
+    assert!(
+        parts_of(&world, &world.first).await.is_empty(),
+        "once released the window applies again"
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_held_organisation_keeps_everything_and_its_neighbour_does_not() {
+    let world = set_up().await;
+    recorded(&world, &world.first, "held-old", 40).await;
+    recorded(&world, &world.second, "free-old", 40).await;
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.first, true)
+        .await
+        .expect("hold");
+
+    sweep(&world).await;
+    assert_eq!(parts_of(&world, &world.first).await, ["part-held-old"]);
+    assert!(parts_of(&world, &world.second).await.is_empty());
+
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.first, false)
+        .await
+        .expect("release");
+    sweep(&world).await;
+    assert!(parts_of(&world, &world.first).await.is_empty());
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_legacy_whole_deployment_functions_honour_holds_too() {
+    let world = set_up().await;
+    recorded(&world, &world.first, "held-old", 40).await;
+    recorded(&world, &world.second, "free-old", 40).await;
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.first, true)
+        .await
+        .expect("hold");
+
+    let swept = call_recordings::prune(
+        &world.test.database,
+        &world.node,
+        30,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("prune");
+
+    assert_eq!(swept, Some(1));
+    assert_eq!(parts_of(&world, &world.first).await, ["part-held-old"]);
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_lead_sweeps_nothing() {
+    let world = set_up().await;
+    recorded(&world, &world.first, "old", 40).await;
+    let follower = instances::register(
+        &world.test.database,
+        &instances::NodeId::parse("pbx-node-b").unwrap(),
+        &instances::Role::default(),
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+
+    let followed = retention_sweep::run(
+        &world.test.database,
+        &follower,
+        FALLBACKS,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("sweep");
+    assert!(followed.is_none());
+    assert_eq!(parts_of(&world, &world.first).await, ["part-old"]);
+
+    // The positive control: the leader's sweep with the same data deletes it.
+    sweep(&world).await;
+    assert!(parts_of(&world, &world.first).await.is_empty());
+    world.test.finish().await.expect("cleanup");
+}
+
+async fn an_upload(world: &World, tenant: &TenantId, name: &str, state: &str, age_days: i32) {
+    let call = recorded(world, tenant, name, 0).await;
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO recording_upload_outbox (call_id, tenant_id, state, expected_parts, created_at, delivered_at)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, 1,
+                     now() - make_interval(days => $4), now() - make_interval(days => $4))",
+            &[&call, &tenant.as_str(), &state, &age_days],
+        )
+        .await
+        .expect("an upload");
+}
+
+async fn uploads(world: &World, tenant: &TenantId) -> i64 {
+    world
+        .test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT count(*) FROM recording_upload_outbox WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn finished_uploads_go_by_the_old_rule_until_a_policy_names_them() {
+    let world = set_up().await;
+    an_upload(&world, &world.first, "delivered-old", "delivered", 10).await;
+    an_upload(&world, &world.first, "delivered-new", "delivered", 2).await;
+    an_upload(&world, &world.first, "due-old", "due", 100).await;
+    an_upload(&world, &world.second, "delivered-old-b", "delivered", 10).await;
+
+    let swept = sweep(&world).await;
+    assert_eq!(rows_of(&swept, Kind::DeliveryOutboxes), 2);
+    assert_eq!(
+        uploads(&world, &world.first).await,
+        2,
+        "new and still queued"
+    );
+    assert_eq!(uploads(&world, &world.second).await, 0);
+
+    // With a policy of its own the window is the policy's, for both states.
+    apply(
+        &world,
+        &[(Kind::DeliveryOutboxes, rule(1, 1, 30, false))],
+        Limits::default(),
+    )
+    .await;
+    let swept = sweep(&world).await;
+    assert_eq!(rows_of(&swept, Kind::DeliveryOutboxes), 1);
+    assert_eq!(
+        uploads(&world, &world.first).await,
+        1,
+        "the queued one is never swept, whatever its age"
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_held_organisation_keeps_its_finished_uploads() {
+    let world = set_up().await;
+    an_upload(&world, &world.first, "held-delivered", "delivered", 10).await;
+    an_upload(&world, &world.second, "free-delivered", "delivered", 10).await;
+    retention::set_organisation_hold(&world.test.database, &world.operator, &world.first, true)
+        .await
+        .expect("hold");
+    sweep(&world).await;
+    assert_eq!(uploads(&world, &world.first).await, 1);
+    assert_eq!(uploads(&world, &world.second).await, 0);
+    world.test.finish().await.expect("cleanup");
+}
+
+async fn packet_partition(database: &Database, day: &str, next: &str, packets: u32) -> String {
+    let name = format!("capture_packets_{}", day.replace('-', "_"));
+    let connection = database.get().await.expect("connection");
+    connection
+        .batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS {name} PARTITION OF capture_packets
+             FOR VALUES FROM ('{day} 00:00:00+00') TO ('{next} 00:00:00+00')"
+        ))
+        .await
+        .expect("partition");
+    for index in 0..packets {
+        connection
+            .execute(
+                &format!(
+                    "INSERT INTO capture_packets (captured_at, call_id, protocol, transport,
+                         source_address, source_port, destination_address, destination_port, payload)
+                     VALUES ('{day}T12:00:00Z', 'call-{index}@192.0.2.10', 1, 17,
+                         '192.0.2.10', 5060, '192.0.2.20', 5060, repeat('x', 2000)::bytea)"
+                ),
+                &[],
+            )
+            .await
+            .expect("packet");
+    }
+    name
+}
+
+async fn partitions(database: &Database) -> Vec<String> {
+    let rows = database
+        .get()
+        .await
+        .expect("connection")
+        .query(
+            "SELECT child.relname::text FROM pg_inherits
+             JOIN pg_class parent ON parent.oid = pg_inherits.inhparent
+             JOIN pg_class child ON child.oid = pg_inherits.inhrelid
+             WHERE parent.oid = 'capture_packets'::regclass ORDER BY 1",
+            &[],
+        )
+        .await
+        .expect("partitions");
+    rows.iter().map(|row| row.get(0)).collect()
+}
+
+#[tokio::test]
+async fn the_size_limit_drops_the_oldest_whole_days_and_never_today() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("today");
+    let day = |back: i64| {
+        (now - jiff::SignedDuration::from_hours(24 * back))
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string()
+    };
+    // Far back, where the migration made nothing, so what is dropped is exactly what these made.
+    let three = packet_partition(database, &day(400), &day(399), 40).await;
+    let two = packet_partition(database, &day(399), &day(398), 40).await;
+    let one = packet_partition(database, &day(398), &day(397), 40).await;
+
+    // Over the limit: the oldest day goes, then the next, until what is left fits or only today remains.
+    let sizes: Vec<i64> = {
+        let connection = database.get().await.expect("connection");
+        let mut sizes = Vec::new();
+        for name in [&three, &two, &one] {
+            sizes.push(
+                connection
+                    .query_one(
+                        &format!("SELECT pg_total_relation_size('{name}')::bigint"),
+                        &[],
+                    )
+                    .await
+                    .expect("size")
+                    .get(0),
+            );
+        }
+        sizes
+    };
+    let total: i64 = {
+        let connection = database.get().await.expect("connection");
+        connection
+            .query_one(
+                "SELECT sum(pg_total_relation_size(child.oid))::bigint FROM pg_inherits
+                 JOIN pg_class parent ON parent.oid = pg_inherits.inhparent
+                 JOIN pg_class child ON child.oid = pg_inherits.inhrelid
+                 WHERE parent.oid = 'capture_packets'::regclass",
+                &[],
+            )
+            .await
+            .expect("total")
+            .get(0)
+    };
+    // Dropping the oldest day alone is not enough, the two oldest are: the newest of the three is the control.
+    let limit = total - sizes[0] - sizes[1] + 1;
+    let pruned = capture::prune_with(
+        database,
+        &world.node,
+        TracePolicy {
+            retention_days: 3650,
+            max_bytes: Some(limit),
+        },
+        now,
+    )
+    .await
+    .expect("prune")
+    .expect("the leader");
+    let kept = partitions(database).await;
+    assert!(!kept.contains(&three) && !kept.contains(&two), "{kept:?}");
+    assert!(
+        kept.contains(&one),
+        "the newest old day is the control and stays"
+    );
+    assert!(pruned.freed_bytes >= u64::try_from(sizes[0]).unwrap());
+    let today = format!(
+        "capture_packets_{}",
+        now.to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string()
+            .replace('-', "_")
+    );
+    assert!(kept.contains(&today), "today is never dropped");
+
+    // A limit of one byte drops every day that is over, and still not today.
+    capture::prune_with(
+        database,
+        &world.node,
+        TracePolicy {
+            retention_days: 3650,
+            max_bytes: Some(1),
+        },
+        now,
+    )
+    .await
+    .expect("prune")
+    .expect("the leader");
+    let kept = partitions(database).await;
+    assert!(!kept.contains(&one) && !kept.contains(&two));
+    assert!(kept.contains(&today), "{kept:?}");
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_sweep_applies_the_traces_policy_and_limit_from_the_stored_policy() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("today");
+    let day = |back: i64| {
+        (now - jiff::SignedDuration::from_hours(24 * back))
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string()
+    };
+    let old = packet_partition(database, &day(20), &day(19), 3).await;
+    let recent = packet_partition(database, &day(3), &day(2), 3).await;
+    // No rule: the configured window is 7 days, so the 20 day old one goes and the 3 day old stays.
+    let swept = sweep(&world).await;
+    let kept = partitions(database).await;
+    assert!(!kept.contains(&old) && kept.contains(&recent), "{kept:?}");
+    assert!(rows_of(&swept, Kind::SipTraces) >= 1);
+
+    // A rule of 1 day takes the recent one too.
+    apply(
+        &world,
+        &[(Kind::SipTraces, rule(1, 1, 30, false))],
+        Limits::default(),
+    )
+    .await;
+    sweep(&world).await;
+    assert!(!partitions(database).await.contains(&recent));
+    world.test.finish().await.expect("cleanup");
+}
+
+// ── the writes ───────────────────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_organisation_may_change_only_what_the_operator_lets_it_and_only_within_the_range() {
+    let world = set_up().await;
+    let database = &world.test.database;
+
+    // No policy for the kind: nothing to choose within.
+    let nothing = retention::set_choice(
+        database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        Kind::Recordings,
+        10,
+    )
+    .await;
+    assert!(matches!(nothing, Err(Error::Conflict(_))), "{nothing:?}");
+
+    apply(
+        &world,
+        &[(Kind::Recordings, rule(30, 7, 90, false))],
+        Limits::default(),
+    )
+    .await;
+    // The operator's value must lie within the range (the refusal) and one that does is stored (the control).
+    let outside = retention::set_choice(
+        database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        Kind::Recordings,
+        200,
+    )
+    .await;
+    assert!(matches!(outside, Err(Error::Invalid(_))), "{outside:?}");
+    retention::set_choice(
+        database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        Kind::Recordings,
+        14,
+    )
+    .await
+    .expect("within the range");
+    let view = retention::organisation(&*database.get().await.unwrap(), &world.first, FALLBACKS)
+        .await
+        .expect("view");
+    assert_eq!(
+        view.kinds[0].effective,
+        Retention::Days {
+            days: 14,
+            clamped: false
+        },
+        "an operator's value applies though organisations may not change the kind"
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn kinds_without_a_sweep_and_traces_for_an_organisation_are_refused() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let policy = Policy {
+        rules: [(Kind::CallHistory, rule(30, 1, 90, false))].into(),
+        limits: Limits::default(),
+    };
+    let refused = retention::apply_policy(database, &world.operator, &policy, true).await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    let refused = retention::set_choice(
+        database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        Kind::AuditLog,
+        30,
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    let traces = retention::set_choice(
+        database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        Kind::SipTraces,
+        30,
+    )
+    .await;
+    assert!(matches!(traces, Err(Error::Invalid(_))), "{traces:?}");
+    // The control: a kind that is swept is accepted.
+    let accepted = Policy {
+        rules: [(Kind::Recordings, rule(30, 1, 90, false))].into(),
+        limits: Limits::default(),
+    };
+    retention::apply_policy(database, &world.operator, &accepted, true)
+        .await
+        .expect("accepted");
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn applying_the_same_policy_again_changes_and_records_nothing_and_a_dropped_kind_is_cleared()
+{
+    let world = set_up().await;
+    let database = &world.test.database;
+    let policy = Policy {
+        rules: [
+            (Kind::Recordings, rule(30, 1, 90, true)),
+            (Kind::SipTraces, rule(7, 1, 30, false)),
+        ]
+        .into(),
+        limits: Limits {
+            voicemail_max_messages: None,
+            sip_traces_max_bytes: Some(1 << 30),
+        },
+    };
+    let first = retention::apply_policy(database, &world.operator, &policy, true)
+        .await
+        .expect("apply");
+    assert_eq!(first.changed, ["recordings", "sip_traces", "limits"]);
+    let audited = |action: &'static str| async move {
+        database
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT count(*) FROM audit_log WHERE action = $1",
+                &[&action],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    assert_eq!(audited("deployment_retention.set").await, 3);
+
+    let again = retention::apply_policy(database, &world.operator, &policy, true)
+        .await
+        .expect("again");
+    assert!(again.changed.is_empty() && !again.written);
+    assert_eq!(audited("deployment_retention.set").await, 3);
+
+    // A check writes nothing and says what would change.
+    let smaller = Policy {
+        rules: [(Kind::Recordings, rule(30, 1, 90, true))].into(),
+        limits: policy.limits,
+    };
+    let checked = retention::apply_policy(database, &world.operator, &smaller, false)
+        .await
+        .expect("check");
+    assert_eq!(checked.changed, ["sip_traces"]);
+    assert!(!checked.written);
+    assert!(
+        retention::load_policy(&*database.get().await.unwrap())
+            .await
+            .unwrap()
+            .rules
+            .contains_key(&Kind::SipTraces)
+    );
+
+    retention::apply_policy(database, &world.operator, &smaller, true)
+        .await
+        .expect("drop it");
+    assert_eq!(audited("deployment_retention.cleared").await, 1);
+    assert!(
+        !retention::load_policy(&*database.get().await.unwrap())
+            .await
+            .unwrap()
+            .rules
+            .contains_key(&Kind::SipTraces)
+    );
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_write_is_refused_while_a_node_below_the_schema_is_live_and_accepted_once_it_is_gone() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let old = instances::register(
+        database,
+        &instances::NodeId::parse("pbx-node-old").unwrap(),
+        &instances::Role::default(),
+        "test",
+        108,
+    )
+    .await
+    .expect("an older node");
+    let policy = Policy {
+        rules: [(Kind::Recordings, rule(30, 1, 90, false))].into(),
+        limits: Limits::default(),
+    };
+    let refused = retention::apply_policy(database, &world.operator, &policy, true).await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    let hold =
+        retention::set_organisation_hold(database, &world.operator, &world.first, true).await;
+    assert!(matches!(hold, Err(Error::Conflict(_))), "{hold:?}");
+
+    instances::deregister(database, &old)
+        .await
+        .expect("it left");
+    retention::apply_policy(database, &world.operator, &policy, true)
+        .await
+        .expect("accepted without it");
+    world.test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_cannot_lift_the_operators_call_hold_and_the_operator_can() {
+    let world = set_up().await;
+    let database = &world.test.database;
+    let call = recorded(&world, &world.first, "held-by-operator", 0).await;
+    retention::hold_call(
+        database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        &call,
+    )
+    .await
+    .expect("hold");
+    let user = organisation_user(&world).await;
+    let refused = retention::release_call(database, Actor::User(&user), &world.first, &call).await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    assert!(is_held(&world, &call).await);
+
+    retention::release_call(
+        database,
+        Actor::Operator(&world.operator),
+        &world.first,
+        &call,
+    )
+    .await
+    .expect("the operator lifts it");
+    assert!(!is_held(&world, &call).await);
+
+    // The positive control: the organisation lifts a hold it placed itself.
+    retention::hold_call(database, Actor::User(&user), &world.first, &call)
+        .await
+        .expect("the organisation holds");
+    retention::release_call(database, Actor::User(&user), &world.first, &call)
+        .await
+        .expect("and lifts its own");
+    assert!(!is_held(&world, &call).await);
+
+    // A call of the other organisation is not found through this one.
+    let other = recorded(&world, &world.second, "other", 0).await;
+    let missing = retention::hold_call(database, Actor::User(&user), &world.first, &other).await;
+    assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+    world.test.finish().await.expect("cleanup");
+}
+
+async fn is_held(world: &World, call: &str) -> bool {
+    world
+        .test
+        .database
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT legal_hold_at IS NOT NULL FROM calls WHERE id = $1::text::uuid",
+            &[&call],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// An administrator of the first organisation, as a session names them. The audit log keeps no foreign key to
+/// the account, so the identity need not exist as a row.
+async fn organisation_user(world: &World) -> siphon_pbx_core::sessions::SessionUser {
+    siphon_pbx_core::sessions::SessionUser {
+        user_id: siphon_pbx_core::UserId::new("00000000-0000-4000-8000-000000000001"),
+        tenant_id: world.first.clone(),
+        name: "Alex Admin".to_owned(),
+        email: "admin@example.com".to_owned(),
+        role: siphon_pbx_core::users::Role::Admin,
+    }
+}

@@ -31,6 +31,9 @@
 //! siphon-pbx recording-delivery apply <dir> --as <operator email> [--check]
 //!                                            set the receiver of every organisation's recorded
 //!                                            calls from <dir>/recording-delivery.yaml
+//! siphon-pbx retention apply <dir> --as <operator email> [--check]
+//!                                            set how long each kind of data is kept from
+//!                                            <dir>/retention.yaml, the whole policy
 //! siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
 //!                                 [--expires <days>] [--name <name>] --out <file>
 //!                                            issue an operator token, written to <file> only
@@ -57,6 +60,7 @@ mod recording_delivery;
 mod recording_retention;
 mod reset;
 mod reset_sign_in;
+mod retention;
 mod secrets;
 mod telephony;
 mod telephony_apply;
@@ -170,6 +174,12 @@ usage:
                                              against that operator; --check writes nothing and says
                                              what would change; reads the server's configuration and
                                              master key
+  siphon-pbx retention apply <dir> --as <operator email> [--check]
+                                             set how long each kind of data is kept from
+                                             <dir>/retention.yaml, which is the whole policy: a kind it
+                                             does not list has its rule removed; recorded against that
+                                             operator; --check writes nothing and says what would
+                                             change; reads the server's configuration
   siphon-pbx operator-token issue --as <operator email> --scope <scope> [--scope ...]
                                   [--expires <days>] [--name <name>] --out <file>
                                              issue an operator token acting as that operator, with
@@ -210,6 +220,7 @@ enum Command {
     VoiceBotApply(voice_bot::Apply),
     AnnouncementEndpointApply(announcement_endpoint::Apply),
     RecordingDeliveryApply(recording_delivery::Apply),
+    RetentionApply(retention::Apply),
     OperatorTokenIssue(operator_token::Issue),
     GeoClear { operator: String },
     Version,
@@ -323,6 +334,9 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
             Ok(Command::RecordingDeliveryApply(
                 recording_delivery::parse_apply(rest)?,
             ))
+        }
+        [command, subcommand, rest @ ..] if command == "retention" && subcommand == "apply" => {
+            Ok(Command::RetentionApply(retention::parse_apply(rest)?))
         }
         [command, subcommand, rest @ ..] if command == "geo" && subcommand == "clear" => {
             Ok(Command::GeoClear {
@@ -605,6 +619,7 @@ fn main() -> ExitCode {
             print_lines(announcement_endpoint::run(&apply))
         }
         Command::RecordingDeliveryApply(apply) => print_lines(recording_delivery::run(&apply)),
+        Command::RetentionApply(apply) => print_lines(retention::run(&apply)),
         Command::OperatorTokenIssue(issue) => print_lines(operator_token::run(&issue)),
         Command::GeoClear { operator } => print_lines(geo::run_clear(&operator)),
         Command::Serve { config } => {
@@ -1304,6 +1319,10 @@ async fn serve(
         teams: Arc::new(config.teams.clone()),
         node: registration.node.clone(),
         trunk_ownership,
+        retention_fallbacks: siphon_pbx_core::retention::Fallbacks {
+            recording_days: config.recording_retention_days,
+            capture_days: config.capture_retention_days,
+        },
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
@@ -1324,7 +1343,6 @@ async fn serve(
                 config.hep_key.clone(),
                 config.capture_retention_days,
                 Arc::clone(&state.metrics),
-                registration.clone(),
             )
             .await?
         }
@@ -1335,7 +1353,10 @@ async fn serve(
     // promise is the deployment's rather than the call-taking half's.
     let sweeping = recording_retention::sweep(
         database.clone(),
-        config.recording_retention_days,
+        siphon_pbx_core::retention::Fallbacks {
+            recording_days: config.recording_retention_days,
+            capture_days: config.capture_retention_days,
+        },
         recordings_directory(),
         registration.clone(),
     );
@@ -1935,6 +1956,31 @@ mod tests {
             &["recording-delivery"][..],
             &["recording-delivery", "show", "/rd"],
         ] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn retention_apply_is_its_own_command_and_needs_an_operator() {
+        match parse(&arguments(&[
+            "retention",
+            "apply",
+            "/retention",
+            "--as",
+            "operator@example.com",
+        ])) {
+            Ok(Command::RetentionApply(apply)) => {
+                assert_eq!(apply.directory, PathBuf::from("/retention"));
+                assert_eq!(apply.operator, "operator@example.com");
+            }
+            other => panic!("expected retention apply, got {other:?}"),
+        }
+        let without_operator = parse(&arguments(&["retention", "apply", "/r"]));
+        assert!(
+            matches!(&without_operator, Err(message) if message.contains("--as")),
+            "{without_operator:?}"
+        );
+        for refused in [&["retention"][..], &["retention", "show", "/r"]] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

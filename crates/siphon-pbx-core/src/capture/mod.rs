@@ -395,35 +395,75 @@ pub async fn ensure_partitions(database: &Database, now: Timestamp) -> Result<Ve
 /// overlapping, which is a create that fails and a day of traffic with nowhere to go.
 const DAY_BEGINS: &str = " 00:00:00+00";
 
+/// What bounds the captured traffic: how long it is kept and, optionally, how much of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TracePolicy {
+    pub retention_days: u16,
+    /// The most bytes the partitions may hold together. Whole days go, oldest first, while over; a day
+    /// that is not over yet (today, and any ahead) never does.
+    pub max_bytes: Option<i64>,
+}
+
+/// What a sweep of the captured traffic removed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Pruned {
+    pub dropped: Vec<String>,
+    /// The size of the dropped partitions, in bytes.
+    pub freed_bytes: u64,
+}
+
 /// Drop the partitions whose days ended before the retention window, and the claims that pointed into
 /// them. Returns what it dropped; `None` when `leader`'s process does not hold the leader lease, in which
-/// case nothing is dropped.
-///
-/// A partition is dropped only once **every** hour it covers is out of the window, so the window is
-/// rounded up to whole days rather than cutting a day in half: a 7-day retention keeps 7 to 8 days.
-///
-/// One sweep across the whole deployment, run by the leader inside [`crate::leader::hold`], so two nodes
-/// never drop at once and a node that lost the lease cannot start. The drops commit together.
+/// case nothing is dropped. [`prune_with`] with no size limit.
 pub async fn prune(
     database: &Database,
     leader: &crate::instances::Registration,
     retention_days: u16,
     now: Timestamp,
 ) -> Result<Option<Vec<String>>> {
-    let cutoff = cutoff_day(retention_days, now);
+    let policy = TracePolicy {
+        retention_days,
+        max_bytes: None,
+    };
+    Ok(prune_with(database, leader, policy, now)
+        .await?
+        .map(|pruned| pruned.dropped))
+}
+
+/// Drop the partitions `policy` no longer keeps, and the claims that pointed into them.
+///
+/// A partition is dropped only once **every** hour it covers is out of the window, so the window is
+/// rounded up to whole days rather than cutting a day in half: a 7-day retention keeps 7 to 8 days. Then,
+/// while the rest still hold more than `max_bytes`, the oldest whole day that is over goes too.
+///
+/// One sweep across the whole deployment, run by the leader inside [`crate::leader::hold`], so two nodes
+/// never drop at once and a node that lost the lease cannot start. The drops commit together.
+pub async fn prune_with(
+    database: &Database,
+    leader: &crate::instances::Registration,
+    policy: TracePolicy,
+    now: Timestamp,
+) -> Result<Option<Pruned>> {
+    let cutoff = cutoff_day(policy.retention_days, now);
+    let today = now.to_zoned(jiff::tz::TimeZone::UTC).date();
     let mut connection = database.get().await?;
     let Some(transaction) = crate::leader::hold(&mut connection, leader).await? else {
         return Ok(None);
     };
-    let dropped = sweep(&transaction, cutoff).await?;
+    let pruned = sweep(&transaction, cutoff, today, policy.max_bytes).await?;
     transaction.commit().await?;
-    Ok(Some(dropped))
+    Ok(Some(pruned))
 }
 
-async fn sweep(connection: &tokio_postgres::Transaction<'_>, cutoff: Date) -> Result<Vec<String>> {
+async fn sweep(
+    connection: &tokio_postgres::Transaction<'_>,
+    cutoff: Date,
+    today: Date,
+    max_bytes: Option<i64>,
+) -> Result<Pruned> {
     let rows = connection
         .query(
-            "SELECT child.relname::text
+            "SELECT child.relname::text, pg_total_relation_size(child.oid)::bigint
              FROM pg_inherits
              JOIN pg_class parent ON parent.oid = pg_inherits.inhparent
              JOIN pg_class child ON child.oid = pg_inherits.inhrelid
@@ -431,21 +471,47 @@ async fn sweep(connection: &tokio_postgres::Transaction<'_>, cutoff: Date) -> Re
             &[],
         )
         .await?;
-    let mut dropped = Vec::new();
-    for row in &rows {
-        let name: String = row.get(0);
-        let Some((_, end)) = partition_range(&name) else {
-            continue;
-        };
+    let mut partitions: Vec<(Date, String, i64)> = rows
+        .iter()
+        .filter_map(|row| {
+            let name: String = row.get(0);
+            let (_, end) = partition_range(&name)?;
+            Some((end, name, row.get(1)))
+        })
+        .collect();
+    partitions.sort();
+    let mut pruned = Pruned::default();
+    let mut kept_bytes: i64 = 0;
+    let mut remaining = Vec::new();
+    for (end, name, size) in partitions {
         if end <= cutoff {
             connection
                 .batch_execute(&format!("DROP TABLE IF EXISTS {name}"))
                 .await?;
-            dropped.push(name);
+            pruned.freed_bytes += u64::try_from(size).unwrap_or(0);
+            pruned.dropped.push(name);
+        } else {
+            kept_bytes += size;
+            remaining.push((end, name, size));
+        }
+    }
+    if let Some(max_bytes) = max_bytes {
+        for (end, name, size) in remaining {
+            // Oldest first, and only a day that is over: never today, which is still being written.
+            if kept_bytes <= max_bytes || end > today {
+                break;
+            }
+            connection
+                .batch_execute(&format!("DROP TABLE IF EXISTS {name}"))
+                .await?;
+            kept_bytes -= size;
+            pruned.freed_bytes += u64::try_from(size).unwrap_or(0);
+            pruned.dropped.push(name);
         }
     }
     // Claims go a day behind the packets they point into, so a call that crossed midnight keeps its
-    // claim while its later packets are still there.
+    // claim while its later packets are still there. A day the size limit dropped is behind the cutoff
+    // for the same purpose: the claim is kept until the age window passes it.
     let claims_before = cutoff
         .checked_sub(1.day())
         .map_err(|error| Error::Corrupt {
@@ -458,7 +524,7 @@ async fn sweep(connection: &tokio_postgres::Transaction<'_>, cutoff: Date) -> Re
             &[&claims_before.to_string()],
         )
         .await?;
-    Ok(dropped)
+    Ok(pruned)
 }
 
 /// The half-open range of days a partition covers, from the name this module gave it.

@@ -8,6 +8,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator bounds how long data is kept, and can put an organisation under legal hold.** A policy per kind
+  gives a default and the range an organisation may choose within (recorded audio, SIP traces and finished
+  recording uploads in this release; the other kinds are refused until their sweeps exist, so nothing is accepted
+  that nothing enforces). With no policy everything is kept exactly as before. The operator sets it at the
+  console (Retention), with `siphon-pbx retention apply <dir> --as <operator> [--check]` (the whole policy from
+  `retention.yaml`), or an organisation's own value with an `organisations:write` token; an organisation
+  chooses its own only where the operator allows, inside the range. SIP traces also take a size limit: the
+  oldest whole day goes while they exceed it, never today. A legal hold keeps everything of an organisation (the
+  operator's, at the console), and an organisation can hold a single call, which keeps its recording; it cannot
+  lift a hold the operator placed. The sweep now works per organisation in small batches, and removes abandoned
+  engine files of both kinds (`.opus` as well as `.wav`). Migration 0109 (expanding); policy and hold writes are
+  409 while a node running an older schema is live.
+
 - **Registrations are read again the moment the control connection is back.** The control client now
   announces a reconnect (siphon-control-client 0.14.0, siphon-sip 1.17.0), before any event of the new
   connection. Events pushed while it was away are never replayed, so a phone that registered or dropped in that

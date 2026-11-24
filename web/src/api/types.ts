@@ -2887,3 +2887,86 @@ export interface RecordingUpload {
   /** False once retention removed the audio, which is when a resend is refused. */
   audio_kept: boolean;
 }
+
+/** What the deployment keeps for a bounded time. A kind is only accepted once a sweep enforces it (`swept`). */
+export type RetentionKind =
+  | "call_history"
+  | "recordings"
+  | "transcripts"
+  | "voicemail_heard"
+  | "voicemail_unheard"
+  | "sip_traces"
+  | "audit_log"
+  | "delivery_outboxes";
+
+/** The operator's bounds for one kind: a default and the range an organisation may choose within. */
+export interface RetentionRule {
+  default_days: number;
+  min_days: number;
+  max_days: number;
+  organisations_may_change: boolean;
+}
+
+/** What a kind is kept for: for ever, a number of days (`clamped` when the stored value was cut into the
+ *  range), or not deleted at all while the organisation is under legal hold. */
+export type RetentionEffective =
+  | { state: "forever" }
+  | { state: "days"; days: number; clamped: boolean }
+  | { state: "held" };
+
+/** An organisation's own value for a kind, and who set it. */
+export interface RetentionChoice {
+  days: number;
+  set_by: "organisation" | "operator";
+}
+
+/** One kind as an organisation sees it. Only kinds the operator bounded are listed. */
+export interface OrganisationRetentionKind {
+  kind: RetentionKind;
+  default_days: number;
+  min_days: number;
+  max_days: number;
+  /** False shows the operator's value read only. */
+  may_change: boolean;
+  choice: RetentionChoice | null;
+  effective: RetentionEffective;
+}
+
+/** `GET /retention`. */
+export interface OrganisationRetention {
+  /** The operator holds the organisation: nothing is deleted by age while it does. */
+  held: boolean;
+  kinds: OrganisationRetentionKind[];
+}
+
+/** One kind in the operator's policy. */
+export interface RetentionKindView {
+  kind: RetentionKind;
+  swept: boolean;
+  rule: RetentionRule | null;
+  /** The configured window it falls back to with no rule; null where it is kept for ever. */
+  fallback_days: number | null;
+}
+
+export interface RetentionLimits {
+  voicemail_max_messages: number | null;
+  sip_traces_max_bytes: number | null;
+}
+
+/** `GET /operator/retention`. */
+export interface RetentionPolicyView {
+  kinds: RetentionKindView[];
+  limits: RetentionLimits;
+}
+
+/** What `PUT /operator/retention` takes: the whole policy. A kind left out has its rule removed. */
+export interface RetentionPolicy {
+  rules: Partial<Record<RetentionKind, RetentionRule>>;
+  limits: RetentionLimits;
+}
+
+/** An organisation in `GET /operator/retention/organisations`. */
+export interface OperatorOrganisationRetention extends OrganisationRetention {
+  id: string;
+  name: string;
+}

@@ -5,6 +5,11 @@ import type { Locale } from "../i18n";
 import { sectionRefusalMessage } from "../sections";
 import type {
   AccessRule,
+  OperatorOrganisationRetention,
+  OrganisationRetention,
+  RetentionKind,
+  RetentionPolicy,
+  RetentionPolicyView,
   SiprecPolicy,
   SiprecSettings,
   SiprecView,
@@ -381,6 +386,14 @@ export const api = {
     get: () => get<SiprecView>("/siprec"),
     set: (settings: SiprecSettings) => put<SiprecView>("/siprec", settings),
   },
+  /** How long data is kept: what the operator bounded, this organisation's own values and what each kind is
+   *  kept for now. A write is a 409 while the operator does not let organisations change the kind, and a 422
+   *  outside the operator's range. */
+  retention: {
+    get: () => get<OrganisationRetention>("/retention"),
+    set: (kind: RetentionKind, days: number) => put<OrganisationRetention>(`/retention/${segment(kind)}`, { days }),
+    clear: (kind: RetentionKind) => remove(`/retention/${segment(kind)}`),
+  },
   organisation: {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
@@ -520,6 +533,14 @@ export const api = {
       siprec: (id: string) => get<SiprecView>(`/operator/organisations/${segment(id)}/siprec`),
       setSiprec: (id: string, settings: SiprecSettings) =>
         put<SiprecView>(`/operator/organisations/${segment(id)}/siprec`, settings),
+      /** Its value for a kind, which the operator can always set, within the range. */
+      setRetention: (id: string, kind: RetentionKind, days: number) =>
+        put<OrganisationRetention>(`/operator/organisations/${segment(id)}/retention/${segment(kind)}`, { days }),
+      clearRetention: (id: string, kind: RetentionKind) =>
+        remove(`/operator/organisations/${segment(id)}/retention/${segment(kind)}`),
+      /** Legal hold: nothing of the organisation is deleted by age while it is held. At the console only. */
+      hold: (id: string) => put<{ held: boolean }>(`/operator/organisations/${segment(id)}/legal-hold`),
+      release: (id: string) => remove(`/operator/organisations/${segment(id)}/legal-hold`),
       addHostname: (id: string, hostname: string) =>
         post<OrganisationRecord>(`/operator/organisations/${segment(id)}/hostnames`, { hostname }),
       removeHostname: (id: string, hostname: string) =>
@@ -592,6 +613,12 @@ export const api = {
     transferPolicy: {
       get: () => get<TransferPolicy>("/operator/transfer-policy"),
       set: (policy: TransferPolicy) => put<TransferPolicy>("/operator/transfer-policy", policy),
+    },
+    /** How long each kind of data is kept: the whole policy, and every organisation's values. */
+    retention: {
+      get: () => get<RetentionPolicyView>("/operator/retention"),
+      set: (policy: RetentionPolicy) => put<RetentionPolicyView>("/operator/retention", policy),
+      organisations: () => get<OperatorOrganisationRetention[]>("/operator/retention/organisations"),
     },
     /** Whether organisations may manage their own SIPREC settings: one setting for all of them. */
     siprecPolicy: {

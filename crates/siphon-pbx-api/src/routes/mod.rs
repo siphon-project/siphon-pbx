@@ -28,6 +28,7 @@ pub mod provisioning;
 pub mod queues;
 pub mod recording_delivery;
 pub mod recordings;
+pub mod retention;
 pub mod schedules;
 pub mod second_factor;
 pub mod security;

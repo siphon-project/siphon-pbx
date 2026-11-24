@@ -195,6 +195,29 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/operator/organisations/{id}/siprec", READ),
     route("PUT", "/operator/organisations/{id}/siprec", WRITE),
     route("POST", "/operator/organisations/{id}/invite", WRITE),
+    // How long data is kept. The policy is the operator's at the console, since it decides what every
+    // organisation loses and when; reading it and setting one organisation's value are a provisioning
+    // system's. A legal hold stops deletion and lifting one resumes it, so those are the console's alone.
+    route("GET", "/operator/retention", READ),
+    route("PUT", "/operator/retention", SESSION),
+    route("GET", "/operator/retention/organisations", READ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/retention/{kind}",
+        WRITE,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/retention/{kind}",
+        WRITE,
+    ),
+    route("PUT", "/operator/organisations/{id}/legal-hold", SESSION),
+    route("DELETE", "/operator/organisations/{id}/legal-hold", SESSION),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/calls/{call_id}/legal-hold",
+        SESSION,
+    ),
     // Its trunks, from a provisioning system. Reading and writing have scopes of their own, and a trunk's
     // password a third (`trunks:secrets`) that is checked beside `trunks:write` in the write itself: setting
     // or moving a secret is not a route's decision but the body's, so it is not a row here.

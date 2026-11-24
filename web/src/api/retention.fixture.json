@@ -1,0 +1,209 @@
+{
+  "held_organisation": {
+    "held": true,
+    "kinds": [
+      {
+        "choice": {
+          "days": 35,
+          "set_by": "organisation"
+        },
+        "default_days": 20,
+        "effective": {
+          "state": "held"
+        },
+        "kind": "recordings",
+        "max_days": 20,
+        "may_change": true,
+        "min_days": 7
+      },
+      {
+        "choice": null,
+        "default_days": 7,
+        "effective": {
+          "state": "held"
+        },
+        "kind": "delivery_outboxes",
+        "max_days": 30,
+        "may_change": false,
+        "min_days": 1
+      }
+    ]
+  },
+  "operator": {
+    "kinds": [
+      {
+        "fallback_days": null,
+        "kind": "call_history",
+        "rule": null,
+        "swept": false
+      },
+      {
+        "fallback_days": 30,
+        "kind": "recordings",
+        "rule": {
+          "default_days": 20,
+          "max_days": 20,
+          "min_days": 7,
+          "organisations_may_change": true
+        },
+        "swept": true
+      },
+      {
+        "fallback_days": null,
+        "kind": "transcripts",
+        "rule": null,
+        "swept": false
+      },
+      {
+        "fallback_days": null,
+        "kind": "voicemail_heard",
+        "rule": null,
+        "swept": false
+      },
+      {
+        "fallback_days": null,
+        "kind": "voicemail_unheard",
+        "rule": null,
+        "swept": false
+      },
+      {
+        "fallback_days": 7,
+        "kind": "sip_traces",
+        "rule": {
+          "default_days": 7,
+          "max_days": 30,
+          "min_days": 1,
+          "organisations_may_change": false
+        },
+        "swept": true
+      },
+      {
+        "fallback_days": null,
+        "kind": "audit_log",
+        "rule": null,
+        "swept": false
+      },
+      {
+        "fallback_days": null,
+        "kind": "delivery_outboxes",
+        "rule": {
+          "default_days": 7,
+          "max_days": 30,
+          "min_days": 1,
+          "organisations_may_change": false
+        },
+        "swept": true
+      }
+    ],
+    "limits": {
+      "sip_traces_max_bytes": 1073741824,
+      "voicemail_max_messages": null
+    }
+  },
+  "operator_organisations": [
+    {
+      "held": false,
+      "id": "00000000-0000-4000-8000-000000000001",
+      "kinds": [
+        {
+          "choice": {
+            "days": 35,
+            "set_by": "organisation"
+          },
+          "default_days": 20,
+          "effective": {
+            "clamped": true,
+            "days": 20,
+            "state": "days"
+          },
+          "kind": "recordings",
+          "max_days": 20,
+          "may_change": true,
+          "min_days": 7
+        },
+        {
+          "choice": null,
+          "default_days": 7,
+          "effective": {
+            "clamped": false,
+            "days": 7,
+            "state": "days"
+          },
+          "kind": "delivery_outboxes",
+          "max_days": 30,
+          "may_change": false,
+          "min_days": 1
+        }
+      ],
+      "name": "Example Office"
+    }
+  ],
+  "operator_organisations_held": [
+    {
+      "held": true,
+      "id": "00000000-0000-4000-8000-000000000001",
+      "kinds": [
+        {
+          "choice": {
+            "days": 35,
+            "set_by": "organisation"
+          },
+          "default_days": 20,
+          "effective": {
+            "state": "held"
+          },
+          "kind": "recordings",
+          "max_days": 20,
+          "may_change": true,
+          "min_days": 7
+        },
+        {
+          "choice": null,
+          "default_days": 7,
+          "effective": {
+            "state": "held"
+          },
+          "kind": "delivery_outboxes",
+          "max_days": 30,
+          "may_change": false,
+          "min_days": 1
+        }
+      ],
+      "name": "Example Office"
+    }
+  ],
+  "organisation": {
+    "held": false,
+    "kinds": [
+      {
+        "choice": {
+          "days": 35,
+          "set_by": "organisation"
+        },
+        "default_days": 20,
+        "effective": {
+          "clamped": true,
+          "days": 20,
+          "state": "days"
+        },
+        "kind": "recordings",
+        "max_days": 20,
+        "may_change": true,
+        "min_days": 7
+      },
+      {
+        "choice": null,
+        "default_days": 7,
+        "effective": {
+          "clamped": false,
+          "days": 7,
+          "state": "days"
+        },
+        "kind": "delivery_outboxes",
+        "max_days": 30,
+        "may_change": false,
+        "min_days": 1
+      }
+    ]
+  }
+}

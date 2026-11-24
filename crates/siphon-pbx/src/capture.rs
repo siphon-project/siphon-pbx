@@ -16,7 +16,6 @@ use siphon_pbx_api::Metrics;
 use siphon_pbx_core::capture::attribution::{self, Directory};
 use siphon_pbx_core::capture::{self, NotFiled, Packet, hep};
 use siphon_pbx_core::db::Database;
-use siphon_pbx_core::{instances, leader};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -36,15 +35,14 @@ const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// this long costs the first line of its own trace and nothing else.
 const PEERS_FOR: Duration = Duration::from_secs(30);
 
-/// Start collecting. Returns the tasks so a shutdown can stop them. `registration` is this process, which
-/// drops captured traffic past its window only while it leads.
+/// Start collecting. Returns the tasks so a shutdown can stop them. Captured traffic past its window is
+/// dropped by the retention sweep ([`crate::recording_retention`]), which also holds it to a size limit.
 pub async fn collect(
     database: Database,
     address: SocketAddr,
     key: Option<String>,
     retention_days: u16,
     metrics: Arc<Metrics>,
-    registration: instances::Registration,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
     // Before the first packet arrives, not six hours later: without this month's partition the
     // first writes would fail and the traffic would be lost.
@@ -62,7 +60,6 @@ pub async fn collect(
         tokio::spawn(receive(socket, key, sender, Arc::clone(&metrics))),
         tokio::spawn(write(database.clone(), receiver, Arc::clone(&metrics))),
         tokio::spawn(partitions(database.clone())),
-        tokio::spawn(retention(database, retention_days, registration)),
     ])
 }
 
@@ -206,32 +203,5 @@ async fn partitions(database: Database) {
             Err(error) => tracing::warn!(%error, "capture partitions could not be created"),
         }
         tokio::time::sleep(HOUSEKEEPING_EVERY).await;
-    }
-}
-
-/// Drop the captured traffic past its window, as the leader only.
-async fn retention(database: Database, retention_days: u16, registration: instances::Registration) {
-    loop {
-        let turn = match capture::prune(
-            &database,
-            &registration,
-            retention_days,
-            jiff::Timestamp::now(),
-        )
-        .await
-        {
-            Ok(Some(dropped)) => {
-                if !dropped.is_empty() {
-                    tracing::info!(?dropped, "dropped captured traffic past its retention");
-                }
-                leader::Turn::Ran
-            }
-            Ok(None) => leader::Turn::NotLeader,
-            Err(error) => {
-                tracing::warn!(%error, "captured traffic could not be pruned");
-                leader::Turn::Failed
-            }
-        };
-        tokio::time::sleep(leader::wait_after(turn, HOUSEKEEPING_EVERY)).await;
     }
 }

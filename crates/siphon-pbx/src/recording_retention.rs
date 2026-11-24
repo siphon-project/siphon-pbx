@@ -1,9 +1,11 @@
-//! Expiring recorded audio, and clearing the engine files nothing ever claimed.
+//! Expiring data past its retention (recorded audio, finished uploads, captured SIP; see
+//! `siphon_pbx_core::retention_sweep`), and clearing the engine files nothing ever claimed.
 //!
 //! Two jobs, in one worker, because they are two halves of the same promise. A recording lives in two
 //! places on its way in — the media engine writes a WAV onto the shared volume, and siphon-pbx imports
 //! it into Postgres when the call ends — and a feature that bounds one and not the other does not bound
-//! anything. The database rows are bounded by the deployment's retention window; the files are bounded
+//! anything. The database rows are bounded by the retention policy, or by the deployment's configured window
+//! where there is none; the files are bounded
 //! because a file that is still there long after any call that could have produced it is one whose import
 //! never happened, and nothing will ever come back for it.
 //!
@@ -18,8 +20,8 @@ use std::time::Duration;
 use siphon_pbx_control::recordings::SIPREC_DIRECTORY_PREFIX;
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::db::Database;
-use siphon_pbx_core::recording_upload;
-use siphon_pbx_core::{instances, leader};
+use siphon_pbx_core::retention::Fallbacks;
+use siphon_pbx_core::{instances, leader, retention_sweep};
 
 /// How often recordings past their window are deleted.
 ///
@@ -39,6 +41,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// away audio of a real conversation, and the cost of waiting a day is a few megabytes.
 const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The extensions of the files the media engine writes onto the volume, one for each `RecordingKind`.
+const ENGINE_EXTENSIONS: [&str; 2] = ["opus", "wav"];
+
 /// Sweep recordings past their retention window, as the leader, and engine files nothing came back for,
 /// on every node. `registration` is this process.
 ///
@@ -47,56 +52,35 @@ const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// engine writes, which no other node can see, so every node clears its own.
 pub fn sweep(
     database: Database,
-    retention_days: u16,
+    fallbacks: Fallbacks,
     directory: PathBuf,
     registration: instances::Registration,
 ) -> [tokio::task::JoinHandle<()>; 2] {
     let rows = tokio::spawn(async move {
         loop {
-            let turn = match call_recordings::prune(
+            let turn = match retention_sweep::run(
                 &database,
                 &registration,
-                retention_days,
+                fallbacks,
                 jiff::Timestamp::now(),
             )
             .await
             {
-                Ok(Some(parts)) => {
-                    if parts > 0 {
+                Ok(Some(steps)) => {
+                    for step in steps.iter().filter(|step| step.rows > 0) {
                         tracing::info!(
-                            parts,
-                            retention_days,
-                            "deleted recorded audio past its retention"
+                            kind = step.kind.as_str(),
+                            rows = step.rows,
+                            bytes = step.bytes,
+                            "deleted data past its retention"
                         );
                     }
                     // After the delete, so the number is what the deployment is holding now. It is the
                     // one figure that says what recording is costing a disk somebody has to size, and it
                     // is the deployment's, so the leader says it.
-                    // The finished uploads go on the same sweep, so there is one place a per-kind retention
-                    // policy takes over from.
-                    match recording_upload::prune(
-                        &database,
-                        &registration,
-                        retention_days,
-                        jiff::Timestamp::now(),
-                    )
-                    .await
-                    {
-                        Ok(Some(removed)) if removed > 0 => tracing::info!(
-                            removed,
-                            delivered_kept_days = recording_upload::DELIVERED_KEPT_DAYS,
-                            dead_kept_days = retention_days,
-                            "removed finished recording uploads past their retention"
-                        ),
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "finished recording uploads could not be swept");
-                        }
-                    }
                     match call_recordings::stored_bytes(&database).await {
                         Ok(bytes) => tracing::info!(
                             stored_bytes = bytes,
-                            retention_days,
                             "recorded audio held after the sweep"
                         ),
                         Err(error) => {
@@ -107,7 +91,7 @@ pub fn sweep(
                 }
                 Ok(None) => leader::Turn::NotLeader,
                 Err(error) => {
-                    tracing::warn!(%error, "recorded audio could not be swept");
+                    tracing::warn!(%error, "data past its retention could not be swept");
                     leader::Turn::Failed
                 }
             };
@@ -167,7 +151,12 @@ async fn remove_abandoned(directory: &std::path::Path, abandoned_after: Duration
             }
             continue;
         }
-        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("wav") {
+        // Both files the engine is asked to write: a call recording is Ogg Opus and a voicemail message a WAV.
+        if !path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|extension| ENGINE_EXTENSIONS.contains(&extension))
+        {
             continue;
         }
         let Ok(metadata) = entry.metadata().await else {
@@ -297,6 +286,35 @@ mod tests {
         remove_abandoned(&volume.0, ABANDONED_AFTER).await;
 
         assert!(session.join("s-0.opus").exists());
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_engine_file_is_removed_whatever_the_kind_it_was_written_as() {
+        let volume = Volume::new();
+        for name in ["call.opus", "message.wav"] {
+            std::fs::write(volume.0.join(name), b"x").expect("file");
+        }
+        // The control: a file that is not an engine recording is left alone.
+        std::fs::write(volume.0.join("notes.txt"), b"x").expect("file");
+
+        remove_abandoned(&volume.0, Duration::ZERO).await;
+
+        assert!(!volume.0.join("call.opus").exists());
+        assert!(!volume.0.join("message.wav").exists());
+        assert!(volume.0.join("notes.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn an_engine_file_still_inside_the_window_is_kept_for_both_kinds() {
+        let volume = Volume::new();
+        for name in ["call.opus", "message.wav"] {
+            std::fs::write(volume.0.join(name), b"x").expect("file");
+        }
+
+        remove_abandoned(&volume.0, ABANDONED_AFTER).await;
+
+        assert!(volume.0.join("call.opus").exists());
+        assert!(volume.0.join("message.wav").exists());
     }
 
     #[tokio::test]

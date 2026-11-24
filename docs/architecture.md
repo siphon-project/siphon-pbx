@@ -2442,6 +2442,55 @@ Content-Type: multipart/form-data; boundary=siphon-<32 hex>
   by the leader-held recording sweep (`recording_upload::prune`), written so a per-kind retention policy can take
   it over. `/metrics` carries `siphon_pbx_recording_uploads_due`, `..._awaiting_recordings` and `..._dead`.
 
+## Retention and legal hold
+
+How long data is kept is the operator's policy, with an organisation's own value inside it
+(`siphon_pbx_core::retention`, migration 0109).
+
+- **A kind with no rule is kept as it always was**: recorded audio by `recording_retention_days`, captured SIP by
+  `capture_retention_days`, everything else for ever. **A kind with a rule is always a bounded range**: a
+  default, a `min_days` and a `max_days` (1 to 3650), and `organisations_may_change`. There is no "for ever"
+  choice once the operator sets a rule. SIP traces are never an organisation's to change: one partition holds
+  every organisation's packets.
+- **Only a kind a sweep enforces is accepted** (`Kind::is_swept`): recordings, SIP traces and finished recording
+  uploads (`delivery_outboxes`) in this release. The API, `retention apply` and the writes refuse the others,
+  so a setting is never stored that nothing acts on.
+- **What a value means** is one pure function (`retention::effective`). An operator-set value for one
+  organisation applies even where organisations may not change the kind; an organisation's own is ignored
+  unless they may. Either is clamped into the range when read and never rewritten. Recordings and transcripts
+  are cut short by the call history's window, and an unheard voicemail is kept at least as long as a heard one.
+- **The sweep** (`retention_sweep::run`) runs on the leader every six hours. Each batch is its own short
+  transaction under the leader lease, per organisation, and a full batch is followed by a short pause. Recorded
+  audio goes in batches of 50 parts, finished uploads (never one still queued) in batches of 500. SIP traces are
+  dropped a whole day-partition at a time: first those past the window, then, while the rest exceed
+  `sip_traces_max_bytes`, the oldest day, never today. Files the media engine wrote and nothing imported (`.opus`
+  and `.wav`) are removed per node after a day.
+- **Legal hold.** The operator holds a whole organisation at the console: nothing of it is deleted by age, except
+  SIP traces, which are not the organisation's. An organisation holds a single call (`PUT /calls/{id}/legal-hold`),
+  which keeps its recording; a call hold records who placed it, so an organisation cannot lift the operator's.
+  Policy, value and hold writes are refused with 409 while a node running an older schema is live, since its
+  sweep would not honour them.
+- **`retention.yaml`**, applied with `siphon-pbx retention apply <dir> --as <operator> [--check]` (compose:
+  `retention-apply`, profile `retention`, the directory `SIPHON_PBX_RETENTION_DIR`), is the whole policy: a kind it
+  does not list has its rule removed.
+
+  ```yaml
+  kinds:
+    recordings:
+      default_days: 90
+      min_days: 30
+      max_days: 365
+      organisations_may_change: true   # optional, false when left out
+    sip_traces:
+      default_days: 7
+      min_days: 1
+      max_days: 30
+  limits:
+    sip_traces_max_bytes: 10737418240  # optional
+  ```
+
+  The last line is `retention: unchanged` or `retention: changed (<kinds>)`.
+
 ## Recording calls another PBX sends (SIPREC)
 
 siphon-pbx is a session recording server (RFC 7866) for each organisation that asks to be one: a PBX or SBC that

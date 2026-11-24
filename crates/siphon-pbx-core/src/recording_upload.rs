@@ -330,31 +330,38 @@ pub async fn counts(database: &Database) -> Result<Counts> {
 
 /// Remove the uploads that are done with, as the leader: a delivered one after [`DELIVERED_KEPT_DAYS`], a dead
 /// one after `dead_kept_days` (the recording retention), so the list is what somebody can still act on.
-/// Written beside the recording sweep so a later per-kind retention policy can take it over as one place.
+/// What the deployment does with no retention policy for uploads; with one,
+/// [`crate::retention_sweep::run`] gives both states the policy's window.
 pub async fn prune(
     database: &Database,
     leader: &crate::instances::Registration,
     dead_kept_days: u16,
     now: jiff::Timestamp,
 ) -> Result<Option<u64>> {
+    if !crate::retention_sweep::leads(database, leader).await? {
+        return Ok(None);
+    }
     let delivered_before =
         now - jiff::SignedDuration::from_hours(24 * i64::from(DELIVERED_KEPT_DAYS));
     let dead_before = now - jiff::SignedDuration::from_hours(24 * i64::from(dead_kept_days));
-    let mut connection = database.get().await?;
-    let Some(transaction) = crate::leader::hold(&mut connection, leader).await? else {
-        return Ok(None);
-    };
-    let removed = transaction
-        .execute(
-            "DELETE FROM recording_upload_outbox
-             WHERE (state = 'delivered' AND delivered_at < $1) OR (state = 'dead' AND created_at < $2)",
-            &[
-                &time::system_time(delivered_before),
-                &time::system_time(dead_before),
-            ],
+    let mut removed = 0;
+    for organisation in crate::retention_sweep::organisations(database).await? {
+        if organisation.held {
+            continue;
+        }
+        let Some((rows, _)) = crate::retention_sweep::outboxes(
+            database,
+            leader,
+            &organisation.id,
+            delivered_before,
+            dead_before,
         )
-        .await?;
-    transaction.commit().await?;
+        .await?
+        else {
+            break;
+        };
+        removed += rows;
+    }
     Ok(Some(removed))
 }
 

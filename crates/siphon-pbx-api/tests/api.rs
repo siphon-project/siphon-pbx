@@ -158,6 +158,10 @@ impl App {
             // first beat.
             node: siphon_pbx_core::instances::NodeId::default(),
             trunk_ownership: Arc::default(),
+            retention_fallbacks: siphon_pbx_core::retention::Fallbacks {
+                recording_days: 30,
+                capture_days: 7,
+            },
         };
         Self {
             router: router(state.clone()),
@@ -15046,7 +15050,10 @@ fn route_section(path: &str) -> &'static str {
         (&["/recordings"], "recordings"),
         (&["/feature-codes"], "feature_codes"),
         (&["/trunks"], "trunks"),
-        (&["/organisation", "/system", "/mail"], "settings"),
+        (
+            &["/organisation", "/system", "/mail", "/retention"],
+            "settings",
+        ),
         (
             &["/teams", "/settings/transfer-destinations"],
             "integrations",
@@ -23492,6 +23499,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{external_ref}", "WALK-REF")
             .replace("{kind}", "logo")
             .replace("{trunk_id}", "00000000-0000-4000-8000-0000000000aa")
+            .replace("{call_id}", "00000000-0000-4000-8000-0000000000bb")
             .replace("{name}", "calls")
             .replace("{address}", "192.0.2.1")
             .replace("{range}", "15550140-15550149")
@@ -34320,4 +34328,497 @@ async fn publish_claim_refused(app: &mut App, number: &str) -> String {
         .as_str()
         .expect("message")
         .to_owned()
+}
+
+// ── retention and legal hold ─────────────────────────────────────────────────────────────────────────
+
+/// A request with no body, whatever its method.
+async fn bare(app: &mut App, method: &str, path: &str) -> Reply {
+    let request = app.builder(method, path).body(Body::empty()).unwrap();
+    app.send(request).await
+}
+
+fn a_rule(default_days: i64, min_days: i64, max_days: i64, may_change: bool) -> Value {
+    json!({
+        "default_days": default_days, "min_days": min_days, "max_days": max_days,
+        "organisations_may_change": may_change,
+    })
+}
+
+#[tokio::test]
+async fn an_organisation_sets_how_long_it_keeps_data_only_where_the_operator_allows_and_within_the_range()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+
+    // No policy yet: nothing for the organisation to choose, and a write has nothing to be within.
+    let empty = office.get("/api/v1/retention").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body["kinds"], json!([]));
+    assert_eq!(empty.body["held"], false);
+    let none = office
+        .json("PUT", "/api/v1/retention/recordings", json!({ "days": 20 }))
+        .await;
+    assert_eq!(none.status, StatusCode::CONFLICT, "{}", none.body);
+
+    // The operator's policy: recordings closed to organisations, SIP traces too (they never open).
+    let policy = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": {
+                "recordings": a_rule(30, 7, 90, false),
+                "sip_traces": a_rule(7, 1, 30, false),
+            }, "limits": { "sip_traces_max_bytes": 1_073_741_824_i64 } }),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{}", policy.body);
+    let recordings = policy.body["kinds"]
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .find(|kind| kind["kind"] == "recordings")
+        .expect("recordings")
+        .clone();
+    assert_eq!(recordings["rule"]["default_days"], 30);
+    assert_eq!(recordings["swept"], true);
+    assert_eq!(
+        policy.body["limits"]["sip_traces_max_bytes"],
+        1_073_741_824_i64
+    );
+
+    // Closed: the organisation sees the operator's value, read only, and its own write is 409.
+    let seen = office.get("/api/v1/retention").await;
+    assert_eq!(
+        seen.body["kinds"].as_array().expect("kinds").len(),
+        1,
+        "no traces row"
+    );
+    assert_eq!(seen.body["kinds"][0]["kind"], "recordings");
+    assert_eq!(seen.body["kinds"][0]["may_change"], false);
+    assert_eq!(seen.body["kinds"][0]["effective"]["days"], 30);
+    let closed = office
+        .json("PUT", "/api/v1/retention/recordings", json!({ "days": 20 }))
+        .await;
+    assert_eq!(closed.status, StatusCode::CONFLICT, "{}", closed.body);
+
+    // The operator sets this organisation's value anyway, within the range: 422 outside it.
+    let value = format!("/api/v1/operator/organisations/{id}/retention/recordings");
+    let outside = operator.json("PUT", &value, json!({ "days": 3 })).await;
+    assert_eq!(
+        outside.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        outside.body
+    );
+    let set = operator.json("PUT", &value, json!({ "days": 14 })).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["kinds"][0]["effective"]["days"], 14);
+    assert_eq!(set.body["kinds"][0]["choice"]["set_by"], "operator");
+
+    // Open to organisations: the same write now works, within the range, and overwrites the operator's.
+    let open = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": { "recordings": a_rule(30, 7, 90, true) } }),
+        )
+        .await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.body);
+    let low = office
+        .json("PUT", "/api/v1/retention/recordings", json!({ "days": 3 }))
+        .await;
+    assert_eq!(low.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", low.body);
+    let chosen = office
+        .json("PUT", "/api/v1/retention/recordings", json!({ "days": 45 }))
+        .await;
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+    assert_eq!(chosen.body["kinds"][0]["effective"]["days"], 45);
+    assert_eq!(chosen.body["kinds"][0]["choice"]["set_by"], "organisation");
+
+    // Narrowing the range clamps on read and says so; the stored value is left alone.
+    operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": { "recordings": a_rule(30, 7, 40, true) } }),
+        )
+        .await;
+    let clamped = office.get("/api/v1/retention").await;
+    assert_eq!(clamped.body["kinds"][0]["effective"]["days"], 40);
+    assert_eq!(clamped.body["kinds"][0]["effective"]["clamped"], true);
+    assert_eq!(clamped.body["kinds"][0]["choice"]["days"], 45);
+
+    // Going back to the default removes the value.
+    let cleared = bare(&mut office, "DELETE", "/api/v1/retention/recordings").await;
+    assert_eq!(cleared.status, StatusCode::NO_CONTENT, "{}", cleared.body);
+    assert_eq!(
+        office.get("/api/v1/retention").await.body["kinds"][0]["choice"],
+        Value::Null
+    );
+
+    // Both sides are in the audit log.
+    let audit = office.get("/api/v1/audit?limit=100").await;
+    let actions: Vec<&str> = audit
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    assert!(
+        actions.contains(&"retention.set") && actions.contains(&"retention.cleared"),
+        "{actions:?}"
+    );
+    assert!(
+        !operator_audit(&mut operator, "deployment_retention.set")
+            .await
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_kind_no_sweep_enforces_and_a_range_that_is_not_one_are_refused_beside_one_that_is_accepted()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    for (rules, why) in [
+        (
+            json!({ "call_history": a_rule(30, 1, 90, false) }),
+            "call history is not swept yet",
+        ),
+        (
+            json!({ "audit_log": a_rule(30, 1, 90, false) }),
+            "the audit log is not swept yet",
+        ),
+        (
+            json!({ "recordings": a_rule(100, 7, 90, false) }),
+            "the default above the maximum",
+        ),
+        (
+            json!({ "recordings": a_rule(30, 0, 90, false) }),
+            "a minimum of nothing",
+        ),
+        (
+            json!({ "recordings": a_rule(30, 1, 4000, false) }),
+            "ten years and a day",
+        ),
+        (
+            json!({ "sip_traces": a_rule(7, 1, 30, true) }),
+            "traces are never an organisation's",
+        ),
+    ] {
+        let refused = operator
+            .json(
+                "PUT",
+                "/api/v1/operator/retention",
+                json!({ "rules": rules }),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {}",
+            refused.body
+        );
+    }
+    let limit = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": {}, "limits": { "voicemail_max_messages": 10 } }),
+        )
+        .await;
+    assert_eq!(
+        limit.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        limit.body
+    );
+    let accepted = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": { "recordings": a_rule(30, 1, 90, true) } }),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    for kind in ["call_history", "sip_traces", "nonsense"] {
+        let refused = office
+            .json(
+                "PUT",
+                &format!("/api/v1/retention/{kind}"),
+                json!({ "days": 10 }),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused.status,
+                StatusCode::UNPROCESSABLE_ENTITY | StatusCode::NOT_FOUND
+            ),
+            "{kind}: {} {}",
+            refused.status,
+            refused.body
+        );
+    }
+    let ok = office
+        .json("PUT", "/api/v1/retention/recordings", json!({ "days": 10 }))
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_policy_or_hold_write_is_409_while_a_node_below_the_schema_is_live() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let old = siphon_pbx_core::instances::register(
+        &test.database,
+        &siphon_pbx_core::instances::NodeId::parse("pbx-node-old").expect("node"),
+        &siphon_pbx_core::instances::Role::default(),
+        "test",
+        108,
+    )
+    .await
+    .expect("an older node");
+    let rules = json!({ "rules": { "recordings": a_rule(30, 1, 90, true) } });
+    let refused = operator
+        .json("PUT", "/api/v1/operator/retention", rules.clone())
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let held = bare(
+        &mut operator,
+        "PUT",
+        &format!("/api/v1/operator/organisations/{id}/legal-hold"),
+    )
+    .await;
+    assert_eq!(held.status, StatusCode::CONFLICT, "{}", held.body);
+    // The control: once it has left, the same writes are accepted.
+    siphon_pbx_core::instances::deregister(&test.database, &old)
+        .await
+        .expect("left");
+    let accepted = operator
+        .json("PUT", "/api/v1/operator/retention", rules)
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    let held = bare(
+        &mut operator,
+        "PUT",
+        &format!("/api/v1/operator/organisations/{id}/legal-hold"),
+    )
+    .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    assert_eq!(held.body["held"], true);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_token_sets_an_organisations_value_but_not_the_policy_or_a_hold() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": { "recordings": a_rule(30, 7, 90, false) } }),
+        )
+        .await;
+    let (write, _) = operator_token(&mut operator, "Provisioning", &["organisations:write"]).await;
+    let (read, _) = operator_token(&mut operator, "Reading", &["organisations:read"]).await;
+    let value = format!("/api/v1/operator/organisations/{id}/retention/recordings");
+    let refused = operator
+        .as_a_program("PUT", &value, &read, Some(json!({ "days": 20 })))
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "missing_scope"),
+        "{}",
+        refused.body
+    );
+    let set = operator
+        .as_a_program("PUT", &value, &write, Some(json!({ "days": 20 })))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let listed = operator
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/retention/organisations",
+            &read,
+            None,
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body[0]["kinds"][0]["effective"]["days"], 20);
+    for (method, path) in [
+        ("PUT", "/api/v1/operator/retention".to_owned()),
+        (
+            "PUT",
+            format!("/api/v1/operator/organisations/{id}/legal-hold"),
+        ),
+        (
+            "DELETE",
+            format!("/api/v1/operator/organisations/{id}/legal-hold"),
+        ),
+    ] {
+        let body = (method == "PUT").then(|| json!({ "rules": {} }));
+        let refused = operator.as_a_program(method, &path, &write, body).await;
+        assert_eq!(
+            (refused.status, error_code(&refused)),
+            (StatusCode::FORBIDDEN, "session_only"),
+            "{method} {path}: {}",
+            refused.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_holds_a_call_and_cannot_lift_the_one_the_operator_holds() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    transcribed_call(
+        &test,
+        &tenant,
+        "held@example.invalid",
+        None,
+        &[],
+        siphon_pbx_flow::executor::Outcome::HungUp {
+            node: siphon_pbx_flow::ids::NodeId::from("bye"),
+        },
+    )
+    .await;
+    let listed = office
+        .get("/api/v1/calls?call_id=held@example.invalid")
+        .await;
+    let call = listed.body[0]["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/calls/{call}/legal-hold");
+
+    let placed = bare(&mut office, "PUT", &path).await;
+    assert_eq!(placed.status, StatusCode::OK, "{}", placed.body);
+    assert_eq!(placed.body["legal_hold"], "organisation");
+    // The operator's hold replaces it, and the organisation cannot lift that.
+    let lift_as_operator = format!("/api/v1/operator/organisations/{id}/calls/{call}/legal-hold");
+    let released = bare(&mut office, "DELETE", &path).await;
+    assert_eq!(released.status, StatusCode::NO_CONTENT, "{}", released.body);
+    let mut operator_in_view = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let held = bare(&mut operator_in_view, "PUT", &path).await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    assert_eq!(held.body["legal_hold"], "operator");
+    let refused = bare(&mut office, "DELETE", &path).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    // The control: the operator lifts it, at the console.
+    let lifted = bare(&mut operator, "DELETE", &lift_as_operator).await;
+    assert_eq!(lifted.status, StatusCode::NO_CONTENT, "{}", lifted.body);
+    let again = bare(&mut office, "PUT", &path).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    // A call of nobody's is not found.
+    let missing = bare(
+        &mut office,
+        "PUT",
+        "/api/v1/calls/00000000-0000-4000-8000-0000000000ff/legal-hold",
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    let audit = office.get("/api/v1/audit?limit=100").await;
+    let actions: Vec<&str> = audit
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    assert!(
+        actions.contains(&"legal_hold.placed") && actions.contains(&"legal_hold.lifted"),
+        "{actions:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The retention views as the web app reads them, pinned to `web/src/api/retention.fixture.json`: the
+/// organisation's own page (a value it chose, a value clamped into a narrowed range, one it may not change),
+/// the operator's policy and the operator's list of organisations, one of them held.
+#[tokio::test]
+async fn the_retention_views_are_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let written = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": {
+                "recordings": a_rule(30, 7, 40, true),
+                "delivery_outboxes": a_rule(7, 1, 30, false),
+                "sip_traces": a_rule(7, 1, 30, false),
+            }, "limits": { "sip_traces_max_bytes": 1_073_741_824_i64 } }),
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    let chosen = office
+        .json("PUT", "/api/v1/retention/recordings", json!({ "days": 35 }))
+        .await;
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+    let narrowed = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/retention",
+            json!({ "rules": {
+                "recordings": a_rule(20, 7, 20, true),
+                "delivery_outboxes": a_rule(7, 1, 30, false),
+                "sip_traces": a_rule(7, 1, 30, false),
+            }, "limits": { "sip_traces_max_bytes": 1_073_741_824_i64 } }),
+        )
+        .await;
+    assert_eq!(narrowed.status, StatusCode::OK, "{}", narrowed.body);
+    let organisation = office.get("/api/v1/retention").await;
+    assert_eq!(organisation.body["kinds"][0]["effective"]["clamped"], true);
+    let policy = operator.get("/api/v1/operator/retention").await;
+    let before = operator
+        .get("/api/v1/operator/retention/organisations")
+        .await;
+    let held = bare(
+        &mut operator,
+        "PUT",
+        &format!("/api/v1/operator/organisations/{id}/legal-hold"),
+    )
+    .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    let after = operator
+        .get("/api/v1/operator/retention/organisations")
+        .await;
+    let held_view = office.get("/api/v1/retention").await;
+    assert_eq!(held_view.body["held"], true);
+    assert_eq!(held_view.body["kinds"][0]["effective"]["state"], "held");
+    let mut fixture = json!({
+        "organisation": organisation.body,
+        "held_organisation": held_view.body,
+        "operator": policy.body,
+        "operator_organisations": before.body,
+        "operator_organisations_held": after.body,
+    });
+    // The organisation's id is random per run, and not what the fixture is about.
+    for key in ["operator_organisations", "operator_organisations_held"] {
+        fixture[key][0]["id"] = json!("00000000-0000-4000-8000-000000000001");
+    }
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/retention.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/retention.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
 }

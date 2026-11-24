@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { CALLS_NOTICE, describeRules, ordered, warningFor, wouldRefuseYou } from "../access";
 import { api } from "../api/client";
-import type { AccessRule, Me, NewAccessRule, Organisation, OrganisationMail, OrganisationSystem } from "../api/types";
+import type {
+  AccessRule,
+  Me,
+  NewAccessRule,
+  Organisation,
+  OrganisationMail,
+  OrganisationRetention,
+  OrganisationSystem,
+} from "../api/types";
 import { useBrand } from "../brand";
 import { Confirm } from "../components/Modal";
 import { DiallingPlan } from "../components/DiallingPlan";
@@ -9,6 +17,7 @@ import { Field } from "../components/Fields";
 import { IdentityProviderCard } from "../components/IdentityProviderCard";
 import { Icon } from "../components/Icon";
 import { MailServer } from "../components/MailServer";
+import { RetentionCard } from "../components/RetentionCard";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { TransferDestinationsCard } from "../components/TransferDestinationsCard";
@@ -78,6 +87,8 @@ export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (lo
             <DefaultLanguage current={me.default_locale} onSaved={onDefaultLocale} />
 
             <DiallingPlan />
+
+            <OwnRetention />
 
             <MailCard />
 
@@ -386,5 +397,36 @@ function AccessCard() {
         />
       ) : null}
     </div>
+  );
+}
+
+/** How long the organisation's data is kept, within the operator's bounds. */
+function OwnRetention() {
+  const [view, setView] = useState<OrganisationRetention | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api.retention.get().then(
+      (loaded) => {
+        if (active) setView(loaded);
+      },
+      (error) => {
+        if (active) toastError(error);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <RetentionCard
+      view={view}
+      onSet={async (kind, days) => setView(await api.retention.set(kind, days))}
+      onClear={async (kind) => {
+        await api.retention.clear(kind);
+        setView(await api.retention.get());
+      }}
+    />
   );
 }

@@ -994,6 +994,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0108_siprec_calls.sql"),
     },
+    // Expanding: new tables for the retention policy and nullable hold columns on `tenants` and `calls`, which
+    // a release that knows nothing of them neither reads nor writes. `compatible_from` stays at 106. An
+    // older node would not honour a hold, so the API refuses a policy or hold write while one is live.
+    Migration {
+        version: 109,
+        name: "retention",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0109_retention.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

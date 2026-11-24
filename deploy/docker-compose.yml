@@ -343,6 +343,36 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # One-shot, and never part of `up` (its profile is never activated): sets how long each kind of data is kept,
+  # from a directory, for configuration management. Run it by name:
+  #
+  #   SIPHON_PBX_RETENTION_OPERATOR=operator@example.com docker compose run --rm retention-apply
+  #
+  # The directory (SIPHON_PBX_RETENTION_DIR, default ./retention beside this file) holds retention.yaml, the
+  # whole policy: a kind it does not list has its rule removed. It is mounted read-only and holds no secret. The
+  # change is recorded against the operator named, who must already exist. The last line it prints is
+  # `retention: unchanged` or `retention: changed (...)`. To see what would change without writing anything:
+  #
+  #   docker compose run --rm retention-apply retention apply /retention --as operator@example.com --check
+  #
+  # docs/architecture.md (Retention) has the retention.yaml format.
+  retention-apply:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    profiles: ["retention"]
+    command: ["retention", "apply", "/retention", "--as", "${SIPHON_PBX_RETENTION_OPERATOR:-}"]
+    environment:
+      <<: *database
+    volumes:
+      - ${SIPHON_PBX_RETENTION_DIR:-./retention}:/retention:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   # One-shot, and never part of `up` (its profile is never activated): issues an operator token, which a
   # program presents as `Authorization: Bearer ...` to act as that operator at the operator address, within
   # its scopes. For configuration management that provisions organisations through the API. Run it by name:

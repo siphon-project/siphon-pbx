@@ -697,29 +697,33 @@ pub async fn which_have_one(
 /// Delete every recording older than `retention_days`, and say how many parts went; `None` when
 /// `leader`'s process does not hold the leader lease, in which case nothing is deleted.
 ///
-/// One sweep across the whole deployment, run by the leader inside [`crate::leader::hold`], so two nodes
-/// never delete at once and a node that lost the lease cannot start. Deleting is by row rather than by
+/// One window for every organisation: what the deployment does with no retention policy. A call under
+/// hold keeps its audio, and an organisation under hold is not visited. Deleting is by row rather than by
 /// dropping a partition — the shape captured traffic uses — because a recording is addressed by its call
 /// for its whole life and partitioning by day would put a call's parts in different tables as a call
-/// crossing midnight gains one.
+/// crossing midnight gains one. The batches and the leader's lease are [`crate::retention_sweep`]'s.
 pub async fn prune(
     database: &Database,
     leader: &crate::instances::Registration,
     retention_days: u16,
     now: jiff::Timestamp,
 ) -> Result<Option<u64>> {
-    let cutoff = now - jiff::SignedDuration::from_hours(24 * i64::from(retention_days));
-    let mut connection = database.get().await?;
-    let Some(transaction) = crate::leader::hold(&mut connection, leader).await? else {
+    if !crate::retention_sweep::leads(database, leader).await? {
         return Ok(None);
-    };
-    let swept = transaction
-        .execute(
-            "DELETE FROM call_recordings WHERE created_at < $1",
-            &[&time::system_time(cutoff)],
-        )
-        .await?;
-    transaction.commit().await?;
+    }
+    let cutoff = now - jiff::SignedDuration::from_hours(24 * i64::from(retention_days));
+    let mut swept = 0;
+    for organisation in crate::retention_sweep::organisations(database).await? {
+        if organisation.held {
+            continue;
+        }
+        let Some((rows, _)) =
+            crate::retention_sweep::recordings(database, leader, &organisation.id, cutoff).await?
+        else {
+            break;
+        };
+        swept += rows;
+    }
     Ok(Some(swept))
 }
 

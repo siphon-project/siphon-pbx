@@ -238,6 +238,9 @@ pub struct AppState {
     /// Whether this node has decided which trunks it owns yet, and the way to ask it to decide again now.
     /// Until the first beat, `/internal/registrants` answers `503` rather than an empty list.
     pub trunk_ownership: Arc<siphon_pbx_core::trunk_ownership::Ownership>,
+    /// The windows recorded audio and captured SIP are kept for with no retention policy, which the
+    /// retention views report as what a kind falls back to.
+    pub retention_fallbacks: siphon_pbx_core::retention::Fallbacks,
 }
 
 /// The voice session routes a bot fetches its brief from and reports to. See the comment where
@@ -627,6 +630,27 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/organisations/{id}/siprec",
             get(routes::siprec::operator_get).put(routes::siprec::operator_put),
+        )
+        .route(
+            "/operator/retention",
+            get(routes::retention::operator_get).put(routes::retention::operator_put),
+        )
+        .route(
+            "/operator/retention/organisations",
+            get(routes::retention::operator_organisations),
+        )
+        .route(
+            "/operator/organisations/{id}/retention/{kind}",
+            put(routes::retention::operator_put_value)
+                .delete(routes::retention::operator_delete_value),
+        )
+        .route(
+            "/operator/organisations/{id}/legal-hold",
+            put(routes::retention::operator_hold).delete(routes::retention::operator_release),
+        )
+        .route(
+            "/operator/organisations/{id}/calls/{call_id}/legal-hold",
+            delete(routes::retention::operator_release_call),
         )
         .route(
             "/operator/siprec",
@@ -1229,6 +1253,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/calls/{id}", get(routes::placed_calls::placed))
         .route("/calls/{id}/transcript", get(routes::calls::transcript))
+        .route(
+            "/calls/{id}/legal-hold",
+            put(routes::retention::hold_call).delete(routes::retention::release_call),
+        )
+        .route("/retention", get(routes::retention::get))
+        .route(
+            "/retention/{kind}",
+            put(routes::retention::put).delete(routes::retention::delete),
+        )
         .route(
             "/calls/{id}/recording",
             get(routes::calls::recording).delete(routes::calls::delete_recording),

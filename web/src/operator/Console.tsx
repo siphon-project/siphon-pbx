@@ -21,6 +21,7 @@ import { Organisations } from "./Organisations";
 import { SystemPage } from "./System";
 import { OperatorTokens } from "./Tokens";
 import { RecordingDeliveryPage } from "./RecordingDelivery";
+import { RetentionPage } from "./Retention";
 import { AnnouncementEndpointPage } from "./AnnouncementEndpoint";
 import { VoiceBotPage } from "./VoiceBot";
 
@@ -33,6 +34,7 @@ const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/voice-bot", label: "Voice bot", icon: "bot" },
   { to: "/announcement-endpoint", label: "Announcement endpoint", icon: "speaker" },
   { to: "/recording-delivery", label: "Recording delivery", icon: "record" },
+  { to: "/retention", label: "Retention", icon: "clock" },
   { to: "/branding", label: "Branding", icon: "palette" },
   { to: "/security", label: "Security", icon: "lock" },
   { to: "/system", label: "System", icon: "server" },
@@ -68,6 +70,7 @@ export function Console({
   else if (path.startsWith("/voice-bot")) page = <VoiceBotPage />;
   else if (path.startsWith("/announcement-endpoint")) page = <AnnouncementEndpointPage />;
   else if (path.startsWith("/recording-delivery")) page = <RecordingDeliveryPage />;
+  else if (path.startsWith("/retention")) page = <RetentionPage />;
   else if (path.startsWith("/branding")) page = <BrandingPage release={release} />;
   else if (path.startsWith("/security")) page = <SecurityPage />;
   else if (path.startsWith("/system")) page = <SystemPage />;
