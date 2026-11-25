@@ -8,6 +8,24 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The operator can make an organisation's flow the default-flow template.** `PUT
+  /operator/voice-bot/default-flow-template {organisation_id, flow_id}` takes a snapshot of that flow's live version
+  (`GET` reads it, `DELETE` clears it; `voice-bot:write`) and, while it is set, every default flow is a copy of it
+  instead of the built-in one: a new organisation's, `POST /operator/organisations/{id}/default-flow`, and the
+  update that brings organisations up to the current default, recorded as version `template/<sha256>` so changing
+  the template puts organisations made from the old one behind. A flow is accepted only if it means the same in
+  every organisation: the catch-all as its only entry, no bot named on a voice block (each organisation then
+  reaches the operator's bot, or its own once it adds one), only the operator's announcement endpoint, only the
+  organisation's copy of the operator's recording notice as a prompt, nothing else of one organisation's (extension,
+  mailbox, schedule, toggle, queue, trunk, flow, transfer destination), and no source organisation name in what a
+  bot is told: `{organisation}` stands for it, and each organisation's copy has its own name and its own copy of the
+  notice. A refusal is `422 template_refused` with every reason, each with a machine code and the block.
+  `POST /operator/organisations/{id}/default-flow/replace {confirm: true}` (`flows:write`) publishes the template as
+  a new version of the flow that holds the organisation's catch-all (so it can be rolled back), for organisations
+  with no provenance that the update never touches; the flow keeps its name and the numbers it claimed, and its
+  unpublished draft edits are discarded. Removing the operator's announcement endpoint is refused while the template
+  names it. Migration 0115.
+
 - **A voice bot on a call placed through the API can transfer it and place a call back.** Once the called party
   answers, the call is served by the same actor and executor as a call that rang in, so the bot's transfer by name
   (cold, warm, REFER) and its `originate` work exactly as they do in a flow, against every destination the

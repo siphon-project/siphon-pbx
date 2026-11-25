@@ -619,6 +619,11 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/default-flow",
             post(routes::numbers::operator_apply_default_flow),
         )
+        // Replacing the flow that answers the catch-all with the default-flow template, as a new version.
+        .route(
+            "/operator/organisations/{id}/default-flow/replace",
+            post(routes::numbers::operator_replace_default_flow),
+        )
         // The numbers the organisation owns, which a flow may claim only from: the operator's equivalent of the
         // administrator's `/trunks/numbers`, calling the same functions.
         .route(
@@ -727,6 +732,13 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/voice-bot/default-flow",
             post(routes::voice::operator_update_default_flows),
+        )
+        // The flow every default flow is made from, when the operator has chosen one.
+        .route(
+            "/operator/voice-bot/default-flow-template",
+            get(routes::voice::operator_template_get)
+                .put(routes::voice::operator_template_set)
+                .delete(routes::voice::operator_template_delete),
         )
         // The recording notice every new organisation's flow plays first while the operator has asked for its
         // calls to be recorded: an upload at the console, as the brand's mark is, so a session and not a token.

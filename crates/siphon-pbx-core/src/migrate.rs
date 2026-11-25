@@ -1042,6 +1042,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 106,
         sql: include_str!("../migrations/0114_default_flow_provenance.sql"),
     },
+    // Expanding: the default-flow template, a snapshot of one organisation's live flow that every default flow is
+    // made from while it is set, as a new single-row table. `compatible_from` stays at 106.
+    Migration {
+        version: 115,
+        name: "default flow template",
+        compatible_from: 106,
+        sql: include_str!("../migrations/0115_default_flow_template.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

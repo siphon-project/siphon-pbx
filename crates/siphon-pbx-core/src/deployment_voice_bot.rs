@@ -910,6 +910,31 @@ pub(crate) async fn recording_notice_is(
         .is_some())
 }
 
+/// The recording notice as stored, whether or not new organisations are set to be recorded: what a default-flow
+/// template that plays it copies into an organisation. `None` while there is none.
+pub(crate) async fn stored_notice(client: &impl GenericClient) -> Result<Option<StoredAudio>> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT notice_audio, notice_duration_ms, notice_sample_rate, notice_channels
+             FROM deployment_voice_bot WHERE notice_audio IS NOT NULL",
+            &[],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let corrupt = || Error::Corrupt {
+        what: "recording notice",
+        reason: "its measurements are missing".to_owned(),
+    };
+    Ok(Some(StoredAudio {
+        audio: row.get(0),
+        duration_ms: row.get::<_, Option<i64>>(1).ok_or_else(corrupt)?,
+        sample_rate: row.get::<_, Option<i32>>(2).ok_or_else(corrupt)?,
+        channels: row.get::<_, Option<i16>>(3).ok_or_else(corrupt)?,
+    }))
+}
+
 /// What a new organisation starts with, when the operator has set a bot and the setting is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NewOrganisationStart {

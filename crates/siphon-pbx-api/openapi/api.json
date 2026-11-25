@@ -4618,6 +4618,232 @@
           }
         }
       }
+    },
+    "/operator/voice-bot/default-flow-template": {
+      "get": {
+        "summary": "Read the default-flow template",
+        "description": "Where the template came from, its digest, who set it and when, and the document. 404 while none is set.",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "get_operator_voice_bot_default_flow_template",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The template. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlowTemplate"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "summary": "Make an organisation's flow the default-flow template",
+        "description": "Snapshots the LIVE version of the named flow (never its draft) and makes every default flow be a copy of it from now on: a new organisation's, the one applied to an existing organisation, the one organisations are brought up to, and the one that replaces an organisation's. It is a snapshot, not a link: editing or republishing the source changes nothing. A flow can be the template only if it means the same in every organisation: one entry, an inbound taking the catch-all and no numbers; no bot named on any voice block (each organisation then reaches the operator's bot while it has none of its own); the only announcement endpoint is the operator's; the only prompt is the organisation's copy of the operator's recording notice; no extension, mailbox, schedule, toggle, queue, trunk, other flow or transfer destination; and what a bot is told never holds the source organisation's name (write `{organisation}` where the name belongs). 422 `template_refused` lists every reason, each with a machine code and the block; 422 `invalid` when the flow has no published version. A default flow made from the template is always named like the built-in one. Audited.",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "put_operator_voice_bot_default_flow_template",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultFlowTemplateRequest"
+              },
+              "example": {
+                "organisation_id": "00000000-0000-4000-8000-000000000001",
+                "flow_id": "00000000-0000-4000-8000-000000000002"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The template as stored. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultFlowTemplate"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Clear the default-flow template",
+        "description": "Default flows are the built-in one again. Organisations made from the template are then behind, and a run of 'bring organisations up to the current default' brings the unedited ones back to the built-in. Audited.",
+        "tags": [
+          "operator"
+        ],
+        "operationId": "delete_operator_voice_bot_default_flow_template",
+        "security": [
+          {
+            "operatorToken": [
+              "voice-bot:write"
+            ]
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/default-flow/replace": {
+      "post": {
+        "summary": "Replace the organisation's default flow with the template",
+        "description": "The one way to bring an organisation whose default flow has no provenance (provisioned before it was kept, which 'bring organisations up to the current default' never touches) to the template. The target is the flow whose live version holds the organisation's catch-all. It is given the template as a NEW published version through the ordinary publish, so the previous version is still there and can be made live again; provenance `template/<sha256>` is recorded and the replacement is audited with the version it replaced. **The flow's draft is replaced as well, so unpublished edits in that draft are discarded** (the previous live version is kept). **The flow keeps its name and the numbers and blocks of numbers its live version claimed**: replacing what a flow does does not release what it claims. An organisation with no such flow gets one, made as 'apply the default flow' makes it (201). 422 without `confirm: true`; 409 `conflict` while no template is set; 409 `no_deployment_voice_bot` while there is no bot.",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "post_operator_organisations_id_default_flow_replace",
+        "security": [
+          {
+            "operatorToken": [
+              "flows:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceDefaultFlowRequest"
+              },
+              "example": {
+                "confirm": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A new version was published. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplacedDefaultFlow"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The organisation had no such flow, so one was made. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplacedDefaultFlow"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7329,6 +7555,124 @@
           "organisations"
         ],
         "additionalProperties": false
+      },
+      "DefaultFlowTemplateRequest": {
+        "type": "object",
+        "description": "Which flow becomes the template: its live version is snapshotted.",
+        "properties": {
+          "organisation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "flow_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "A flow of that organisation with a published version."
+          }
+        },
+        "required": [
+          "organisation_id",
+          "flow_id"
+        ],
+        "additionalProperties": false
+      },
+      "DefaultFlowTemplate": {
+        "type": "object",
+        "description": "The flow every default flow is made from while it is set: a snapshot of a flow's live version, not a link to it.",
+        "properties": {
+          "source_organisation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "source_flow_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "source_version": {
+            "type": "integer",
+            "description": "The version of the source flow that was live when the template was taken."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 in hex of the document as the database holds it."
+          },
+          "version": {
+            "type": "string",
+            "description": "What a default flow made from it records as its version: `template/<sha256>`. A changed template is a different version, so an organisation made from the old one is behind."
+          },
+          "set_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "set_by": {
+            "type": "string",
+            "description": "The operator who chose it, by name as they were then."
+          },
+          "document": {
+            "type": "object",
+            "description": "The flow document, in the shape a flow's draft has. `{organisation}` in what a bot is told stands for the organisation's name."
+          }
+        },
+        "required": [
+          "source_organisation_id",
+          "source_flow_id",
+          "source_version",
+          "sha256",
+          "version",
+          "set_at",
+          "set_by",
+          "document"
+        ],
+        "additionalProperties": false
+      },
+      "ReplaceDefaultFlowRequest": {
+        "type": "object",
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "description": "Must be true. The replacement discards the flow's unpublished draft edits."
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "additionalProperties": false
+      },
+      "ReplacedDefaultFlow": {
+        "type": "object",
+        "properties": {
+          "flow": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created": {
+            "type": "boolean",
+            "description": "The organisation had no flow holding its catch-all, so the flow was made rather than given a new version."
+          },
+          "previous_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The version that was live before, which is still there and can be made live again. Null when the flow was made."
+          },
+          "published_version": {
+            "type": "integer",
+            "description": "The version now live."
+          },
+          "version": {
+            "type": "string",
+            "description": "The default it is recorded as: `template/<sha256>`."
+          }
+        },
+        "required": [
+          "flow",
+          "created",
+          "previous_version",
+          "published_version",
+          "version"
+        ],
+        "additionalProperties": false
       }
     },
     "responses": {
@@ -7497,7 +7841,8 @@
                       "type": "string",
                       "enum": [
                         "invalid",
-                        "bad_request"
+                        "bad_request",
+                        "template_refused"
                       ]
                     },
                     "message": {
@@ -7511,6 +7856,50 @@
                     },
                     "flow_id": {
                       "type": "string"
+                    },
+                    "reasons": {
+                      "type": "array",
+                      "description": "With `template_refused`: every reason the flow cannot be the default flow template.",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "code",
+                          "message"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "enum": [
+                              "no_entry",
+                              "several_entries",
+                              "outbound_entry",
+                              "not_catch_all",
+                              "numbers_claimed",
+                              "foreign_announcement_endpoint",
+                              "foreign_prompt",
+                              "bot_named",
+                              "names_extension",
+                              "names_mailbox",
+                              "names_schedule",
+                              "names_toggle",
+                              "names_queue",
+                              "names_trunk",
+                              "names_flow",
+                              "names_transfer_destination",
+                              "names_organisation",
+                              "does_not_validate"
+                            ]
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "node": {
+                            "type": "string",
+                            "description": "The block it is about, when it is about one."
+                          }
+                        }
+                      }
                     }
                   }
                 }

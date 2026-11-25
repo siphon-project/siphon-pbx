@@ -324,7 +324,14 @@ pub async fn id(
     database: &Database,
 ) -> Result<Option<siphon_pbx_flow::ids::AnnouncementEndpointId>> {
     let connection = database.get().await?;
-    Ok(connection
+    fetch_id(&*connection).await
+}
+
+/// [`id`], on a connection or inside a transaction.
+pub(crate) async fn fetch_id(
+    client: &impl GenericClient,
+) -> Result<Option<siphon_pbx_flow::ids::AnnouncementEndpointId>> {
+    Ok(client
         .query_opt("SELECT id::text FROM deployment_announcement_endpoint", &[])
         .await?
         .map(|row| siphon_pbx_flow::ids::AnnouncementEndpointId::new(row.get::<_, String>(0))))
@@ -648,6 +655,7 @@ pub async fn delete(database: &Database, by: &SessionOperator) -> Result<()> {
                 .to_owned(),
         ));
     }
+    crate::default_flow_template::refuse_while_named(&transaction, &id).await?;
     let users = users_of_in_any_organisation(
         &transaction,
         Reference::AnnouncementEndpoint(&siphon_pbx_flow::ids::AnnouncementEndpointId::from(

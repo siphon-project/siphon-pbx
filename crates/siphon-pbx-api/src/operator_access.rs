@@ -324,6 +324,11 @@ pub const ROUTES: &[Route] = &[
         "/operator/organisations/{id}/default-flow",
         FLOWS_WRITE,
     ),
+    route(
+        "POST",
+        "/operator/organisations/{id}/default-flow/replace",
+        FLOWS_WRITE,
+    ),
     // The numbers it owns, which a flow may claim only from, so `numbers:write` can make a number claimable
     // and `numbers:read` can read the list.
     route(
@@ -358,6 +363,22 @@ pub const ROUTES: &[Route] = &[
     // Bringing the organisations that exist up to the current default flow (or listing what it would do): the
     // operator's, beside the bot it is a default of, and a request nothing else makes.
     route("POST", "/operator/voice-bot/default-flow", VOICE_BOT),
+    // The flow those default flows are made from: chosen from an organisation's live flow, read and cleared.
+    route(
+        "GET",
+        "/operator/voice-bot/default-flow-template",
+        VOICE_BOT,
+    ),
+    route(
+        "PUT",
+        "/operator/voice-bot/default-flow-template",
+        VOICE_BOT,
+    ),
+    route(
+        "DELETE",
+        "/operator/voice-bot/default-flow-template",
+        VOICE_BOT,
+    ),
     // The recording notice new organisations hear: an audio upload at the console, as the brand's mark is, so a
     // session and not a token. A configuration-management run carries it as a file (`voice-bot apply`).
     route("GET", "/operator/voice-bot/notice", SESSION),

@@ -429,6 +429,46 @@ pub async fn operator_apply_default_flow(
     ))
 }
 
+/// What replacing an organisation's default flow asks for.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceDefaultFlow {
+    /// Must be `true`: the replacement discards the flow's unpublished draft edits, so it is never done by a
+    /// request that did not say so.
+    pub confirm: bool,
+}
+
+/// Replace the flow that answers the organisation's catch-all with the default-flow template, as a new
+/// published version (so the previous one can be made live again): 200 with the flow, the version replaced and
+/// the version now live, or 201 when the organisation had no such flow and one was made. From the console or
+/// with a `flows:write` token.
+///
+/// 422 without `confirm: true`; 409 when no template is set (`conflict`) or the deployment has no bot
+/// (`no_deployment_voice_bot`).
+pub async fn operator_replace_default_flow(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ReplaceDefaultFlow>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation(&state, &id).await?;
+    if !body.confirm {
+        return Err(ApiError::invalid(
+            "replacing the default flow discards the flow's unpublished draft edits: send confirm: true to go ahead",
+        ));
+    }
+    let replaced =
+        new_organisation_flow::replace_with_template(&state.database, &operator, &tenant).await?;
+    state.metrics.flow_published();
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, flow = %replaced.flow, created = replaced.created, "the default flow was replaced with the template by the operator");
+    let status = if replaced.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, no_store(), Json(replaced)))
+}
+
 /// The numbers the organisation owns, which is the list its administrator keeps under Trunks and the one a
 /// flow's claims are held to. From the console or with a `numbers:read` token.
 pub async fn operator_list_owned(

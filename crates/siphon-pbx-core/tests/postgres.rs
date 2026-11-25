@@ -1773,7 +1773,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-            108, 109, 110, 111, 112, 113, 114,
+            108, 109, 110, 111, 112, 113, 114, 115,
         ]
     );
     drop(connection);
@@ -3844,7 +3844,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
-                108, 109, 110, 111, 112, 113, 114,
+                108, 109, 110, 111, 112, 113, 114, 115,
             ]
         );
     }
@@ -41234,7 +41234,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     assert_eq!(
         report.applied,
-        vec![105, 106, 107, 108, 109, 110, 111, 112, 113, 114]
+        vec![105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
     );
     drop(connection);
 
@@ -41633,7 +41633,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     };
     assert_eq!(
         report.applied,
-        vec![106, 107, 108, 109, 110, 111, 112, 113, 114]
+        vec![106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
     );
     assert_eq!(report.schema_version, latest_version());
 
@@ -41649,6 +41649,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_retention_limits".to_owned(), 1);
     expected.insert("tenant_retention".to_owned(), 0);
     expected.insert("storage_measurements".to_owned(), 0);
+    expected.insert("deployment_default_flow_template".to_owned(), 0);
     assert_eq!(row_counts(&*connection, "siphon_pbx").await, expected);
     let partitions: i64 = connection
         .query_one(
@@ -43483,5 +43484,730 @@ async fn an_organisation_the_current_default_is_refused_for_is_reported_with_not
         report_for(&update, &fine).status,
         DefaultFlowStatus::Updated
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── the default-flow template ────────────────────────────────────────────────────────────────────────
+
+/// Say what the bot is told in the flow's voice block, as a new published version of `flow`.
+async fn tell_the_bot(
+    test: &TestDatabase,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    flow: &FlowId,
+    instructions: &str,
+) {
+    use siphon_pbx_flow::model::Block;
+    let database = &test.database;
+    let record = flows::get(database, tenant, flow).await.expect("flow");
+    let mut edited = record.draft.clone();
+    for node in &mut edited.nodes {
+        if let Block::VoiceBot(bot) = &mut node.block {
+            bot.instructions = instructions.to_owned();
+        }
+    }
+    let saved = flows::save_draft(database, tenant, flow, record.summary.revision, &edited)
+        .await
+        .expect("saved");
+    let seen = directory::load(database, tenant, now())
+        .await
+        .expect("directory");
+    match flows::publish(
+        database,
+        Actor::Operator(operator),
+        tenant,
+        flow,
+        saved.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish")
+    {
+        PublishOutcome::Published { .. } => {}
+        PublishOutcome::Refused { validation } => panic!("refused: {:?}", validation.issues),
+    }
+}
+
+const TEMPLATE_TEXT: &str = "You answer the telephone for {organisation}. Be brief.";
+
+/// An organisation whose live flow is the recording default (notice, record step, the bot naming none) with
+/// what the bot is told written with the placeholder, which is a flow the checker accepts. The operator's bot
+/// and notice are set; no template yet.
+async fn template_source(
+    test: &TestDatabase,
+    operator: &SessionOperator,
+    key: &MasterKey,
+) -> (TenantId, FlowId) {
+    bot_with_notice(test, operator, key).await;
+    set_recording_setting(&test.database, operator, key, Some(true))
+        .await
+        .expect("record on");
+    let (tenant, flow) = organisation_with_default_flow(test, operator, "Source Office").await;
+    tell_the_bot(test, operator, &tenant, &flow, TEMPLATE_TEXT).await;
+    (tenant, flow)
+}
+
+fn voice_text(flow: &siphon_pbx_flow::model::Flow) -> String {
+    use siphon_pbx_flow::model::Block;
+    flow.nodes
+        .iter()
+        .find_map(|node| match &node.block {
+            Block::VoiceBot(bot) => Some(bot.instructions.clone()),
+            _ => None,
+        })
+        .expect("a voice block")
+}
+
+fn announced_prompt(flow: &siphon_pbx_flow::model::Flow) -> siphon_pbx_flow::ids::PromptId {
+    use siphon_pbx_flow::model::Block;
+    flow.nodes
+        .iter()
+        .find_map(|node| match &node.block {
+            Block::Announcement(announcement) => Some(announcement.prompt.clone()),
+            _ => None,
+        })
+        .expect("an announcement")
+}
+
+#[tokio::test]
+async fn a_flow_becomes_the_template_is_read_back_and_cleared_each_audited() {
+    use siphon_pbx_core::default_flow_template as template;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let (source, flow) = template_source(&test, &operator, &key).await;
+
+    assert!(template::get(database).await.expect("read").is_none());
+    let set = template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set");
+    assert_eq!(set.source_organisation_id, source);
+    assert_eq!(set.source_flow_id, flow);
+    assert_eq!(set.source_version, 2, "the version live when it was taken");
+    assert_eq!(set.version, format!("template/{}", set.sha256));
+    assert_eq!(set.sha256.len(), 64);
+    assert_eq!(set.set_by, operator.name);
+    assert_eq!(voice_text(&set.document), TEMPLATE_TEXT);
+    // The digest is the database's own reading of the stored document, which is what a flow version's is.
+    let stored: String = {
+        let connection = database.get().await.expect("connection");
+        connection
+            .query_one(
+                "SELECT encode(sha256(convert_to(document::text, 'UTF8')), 'hex')
+                 FROM deployment_default_flow_template",
+                &[],
+            )
+            .await
+            .expect("hash")
+            .get(0)
+    };
+    assert_eq!(set.sha256, stored);
+    assert_eq!(template::get(database).await.expect("read"), Some(set));
+
+    template::clear(database, &operator).await.expect("cleared");
+    assert!(template::get(database).await.expect("read").is_none());
+    // The control: clearing what is not there is not found, rather than quietly fine.
+    assert!(matches!(
+        template::clear(database, &operator).await,
+        Err(Error::NotFound(_))
+    ));
+    let audit = audit::list(database, AuditScope::Everything, None, 100)
+        .await
+        .expect("audit")
+        .into_iter()
+        .map(|entry| entry.action)
+        .collect::<Vec<_>>();
+    assert!(
+        audit.contains(&"default_flow_template.set".to_owned()),
+        "{audit:?}"
+    );
+    assert!(
+        audit.contains(&"default_flow_template.cleared".to_owned()),
+        "{audit:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_template_is_a_snapshot_and_editing_the_source_changes_nothing() {
+    use siphon_pbx_core::default_flow_template as template;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let (source, flow) = template_source(&test, &operator, &key).await;
+    let set = template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set");
+
+    // The source is edited and republished: a new live version with other words.
+    tell_the_bot(
+        &test,
+        &operator,
+        &source,
+        &flow,
+        "Answer for {organisation} and be rude.",
+    )
+    .await;
+    assert_eq!(
+        voice_text(
+            &flows::live_by_id(database, &source, &flow)
+                .await
+                .expect("live")
+                .expect("published")
+                .document
+        ),
+        "Answer for {organisation} and be rude."
+    );
+    let after = template::get(database).await.expect("read").expect("set");
+    assert_eq!(after, set);
+    assert_eq!(voice_text(&after.document), TEMPLATE_TEXT);
+    // Choosing again takes the new live version, as a different template.
+    let again = template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set again");
+    assert_eq!(again.source_version, 3);
+    assert_ne!(again.version, set.version);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_flow_that_cannot_be_the_template_is_refused_with_every_reason_and_nothing_is_stored() {
+    use siphon_pbx_core::default_flow_template::{self as template, RefusalCode};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+
+    // No bot yet: a template has nothing to be made for.
+    let (bare, bare_flow) = {
+        let tenant = tenants::create(database, &operator, &amsterdam("Bare Office"), &a_plan())
+            .await
+            .expect("created");
+        let flow = flows::create(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            "Bare",
+            siphon_pbx_flow::model::FlowDirection::Inbound,
+        )
+        .await
+        .expect("flow")
+        .summary
+        .id;
+        (tenant, flow)
+    };
+    assert!(matches!(
+        template::set(database, &operator, &bare, &bare_flow).await,
+        Err(Error::NoDeploymentVoiceBot)
+    ));
+
+    let (source, flow) = template_source(&test, &operator, &key).await;
+    // A flow with no published version: its draft is not what a template is.
+    let unpublished = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &source,
+        "Never published",
+        siphon_pbx_flow::model::FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    assert!(matches!(
+        template::set(database, &operator, &source, &unpublished).await,
+        Err(Error::Invalid(_))
+    ));
+    // Not there at all.
+    assert!(matches!(
+        template::set(
+            database,
+            &operator,
+            &source,
+            &FlowId::new("00000000-0000-4000-8000-0000000000ff")
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    // The source organisation's own name in what the bot is told, and a bot named, are both said at once.
+    tell_the_bot(
+        &test,
+        &operator,
+        &source,
+        &flow,
+        "You answer the telephone for Source Office.",
+    )
+    .await;
+    let Err(Error::TemplateRefused(reasons)) =
+        template::set(database, &operator, &source, &flow).await
+    else {
+        panic!("a name in the instructions is refused");
+    };
+    assert_eq!(
+        reasons.iter().map(|reason| reason.code).collect::<Vec<_>>(),
+        [RefusalCode::NamesOrganisation],
+        "{reasons:#?}"
+    );
+    assert!(template::get(database).await.expect("read").is_none());
+    // The positive control: with the placeholder instead, the same flow is accepted.
+    tell_the_bot(&test, &operator, &source, &flow, TEMPLATE_TEXT).await;
+    template::set(database, &operator, &source, &flow)
+        .await
+        .expect("accepted");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_new_organisation_gets_the_template_with_its_name_and_a_notice_of_its_own() {
+    use siphon_pbx_core::default_flow_template as template;
+    use siphon_pbx_core::new_organisation_flow as default_flow;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let (source, flow) = template_source(&test, &operator, &key).await;
+    let set = template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set");
+    let source_notice = announced_prompt(&set.document);
+
+    let (fresh, fresh_flow) =
+        organisation_with_default_flow(&test, &operator, "Fresh Office").await;
+    let live = flows::live_catch_all(database, &fresh)
+        .await
+        .expect("read")
+        .expect("live");
+    assert_eq!(live.flow_id, fresh_flow);
+    assert_eq!(
+        voice_text(&live.document),
+        "You answer the telephone for Fresh Office. Be brief."
+    );
+    assert!(!format!("{:?}", live.document).contains("{organisation}"));
+    assert_eq!(live.document.name, default_flow::FLOW_NAME);
+    // Its own copy of the notice, not the source's prompt.
+    let prompts = siphon_pbx_core::prompts::list(database, &fresh)
+        .await
+        .expect("prompts");
+    assert_eq!(prompts.len(), 1, "{prompts:#?}");
+    assert_eq!(announced_prompt(&live.document), prompts[0].id);
+    assert_ne!(prompts[0].id.as_str(), source_notice.as_str());
+    // Recorded as made from this template.
+    let recorded = default_flow::provenance(database, &fresh)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded[0].version, set.version);
+    assert_eq!(
+        recorded[0].sha256,
+        live_version_sha256(database, &fresh_flow).await
+    );
+    // The control: with no template the same deployment still makes the built-in recording flow.
+    template::clear(database, &operator).await.expect("cleared");
+    let (built_in, _) = organisation_with_default_flow(&test, &operator, "Built In Office").await;
+    let provenance = default_flow::provenance(database, &built_in)
+        .await
+        .expect("provenance");
+    assert_eq!(provenance[0].version, default_flow::default_version(true));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn changing_the_template_puts_up_to_date_organisations_behind_and_the_run_brings_them_up() {
+    use siphon_pbx_core::default_flow_template as template;
+    use siphon_pbx_core::new_organisation_flow::{self as default_flow, DefaultFlowStatus};
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let (source, flow) = template_source(&test, &operator, &key).await;
+    // An organisation made before there is a template, from the built-in default.
+    let (old, _) = organisation_with_default_flow(&test, &operator, "Old Office").await;
+    template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set");
+    let (current, current_flow) =
+        organisation_with_default_flow(&test, &operator, "Current Office").await;
+
+    // The positive control: the one made from this template is up to date, the older is behind.
+    let dry = default_flow::update_existing(database, &operator, true)
+        .await
+        .expect("dry run");
+    assert_eq!(
+        report_for(&dry, &current).status,
+        DefaultFlowStatus::UpToDate
+    );
+    assert_eq!(
+        report_for(&dry, &old).status,
+        DefaultFlowStatus::WouldUpdate
+    );
+
+    // The template is chosen again with other words: now both are behind.
+    tell_the_bot(
+        &test,
+        &operator,
+        &source,
+        &flow,
+        "You answer for {organisation}. Be very brief.",
+    )
+    .await;
+    let second = template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set again");
+    let dry = default_flow::update_existing(database, &operator, true)
+        .await
+        .expect("dry run");
+    assert_eq!(dry.version, second.version);
+    assert_eq!(
+        report_for(&dry, &current).status,
+        DefaultFlowStatus::WouldUpdate
+    );
+    assert_eq!(
+        report_for(&dry, &old).status,
+        DefaultFlowStatus::WouldUpdate
+    );
+
+    let update = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("run");
+    assert_eq!(
+        report_for(&update, &current).status,
+        DefaultFlowStatus::Updated
+    );
+    assert_eq!(report_for(&update, &old).status, DefaultFlowStatus::Updated);
+    let live = flows::live_by_id(database, &current, &current_flow)
+        .await
+        .expect("read")
+        .expect("live");
+    assert_eq!(live.version, 2);
+    assert_eq!(
+        voice_text(&live.document),
+        "You answer for Current Office. Be very brief."
+    );
+    let recorded = default_flow::provenance(database, &current)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded[0].version, second.version);
+    // The organisation had its own notice already; it is not copied twice.
+    assert_eq!(
+        siphon_pbx_core::prompts::list(database, &current)
+            .await
+            .expect("prompts")
+            .len(),
+        1
+    );
+    // And nothing is left to do.
+    let again = default_flow::update_existing(database, &operator, true)
+        .await
+        .expect("dry run");
+    assert_eq!(
+        report_for(&again, &current).status,
+        DefaultFlowStatus::UpToDate
+    );
+    assert_eq!(report_for(&again, &old).status, DefaultFlowStatus::UpToDate);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn replacing_publishes_a_new_version_keeps_the_old_one_and_the_numbers_and_records_the_template()
+ {
+    use siphon_pbx_core::default_flow_template as template;
+    use siphon_pbx_core::new_organisation_flow as default_flow;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let (source, source_flow) = template_source(&test, &operator, &key).await;
+
+    // No template yet: refused, with the way out.
+    assert!(matches!(
+        default_flow::replace_with_template(database, &operator, &tenant).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // An organisation whose catch-all flow somebody drew by hand: no provenance, a number of its own.
+    let drawn = publish_claiming(
+        &test,
+        &tenant,
+        Actor::Operator(&operator),
+        "Our main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("drawn");
+    let set = template::set(database, &operator, &source, &source_flow)
+        .await
+        .expect("set");
+    // The run never touches it: no provenance.
+    let run = default_flow::update_existing(database, &operator, false)
+        .await
+        .expect("run");
+    assert!(
+        run.organisations
+            .iter()
+            .all(|entry| entry.organisation != tenant)
+            || report_for(&run, &tenant).status != default_flow::DefaultFlowStatus::Updated
+    );
+    let before = flows::version(database, &tenant, &drawn, 1)
+        .await
+        .expect("v1");
+
+    let replaced = default_flow::replace_with_template(database, &operator, &tenant)
+        .await
+        .expect("replaced");
+    assert!(!replaced.created);
+    assert_eq!(replaced.flow, drawn);
+    assert_eq!(replaced.previous_version, Some(1));
+    assert_eq!(replaced.published_version, 2);
+    assert_eq!(replaced.version, set.version);
+
+    // The previous version is still there, unchanged, and not live.
+    let versions = flows::versions(database, &tenant, &drawn)
+        .await
+        .expect("versions");
+    assert_eq!(
+        versions
+            .iter()
+            .map(|v| (v.version, v.live))
+            .collect::<Vec<_>>(),
+        [(2, true), (1, false)]
+    );
+    assert_eq!(
+        flows::version(database, &tenant, &drawn, 1)
+            .await
+            .expect("v1"),
+        before
+    );
+    // The live one is the template for this organisation, under the flow's own name, still holding the number.
+    let live = flows::live_by_id(database, &tenant, &drawn)
+        .await
+        .expect("read")
+        .expect("live");
+    assert_eq!(live.document.name, "Our main line");
+    assert!(voice_text(&live.document).contains(&tenant_name(database, &tenant).await));
+    let claims = flows::inbound_claims(&live.document).expect("claims");
+    assert!(claims.catch_all);
+    assert_eq!(claims.numbers.len(), 1);
+    assert_eq!(
+        flows::live_for_number(database, "+15550100")
+            .await
+            .expect("read")
+            .expect("still claimed")
+            .flow_id,
+        drawn
+    );
+    // Provenance, and the audit entry that says what was replaced.
+    let recorded = default_flow::provenance(database, &tenant)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].version, set.version);
+    assert_eq!(
+        recorded[0].sha256,
+        live_version_sha256(database, &drawn).await
+    );
+    assert!(
+        actions_of(database, &tenant)
+            .await
+            .contains(&"flow.default_replaced".to_owned())
+    );
+    // From here it is a default like any other: up to date.
+    let after = default_flow::update_existing(database, &operator, true)
+        .await
+        .expect("dry run");
+    assert_eq!(
+        report_for(&after, &tenant).status,
+        default_flow::DefaultFlowStatus::UpToDate
+    );
+    test.finish().await.expect("cleanup");
+}
+
+async fn tenant_name(database: &siphon_pbx_core::db::Database, tenant: &TenantId) -> String {
+    tenants::get(database, tenant)
+        .await
+        .expect("organisation")
+        .organisation
+        .name
+}
+
+#[tokio::test]
+async fn replacing_for_an_organisation_with_no_catch_all_flow_makes_the_flow() {
+    use siphon_pbx_core::default_flow_template as template;
+    use siphon_pbx_core::new_organisation_flow as default_flow;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    let (source, flow) = template_source(&test, &operator, &key).await;
+    template::set(database, &operator, &source, &flow)
+        .await
+        .expect("set");
+    let bare = tenants::create(database, &operator, &amsterdam("Bare Office"), &a_plan())
+        .await
+        .expect("created");
+    // Created with the setting off for this organisation's sake would be a different test: this one has the
+    // default made at creation, so remove it and let the replacement make it again.
+    let existing = flows::list(database, &bare)
+        .await
+        .expect("flows")
+        .into_iter()
+        .next()
+        .expect("the default flow")
+        .id;
+    flows::delete(database, Actor::Operator(&operator), &bare, &existing)
+        .await
+        .expect("deleted");
+    let replaced = default_flow::replace_with_template(database, &operator, &bare)
+        .await
+        .expect("made");
+    assert!(replaced.created);
+    assert_eq!(replaced.previous_version, None);
+    assert_eq!(replaced.published_version, 1);
+    assert!(
+        flows::live_catch_all(database, &bare)
+            .await
+            .expect("read")
+            .is_some()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The document the operator's console draws as the template, with the deployment's endpoint in it.
+fn fixture_template(endpoint: &str) -> siphon_pbx_flow::model::Flow {
+    serde_json::from_str(
+        &include_str!("fixtures/default_flow_template.json")
+            .replace("DEPLOYMENT_ENDPOINT", endpoint),
+    )
+    .expect("the fixture is a flow")
+}
+
+/// Publish `document` as a new flow of `tenant`, as that organisation's own.
+async fn publish_document(
+    test: &TestDatabase,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    document: &siphon_pbx_flow::model::Flow,
+) -> FlowId {
+    let database = &test.database;
+    let seen = directory::load(database, tenant, now())
+        .await
+        .expect("directory");
+    let created = flows::create(
+        database,
+        Actor::Operator(operator),
+        tenant,
+        &document.name,
+        siphon_pbx_flow::model::FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow");
+    let id = created.summary.id.clone();
+    flows::save_draft(database, tenant, &id, 1, document)
+        .await
+        .expect("save");
+    match flows::publish(database, Actor::Operator(operator), tenant, &id, 2, &seen)
+        .await
+        .expect("publish")
+    {
+        PublishOutcome::Published { .. } => id,
+        PublishOutcome::Refused { validation } => panic!("refused: {:?}", validation.issues),
+    }
+}
+
+#[tokio::test]
+async fn the_consoles_template_is_given_to_a_new_organisation_with_its_name_and_the_deployments_endpoint()
+ {
+    use siphon_pbx_core::default_flow_template::{self as template, RefusalCode};
+    use siphon_pbx_core::deployment_announcement_endpoint as deployment;
+    use siphon_pbx_flow::model::Block;
+
+    let (test, _, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    // The bot and the endpoint, with new organisations not yet given a flow: the source has none of its own.
+    set_operator_bot(database, &operator, &key, None).await;
+    deployment::set(
+        database,
+        &operator,
+        Some(&key),
+        &private_destinations(),
+        &deployment_announcement_settings("https://127.0.0.1:9/announce"),
+    )
+    .await
+    .expect("endpoint");
+    let endpoint = deployment::id(database).await.expect("read").expect("set");
+    let source = tenants::create(database, &operator, &amsterdam("Source Office"), &a_plan())
+        .await
+        .expect("created");
+
+    // The negative case first: the source's own name written out in what the bot is told.
+    let mut named = fixture_template(endpoint.as_str());
+    named.name = "Named".to_owned();
+    for node in &mut named.nodes {
+        if let Block::VoiceBot(bot) = &mut node.block {
+            bot.instructions = "You answer the telephone for Source Office.".to_owned();
+        }
+    }
+    let named_flow = publish_document(&test, &operator, &source, &named).await;
+    let Err(Error::TemplateRefused(reasons)) =
+        template::set(database, &operator, &source, &named_flow).await
+    else {
+        panic!("the literal name is refused");
+    };
+    assert_eq!(
+        reasons.iter().map(|reason| reason.code).collect::<Vec<_>>(),
+        [RefusalCode::NamesOrganisation]
+    );
+    assert!(
+        reasons[0].message.contains("write {organisation} instead"),
+        "{}",
+        reasons[0].message
+    );
+    // The positive control beside it: the fixture as it is, with the placeholder, is accepted (the refused
+    // flow is deleted first, since one organisation has one catch-all).
+    flows::delete(database, Actor::Operator(&operator), &source, &named_flow)
+        .await
+        .expect("deleted");
+    let document = fixture_template(endpoint.as_str());
+    let flow = publish_document(&test, &operator, &source, &document).await;
+    let set = template::set(database, &operator, &source, &flow)
+        .await
+        .expect("accepted");
+    assert_eq!(set.document, document);
+
+    // A new organisation now gets exactly that document, its name substituted and the endpoint kept.
+    set_operator_bot(database, &operator, &key, Some(true)).await;
+    let (fresh, fresh_flow) =
+        organisation_with_default_flow(&test, &operator, "Fresh Office").await;
+    let live = flows::live_by_id(database, &fresh, &fresh_flow)
+        .await
+        .expect("read")
+        .expect("live");
+    let mut expected = document.clone();
+    for node in &mut expected.nodes {
+        if let Block::VoiceBot(bot) = &mut node.block {
+            bot.instructions = bot.instructions.replace("{organisation}", "Fresh Office");
+        }
+    }
+    assert_eq!(live.document, expected);
+    assert!(format!("{:?}", live.document).contains(endpoint.as_str()));
+    assert!(voice_text(&live.document).contains("Fresh Office"));
+    // The endpoint is the deployment's and the template names it, so it cannot be removed from under it.
+    assert!(matches!(
+        deployment::delete(database, &operator).await,
+        Err(Error::Conflict(_))
+    ));
     test.finish().await.expect("cleanup");
 }

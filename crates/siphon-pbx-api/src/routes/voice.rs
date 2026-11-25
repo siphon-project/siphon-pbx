@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_core::VoiceBotId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::call_context::{self, ContextDescription};
+use siphon_pbx_core::default_flow_template;
 use siphon_pbx_core::deployment_voice_bot::{
     self, DeploymentVoiceBot, DeploymentVoiceBotSettings, ProvidedVoiceBot,
 };
@@ -346,6 +347,57 @@ pub async fn operator_update_default_flows(
         }
     }
     Ok((no_store(), Json(update)))
+}
+
+// ── the default-flow template ────────────────────────────────────────────────────────────────────────
+
+/// Which flow becomes the template.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultFlowTemplateRequest {
+    pub organisation_id: siphon_pbx_core::TenantId,
+    pub flow_id: siphon_pbx_core::FlowId,
+}
+
+/// The default-flow template: where it came from, its digest, who set it and when, and the document. `404` while
+/// none is set.
+pub async fn operator_template_get(
+    State(state): State<AppState>,
+    _operator: CurrentOperator,
+) -> ApiResult<impl IntoResponse> {
+    let template = default_flow_template::get(&state.database).await?.ok_or(
+        siphon_pbx_core::error::Error::NotFound("default flow template"),
+    )?;
+    Ok((no_store(), Json(template)))
+}
+
+/// Make the live version of an organisation's flow the template: a snapshot, not a link. `422` when the flow has
+/// no published version (`invalid`) or cannot be one (`template_refused`, with every reason); `404` for an
+/// organisation or flow that is not there; `409 no_deployment_voice_bot` while there is no bot.
+pub async fn operator_template_set(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<DefaultFlowTemplateRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let template = default_flow_template::set(
+        &state.database,
+        &operator,
+        &body.organisation_id,
+        &body.flow_id,
+    )
+    .await?;
+    tracing::info!(operator = %operator.operator_id, version = %template.version, "the default flow template was set by the operator");
+    Ok((no_store(), Json(template)))
+}
+
+/// Clear the template: default flows are the built-in one again. `404` when there is none.
+pub async fn operator_template_delete(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<StatusCode> {
+    default_flow_template::clear(&state.database, &operator).await?;
+    tracing::info!(operator = %operator.operator_id, "the default flow template was cleared by the operator");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ── the recording notice ─────────────────────────────────────────────────────────────────────────────

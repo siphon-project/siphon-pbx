@@ -43,10 +43,14 @@ use tokio_postgres::GenericClient;
 
 use crate::audit::Actor;
 use crate::db::Database;
+use crate::default_flow_template::{self, DefaultFlowTemplate};
 use crate::error::{Error, Result};
 use crate::flows::{self, PublishOutcome};
 use crate::operators::SessionOperator;
-use crate::{FlowId, TenantId, deployment_voice_bot, directory, prompts, tenants};
+use crate::{
+    FlowId, TenantId, deployment_announcement_endpoint, deployment_voice_bot, directory, prompts,
+    tenants,
+};
 
 /// What the flow is called. The administrator can rename it like any flow.
 pub const FLOW_NAME: &str = "Every call to the voice bot";
@@ -326,6 +330,79 @@ async fn insert_and_publish(
     }
 }
 
+/// The default flow for `tenant`, made from the template while one is set and by [`document`] or
+/// [`recording_document`] otherwise: the flow, the version it is recorded as, and the directory it is validated
+/// against (`directory` with the organisation's own copy of the notice added, where the flow plays it).
+///
+/// **From a template**, the flow is a copy of its snapshot with the organisation's name where the template says
+/// `{organisation}` and the organisation's own copy of the operator's recording notice (made now, as
+/// `notice_prompt` makes it, when the organisation has none) wherever the template plays one. It is named
+/// [`FLOW_NAME`] whatever the source flow was called, because that name is how the default flow is found
+/// (`flows::id_by_name`, the `default` target of a number, [`inspect`]). A template that plays the notice while
+/// the deployment holds none is refused (`Error::Conflict`), not made without it.
+async fn make_flow(
+    client: &impl GenericClient,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    organisation_name: &str,
+    recorded_with: Option<&crate::prompts::StoredAudio>,
+    template: Option<&DefaultFlowTemplate>,
+    directory: StaticDirectory,
+) -> Result<(Flow, String, StaticDirectory)> {
+    if let Some(template) = template {
+        let mut directory = directory;
+        if let Some(endpoint) = deployment_announcement_endpoint::fetch_id(client).await? {
+            directory = directory.with_announcement_endpoint(endpoint);
+        }
+        let notice = if default_flow_template::uses_notice(&template.document) {
+            let stored = deployment_voice_bot::stored_notice(client)
+                .await?
+                .ok_or_else(|| {
+                    tracing::error!(
+                        organisation = %tenant,
+                        "the default flow template plays the recording notice but the deployment holds none"
+                    );
+                    Error::Conflict(
+                        "the default flow template plays the operator's recording notice and the deployment holds none: upload the notice, or choose another template"
+                            .to_owned(),
+                    )
+                })?;
+            let (prompt, with_prompt) =
+                notice_prompt(client, by, tenant, &stored, directory).await?;
+            directory = with_prompt;
+            Some(prompt)
+        } else {
+            None
+        };
+        let mut flow = default_flow_template::instantiate(
+            &template.document,
+            organisation_name,
+            notice.as_ref(),
+        );
+        FLOW_NAME.clone_into(&mut flow.name);
+        return Ok((flow, template.version.clone(), directory));
+    }
+    let mut directory = directory;
+    let flow = match recorded_with {
+        Some(notice) => {
+            let (prompt, with_prompt) =
+                notice_prompt(client, by, tenant, notice, directory).await?;
+            directory = with_prompt;
+            recording_document(organisation_name, &prompt)
+        }
+        None => document(organisation_name),
+    };
+    Ok((flow, default_version(recorded_with.is_some()), directory))
+}
+
+/// The version a default flow made now is recorded as: the template's while one is set, else the built-in's.
+fn current_version(recording: bool, template: Option<&DefaultFlowTemplate>) -> String {
+    template.map_or_else(
+        || default_version(recording),
+        |template| template.version.clone(),
+    )
+}
+
 /// Give the organisation just created in `client`'s transaction its starting flow, when the operator's bot
 /// is set and the setting is on; `None`, writing nothing, otherwise.
 ///
@@ -345,19 +422,20 @@ pub(crate) async fn provision(
     let Some(start) = deployment_voice_bot::for_new_organisation(client).await? else {
         return Ok(None);
     };
-    let mut directory = StaticDirectory::new().with_deployment_voice_bot(start.bot.as_str());
-    // With recording on, the organisation first gets its own copy of the notice, in the same transaction, so
-    // the flow below names a prompt that is there and neither can be left without the other.
-    let flow = match &start.notice {
-        Some(notice) => {
-            let (prompt, with_prompt) =
-                notice_prompt(client, by, tenant, notice, directory).await?;
-            directory = with_prompt;
-            recording_document(organisation_name, &prompt)
-        }
-        None => document(organisation_name),
-    };
-    let version = default_version(start.notice.is_some());
+    let template = default_flow_template::fetch(client).await?;
+    // With recording on (or a template that plays the notice), the organisation first gets its own copy of the
+    // notice, in the same transaction, so the flow below names a prompt that is there and neither can be left
+    // without the other.
+    let (flow, version, directory) = make_flow(
+        client,
+        by,
+        tenant,
+        organisation_name,
+        start.notice.as_ref(),
+        template.as_ref(),
+        StaticDirectory::new().with_deployment_voice_bot(start.bot.as_str()),
+    )
+    .await?;
     match insert_and_publish(client, by, tenant, &flow, &version, &directory).await? {
         Ok(id) => Ok(Some(id)),
         // Cannot happen with the document above, and a test holds it to that; answered rather than
@@ -419,16 +497,19 @@ pub async fn apply_to_existing(
     if directory.deployment_voice_bot().is_none() {
         return Err(Error::NoDeploymentVoiceBot);
     }
-    match insert_and_publish(
+    // The template while one is set; otherwise always today's plain flow, never the recording one.
+    let template = default_flow_template::fetch(&transaction).await?;
+    let (flow, version, directory) = make_flow(
         &transaction,
         by,
         tenant,
-        &document(&organisation.organisation.name),
-        &default_version(false),
-        &directory,
+        &organisation.organisation.name,
+        None,
+        template.as_ref(),
+        directory,
     )
-    .await?
-    {
+    .await?;
+    match insert_and_publish(&transaction, by, tenant, &flow, &version, &directory).await? {
         Ok(id) => {
             transaction.commit().await?;
             Ok(id)
@@ -658,7 +739,8 @@ pub async fn update_existing(
         let start = deployment_voice_bot::current_default(&*connection)
             .await?
             .ok_or(Error::NoDeploymentVoiceBot)?;
-        default_version(start.notice.is_some())
+        let template = default_flow_template::fetch(&*connection).await?;
+        current_version(start.notice.is_some(), template.as_ref())
     };
     let mut report = Vec::new();
     for tenant in tenants::list(database).await? {
@@ -671,7 +753,8 @@ pub async fn update_existing(
         let start = deployment_voice_bot::current_default(&transaction)
             .await?
             .ok_or(Error::NoDeploymentVoiceBot)?;
-        let current = default_version(start.notice.is_some());
+        let template = default_flow_template::fetch(&transaction).await?;
+        let current = current_version(start.notice.is_some(), template.as_ref());
         let mut staged = Vec::new();
         for found in inspect(&transaction, &tenant.id, &current).await? {
             let entry = match found.verdict {
@@ -708,7 +791,7 @@ pub async fn update_existing(
                         &tenant,
                         &found.flow,
                         &start,
-                        &current,
+                        template.as_ref(),
                         &directory,
                     )
                     .await
@@ -769,19 +852,20 @@ async fn bring_up_to_date(
     tenant: &tenants::Tenant,
     flow: &FlowId,
     start: &deployment_voice_bot::NewOrganisationStart,
-    version: &str,
+    template: Option<&DefaultFlowTemplate>,
     directory: &StaticDirectory,
 ) -> Result<i32> {
-    let mut directory = directory.clone();
-    let document = match &start.notice {
-        Some(notice) => {
-            let (prompt, with_prompt) =
-                notice_prompt(transaction, by, &tenant.id, notice, directory).await?;
-            directory = with_prompt;
-            recording_document(&tenant.organisation.name, &prompt)
-        }
-        None => document(&tenant.organisation.name),
-    };
+    let (document, version, directory) = make_flow(
+        transaction,
+        by,
+        &tenant.id,
+        &tenant.organisation.name,
+        start.notice.as_ref(),
+        template,
+        directory.clone(),
+    )
+    .await?;
+    let version = version.as_str();
     let revision = flows::replace_draft_in(transaction, &tenant.id, flow, &document).await?;
     match flows::publish_in(
         transaction,
@@ -811,6 +895,173 @@ async fn bring_up_to_date(
             &tenant.id,
             &validation,
             "the current default flow was refused by the validator against the organisation's directory",
+        )),
+    }
+}
+
+/// What replacing an organisation's default flow with the template did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Replaced {
+    pub flow: FlowId,
+    /// The organisation had no flow holding its catch-all, so the flow was made (as [`apply_to_existing`]
+    /// makes it) rather than given a new version.
+    pub created: bool,
+    /// The version that was live before, when the flow already existed. It is still there: the organisation
+    /// can make it live again the normal way.
+    pub previous_version: Option<i32>,
+    /// The version now live.
+    pub published_version: i32,
+    /// The default it is recorded as: `template/<sha256>`.
+    pub version: String,
+}
+
+/// Replace the flow that answers an organisation's catch-all with the default-flow template, at the operator's
+/// explicit request: **the one thing that brings an organisation with no provenance** (provisioned before it was
+/// kept, which [`update_existing`] never touches because it cannot know whether anybody edited it) **to the
+/// template**, so it asks for a confirmation of its own at the API.
+///
+/// The target is the flow whose live version holds the organisation's catch-all (`flow_catch_all`), whatever it
+/// is called and wherever it came from. It is given the template as a **new published version** through the one
+/// publish (`flows::publish_in`), so the organisation can make the previous version live again; its draft is
+/// replaced with the template as well, so unpublished edits in that draft are not kept (the previous live
+/// version is). It keeps its name and the numbers and blocks of numbers its live version claimed, since those
+/// are the organisation's own and replacing what a flow does is not releasing what it claims. Provenance is
+/// recorded against the new version and the replacement is audited with the version it replaced.
+///
+/// An organisation with no such flow gets one, made as [`apply_to_existing`] makes it. Refused with nothing
+/// written: `Error::Conflict` while no template is set; `Error::NoDeploymentVoiceBot` while there is no bot;
+/// `Error::Invalid` when the template is refused by the validator against this organisation's own directory.
+pub async fn replace_with_template(
+    database: &Database,
+    by: &SessionOperator,
+    tenant: &TenantId,
+) -> Result<Replaced> {
+    let organisation = tenants::get(database, tenant).await?;
+    let directory = directory::load(database, tenant, jiff::Timestamp::now()).await?;
+    if directory.deployment_voice_bot().is_none() {
+        return Err(Error::NoDeploymentVoiceBot);
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    lock_organisation(&transaction, tenant).await?;
+    let template = default_flow_template::fetch(&transaction)
+        .await?
+        .ok_or_else(|| {
+            Error::Conflict(
+                "this deployment has no default flow template: make an organisation's flow the template first"
+                    .to_owned(),
+            )
+        })?;
+    let (flow, version, directory) = make_flow(
+        &transaction,
+        by,
+        tenant,
+        &organisation.organisation.name,
+        None,
+        Some(&template),
+        directory,
+    )
+    .await?;
+    let target = transaction
+        .query_opt(
+            "SELECT flows.id::text, flows.name, flows.live_version, flow_versions.document::text
+             FROM flow_catch_all
+             JOIN flows ON flows.id = flow_catch_all.flow_id
+             JOIN flow_versions ON flow_versions.flow_id = flows.id
+                               AND flow_versions.version = flows.live_version
+             WHERE flow_catch_all.tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    let Some(target) = target else {
+        return match insert_and_publish(&transaction, by, tenant, &flow, &version, &directory)
+            .await?
+        {
+            Ok(id) => {
+                let published: i32 = transaction
+                    .query_one(
+                        "SELECT live_version FROM flows WHERE id = $1::text::uuid",
+                        &[&id.as_str()],
+                    )
+                    .await?
+                    .get(0);
+                transaction.commit().await?;
+                Ok(Replaced {
+                    flow: id,
+                    created: true,
+                    previous_version: None,
+                    published_version: published,
+                    version,
+                })
+            }
+            Err(validation) => Err(refused(
+                tenant,
+                &validation,
+                "the default flow template was refused by the validator against the organisation's directory, so it was not applied",
+            )),
+        };
+    };
+    let id = FlowId::new(target.get::<_, String>(0));
+    let name: String = target.get(1);
+    let previous: i32 = target.get(2);
+    let live: Flow =
+        serde_json::from_str(&target.get::<_, String>(3)).map_err(|error| Error::Corrupt {
+            what: "flow version",
+            reason: error.to_string(),
+        })?;
+    let mut flow = flow;
+    flow.name = name.clone();
+    // What the flow claims by number stays claimed.
+    let claimed = live.entries().find_map(|node| match &node.block {
+        Block::Inbound(inbound) => Some((inbound.numbers.clone(), inbound.ranges.clone())),
+        _ => None,
+    });
+    if let Some((numbers, ranges)) = claimed {
+        for node in &mut flow.nodes {
+            if let Block::Inbound(inbound) = &mut node.block {
+                inbound.numbers.clone_from(&numbers);
+                inbound.ranges.clone_from(&ranges);
+            }
+        }
+    }
+    let revision = flows::replace_draft_in(&transaction, tenant, &id, &flow).await?;
+    match flows::publish_in(
+        &transaction,
+        Actor::Operator(by),
+        tenant,
+        &id,
+        revision,
+        &directory,
+    )
+    .await?
+    {
+        PublishOutcome::Published {
+            version: published, ..
+        } => {
+            record_provenance(&transaction, tenant, &id, &version).await?;
+            crate::audit::record(
+                &transaction,
+                Some(tenant),
+                Actor::Operator(by),
+                "flow.default_replaced",
+                &format!(
+                    "{name} version {published} replaced live version {previous}, default {version}"
+                ),
+            )
+            .await?;
+            transaction.commit().await?;
+            Ok(Replaced {
+                flow: id,
+                created: false,
+                previous_version: Some(previous),
+                published_version: published,
+                version,
+            })
+        }
+        PublishOutcome::Refused { validation } => Err(refused(
+            tenant,
+            &validation,
+            "the default flow template was refused by the validator against the organisation's directory, so it did not replace the flow",
         )),
     }
 }

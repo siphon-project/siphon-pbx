@@ -28,6 +28,17 @@ pub struct ApiError {
     field: Option<Box<Field>>,
     /// The flow a refusal is about, for one that names an existing flow: what a retry recognises it by.
     flow_id: Option<String>,
+    /// Every reason a flow cannot be the default flow template, for the refusal that lists them.
+    reasons: Vec<Reason>,
+}
+
+/// One reason a flow cannot be the template: a machine code, words and the block it is about.
+#[derive(Debug, Serialize)]
+struct Reason {
+    code: siphon_pbx_core::default_flow_template::RefusalCode,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 
 /// The setting a refusal is about, and what it takes.
@@ -52,6 +63,8 @@ struct Detail<'a> {
     allowed: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flow_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[Reason]>::is_empty")]
+    reasons: &'a [Reason],
 }
 
 impl ApiError {
@@ -63,6 +76,7 @@ impl ApiError {
             retry_after: None,
             field: None,
             flow_id: None,
+            reasons: Vec::new(),
         }
     }
 
@@ -200,6 +214,28 @@ impl From<Error> for ApiError {
             ),
             Error::Conflict(message) => Self::new(StatusCode::CONFLICT, "conflict", message),
             Error::Invalid(message) => Self::invalid(message),
+            // 422 with every reason, each by a machine code and the block, so a console can mark them all.
+            Error::TemplateRefused(refusals) => {
+                let message = format!(
+                    "this flow cannot be the default flow template: {}",
+                    siphon_pbx_core::default_flow_template::summary(&refusals)
+                );
+                Self {
+                    reasons: refusals
+                        .into_iter()
+                        .map(|refusal| Reason {
+                            code: refusal.code,
+                            message: refusal.message,
+                            node: refusal.node.map(|node| node.to_string()),
+                        })
+                        .collect(),
+                    ..Self::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "template_refused",
+                        message,
+                    )
+                }
+            }
             // 400 rather than the 422 of a refused setting elsewhere, with the setting named and what it
             // takes beside the message, so a console can put the refusal on the row it is about.
             Error::AudioSetting(refusal) => Self {
@@ -428,6 +464,7 @@ impl IntoResponse for ApiError {
                 field: self.field.as_ref().map(|field| field.field.as_str()),
                 allowed: self.field.as_ref().map(|field| field.allowed.as_str()),
                 flow_id: self.flow_id.as_deref(),
+                reasons: &self.reasons,
             },
         };
         let mut response = (self.status, Json(body)).into_response();

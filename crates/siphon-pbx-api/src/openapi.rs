@@ -338,6 +338,12 @@ mod tests {
             ("POST", "/operator/voice-bot/default-flow") => {
                 reads_as::<crate::routes::voice::DefaultFlowRequest>
             }
+            ("PUT", "/operator/voice-bot/default-flow-template") => {
+                reads_as::<crate::routes::voice::DefaultFlowTemplateRequest>
+            }
+            ("POST", "/operator/organisations/{id}/default-flow/replace") => {
+                reads_as::<numbers::ReplaceDefaultFlow>
+            }
             ("POST", "/calls") => reads_as::<placed_calls::NewCall>,
             _ => return None,
         };

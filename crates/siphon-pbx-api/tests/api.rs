@@ -36511,6 +36511,122 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
             listed.body
         );
     }
+    // The default-flow template: none yet, then the organisation's own default flow made the template with
+    // the placeholder where its name was, read back, used to replace the organisation's flow, and cleared.
+    let template = "/operator/voice-bot/default-flow-template";
+    api.call(&mut operator, "GET", template, &[], None, 404)
+        .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/default-flow/replace"),
+        &me,
+        Some(json!({ "confirm": true })),
+        409,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "POST",
+        &format!("{by_id}/default-flow/replace"),
+        &me,
+        Some(json!({ "confirm": false })),
+        422,
+    )
+    .await;
+    api.call(&mut operator, "DELETE", template, &[], None, 404)
+        .await;
+    let listed = office.get("/api/v1/flows").await;
+    let default_flow_id = listed
+        .body
+        .as_array()
+        .expect("flows")
+        .iter()
+        .find(|flow| flow["name"] == "Every call to the voice bot")
+        .expect("the default flow")["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    // As it stands, its instructions name the organisation: refused, every reason with a code.
+    let refused = api
+        .call(
+            &mut operator,
+            "PUT",
+            template,
+            &[],
+            Some(json!({ "organisation_id": id, "flow_id": default_flow_id })),
+            422,
+        )
+        .await;
+    assert_eq!(error_code(&refused), "template_refused");
+    assert_eq!(
+        refused.body["error"]["reasons"][0]["code"], "names_organisation",
+        "{}",
+        refused.body
+    );
+    let flow = office
+        .get(&format!("/api/v1/flows/{default_flow_id}"))
+        .await;
+    let mut draft = flow.body["draft"].clone();
+    for node in draft["nodes"].as_array_mut().expect("nodes") {
+        if node["block"]["type"] == "voice_bot" {
+            node["block"]["instructions"] = json!("You answer the telephone for {organisation}.");
+        }
+    }
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{default_flow_id}/draft"),
+            json!({ "revision": flow.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{default_flow_id}/publish"),
+            json!({ "revision": saved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    let set = api
+        .call(
+            &mut operator,
+            "PUT",
+            template,
+            &[],
+            Some(json!({ "organisation_id": id, "flow_id": default_flow_id })),
+            200,
+        )
+        .await;
+    assert_eq!(set.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(set.body["source_version"], 2);
+    let read = api
+        .call(&mut operator, "GET", template, &[], None, 200)
+        .await;
+    assert_eq!(read.body, set.body);
+    assert_eq!(
+        read.body["version"],
+        format!("template/{}", read.body["sha256"].as_str().expect("digest"))
+    );
+    let replaced = api
+        .call(
+            &mut operator,
+            "POST",
+            &format!("{by_id}/default-flow/replace"),
+            &me,
+            Some(json!({ "confirm": true })),
+            200,
+        )
+        .await;
+    assert_eq!(replaced.body["created"], false);
+    assert_eq!(replaced.body["previous_version"], 2);
+    assert_eq!(replaced.body["published_version"], 3);
+    assert_eq!(replaced.body["version"], read.body["version"]);
+    api.call(&mut operator, "DELETE", template, &[], None, 204)
+        .await;
+    api.call(&mut operator, "GET", template, &[], None, 404)
+        .await;
     api.call(
         &mut operator,
         "POST",
@@ -37568,5 +37684,74 @@ async fn an_operator_brings_unedited_organisations_up_to_the_new_default_with_a_
         .await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
     assert_eq!(entry(&again.body)["status"], "up_to_date");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_default_flow_template_routes_need_the_voice_bot_scope_and_replacing_needs_the_flows_scope()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let template = "/api/v1/operator/voice-bot/default-flow-template";
+    let replace = format!("/api/v1/operator/organisations/{id}/default-flow/replace");
+    let (bot_writer, _) = operator_token(&mut operator, "Bot writer", &["voice-bot:write"]).await;
+    let (flow_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+
+    // Every template route: the flows scope is refused and the voice-bot scope is not.
+    for (method, body) in [
+        ("GET", None),
+        ("PUT", Some(json!({ "organisation_id": id, "flow_id": id }))),
+        ("DELETE", None),
+    ] {
+        let refused = operator
+            .as_a_program(method, template, &flow_writer, body.clone())
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method}");
+        assert_eq!(error_code(&refused), "missing_scope");
+        let allowed = operator
+            .as_a_program(method, template, &bot_writer, body)
+            .await;
+        assert_ne!(
+            allowed.status,
+            StatusCode::FORBIDDEN,
+            "{method}: {}",
+            allowed.body
+        );
+    }
+    // Replacing is the flows scope's: the voice-bot scope is refused, the flows scope reaches it (and, with no
+    // template set, is told so).
+    let refused = operator
+        .as_a_program(
+            "POST",
+            &replace,
+            &bot_writer,
+            Some(json!({ "confirm": true })),
+        )
+        .await;
+    assert_eq!(error_code(&refused), "missing_scope");
+    let allowed = operator
+        .as_a_program(
+            "POST",
+            &replace,
+            &flow_writer,
+            Some(json!({ "confirm": true })),
+        )
+        .await;
+    assert_ne!(allowed.status, StatusCode::FORBIDDEN, "{}", allowed.body);
+    // A body that names a field it does not have is refused, and a missing confirm is not read as true.
+    let stray = operator
+        .as_a_program(
+            "POST",
+            &replace,
+            &flow_writer,
+            Some(json!({ "confirm": true, "force": true })),
+        )
+        .await;
+    assert!(stray.status.is_client_error(), "{}", stray.body);
+    let vague = operator
+        .as_a_program("POST", &replace, &flow_writer, Some(json!({})))
+        .await;
+    assert!(vague.status.is_client_error(), "{}", vague.body);
     test.finish().await.expect("cleanup");
 }
